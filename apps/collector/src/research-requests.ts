@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto';
 import { getConfig } from '../../../packages/config/src/index.js';
-import { getAdapter } from '../../../packages/connectors/src/index.js';
+import { documentByteLimit, getAdapter } from '../../../packages/connectors/src/index.js';
 import { matchSourceTarget, projectSearchName } from '../../../packages/connectors/src/entity-match.js';
+import { legalNameKey, selectNamedRegistration } from '../../../packages/connectors/src/legal-identity.js';
 import type { ConnectorContext, NormalizedSourceRecord, SourceAccess, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import type { DurableJob, Source } from '../../../packages/domain/src/index.js';
 import { getPool } from '../../../packages/db/src/client.js';
 import { createJobInState, dispatchPendingJobs, enqueueAnalysisInState, setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
 import { mutateState, readState } from '../../../packages/db/src/state.js';
-import { recordSourceAccess, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
+import { ingestSourceRecord, recordSourceAccess, resolveNamedResearchCompany, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
+import { pendingNamedCompanies, type NamedCaptureReference, type NamedCompanyProgress } from '../../../packages/db/src/named-company-resolution.js';
 import { mayUseMaterialInAi } from '../../../packages/db/src/ai-permissions.js';
 import { sourceIdentityChecksSchema } from '../../../packages/db/src/source-links.js';
 import { isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchAnalysisSucceeded, researchDetail, researchProgress, researchReportOutcome } from '../../../packages/db/src/research-requests.js';
@@ -23,7 +25,7 @@ export type ResearchIngest = (source: Source, context: ConnectorContext, record:
 
 interface QueuedResearchRecord { record: SourceRecord; discoveryDocument?: StoredDiscoveryDocument; nativeUnique?: boolean }
 type ResearchSerializeRecords = (records: SourceRecord[]) => Promise<QueuedResearchRecord[]>;
-interface ResearchSourceProgress {
+interface ResearchSourceProgress extends NamedCompanyProgress {
   materials: string[]; targets?: SourceTarget[]; targetIndex: number; cursor?: string; targetDone: boolean;
   pendingRecords: QueuedResearchRecord[]; seenRecordIds: string[]; access?: SourceAccess;
   nativeExactIds: string[]; nativeCandidate?: QueuedResearchRecord; nativeIncomplete: boolean; nativeConfirmationQueued: boolean;
@@ -130,7 +132,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
               }
               for (const record of state.records.filter(record => record.materialId === material.id && record.projectId === pending.id)) record.projectId = canonicalId;
               const source = state.sources.find(source => source.id === material.sourceId);
-              if (version && source && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata })) {
+              if (version && source && version.fragments.some(fragment => fragment.public) && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata })) {
                 const analysis = enqueueAnalysisInState(state, { type: 'material', id: material.id }, [version.sourceVersionId], { immediate: true });
                 analysis.payload.critical = true; analysis.payload.researchRequestId = options.requestId;
               }
@@ -217,6 +219,8 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     return progress;
   };
   const recordSaved = async (saved: IngestSourceResult) => {
+    const persisted = (await readJob(job.id))?.result as NamedCompanyProgress | null;
+    if (persisted?.namedCompanyClaims) progress.namedCompanyClaims = persisted.namedCompanyClaims;
     if (!progress.materials.includes(saved.materialId)) progress.materials.push(saved.materialId);
     await recordResearchMaterial(requestId, job.id, saved);
     await dispatchPendingJobs();
@@ -231,7 +235,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   const city = snapshot.state.regions.find(city => city.id === snapshot.request.cityId)!;
   const coverage = source.coverage.find(coverage => coverage.regionId === city.id);
   if (!progress.targets) {
-    const targets = source.config.collectionScope === 'company' ? (target.companies ?? []).flatMap(mapping => {
+    const targets = source.adapterId === 'data-egov' || source.config.collectionScope === 'company' ? (target.companies ?? []).flatMap(mapping => {
       const company = snapshot.state.companies.find(company => company.id === mapping.id);
       return company ? [companyTarget(company, city)] : [];
     }) : [target];
@@ -239,7 +243,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     if (!target.bins?.length && source.config.targetRequirements === 'bin') return finish(access('needs_configuration', 'Для источника нужен установленный источниками БИН участника проекта'));
     if (source.config.targetRequirements === 'url' && !snapshot.request.website && typeof source.config.url !== 'string') return finish(access('needs_configuration', 'Источник требует конкретную ссылку на документ или карточку'));
     // Freeze only the discovery query context. Ingestion re-reads the actual root identity after every fetch.
-    progress.targets = targets.length ? targets : [target];
+    progress.targets = targets.length ? targets : source.adapterId === 'data-egov' ? [] : [target];
   }
   const native = source.adapterId === 'homeportal-search';
   const recordLimit = native ? RESEARCH_LIMITS.nativeRecords : RESEARCH_LIMITS.recordsPerSource;
@@ -255,21 +259,91 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     const context: ConnectorContext = { ...base, http: { async request(url, options = {}) {
       signal.throwIfAborted();
       if (++requests > requestLimit) { budgetExhausted = true; return { access: access('no_coverage', 'Достигнут лимит обращений этого прохода источника') }; }
-      return base.http!.request(url, { ...options, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
-        limits: { ...options.limits, timeoutMs: Math.min(options.limits?.timeoutMs ?? Infinity, RESEARCH_LIMITS.requestTimeoutMs), maxBytes: Math.min(options.limits?.maxBytes ?? Infinity, 15 * 1024 * 1024) } });
+      const documentMaxBytes = documentByteLimit(options.documentMaxBytes);
+      return base.http!.request(url, { ...options, documentMaxBytes, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
+        limits: { ...options.limits, timeoutMs: Math.min(options.limits?.timeoutMs ?? Infinity, documentMaxBytes === undefined ? RESEARCH_LIMITS.requestTimeoutMs : RESEARCH_LIMITS.sourceTimeoutMs),
+          maxBytes: Math.min(options.limits?.maxBytes ?? Infinity, 15 * 1024 * 1024) } });
     } }, ...(base.browser ? { browser: { securityPolicy: 'public-network-only' as const, capture: (input) => {
       signal.throwIfAborted();
       if (++requests > requestLimit) { budgetExhausted = true; throw new Error('Достигнут лимит браузерных обращений источника'); }
       return base.browser!.capture({ ...input, signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal, timeoutMs: Math.min(input.timeoutMs, 20_000) });
     } } } : {}) };
+    const resolveNames = async (): Promise<'finished' | 'continue' | SourceAccess> => {
+      const current = await loadResearchSnapshot(requestId);
+      if (!current) throw new Error('Запрос исследования не найден');
+      const claims = pendingNamedCompanies(current.state, requestId);
+      const outcomes = progress.nameOutcomes ??= [];
+      const next = claims.find(claim => {
+        const previous = outcomes.find(outcome => outcome.key === legalNameKey(claim.name));
+        return !previous || previous.status === 'resolved' && !previous.claimIds.includes(claim.id);
+      });
+      if (!next) return 'finished';
+      const key = legalNameKey(next.name);
+      const matching = claims.filter(claim => legalNameKey(claim.name) === key);
+      let outcome = outcomes.find(outcome => outcome.key === key);
+      let registration = outcome?.registration;
+      let recordsProcessed = 1;
+      if (!outcome) {
+        // An actual source legal name, not the residential project's name and not a BIN target.
+        const discovered = await adapter.discover({ query: next.name, limit: 5 }, context);
+        await recordSourceAccess(source.id, discovered.access);
+        if (budgetExhausted) return 'continue';
+        if (discovered.access.status !== 'available') {
+          if (!['needs_authentication', 'needs_configuration', 'permission_required', 'needs_user_action', 'forbidden'].includes(discovered.access.status)) {
+            outcomes.push({ key, name: next.name, status: 'unresolved', claimIds: matching.map(claim => claim.id) });
+          }
+          return discovered.access;
+        }
+        progress.access = discovered.access;
+        const lookup: { normalized: NormalizedSourceRecord; capture: NamedCaptureReference }[] = [];
+        let complete = !discovered.nextCursor && discovered.records.length <= 5;
+        for (const record of discovered.records.slice(0, 5)) {
+          signal.throwIfAborted();
+          const fetched = await adapter.fetch(record, context);
+          if (budgetExhausted) return 'continue';
+          if (fetched.access.status !== 'available' || !fetched.document) { complete = false; break; }
+          const normalized = await adapter.normalize(fetched, context);
+          const saved = await ingestSourceRecord({ normalized, document: fetched.document, regionId: city.id, immediateAnalysis: true });
+          await recordSaved(saved);
+          lookup.push({ normalized, capture: { materialId: saved.materialId, sourceVersionId: saved.sourceVersionId,
+            rawHash: normalized.rawHash, significantHash: normalized.significantHash } });
+        }
+        recordsProcessed = Math.max(1, lookup.length);
+        const selected = complete ? selectNamedRegistration(next.name, lookup.map(item => item.normalized)) : null;
+        if (selected) {
+          const capture = lookup.find(item => item.normalized === selected.record)!.capture;
+          registration = { ...capture, name: selected.name, bin: selected.bin, lookup: lookup.map(item => item.capture) };
+        }
+        outcome = { key, name: next.name, status: registration ? 'resolved' : 'unresolved', claimIds: [], ...(registration ? { registration } : {}) };
+        outcomes.push(outcome);
+      }
+      if (registration) {
+        const result = await resolveNamedResearchCompany({ requestId, sourceJobId: job.id, query: next.name, registration, claims: matching,
+          materialIds: current.state.materials.map(material => material.id) });
+        outcome.claimIds = [...new Set([...outcome.claimIds, ...result.claimIds])];
+        // A withdrawn capture cannot keep waking this job for an otherwise processed lookup.
+        if (!result.companyId) outcome.status = 'unresolved';
+      } else outcome.claimIds = matching.map(claim => claim.id);
+      processed += recordsProcessed;
+      await setJobState(job.id, { stage: 'resolving-company-name', result: progress });
+      return 'continue';
+    };
     while (true) {
       signal.throwIfAborted();
       if ((await readJob(job.id))?.cancelRequested) throw new Error('Задание остановлено оператором');
       if (!progress.pendingRecords.length && progress.targetDone) {
         progress.targetIndex++; progress.cursor = undefined; progress.targetDone = false;
       }
-      if (progress.targetIndex >= progress.targets.length) return await finish(progress.access ?? access('available', 'Поиск источника завершен; отсутствие находок не доказывает отсутствие фактов'));
+      const targetsFinished = progress.targetIndex >= progress.targets.length;
       if (processed >= recordLimit || budgetExhausted || requests >= requestLimit || Date.now() - startedAt >= RESEARCH_LIMITS.sourceTimeoutMs - RESEARCH_LIMITS.requestTimeoutMs) return await continueLater();
+      if (targetsFinished) {
+        if (source.adapterId === 'data-egov') {
+          const names = await resolveNames();
+          if (names === 'continue') continue;
+          if (names !== 'finished') return await finish(names);
+        }
+        return await finish(progress.access ?? access('available', 'Поиск источника завершен; отсутствие находок не доказывает отсутствие фактов'));
+      }
       const selected = progress.targets[progress.targetIndex]!;
       if (!progress.pendingRecords.length) {
         const input = discoveryDefaults(source, { target: selected, region: { id: city.id, name: city.name, externalIds: { ...city.externalIds, ...coverage?.externalIds } }, externalIds: coverage?.externalIds,
@@ -336,6 +410,36 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
     const progress = researchProgress(root);
     const project = state.projects.find(project => project.id === root.payload.projectId);
     const sourceJobs = state.jobs.filter(job => job.payload.researchRequestId === id && job.payload.operation === 'research-source');
+    if (project && !root.cancelRequested && root.status !== 'cancelled') {
+      for (const child of sourceJobs) {
+        const source = state.sources.find(source => source.id === child.sourceId);
+        const previous = child.result as Partial<ResearchSourceProgress> | null;
+        if (source?.adapterId === 'data-egov' && source.enabled && source.discoveryEnabled && !child.cancelRequested
+          && !['queued', 'running', 'cancelled'].includes(child.status) && !['needs_authentication', 'needs_configuration', 'permission_required', 'needs_user_action', 'forbidden'].includes(previous?.access?.status ?? '')) {
+          const unprocessed = pendingNamedCompanies(state, id).some(claim => {
+            const outcome = previous?.nameOutcomes?.find(outcome => outcome.key === legalNameKey(claim.name));
+            return !outcome || outcome.status === 'resolved' && !outcome.claimIds.includes(claim.id);
+          });
+          if (unprocessed) {
+            child.status = 'queued'; child.stage = 'resolving-company-name'; child.error = null; child.finishedAt = null;
+            child.nextRunAt = new Date().toISOString();
+          }
+        }
+        if (child.status !== 'needs_configuration' || child.cancelRequested) continue;
+        // A source that never had a company query must resume when another source establishes its BIN.
+        // Configured queries (including missing credentials) keep their own result and are not retried here.
+        if (!source?.enabled || !source.discoveryEnabled || source.config.collectionScope !== 'company' ||
+          source.config.targetRequirements !== 'bin' || Array.isArray(previous?.targets)) continue;
+        const targets = (projectTarget(project, state.companies).companies ?? []).flatMap(mapping => {
+          const company = state.companies.find(company => company.id === mapping.id);
+          return company ? [companyTarget(company, state.regions.find(region => region.id === snapshot.request.cityId)!)].filter(target => target.bins?.length) : [];
+        });
+        if (!targets.length) continue;
+        child.result = { ...previous, targets, access: undefined };
+        child.status = 'queued'; child.stage = null; child.progress = 0;
+        child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
+      }
+    }
     const nativePending = sourceJobs.some(job => state.sources.find(source => source.id === job.sourceId)?.adapterId === 'homeportal-search' && ['queued', 'running'].includes(job.status));
     const activeSources = sourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native');
     const materialIds = new Set(progress.materialIds);

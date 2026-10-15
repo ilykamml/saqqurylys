@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceDate, SourceTarget } from '../../connectors/src/types.js';
+import { z } from 'zod';
+import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceDate, SourceParticipant, SourceTarget } from '../../connectors/src/types.js';
 import type { Company, Evidence, Geometry, LegalEntity, Material, MaterialKind, Project, Source, SourcedDate, Subject } from '../../domain/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
 import { getConfig } from '../../config/src/index.js';
@@ -10,10 +11,13 @@ import { transaction } from './client.js';
 import { recordOfferFactsInState } from './offer-facts.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { prepareSourcePublication } from './publication.js';
-import { applySourceIdentity } from './source-links.js';
+import { applySourceIdentity, sourceIdentityChecksSchema } from './source-links.js';
 import { storeSourceReading, withSourceReadingVersion } from './analysis-input.js';
+import { legalNameKey, selectNamedRegistration } from '../../connectors/src/legal-identity.js';
+import { canonicalUrl } from '../../connectors/src/hash.js';
+import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim, type NamedRegistrationReference } from './named-company-resolution.js';
 
-export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess }
+export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
 export class RedirectedProjectError extends Error {
   constructor(readonly projectId: string, readonly canonicalId: string) {
@@ -95,13 +99,174 @@ function invalidateRemovedSourceLinks(state:StoreState,material:Material,previou
     createJobInState(state,{kind:'analysis',key:`source-identity-${subject.type}-${subject.id}-${revision}`,subject,inputVersionIds:[],payload:{rulesVersion:config.analysisRulesVersion,analysisVersion:config.analysisVersion}});
   }
 }
+const namedParticipantSchema = z.object({ name: z.string().min(1), bin: z.string().nullable(), role: z.string(),
+  provenance: sourceIdentityChecksSchema.valueType.shape.evidence.element });
+const namedIdentificationSchema = namedParticipantSchema.pick({ name: true, bin: true, provenance: true }).extend({
+  rawHash: z.string().regex(/^[a-f0-9]{64}$/), fetchedAt: z.string().optional(), requestedUrl: z.string().optional() });
+const developerLinkSchema = z.object({ url: z.string(), relation: z.literal('developer'),
+  provenance: sourceIdentityChecksSchema.valueType.shape.evidence.element, selfIdentification: namedIdentificationSchema.optional() });
+const namedClaimId = (basis: string): string | undefined => /^auto:named-company:([a-f0-9]{64});/u.exec(basis)?.[1];
+const namedBinCapture = (basis: string): RegExpExecArray | null => /^auto:named-company-bin:([^;]+); capture:([^;]+);/u.exec(basis);
+const ownsNamedParticipation = (basis: string): boolean => !!namedClaimId(basis)||!!namedBinCapture(basis);
+type NamedCaptureProof = Omit<NamedCompanyClaim, 'id' | 'sourceJobId'>;
+
+function scopedNamedParticipants(normalized: NormalizedSourceRecord, projectId: string): SourceParticipant[] {
+  if(normalized.identity?.status!=='matched'||normalized.identity.subject?.type!=='project'||normalized.identity.subject.id!==projectId)return [];
+  const parsed=z.array(namedParticipantSchema).safeParse(normalized.metadata.namedParticipants);
+  const text=`${normalized.title}\n${normalized.text}`;
+  return parsed.success?parsed.data.filter(person=>!!person.provenance.quote&&text.includes(person.provenance.quote)
+    &&URL.canParse(person.provenance.sourceUrl)&&canonicalUrl(person.provenance.sourceUrl)===normalized.url):[];
+}
+
+/** A refreshed publisher capture must re-establish its own legal identity, not inherit an older self-name. */
+function refreshNamedPublisherIdentity(state: StoreState, material: Material, normalized: NormalizedSourceRecord): Subject[] {
+  const previous=material.versions.find(version=>version.id===material.currentVersionId);
+  if(normalized.metadata.publisherIdentificationOnly!==true&&previous?.metadata?.publisherIdentificationOnly!==true)return [];
+  const identification=namedIdentificationSchema.safeParse(normalized.metadata.selfIdentification);
+  const owned=material.links.filter(link=>link.confirmed&&link.subject.type==='company'&&link.basis.startsWith('auto:source-identity:'));
+  return owned.flatMap(link=>{
+    const company=state.companies.find(company=>company.id===link.subject.id);
+    const entity=identification.success&&identification.data.rawHash===normalized.rawHash&&URL.canParse(identification.data.provenance.sourceUrl)
+      &&canonicalUrl(identification.data.provenance.sourceUrl)===normalized.url
+      ?company?.legalEntities.find(entity=>legalNameKey(entity.name)===legalNameKey(identification.data.name)&&(!identification.data.bin||identification.data.bin===entity.bin)):undefined;
+    const provenance=identification.success?[identification.data.provenance]:[];
+    return applySourceIdentity(state,material,{...normalized,
+      participants:entity&&identification.success?[{name:entity.name,bin:entity.bin,role:'legal_entity',provenance:identification.data.provenance}]:[],
+      identity:{status:entity?'matched':'unrelated',subject:entity?link.subject as {type:'company';id:string}:null,method:'programmatic',evidence:provenance,
+        reasons:[entity?'Собственное юридическое имя повторно установлено текущим сохраненным документом.':'Текущий документ больше не подтверждает прежнее собственное юридическое имя.']},
+    },{companyId:link.subject.id});
+  });
+}
+
+/** Strict in-flight lookup checks remain unchanged; graph continuity can use an explicit assertion in the new capture. */
+function namedParticipationStillSupported(state: StoreState, claim: NamedCompanyClaim, bin: string,
+  refreshed: { materialId: string; normalized: NormalizedSourceRecord }): boolean {
+  const child=state.jobs.find(job=>job.id===claim.sourceJobId);
+  const requestId=child?.payload.researchRequestId;
+  if(typeof requestId!=='string')return false;
+  if(currentNamedCompanyClaim(state,requestId,claim))return true;
+  if(state.materials.find(material=>material.id===claim.materialId)?.sourceId!==child?.sourceId)return false;
+  return namedCaptureStillSupported(state,claim,bin,refreshed);
+}
+
+function namedCaptureStillSupported(state: StoreState, claim: NamedCaptureProof, bin: string,
+  refreshed: { materialId: string; normalized: NormalizedSourceRecord }, requireExplicitBin = false): boolean {
+  const material=state.materials.find(material=>material.id===claim.materialId);
+  const version=material?.versions.find(version=>version.id===material.currentVersionId);
+  const project=state.projects.find(project=>project.id===claim.projectId&&!project.redirectedTo);
+  const source=state.sourceVersions.find(source=>source.id===version?.sourceVersionId&&source.status==='available');
+  const checks=sourceIdentityChecksSchema.safeParse(material?.metadata.identityChecks);
+  const identity=checks.success?checks.data[`project:${claim.projectId}`]:undefined;
+  if(!material||!version||!project||!source||source.sourceId!==material.sourceId||source.significantHash!==version.significantHash
+    ||material.metadata.identityContentHash!==version.significantHash
+    ||identity?.status!=='matched'||identity.subject?.type!=='project'||identity.subject.id!==claim.projectId
+    ||!material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===claim.projectId))return false;
+  const isRefreshed=refreshed.materialId===material.id;
+  let metadata=isRefreshed?refreshed.normalized.metadata:version.metadata??{};
+  const target=z.object({projectId:z.string()}).safeParse(metadata.target);
+  const sameTarget=target.success?target.data.projectId===claim.projectId
+    :isRefreshed&&refreshed.normalized.identity?.subject?.type==='project'&&refreshed.normalized.identity.subject.id===claim.projectId;
+  const participants=z.array(namedParticipantSchema).safeParse(metadata.namedParticipants);
+  let observations: SourceParticipant[]=sameTarget?(isRefreshed?scopedNamedParticipants(refreshed.normalized,claim.projectId):participants.success?participants.data:[]):[];
+  if(!sameTarget&&version.significantHash===claim.significantHash){
+    // Another target's extraction is not a withdrawal. The immutable target-local proof
+    // survives only unchanged source content, and must still occur in a refreshed body.
+    const original=material.versions.find(capture=>capture.sourceVersionId===claim.sourceVersionId
+      &&capture.rawHash===claim.rawHash&&capture.significantHash===claim.significantHash);
+    const text=isRefreshed?`${refreshed.normalized.title}\n${refreshed.normalized.text}`:null;
+    if(original&&(claim.selfIdentification||claim.provenance.quote&&(!text||text.includes(claim.provenance.quote)))){
+      if(!claim.selfIdentification)observations=[claim];
+      metadata=original.metadata??{};
+    }
+  }
+  for(const person of claim.selfIdentification?[]:observations){
+    if(person.name&&legalNameKey(person.name)===legalNameKey(claim.name)&&person.role===claim.role&&(!person.bin||person.bin===bin)
+      &&(!requireExplicitBin||person.bin===bin)&&person.provenance.quote&&URL.canParse(person.provenance.sourceUrl)&&canonicalUrl(person.provenance.sourceUrl)===material.url)return true;
+  }
+  if(claim.role!=='developer'||!claim.selfIdentification)return false;
+  const links=z.array(developerLinkSchema).safeParse(metadata.developerLinks);
+  if(!links.success)return false;
+  for(const link of links.data){
+    const identification=link.selfIdentification;
+    if(!identification||legalNameKey(identification.name)!==legalNameKey(claim.name)||identification.bin&&identification.bin!==bin
+      ||!URL.canParse(link.provenance.sourceUrl)||canonicalUrl(link.provenance.sourceUrl)!==material.url)continue;
+    for(const corporate of state.materials){
+      if(!URL.canParse(identification.provenance.sourceUrl)||corporate.url!==canonicalUrl(identification.provenance.sourceUrl))continue;
+      const capture=corporate.versions.find(version=>version.id===corporate.currentVersionId);
+      const current=namedIdentificationSchema.safeParse(capture?.metadata?.selfIdentification);
+      if(!current.success||legalNameKey(current.data.name)!==legalNameKey(claim.name)||current.data.bin&&current.data.bin!==bin
+        ||!URL.canParse(current.data.provenance.sourceUrl)||canonicalUrl(current.data.provenance.sourceUrl)!==corporate.url
+        ||link.url!==identification.requestedUrl&&(!URL.canParse(link.url)||canonicalUrl(link.url)!==corporate.url))continue;
+      const preserved=state.sourceVersions.find(source=>source.id===capture?.sourceVersionId&&source.status==='available');
+      if(capture&&preserved&&capture.rawHash===current.data.rawHash&&preserved.rawHash===capture.rawHash
+        &&preserved.significantHash===capture.significantHash)return true;
+    }
+  }
+  return false;
+}
+
+function namedBinParticipationStillSupported(state: StoreState, project: Project, participant: Project['participants'][number],
+  capture: RegExpExecArray, refreshed: { materialId: string; normalized: NormalizedSourceRecord }): boolean {
+  const material=state.materials.find(material=>material.id===capture[1]);
+  const version=material?.versions.find(version=>version.id===capture[2]);
+  const target=z.object({projectId:z.string()}).safeParse(version?.metadata?.target);
+  const participants=z.array(namedParticipantSchema).safeParse(version?.metadata?.namedParticipants);
+  if(!material||!version||target.success&&target.data.projectId!==project.id||!participants.success)return false;
+  const proof=participants.data.find(person=>person.bin===participant.bin&&person.role===participant.role
+    &&legalNameKey(person.name)===legalNameKey(participant.legalEntityName));
+  return !!proof&&namedCaptureStillSupported(state,{...proof,projectId:project.id,materialId:material.id,
+    sourceVersionId:version.sourceVersionId,rawHash:version.rawHash,significantHash:version.significantHash},participant.bin,refreshed,true);
+}
+
+function invalidateUnsupportedNamedLinks(state: StoreState, refreshed: { materialId: string; normalized: NormalizedSourceRecord }): void {
+  const claims=new Map(state.jobs.flatMap(namedCompanyClaims).map(claim=>[claim.id,claim]));
+  const affected=new Map<string,Subject>();
+  for(const project of state.projects){
+    const withdrawn=project.participants.filter(participant=>{
+      if(!participant.confirmed)return false;
+      const id=namedClaimId(participant.basis);
+      if(id)return !claims.has(id)||!namedParticipationStillSupported(state,claims.get(id)!,participant.bin,refreshed);
+      const capture=namedBinCapture(participant.basis);
+      return !!capture&&!namedBinParticipationStillSupported(state,project,participant,capture,refreshed);
+    });
+    if(!withdrawn.length)continue;
+    for(const participant of withdrawn)participant.confirmed=false;
+    const companies=state.companies.filter(company=>withdrawn.some(participant=>company.relations.some(relation=>relation.confirmed&&relation.legalEntityId===participant.legalEntityId)));
+    if(project.namedCompanyPrimaryClaimId&&withdrawn.some(participant=>namedClaimId(participant.basis)===project.namedCompanyPrimaryClaimId)){
+      const company=state.companies.find(company=>company.id===project.companyId);
+      const remaining=project.participants.find(participant=>participant.confirmed&&participant.role==='developer'
+        &&company?.relations.some(relation=>relation.confirmed&&relation.legalEntityId===participant.legalEntityId));
+      if(remaining){const id=namedClaimId(remaining.basis);if(id)project.namedCompanyPrimaryClaimId=id;else delete project.namedCompanyPrimaryClaimId;}
+      else{project.companyId=null;project.companyName='Компания не установлена';delete project.namedCompanyPrimaryClaimId;}
+    }
+    for(const company of companies){
+      if(project.companyId!==company.id&&!project.participants.some(participant=>participant.confirmed
+        &&company.relations.some(relation=>relation.confirmed&&relation.legalEntityId===participant.legalEntityId))){
+        company.projectIds=company.projectIds.filter(id=>id!==project.id);
+        company.projects=company.projects.filter(item=>item.id!==project.id);
+      }
+      affected.set(`company:${company.id}`,{type:'company',id:company.id});
+    }
+    project.updatedAt=new Date().toISOString();project.score=null;project.zone=null;project.risk=null;project.highlights=[];
+    affected.set(`project:${project.id}`,{type:'project',id:project.id});
+  }
+  if(!affected.size)return;
+  const revision=createHash('sha256').update(JSON.stringify(state.projects.map(project=>({id:project.id,companyId:project.companyId,participants:project.participants})))).digest('hex');
+  const config=getConfig();
+  for(const subject of affected.values()){
+    const entity=subject.type==='project'?state.projects.find(project=>project.id===subject.id):state.companies.find(company=>company.id===subject.id);
+    if(entity)entity.report.status='stale';
+    createJobInState(state,{kind:'analysis',key:`named-company-links-${subject.type}-${subject.id}-${revision}`,subject,inputVersionIds:[],
+      payload:{rulesVersion:config.analysisRulesVersion,analysisVersion:config.analysisVersion}});
+  }
+}
 
 export async function ingestSourceRecord(input:IngestSourceInput):Promise<IngestSourceResult>{
   if(getConfig().demoMode)throw new Error('Сбор реальных источников запрещен в DEMO_MODE. Укажите DEMO_MODE=false для производственной базы.');
   const normalized=input.normalized;
   if(!/^[a-f0-9]{64}$/.test(normalized.rawHash)||!/^[a-f0-9]{64}$/.test(normalized.significantHash)||!/^[a-f0-9]{64}$/.test(normalized.normalizedHash))throw new Error('Адаптер должен вернуть SHA-256 исходного и значимого содержимого');
   const raw=input.document?.body||Buffer.from(normalized.text,'utf8');
-  const original=raw.length?await storage.put(raw,'private'):null;
+  const original=raw.length?await storage.put(raw,'private',input.document&&normalized.kind==='document'?{documentMaxBytes:raw.length}:undefined):null;
   return mutateState(async state=>{
     const source=state.sources.find(s=>s.id===normalized.sourceId);if(!source)throw new Error(`Источник ${normalized.sourceId} отсутствует. Выполните db:seed.`);
     const recordId=input.recordId||state.records.find(r=>r.sourceId===normalized.sourceId&&r.externalId===normalized.externalId)?.id||`record-${createHash('sha256').update(`${state.dataset}:${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,40)}`;
@@ -113,7 +278,9 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const publicDisplay=publication!==null;
     const publishedText=publication?.text??normalized.text;
     const publishedPages=publication?.pages??normalized.pages;
-    const publicExtractionVersion=publication?.extractionVersion??normalized.parserVersion;
+    const hasNamedObservation=Array.isArray(normalized.metadata.namedParticipants)&&normalized.metadata.namedParticipants.length>0||Array.isArray(normalized.metadata.developerLinks)&&normalized.metadata.developerLinks.length>0||!!normalized.metadata.selfIdentification;
+    // New target-scoped observations are new extractions, not edits to an older immutable capture.
+    const publicExtractionVersion=`${publication?.extractionVersion??normalized.parserVersion}${hasNamedObservation?`:named-observation-1:${normalized.normalizedHash}`:''}`;
     const previousMaterial=material&&material.rights!=='public'&&publication?material:null;
     if(previousMaterial)material=state.materials.find(item=>item.id===`material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0,32)}`);
     const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
@@ -134,12 +301,11 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       // Legacy public-web hashes included query scope. Identical original bytes retain verified decisions during the cutover.
       material.metadata.identityContentHash=normalized.significantHash;
     }
-    const changedLinks=applySourceIdentity(state,material,normalized,input.target);
+    const changedLinks=[...refreshNamedPublisherIdentity(state,material,normalized),...applySourceIdentity(state,material,normalized,input.target)];
     invalidateRemovedSourceLinks(state,material,previousLinks,normalized.significantHash);
     if(project&&!normalized.identity&&!material.links.some(l=>l.subject.type==='project'&&l.subject.id===project.id))material.links.push({id:randomUUID(),subject:{type:'project',id:project.id},partIds:[],legalEntityId:null,basis:`Точный внешний ID ${source.id}:${normalized.externalId}`,confirmed:project.identityStatus==='confirmed',validFrom:null,validTo:null});
     const confirmedProjectLinks=normalized.identity?material.links.filter(link=>link.confirmed&&link.subject.type==='project'):null;
     const recordProjectId=confirmedProjectLinks?confirmedProjectLinks.length===1?confirmedProjectLinks[0]!.subject.id:null:project?.id??record?.projectId??null;
-    const canAnalyze=allowedAi&&(!normalized.identity||normalized.identity.status==='matched')&&(material.rights==='public'||material.rights==='metadata_only');
     const observedAt=input.observation?.checkedAt??normalized.fetchedAt;
     const publisherFailed=!!input.observation&&input.observation.status!=='available';
     if(!record){record={id:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,projectId:recordProjectId,materialId:material.id,firstSeenAt:normalized.fetchedAt,lastSeenAt:observedAt,lastSuccessfulCheckAt:publisherFailed?null:normalized.fetchedAt,metadata:{}};state.records.push(record);}else{record.lastSeenAt=observedAt;if(!publisherFailed)record.lastSuccessfulCheckAt=normalized.fetchedAt;record.projectId=recordProjectId;record.materialId=material.id;}
@@ -161,6 +327,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const publicEvidence=publicDisplay&&material.rights==='public';
     const evidence:Evidence[]=existingExtraction?existingExtraction.fragments:publishedPages.flatMap(page=>page.fragments.length?page.fragments.map((fragment,index)=>({id:`${versionId}-p${page.number}-${index}`,materialId:material!.id,sourceVersionId,extractionVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:publicEvidence})):page.text?[{id:`${versionId}-p${page.number}-0`,materialId:material!.id,sourceVersionId,extractionVersion,page:page.number,locator:`page:${page.number}`,text:page.text,bbox:null,public:publicEvidence}]:[]);
     if(!evidence.length&&publishedText)evidence.push({id:`${versionId}-text`,materialId:material.id,sourceVersionId,extractionVersion,page:null,locator:'normalized:text',text:publishedText,public:publicEvidence});
+    const canAnalyze=allowedAi&&(!normalized.identity||normalized.identity.status==='matched')&&(material.rights==='public'||material.rights==='metadata_only')&&evidence.some(fragment=>fragment.public);
     if(!existingExtraction){
     material.versions.push({id:versionId,sourceVersionId,version:versionNumber,title:normalized.title,text:publishedText,extractionVersion,extractionStatus:normalized.extractionStatus==='unsupported'?'failed':normalized.extractionStatus,fragments:evidence,createdAt:new Date().toISOString(),sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),fetchedAt:normalized.fetchedAt,storageKey:original?.key||null,publicStorageKey:publicCopy?.key||null,contentType:publication?.textOnly?'text/plain; charset=utf-8':input.document?.contentType||'text/plain; charset=utf-8',rawHash:normalized.rawHash,significantHash:normalized.significantHash,metadata:{...structuredClone(normalized.metadata),...(publication?{publicationBasis:publication.basis,publicTextOnly:publication.textOnly}:{}),analysisInput:analysisInput??undefined},terms:[]});
     material.currentVersionId=versionId;material.title=normalized.title;
@@ -169,14 +336,26 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(project){
       if(normalized.project){if(project.name!==normalized.project.name){project.formerNames=[...new Set([...project.formerNames,project.name])];project.name=normalized.project.name;}if(normalized.project.address)project.address=normalized.project.address;if(normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;}
       if(!project.materialIds.includes(material.id))project.materialIds.push(material.id);
-      for(const person of normalized.participants){
+      const scopedParticipants=scopedNamedParticipants(normalized,project.id);
+      // Generic and DOM parsers may report the same mentioned BIN with different locators.
+      // Only the validated target-local assertion owns this newly supported path.
+      for(const person of [...normalized.participants.filter(person=>person.role!=='mentioned'),
+        ...scopedParticipants.filter(person=>person.role==='mentioned')]){
         if(!person.bin||!/^\d{12}$/.test(person.bin)||!person.name)continue;
+        const roles=['developer','authorized_company','general_contractor','customer','brand_owner','designer_supervisor','technical_supervisor','mentioned'];
+        if(!roles.includes(person.role))continue;
         const company=addCompanyForParticipant(state,person.bin,person.name);
         const entity=company.legalEntities.find(e=>e.bin===person.bin)!;
-        const roles=['developer','authorized_company','general_contractor','customer','brand_owner','designer_supervisor','technical_supervisor'];
-        if(!roles.includes(person.role))continue;
-        if(!project.participants.some(p=>p.legalEntityId===entity.id&&p.role===person.role))project.participants.push({id:randomUUID(),legalEntityId:entity.id,legalEntityName:entity.name,bin:entity.bin,role:person.role as Project['participants'][number]['role'],projectId:project.id,partIds:[],validFrom:null,validTo:null,evidenceIds:evidence.filter(e=>e.text.includes(person.bin!)).map(e=>e.id),basis:`БИН и роль указаны источником: ${person.provenance.locator}`,confirmed:true});
-        if(person.role==='developer'&&!project.companyId){project.companyId=company.id;project.companyName=company.name;}
+        const ownedMention=person.role==='mentioned';
+        const basis=ownedMention?`auto:named-company-bin:${material.id}; capture:${material.currentVersionId}; БИН и связь с ЖК указаны источником: ${person.provenance.locator}`
+          :`БИН и роль указаны источником: ${person.provenance.locator}`;
+        if(!project.participants.some(p=>p.confirmed&&p.legalEntityId===entity.id&&p.role===person.role
+          &&(!ownsNamedParticipation(p.basis)||ownedMention&&namedBinCapture(p.basis)?.[1]===material.id))){
+          project.participants.push({id:randomUUID(),legalEntityId:entity.id,legalEntityName:entity.name,bin:entity.bin,role:person.role as Project['participants'][number]['role'],projectId:project.id,partIds:[],validFrom:null,validTo:null,evidenceIds:evidence.filter(e=>e.text.includes(person.bin!)).map(e=>e.id),basis,confirmed:true});
+        }
+        if(person.role==='developer'&&(!project.companyId||project.companyId===company.id)){
+          project.companyId=company.id;project.companyName=company.name;delete project.namedCompanyPrimaryClaimId;
+        }
         if(!company.projectIds.includes(project.id))company.projectIds.push(project.id);
       }
       for(const geo of normalized.geometries.filter(g=>g.validation==='valid')){
@@ -195,12 +374,106 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       if(!project.timeline.some(e=>e.id===sourceVersionId))project.timeline.push({id:sourceVersionId,title:material.title,description:'',eventDate:sourcedDate(normalized.dates,['event_at','issued_at']),publishedAt:sourcedDate(normalized.dates,['published_at']).value,observedAt:normalized.fetchedAt,kind:material.kind==='document'?'document':'publication',status:'',materialIds:[material.id],evidenceIds:evidence.map(e=>e.id),legalEntityId:null,partIds:[],resolvesEventId:null});
     }
     recordOfferFactsInState(state,material);
+    if(input.research)observeNamedCompanies(state,normalized,input.target,input.research,material.id,sourceVersionId);
+    invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized});
     if(existingExtraction){const job=(changedLinks.length||restoredCurrent)&&canAnalyze?enqueueAnalysisInState(state,{type:'material',id:material.id},[sourceVersionId],{immediate:true}):null;return {sourceVersionId,materialId:material.id,projectId:recordProjectId,changed:false,extractionChanged:restoredCurrent,analysisJobId:job?.id??null};}
     const job=canAnalyze?enqueueAnalysisInState(state,{type:'material',id:material.id},[sourceVersionId],{immediate:input.immediateAnalysis}):null;
     if(!allowedAi){material.report.status='needs_configuration';material.report.lastError='Для использования материала в ИИ требуется отдельное разрешение источника.';}
     source.recordsCount+=newRecord?1:0;source.versionsCount+=existing?0:1;
     return {sourceVersionId,materialId:material.id,projectId:recordProjectId,changed:!existing,extractionChanged:true,analysisJobId:job?.id||null};
-  },{scope:{record:{sourceId:normalized.sourceId,externalId:normalized.externalId,recordId:input.recordId||undefined,projectId:input.projectId??input.target?.projectId,materialId:input.materialId},companyIds:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='company'?[normalized.identity.subject.id]:[],bins:normalized.participants.flatMap(participant=>participant.bin?[participant.bin]:[])}});
+  },{scope:{record:{sourceId:normalized.sourceId,externalId:normalized.externalId,recordId:input.recordId||undefined,projectId:input.projectId??input.target?.projectId,materialId:input.materialId},companyIds:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='company'?[normalized.identity.subject.id]:[],bins:normalized.participants.flatMap(participant=>participant.bin?[participant.bin]:[]),jobIds:input.research?[input.research.requestId,input.research.sourceJobId]:[],namedCompanyProofs:true}});
+}
+
+/** Registry identity and the project's role claim are separate preserved assertions. */
+export async function resolveNamedResearchCompany(input: {
+  requestId: string; sourceJobId: string; query: string; registration: NamedRegistrationReference;
+  claims: NamedCompanyClaim[]; materialIds: string[];
+}): Promise<{ companyId: string | null; claimIds: string[] }> {
+  const refs = input.registration.lookup;
+  if (!refs.length || refs.some(ref => ref.rawHash !== input.registration.rawHash)) return { companyId: null, claimIds: [] };
+  return mutateState(state => {
+    const root = state.jobs.find(job => job.id === input.requestId);
+    const job = state.jobs.find(job => job.id === input.sourceJobId && job.payload.researchRequestId === input.requestId);
+    if (!root || !job || root.cancelRequested || root.status === 'cancelled' || job.cancelRequested || job.status === 'cancelled') return { companyId: null, claimIds: [] };
+    const captures: NormalizedSourceRecord[] = [];
+    for (const ref of refs) {
+      const material = state.materials.find(material => material.id === ref.materialId);
+      const version = material?.versions.find(version => version.id === material.currentVersionId);
+      const source = state.sourceVersions.find(version => version.id === ref.sourceVersionId && version.status === 'available');
+      if (!material || !version || !source || material.sourceId !== job.sourceId || source.sourceId !== 'data-egov'
+        || version.sourceVersionId !== ref.sourceVersionId || version.rawHash !== ref.rawHash || version.significantHash !== ref.significantHash
+        || source.rawHash !== ref.rawHash || source.significantHash !== ref.significantHash) return { companyId: null, claimIds: [] };
+      const metadata = source.metadata;
+      const bin = source.externalId;
+      const preservedProvenance = sourceIdentityChecksSchema.valueType.shape.evidence.safeParse(metadata.provenance);
+      if (!preservedProvenance.success) return { companyId: null, claimIds: [] };
+      const provenance = preservedProvenance.data;
+      const binProvenance = provenance.find(item => item.quote === bin);
+      if (!binProvenance) return { companyId: null, claimIds: [] };
+      captures.push({ sourceId: source.sourceId, externalId: source.externalId, url: source.url, title: version.title, kind: 'official_notice',
+        fetchedAt: source.fetchedAt, rawHash: source.rawHash, significantHash: source.significantHash, normalizedHash: source.normalizedHash,
+        parserVersion: version.extractionVersion, text: version.text, pages: [], extractionStatus: version.extractionStatus === 'ready' ? 'ready' : 'partial',
+        dates: [], participants: [{ name: null, bin, role: 'legal_entity', provenance: binProvenance }],
+        geometries: [], provenance, metadata, warnings: [] });
+    }
+    const selected = selectNamedRegistration(input.query, captures);
+    if (!selected || selected.bin !== input.registration.bin || legalNameKey(selected.name) !== legalNameKey(input.registration.name)) return { companyId: null, claimIds: [] };
+    const registry = state.materials.find(material => material.id === input.registration.materialId);
+    const registryVersion = registry?.versions.find(version => version.id === registry.currentVersionId);
+    if (!registry || registryVersion?.sourceVersionId !== input.registration.sourceVersionId || registryVersion.rawHash !== input.registration.rawHash
+      || registryVersion.significantHash !== input.registration.significantHash || selected.record.externalId !== state.sourceVersions.find(version => version.id === input.registration.sourceVersionId)?.externalId) return { companyId: null, claimIds: [] };
+    const requestedIds = new Set(input.claims.map(claim => claim.id));
+    const claims = state.jobs.filter(job => job.payload.researchRequestId === input.requestId).flatMap(namedCompanyClaims)
+      .filter(claim => requestedIds.has(claim.id) && (!claim.bin || claim.bin === selected.bin) && legalNameKey(claim.name) === legalNameKey(input.query) && currentNamedCompanyClaim(state, input.requestId, claim));
+    if (!claims.length) return { companyId: null, claimIds: [] };
+    const company = addCompanyForParticipant(state, selected.bin, selected.name);
+    const entity = company.legalEntities.find(entity => entity.bin === selected.bin)!;
+    const registryIdentity: NormalizedSourceRecord = { ...selected.record, identity: { status: 'matched', subject: { type: 'company', id: company.id },
+      method: 'programmatic', evidence: selected.record.provenance, reasons: ['Единственное точное юридическое наименование и БИН в полном ограниченном ответе ГБД ЮЛ; реестр не устанавливает роль в ЖК.'] } };
+    applySourceIdentity(state, registry, registryIdentity, { companyId: company.id, bins: [selected.bin] });
+    const roles: Project['participants'][number]['role'][] = ['developer', 'authorized_company', 'general_contractor', 'customer', 'brand_owner', 'designer_supervisor', 'technical_supervisor', 'mentioned'];
+    for (const claim of claims) {
+      const project = state.projects.find(project => project.id === claim.projectId)!;
+      const material = state.materials.find(material => material.id === claim.materialId)!;
+      let selfBasis = '';
+      if (claim.selfIdentification) {
+        const identification = claim.selfIdentification;
+        const corporate = state.materials.find(material => material.url === canonicalUrl(identification.provenance.sourceUrl)
+          && material.versions.find(version => version.id === material.currentVersionId)?.rawHash === identification.rawHash)!;
+        const corporateVersion = corporate.versions.find(version => version.id === corporate.currentVersionId)!;
+        const corporateSource = state.sourceVersions.find(version => version.id === corporateVersion.sourceVersionId)!;
+        const selfIdentity: NormalizedSourceRecord = { sourceId: corporate.sourceId, externalId: corporateSource.externalId, url: corporateSource.url,
+          title: corporateVersion.title, kind: 'news', fetchedAt: corporateVersion.fetchedAt, rawHash: corporateVersion.rawHash, significantHash: corporateVersion.significantHash,
+          normalizedHash: corporateSource.normalizedHash, parserVersion: corporateVersion.extractionVersion, text: corporateVersion.text, pages: [], extractionStatus: 'ready',
+          dates: [], participants: [{ name: identification.name, bin: identification.bin, role: 'legal_entity', provenance: identification.provenance }],
+          geometries: [], provenance: [identification.provenance], metadata: corporateVersion.metadata ?? {}, warnings: [],
+          identity: { status: 'matched', subject: { type: 'company', id: company.id }, method: 'programmatic', evidence: [identification.provenance],
+            reasons: ['Собственное юридическое имя в отдельном сохраненном документе совпадает с установленным реестром юридическим лицом; роль подтверждается отдельно источником ЖК.'] } };
+        applySourceIdentity(state, corporate, selfIdentity, { companyId: company.id });
+        selfBasis = `; self-name:${corporateVersion.sourceVersionId} ${identification.provenance.sourceUrl} ${identification.provenance.locator}`;
+      }
+      if (!roles.includes(claim.role as typeof roles[number])) continue;
+      const role = claim.role as typeof roles[number];
+      const basis = `auto:named-company:${claim.id}; role-source:${claim.sourceVersionId} ${claim.provenance.sourceUrl} ${claim.provenance.locator}${selfBasis}; registry:${input.registration.sourceVersionId} ${selected.record.url}; точное юридическое имя, БИН ${selected.bin}; ${role === 'mentioned' ? 'связь с ЖК' : 'роль'} заявлена источником проекта, реестр не определяет роль`;
+      const existing = project.participants.find(participant => participant.confirmed && participant.legalEntityId === entity.id && participant.role === role
+        &&(!ownsNamedParticipation(participant.basis)||namedClaimId(participant.basis)===claim.id));
+      if (!existing) {
+        project.participants.push({ id: randomUUID(), legalEntityId: entity.id, legalEntityName: entity.name, bin: entity.bin, role, projectId: project.id,
+          partIds: [], validFrom: null, validTo: null, evidenceIds: claimEvidenceIds(material, claim), basis, confirmed: true });
+      }
+      if (role === 'developer' && !project.companyId) {
+        project.companyId = company.id; project.companyName = company.name;
+        if(!existing||namedClaimId(existing.basis))project.namedCompanyPrimaryClaimId=claim.id;
+      }
+      if (!company.projectIds.includes(project.id)) company.projectIds.push(project.id);
+      project.updatedAt = new Date().toISOString();
+      const analysis = enqueueAnalysisInState(state, { type: 'project', id: project.id }, [], { immediate: true });
+      analysis.payload.researchRequestId = input.requestId; analysis.payload.critical = true;
+    }
+    return { companyId: company.id, claimIds: claims.map(claim => claim.id) };
+  }, { scope: { jobIds: [...new Set([input.requestId, input.sourceJobId, ...input.claims.map(claim => claim.sourceJobId)])],
+    projectIds: [...new Set(input.claims.map(claim => claim.projectId))], materialIds: [...new Set([...input.materialIds, ...refs.map(ref => ref.materialId), ...input.claims.map(claim => claim.materialId)])],
+    bins: [input.registration.bin] } });
 }
 
 export async function recordSourceAccess(sourceId:string,access:SourceAccess,options?:{recordId?:string;externalId?:string;url?:string}):Promise<void>{
@@ -244,6 +517,6 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     material.versions.push({...previous,id,version:number,text:projected?previous.text:extraction.text,extractionVersion,extractionStatus:extraction.status==='unsupported'?'failed':extraction.status,fragments,createdAt:new Date().toISOString(),metadata:{...previous.metadata,analysisInput:analysisInput??undefined,extractionWarnings:extraction.warnings}});
     if(material.currentVersionId===previous.id)material.currentVersionId=id;
     if(material.currentVersionId===id)recordOfferFactsInState(state,material);
-    const job=allowedAi&&material.currentVersionId===id?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
+    const job=allowedAi&&material.currentVersionId===id&&fragments.some(fragment=>fragment.public)?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
   },{scope:{materialIds:[input.materialId]}});
 }

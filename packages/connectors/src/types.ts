@@ -74,7 +74,11 @@ export interface ExtractionLimits {
   maxBytes?: number;
   timeoutMs?: number;
 }
-export interface ExtractDocumentInput {
+/** Only verified PDF bytes may use this allowance beyond ordinary byte limits. */
+export interface DocumentByteAllowance {
+  documentMaxBytes?: number;
+}
+export interface ExtractDocumentInput extends DocumentByteAllowance {
   bytes: Uint8Array;
   mediaType: string;
   filename?: string;
@@ -89,7 +93,7 @@ export interface HttpLimits {
   minIntervalMs?: number;
   maxUrlLength?: number;
 }
-export interface HttpRequestOptions {
+export interface HttpRequestOptions extends DocumentByteAllowance {
   method?: "GET" | "POST";
   json?: unknown;
   body?: string | Uint8Array;

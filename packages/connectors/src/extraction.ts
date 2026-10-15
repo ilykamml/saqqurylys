@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import { load } from "cheerio";
 import { normalizeText } from "./hash.js";
+import { documentByteLimit, isPdfDocument } from "./documents.js";
 import type { DocumentExtraction, ExtractDocumentInput, ExtractedPage, TextFragment } from "./types.js";
 
 export const EXTRACTION_VERSION = "deterministic-document-1";
@@ -88,14 +89,16 @@ export function extractHtml(html: string, sourceUrl = "https://source.invalid/",
 interface PdfWorkerResult { pages?: ExtractedPage[]; needsOcrPages?: number[]; warnings?: string[]; totalPages?: number; limited?: boolean; error?: string }
 
 export async function extractDocument(input: ExtractDocumentInput): Promise<DocumentExtraction> {
-  const maxBytes = Math.min(input.limits?.maxBytes ?? 32 * 1024 * 1024, 32 * 1024 * 1024);
+  const mediaType = input.mediaType.split(";")[0]!.toLowerCase().trim();
+  const pdf = isPdfDocument({ body: input.bytes, contentType: mediaType });
+  const documentMaxBytes = documentByteLimit(input.documentMaxBytes);
+  const maxBytes = pdf && documentMaxBytes !== undefined ? documentMaxBytes : Math.min(input.limits?.maxBytes ?? 32 * 1024 * 1024, 32 * 1024 * 1024);
   if (!input.bytes.length || input.bytes.length > maxBytes) throw new RangeError("Document is empty or exceeds the extraction byte limit");
+  if (mediaType === "application/pdf" && !pdf) throw new TypeError("PDF document has no PDF signature");
   input.signal?.throwIfAborted();
   const maxPages = Math.max(1, Math.min(500, input.limits?.maxPages ?? 250));
   const maxTextCharacters = Math.max(1, Math.min(8_000_000, input.limits?.maxTextCharacters ?? 4_000_000));
-  const mediaType = input.mediaType.split(";")[0]!.toLowerCase().trim();
-  const signature = new TextDecoder("ascii").decode(input.bytes.subarray(0, 5));
-  if (mediaType === "application/pdf" || signature === "%PDF-") {
+  if (pdf) {
     const copied = Uint8Array.from(input.bytes);
     const worker = new Worker(new URL("./pdf-worker.mjs", import.meta.url), {
       workerData: { bytes: copied, maxPages, maxTextCharacters }, transferList: [copied.buffer],

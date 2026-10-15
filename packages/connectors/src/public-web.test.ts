@@ -1,12 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { publicWebSearchAdapter, projectDocumentsAdapter } from "./adapters/public-web.js";
-import type { ConnectorContext, HttpClient, HttpRequestOptions, HttpResult, SourceTarget } from "./types.js";
+import type { ProjectPageFact } from "./adapters/project-page-facts.js";
+import { MAX_DOCUMENT_BYTES } from "./documents.js";
+import type { ConnectorContext, HttpClient, HttpRequestOptions, HttpResult, Provenance, SourceTarget } from "./types.js";
 import { prepareSourcePublication } from "../../db/src/publication.js";
 import { createSources } from "../../domain/src/sources.js";
 import { createConnectorContext } from "../../../apps/collector/src/context.js";
+import { createDemoData, UNKNOWN_DATE } from "../../domain/src/demo.js";
+import { emptyState } from "../../db/src/state.js";
+import { createJobInState } from "../../db/src/queue.js";
+import { applySourceIdentity } from "../../db/src/source-links.js";
+import { currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim } from "../../db/src/named-company-resolution.js";
+import type { NormalizedSourceRecord } from "./types.js";
 
 const fetchedAt = "2026-10-15T13:00:00Z";
+const availableAccess: HttpResult["access"] = { status: "available", message: "Received", checkedAt: fetchedAt, httpStatus: 200 };
 const target: SourceTarget = { projectId: "project-cedar", projectName: "МЖК «Cedar Meadow»", city: "Astana", address: "ул. Сауран, 17",
   companies: [{ id: "company-northern", names: ["ТОО «Northern Habitat»"], bins: ["240140001234"] },
     { id: "company-foundations", names: ["ТОО «Steppe Foundations»"], bins: ["230140005678"] }],
@@ -14,6 +23,7 @@ const target: SourceTarget = { projectId: "project-cedar", projectName: "МЖК 
 const projectUrl = "https://example.com/projects/cedar-meadow";
 const projectText = "Cedar Meadow in Astana, ул. Сауран, 17. Застройщик ТОО «Northern Habitat», БИН 240140001234.";
 
+interface SelfIdentification { name: string; bin: string | null; provenance: Provenance; rawHash: string; fetchedAt: string; requestedUrl: string }
 function received(url: string, body: string | Uint8Array, contentType = "text/html"): HttpResult {
   return { access: { status: "available", message: "Received", checkedAt: fetchedAt, httpStatus: 200 }, document: {
     url, requestedUrl: url, body: typeof body === "string" ? new TextEncoder().encode(body) : body, contentType, fetchedAt, status: 200, headers: {},
@@ -72,6 +82,22 @@ function pdf(text: string): Uint8Array {
   const xref = Buffer.byteLength(value);
   value += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.slice(1).map(offset => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
   return new TextEncoder().encode(value);
+}
+
+// Reduced, authored fixture of the observed collection/record structure, not a saved publisher page.
+function cmsProjectPage(options: { layoutHtml?: string; developerUrl?: string; author?: boolean } = {}): string {
+  const layouts = options.layoutHtml ?? `<div id="layout-one" data-record-type="396"><div>Количество комнат</div><div>от 38,6 м²</div><div>3 кв. 2026 года</div><div>Срок сдачи</div></div>
+    <div id="layout-two" data-record-type="396"><div>Количество комнат</div><div>от 58,3 м²</div><div>3 кв. 2026 года</div><div>Срок сдачи</div></div>`;
+  return `<title>Cedar Meadow | Astana</title>${options.author ? '<meta name="author" content="Actual Publisher">' : ""}
+    <div data-hook="blocks-collection-content-node" id="collection">
+      <div id="hero" data-record-type="396"><h1>Cedar Meadow</h1><p>Cedar Meadow in Astana is a residential project with shared pedestrian courtyards.</p></div>
+      <div id="characteristics" data-record-type="396"><div><div>16 этажей</div><div>Срок сдачи 4 кв. 2026 года</div><div>жилой комплекс бизнес-класса</div></div></div>
+      <div id="location" data-record-type="396"><h2>Локация</h2><div>Astana, ул. Сауран, 17</div><p>Пешеходные маршруты соединяют дом и общественные пространства.</p></div>
+      <div id="layouts" data-record-type="396"><h2>Просторные планировки</h2></div>${layouts}
+      <div id="amenities" data-record-type="396"><h2>Благоустройство</h2><div>Коммерческие помещения на 1 этаже</div></div>
+      <div id="contacts" data-record-type="396"><h2>Контакты</h2><div>Офис продаж</div><div>ул. Сауран, 99</div>
+        ${options.developerUrl ? `<a href="${options.developerUrl}">О застройщике</a>` : ""}</div>
+    </div>`;
 }
 
 test("public web deduplicates arbitrary project URLs while retaining actual Lite discovery provenance, not index documents", async () => {
@@ -390,11 +416,12 @@ test("unrecognized search markup remains an error even when other indexes explic
 });
 
 test("blocked target fetch exposes its real access state and cannot normalize the index snippet instead", async () => {
-  const { http } = fixture({ bing: () => rss([{ url: projectUrl, title: "Cedar Meadow in Astana", description: projectText }]),
+  const { http, requests } = fixture({ bing: () => rss([{ url: projectUrl, title: "Cedar Meadow in Astana", description: projectText }]),
     pages: { [projectUrl]: { access: { status: "rate_limited", message: "HTTP 429", httpStatus: 429, checkedAt: fetchedAt } } } });
   const context = { http, settings: { maxQueries: 1 } };
   const discovered = await publicWebSearchAdapter.discover({ target }, context);
   const fetched = await publicWebSearchAdapter.fetch(discovered.records[0]!, context);
+  assert.equal(requests.filter(request => request.url === projectUrl).length, 1, "Fetch preserves the observed landing-page block rather than immediately retrying it");
   assert.equal(fetched.access.status, "rate_limited");
   assert.equal(fetched.document, undefined);
   await assert.rejects(publicWebSearchAdapter.normalize(fetched, context), /Cannot normalize source access state rate_limited/u);
@@ -647,4 +674,483 @@ test("a private or path-bearing search domain is rejected before networking", as
     assert.deepEqual(result.records, []);
   }
   assert.deepEqual(requests, []);
+});
+
+test("dedicated CMS pages publish source-backed project and layout claims, not simultaneous deadline revisions", async () => {
+  const html = cmsProjectPage({ author: true });
+  const document = received(projectUrl, html).document!;
+  const normalized = await publicWebSearchAdapter.normalize({ access: availableAccess, document,
+    record: { externalId: projectUrl, url: projectUrl, data: { target } } });
+  assert.equal(normalized.identity?.status, "matched");
+  const facts = normalized.metadata.projectFacts as ProjectPageFact[];
+  assert.ok(Array.isArray(facts) && facts.length);
+  assert.ok(facts.some(fact => fact.kind === "floors" && fact.value === 16 && fact.unit === "floor" && fact.scope === "project"));
+  assert.ok(facts.some(fact => fact.kind === "class" && fact.value === "business" && fact.provenance.quote === "жилой комплекс бизнес-класса"));
+  assert.deepEqual(facts.filter(fact => fact.kind === "address").map(fact => fact.value), ["Astana, ул. Сауран, 17"]);
+  assert.ok(facts.some(fact => fact.kind === "planned_completion" && fact.scope === "project" && fact.value === "2026-Q4" && fact.precision === "quarter"));
+  const layoutClaims = facts.filter(fact => fact.kind === "planned_completion" && fact.scope === "apartment_layout");
+  assert.equal(layoutClaims.length, 2, "Repeated layout claims retain each card's independent source locator");
+  assert.ok(layoutClaims.every(fact => fact.value === "2026-Q3" && fact.provenance.quote === "3 кв. 2026"));
+  assert.ok(layoutClaims.every(fact => fact.contextProvenance?.some(context => context.quote === "Срок сдачи") &&
+    fact.contextProvenance.some(context => context.quote === "Просторные планировки")));
+  assert.equal(normalized.dates.some(date => date.kind === "planned_completion"), false);
+  for (const evidence of facts.flatMap(fact => [fact.provenance, ...(fact.contextProvenance ?? [])])) {
+    assert.equal(evidence.sourceUrl, projectUrl);
+    assert.match(evidence.locator, /^html:.*:element:\d+:text:offset:\d+-\d+$/u);
+    assert.ok(evidence.quote && normalized.text.includes(evidence.quote), "Every quotation exists in the captured source, including a following date label");
+  }
+  assert.equal(html.includes("Срок сдачи 3 кв. 2026"), false, "The parser must not manufacture a label/value quote");
+  const projection = normalized.metadata.publicProjection as { kind: string; text: string; provenance: unknown[] };
+  assert.equal(projection.kind, "facts", "Useful projectFacts must not be replaced by the authored-quotation fallback");
+  assert.deepEqual(JSON.parse(projection.text).projectFacts, facts);
+  assert.ok(projection.provenance.length >= facts.length);
+  assert.doesNotMatch(projection.text, /Офис продаж|Сауран, 99|общественные пространства|Actual Publisher/u);
+  assert.equal(normalized.metadata.rawPublicDisplay, false);
+  assert.equal(normalized.metadata.aiUsePermitted, false);
+  assert.equal(normalized.metadata.publicDisplayPermitted, false);
+  assert.equal(normalized.metadata.publisherRights, "not_confirmed");
+  assert.equal(normalized.metadata.sourceDomainStatus, "not_verified_official");
+  assert.equal(normalized.metadata.absenceEstablished, false);
+  const source = createSources().find(source => source.id === "public-web-search")!;
+  const publication = prepareSourcePublication({ ...source, config: { ...source.config, publicFacts: true, publicDisplay: false } }, normalized);
+  assert.ok(publication);
+  assert.deepEqual(JSON.parse(publication.text).projectFacts, facts);
+});
+
+test("dedicated inheritance requires actual title and primary h1 plus a non-article primary root", async () => {
+  const content = "<h1>Cedar Meadow</h1><p>Cedar Meadow in Astana.</p><div>16 этажей</div>";
+  const cases = [
+    `<title>Cedar Meadow</title>${content}`,
+    `<title>Cedar Meadow</title><article><main>${content}</main></article>`,
+    `<title>Cedar Meadow</title><meta property="og:type" content="article"><main>${content}</main>`,
+    `<title>Cedar Meadow</title><script type="application/ld+json">{"@type":"NewsArticle"}</script><main>${content}</main>`,
+    `<title>Cedar Meadow</title><div itemscope itemtype="https://schema.org/NewsArticle"><main>${content}</main></div>`,
+    `<title>Cedar Meadow — portfolio</title><main>${content}</main>`,
+    `<title>Другой объект</title><meta property="og:title" content="Cedar Meadow"><main>${content}</main>`,
+    `<meta property="og:title" content="Cedar Meadow"><main>${content}</main>`,
+    `<title>Cedar Meadow</title><main>${content.replace("<h1>Cedar Meadow</h1>", "<h1>Другая башня</h1>")}</main>`,
+    `<title>Cedar Meadow</title><main>${content}<h1>Other Residence</h1></main>`,
+    `<title>Cedar Meadow</title><main>${content}<div class="project-card">Cedar Meadow</div><div class="project-card">Other Residence</div></main>`,
+    `<title>Apartments near Cedar Meadow — Astana</title><main>${content}</main>`,
+  ];
+  for (const html of cases) {
+    const normalized = await publicWebSearchAdapter.normalize({ access: availableAccess, document: received(projectUrl, html).document!,
+      record: { externalId: projectUrl, url: projectUrl, data: { target: { projectId: "cedar", projectName: "Cedar Meadow", city: "Astana" } } } });
+    assert.equal(normalized.metadata.projectFacts, undefined, html);
+  }
+});
+
+test("unknown sections, offices, nearby references, other projects and phases cannot inherit dedicated project facts", async () => {
+  const html = `<title>Cedar Meadow | Astana</title><main><h1>Cedar Meadow</h1><p>Cedar Meadow in Astana.</p>
+    <section><h2>Соседний объект</h2><div>88 этажей</div></section><div>77 этажей</div>
+    <h2>Локация</h2><p>Astana, ул. Сауран, 17</p>
+    <div>Офис продаж</div><p>Astana, ул. Сауран, 99</p><p>Срок сдачи 1 кв. 2032 года</p>
+    <h2>Планировки</h2><div class="layout-card"><p>Очередь 2</p><p>4 кв. 2031 года</p><p>Срок сдачи</p></div>
+    <h2>Планировки</h2><div class="layout-card"><p>ЖК «Other Residence»</p><p>2 кв. 2033 года</p><p>Срок сдачи</p></div>
+    <h2>Планировки</h2><div class="layout-card"><p>Квартира рядом с Cedar Meadow</p><p>1 кв. 2034 года</p><p>Срок сдачи</p></div>
+    <h2>Дополнительная информация</h2><div>66 этажей</div><p>Срок сдачи 4 кв. 2035 года</p></main>`;
+  const normalized = await publicWebSearchAdapter.normalize({ access: availableAccess, document: received(projectUrl, html).document!,
+    record: { externalId: projectUrl, url: projectUrl, data: { target } } });
+  assert.equal(normalized.identity?.status, "matched");
+  const facts = normalized.metadata.projectFacts as ProjectPageFact[];
+  assert.deepEqual(facts.map(fact => ({ kind: fact.kind, value: fact.value })), [{ kind: "address", value: "Astana, ул. Сауран, 17" }]);
+});
+
+test("completion pairs stay inside an unambiguous layout card; semantic dt/dd pairs remain independently signed", async () => {
+  const layoutHtml = `<div id="ambiguous" data-record-type="396"><div>Количество комнат</div><div>2 кв. 2027 года</div><div>3 кв. 2027 года</div><div>Срок сдачи</div></div>
+    <div id="value-only" data-record-type="396"><div>Количество комнат</div><div>4 кв. 2028 года</div></div>
+    <div id="label-only" data-record-type="396"><div>Количество комнат</div><div>Срок сдачи</div></div>
+    <div id="two-labels" data-record-type="396"><div>Количество комнат</div><div>4 кв. 2027 года</div><div>Срок сдачи</div><div>Дата ввода</div></div>
+    <div id="semantic" data-record-type="396"><div class="layout-card"><dl><dt>Срок сдачи</dt><dd>2 кв. 2029 года</dd>
+    <dt>Начало строительства</dt><dd>1 кв. 2025 года</dd></dl></div></div>
+    <div id="phase-heading" data-record-type="396"><div>Очередь 2</div></div>
+    <div id="phase-card" data-record-type="396"><div>Количество комнат</div><div>1 кв. 2030 года</div><div>Срок сдачи</div></div>`;
+  const normalized = await publicWebSearchAdapter.normalize({ access: availableAccess, document: received(projectUrl, cmsProjectPage({ layoutHtml })).document!,
+    record: { externalId: projectUrl, url: projectUrl, data: { target } } });
+  const facts = normalized.metadata.projectFacts as ProjectPageFact[];
+  assert.deepEqual(facts.filter(fact => fact.scope === "apartment_layout").map(fact => fact.value), ["2029-Q2"]);
+  assert.equal(normalized.dates.some(date => date.kind === "planned_completion"), false);
+});
+
+test("dedicated page facts vary with target without changing the same capture's source significance", async () => {
+  const html = cmsProjectPage();
+  const normalize = (scope: SourceTarget, body = html) => publicWebSearchAdapter.normalize({ access: availableAccess,
+    document: received(projectUrl, body).document!, record: { externalId: projectUrl, url: projectUrl, data: { target: scope } } });
+  const own = await normalize(target);
+  const other = await normalize({ projectId: "different", projectName: "Other Residence", city: "Astana" });
+  assert.ok(Array.isArray(own.metadata.projectFacts));
+  assert.equal(other.metadata.projectFacts, undefined);
+  assert.equal(own.rawHash, other.rawHash);
+  assert.equal(own.significantHash, other.significantHash);
+  assert.notEqual(own.normalizedHash, other.normalizedHash);
+  const changed = await normalize(target, html.replaceAll("3 кв. 2026", "2 кв. 2026"));
+  assert.notEqual(changed.significantHash, own.significantHash);
+});
+
+test("ordinary search consumes one source-backed developer root hop and discovers attachments without a portfolio recursion or invented PDF", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  const anotherDeveloper = "https://another-developer.example.org/";
+  const thirdHop = "https://third-hop.example.org/";
+  const portfolio = "https://corporate.example.org/projects/other";
+  const presentation = "https://drive.google.com/file/d/source-presentation/view";
+  const presentationExport = "https://drive.google.com/uc?export=download&id=source-presentation";
+  const download = "https://corporate.example.org/assets/42";
+  const html = cmsProjectPage({ developerUrl: corporateUrl }).replace("О застройщике</a>", `О застройщике</a><a href="${anotherDeveloper}">Сайт застройщика</a>`);
+  for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+    const { http, requests } = fixture({ duckduckgo: () => lite([
+      { url: projectUrl, title: "Cedar Meadow in Astana", description: projectText },
+      { url: corporateUrl, title: "Cedar Meadow — developer candidate in Astana", description: projectText },
+    ]), pages: {
+      [projectUrl]: { body: html },
+      [corporateUrl]: { body: `<title>Компания</title><main><h1>О компании</h1><p>ТОО «Northern Habitat», БИН 240140001234.</p>
+        <a href="${presentation}">Презентация</a><a href="${download}">Скачать</a><a href="${portfolio}">Другой проект</a><a href="${thirdHop}">О застройщике</a></main>` },
+      [presentationExport]: { body: "<title>Document viewer</title><main>Only the HTML viewer was received, no binary document.</main>" },
+    } });
+    const context = { http, settings: { maxQueries: 1, maxLandingPages: 2 } };
+    const discovered = await adapter.discover({ target, limit: 40 }, context);
+    assert.equal(discovered.access.status, "available");
+    assert.equal(requests.filter(request => request.url === projectUrl).length, 1);
+    assert.equal(requests.filter(request => request.url === corporateUrl).length, 1);
+    assert.equal(requests.some(request => [anotherDeveloper, thirdHop, portfolio, presentation, download].includes(request.url)), false);
+    assert.equal(discovered.records.some(record => record.url === thirdHop || record.url === portfolio), false);
+    const projectRecord = discovered.records.find(record => record.url === projectUrl)!;
+    const project = await adapter.normalize(await adapter.fetch(projectRecord, context), context);
+    const developerLinks = project.metadata.developerLinks as { selfIdentification?: SelfIdentification }[];
+    assert.deepEqual(developerLinks.map(({ selfIdentification: _selfIdentification, ...link }) => link), [corporateUrl, anotherDeveloper].map((url, index) => ({ url, relation: "developer", status: "candidate",
+      provenance: { sourceUrl: projectUrl, locator: `html:a:${index}`, quote: index ? "Сайт застройщика" : "О застройщике" } })));
+    assert.deepEqual(project.participants, [], "A developer hostname is not a company or a source-declared participant");
+    assert.equal(project.metadata.sourceDomainStatus, "not_verified_official");
+    const corporateRecord = discovered.records.find(record => record.url === corporateUrl)!;
+    assert.ok(corporateRecord.document, "The corporate page is actually fetched, not just exposed as unused link metadata");
+    const corporate = await adapter.normalize(await adapter.fetch(corporateRecord, context), context);
+    assert.equal(corporate.identity, undefined, "The separately preserved publisher capture never inherits project query identity");
+    assert.deepEqual(corporate.participants, []);
+    assert.equal(corporate.metadata.publisherIdentificationOnly, true);
+    assert.equal(corporate.metadata.target, null);
+    const identification = developerLinks[0]!.selfIdentification!;
+    assert.equal(identification.name, "ТОО «Northern Habitat»");
+    assert.equal(identification.bin, "240140001234");
+    assert.equal(identification.provenance.sourceUrl, corporateUrl);
+    assert.equal(identification.provenance.quote, identification.name);
+    assert.match(identification.provenance.locator, /^html:element:\d+:text:offset:0-\d+$/u);
+    assert.equal(identification.rawHash, corporate.rawHash);
+    assert.equal(identification.fetchedAt, corporate.fetchedAt);
+    assert.equal(identification.requestedUrl, corporateUrl);
+    assert.deepEqual(corporate.metadata.selfIdentification, identification);
+    assert.equal(developerLinks[1]!.selfIdentification, undefined, "Only the actual fetched corporate hop supplies self-identification");
+    assert.equal(corporate.metadata.projectFacts, undefined);
+    for (const url of [presentation, download]) {
+      const attachment = discovered.records.find(record => record.url === url)!;
+      assert.equal(attachment.kind, "document");
+      assert.equal(attachment.document, undefined, "A link is a candidate, not proof that a PDF or attachment was downloaded");
+      assert.equal(attachment.data?.discoveredOn, corporateUrl);
+      const chain = attachment.data?.discoveryChain as { sourceUrl: string; locator: string; quote: string; relation: string; status: string }[];
+      assert.deepEqual(chain.map(link => [link.sourceUrl, link.relation, link.status]), [[projectUrl, "developer", "candidate"], [corporateUrl, "document", "candidate"]]);
+      assert.ok(chain.every(link => link.locator && link.quote));
+    }
+    const preview = await adapter.fetch(discovered.records.find(record => record.url === presentation)!, context);
+    assert.equal(preview.access.status, "needs_user_action");
+    assert.equal(preview.document, undefined, "A viewer is not a successfully captured document or fabricated PDF");
+    assert.ok(requests.some(request => request.url === presentationExport && request.options?.documentMaxBytes === MAX_DOCUMENT_BYTES));
+    await assert.rejects(adapter.normalize(preview, context), /Cannot normalize source access state/);
+  }
+});
+
+test("generic public Drive anchors download real octet-stream PDFs while retaining share and parent evidence, never inheriting project facts", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  const share = "https://drive.google.com/file/d/AbCdEfGhIjKlMnOpQrStUvWxYz012345/view?usp=sharing";
+  const exported = "https://drive.google.com/uc?export=download&id=AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+  const finalUrl = "https://drive.usercontent.google.com/download?id=AbCdEfGhIjKlMnOpQrStUvWxYz012345&export=download";
+  const original = pdf("Corporate portfolio. Past commercial projects; not a project permit.");
+  for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+    const { http, requests } = fixture({ pages: {
+      [projectUrl]: { body: cmsProjectPage({ developerUrl: corporateUrl }) },
+      [corporateUrl]: { body: `<title>Company</title><main>Company portfolio<a href="${share}">Portfolio</a></main>` },
+      [exported]: received(finalUrl, original, "application/octet-stream"),
+    } });
+    const context = { http, settings: { maxQueries: 1 } };
+    const discovery = await adapter.discover({ url: projectUrl, target }, context);
+    const candidate = discovery.records.find(record => record.url === share)!;
+    assert.ok(candidate, "A legitimate Drive file-share route is recognized without a PDF suffix or document-keyword anchor");
+    assert.equal(candidate.document, undefined);
+    const fetched = await adapter.fetch(candidate, context);
+    assert.equal(fetched.access.status, "available");
+    assert.equal(fetched.record.url, share); assert.equal(fetched.document?.requestedUrl, share);
+    assert.equal(fetched.document?.url, finalUrl); assert.equal(fetched.document?.contentType, "application/pdf");
+    assert.equal(fetched.document?.body, original);
+    const download = requests.find(request => request.url === exported)!;
+    assert.ok(download); assert.equal(download.options?.documentMaxBytes, MAX_DOCUMENT_BYTES);
+    assert.equal(download.options?.limits?.maxBytes, 16 * 1024 * 1024);
+    assert.equal(requests.some(request => request.url === share), false, "No viewer download, cookies or alternate downloader is needed");
+    const normalized = await adapter.normalize(fetched, context);
+    assert.equal(normalized.kind, "document"); assert.match(normalized.text, /Corporate portfolio/);
+    assert.equal(normalized.metadata.requestedUrl, share); assert.equal(normalized.metadata.finalUrl, finalUrl);
+    assert.equal(normalized.metadata.discoveredOn, corporateUrl); assert.equal(normalized.metadata.linkText, "Portfolio");
+    assert.deepEqual(normalized.metadata.target, target);
+    const chain = normalized.metadata.discoveryChain as { sourceUrl: string; url: string; relation: string }[];
+    assert.deepEqual(chain.map(link => [link.sourceUrl, link.url, link.relation]), [[projectUrl, corporateUrl, "developer"], [corporateUrl, share, "document"]]);
+    assert.notEqual(normalized.identity?.status, "matched", "Corporate marketing is not a permit for the parent project");
+    assert.equal(normalized.metadata.projectFacts, undefined); assert.equal(normalized.metadata.rawPublicDisplay, false);
+  }
+});
+
+test("Drive export viewer, login, CAPTCHA and mislabeled HTML never become captured PDFs, including retained viewer snapshots", async () => {
+  const share = "https://drive.google.com/file/d/ZyXwVuTsRqPoNmLkJiHgFeDcBa543210/view";
+  const exported = "https://drive.google.com/uc?export=download&id=ZyXwVuTsRqPoNmLkJiHgFeDcBa543210";
+  for (const [body, type, status] of [
+    ["<title>Document viewer</title><main>Preview only.</main>", "text/html", "needs_user_action"],
+    ["<title>Sign in</title><form><input type='password'></form>", "text/html", "needs_authentication"],
+    ["<title>CAPTCHA</title><form id='challenge-form'></form>", "text/html", "needs_user_action"],
+    ["<html><title>Sign in</title></html>", "application/pdf", "needs_user_action"],
+  ]) {
+    const { http } = fixture({ pages: { [exported]: { body: body!, type: type! } } });
+    for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+      const record = { externalId: share, url: share, kind: "document" as const };
+      const response = await adapter.fetch(record, { http });
+      assert.equal(response.access.status, status); assert.equal(response.document, undefined);
+      const cached = await adapter.fetch({ ...record, document: received(share, body!, type!).document }, { http });
+      assert.notEqual(cached.access.status, "available"); assert.equal(cached.document, undefined);
+    }
+  }
+});
+
+
+test("developer candidates remain unfollowed on non-dedicated pages and retain actual landing failures", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  for (const dedicated of [false, true]) {
+    const html = dedicated ? cmsProjectPage({ developerUrl: corporateUrl }) :
+      `<title>Cedar Meadow | Astana</title><article><h1>Cedar Meadow</h1><p>Cedar Meadow in Astana.</p><a href="${corporateUrl}">О застройщике</a></article>`;
+    const { http, requests } = fixture({ duckduckgo: () => ({ access: { status: "rate_limited", checkedAt: fetchedAt, message: "HTTP 429", httpStatus: 429 } }),
+      bing: () => rss([{ url: projectUrl, title: "Cedar Meadow in Astana", description: projectText }]), pages: {
+        [projectUrl]: { body: html }, [corporateUrl]: { access: { status: "forbidden", checkedAt: fetchedAt, message: "HTTP 403", httpStatus: 403 } },
+      } });
+    const discovered = await publicWebSearchAdapter.discover({ target }, { http, settings: { maxQueries: 1, maxLandingPages: 1 } });
+    assert.equal(discovered.access.status, "available");
+    assert.equal(requests.some(request => request.url === corporateUrl), dedicated);
+    assert.ok(discovered.coverage.limitations.some(message => message.includes("duckduckgo-lite: rate_limited")));
+    assert.equal(discovered.coverage.limitations.some(message => message.includes(`${corporateUrl}: forbidden`)), dedicated);
+    assert.ok(Array.isArray(discovered.records[0]?.data?.searchAttempts));
+  }
+});
+
+test("a developer hop checkpoints only its publisher legal name, separately cited from the actual parent anchor", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  const corporateHtml = `<title>Компания</title><main><h1>О компании</h1>
+    <section class="project-card"><p>ЖК «Other Park»: застройщик ТОО «Portfolio Builder».</p></section></main>
+    <footer><p id="publisher">© 2026 ТОО «Northern Habitat»; person@example.test, +7 777 123 45 67</p>
+    <p>Оператор персональных данных ТОО «Privacy Operator».</p></footer>`;
+  const { http, requests } = fixture({ pages: { [projectUrl]: { body: cmsProjectPage({ developerUrl: corporateUrl }) }, [corporateUrl]: { body: corporateHtml } } });
+  const context = { http };
+  const discovered = await publicWebSearchAdapter.discover({ url: projectUrl, target, limit: 40 }, context);
+  const parent = discovered.records.find(record => record.url === projectUrl)!;
+  const corporate = discovered.records.find(record => record.url === corporateUrl)!;
+  const observations = parent.data!.developerLinks as { selfIdentification?: SelfIdentification }[];
+  assert.equal(observations[0]!.selfIdentification?.name, "ТОО «Northern Habitat»", "The observation exists before persistence serializes discovery records");
+  assert.equal(corporate.data?.target, undefined);
+  assert.equal(corporate.data?.publisherIdentificationOnly, true);
+  const replay = { ...parent, document: undefined, data: JSON.parse(JSON.stringify(parent.data)) as typeof parent.data };
+  const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(replay, context), context);
+  const links = normalized.metadata.developerLinks as { url: string; provenance: Provenance; selfIdentification: SelfIdentification }[];
+  assert.equal(links[0]!.url, corporateUrl);
+  assert.deepEqual(links[0]!.provenance, { sourceUrl: projectUrl, locator: "html:a:0", quote: "О застройщике" });
+  assert.equal(links[0]!.selfIdentification.bin, null);
+  assert.equal(links[0]!.selfIdentification.provenance.sourceUrl, corporateUrl);
+  assert.equal(links[0]!.selfIdentification.provenance.quote, "ТОО «Northern Habitat»");
+  assert.match(links[0]!.selfIdentification.provenance.locator, /^html:element:\d+:text:offset:7-\d+$/u);
+  assert.doesNotMatch(JSON.stringify(links), /Privacy Operator|Portfolio Builder|person@|777|©/u);
+  assert.deepEqual(normalized.participants, []);
+  assert.deepEqual(normalized.metadata.namedParticipants, []);
+  assert.doesNotMatch(JSON.stringify(normalized.metadata.publicProjection), /Northern Habitat|Privacy Operator|Portfolio Builder/u,
+    "The separate corporate name is not presented as a name/role assertion in the project page");
+  assert.equal(requests.filter(request => request.url === corporateUrl).length, 1, "Normalizing a saved observation never follows another hop");
+  const company = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(corporate, context), context);
+  assert.deepEqual(company.metadata.selfIdentification, links[0]!.selfIdentification);
+  assert.equal(company.rawHash, links[0]!.selfIdentification.rawHash);
+  assert.equal(company.metadata.publicProjection, undefined, "Publisher-only captures do not project arbitrary portfolio or contact facts");
+});
+
+test("developer self-identification is retained only for an unchanged real anchor", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  const html = cmsProjectPage({ developerUrl: corporateUrl });
+  const { http } = fixture({ pages: { [projectUrl]: { body: html }, [corporateUrl]: { body: '<footer><p>© ТОО «Northern Habitat»</p></footer>' } } });
+  const found = await publicWebSearchAdapter.discover({ url: projectUrl, target }, { http });
+  const parent = found.records.find(record => record.url === projectUrl)!;
+  const changed = received(projectUrl, html.replace("О застройщике</a>", "О девелопере</a>"));
+  const normalized = await publicWebSearchAdapter.normalize({ access: availableAccess, record: parent, document: changed.document! });
+  const links = normalized.metadata.developerLinks as { provenance: Provenance; selfIdentification?: SelfIdentification }[];
+  assert.equal(links[0]!.provenance.quote, "О девелопере");
+  assert.equal(links[0]!.selfIdentification, undefined);
+});
+
+test("privacy operators, site implementers, portfolio mentions and competing publisher names never identify the developer hop", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  for (const body of [
+    '<footer><p>Оператор персональных данных: ТОО «Privacy Operator».</p></footer>',
+    '<footer><div><p>Оператор персональных данных</p><p>ТОО «Privacy Operator»</p></div></footer>',
+    '<footer><div><p>Оператор персональных данных</p><p>© ТОО «Privacy Operator»</p></div></footer>',
+    '<footer><div>Оператор персональных данных<div><p>© ТОО «Privacy Operator»</p></div></div></footer>',
+    '<footer><div><p>Сайт разработан</p><p>© ТОО «Website Agency»</p></div></footer>',
+    '<footer><p>ТОО «Contact Company»; person@example.test, +7 777 123 45 67</p></footer>',
+    '<footer><div><p>Отдел продаж</p><p>ТОО «Sales Company»</p></div></footer>',
+    '<footer><div><p>Контакты</p><p>ТОО «Contact Company»</p></div></footer>',
+    '<footer><p>© ТОО «First Publisher»</p><p>© ТОО «Second Publisher»</p></footer>',
+    '<main><h1>Наши проекты</h1><p>ЖК «Other Park», застройщик ТОО «Portfolio Builder».</p></main>',
+    '<footer><p>Сайт разработан ТОО «Website Agency».</p></footer>',
+    '<footer><p>Оператор персональных данных <span itemprop="legalName">ТОО «Privacy Operator»</span>.</p></footer>',
+    '<main><h1>О компании</h1><p>Наш партнер ТОО «Partner Company».</p></main>',
+    '<main><h1>О компании</h1><section><h2>Наши проекты</h2><p>ТОО «Portfolio Builder»</p></section></main>',
+    '<footer><section><h2>Политика конфиденциальности</h2><p>ТОО «Privacy Operator»</p></section></footer>',
+  ]) {
+    const { http } = fixture({ pages: { [projectUrl]: { body: cmsProjectPage({ developerUrl: corporateUrl }) }, [corporateUrl]: { body } } });
+    const found = await publicWebSearchAdapter.discover({ url: projectUrl, target, limit: 40 }, { http });
+    const parent = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records.find(record => record.url === projectUrl)!, { http }));
+    const links = parent.metadata.developerLinks as { selfIdentification?: SelfIdentification }[];
+    assert.equal(links[0]!.selfIdentification, undefined, body);
+    const corporate = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records.find(record => record.url === corporateUrl)!, { http }));
+    assert.equal(corporate.metadata.selfIdentification, undefined, body);
+    assert.deepEqual(corporate.participants, [], body);
+  }
+});
+
+test("unrelated privacy navigation does not hide an explicit footer publisher", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  for (const publisher of [
+    '<a href="/privacy">Политика конфиденциальности</a><p>© ТОО «Northern Habitat»</p>',
+    '<p><a href="/privacy">Политика конфиденциальности</a></p><p>© ТОО «Northern Habitat»</p>',
+    '<nav><a href="/privacy">Privacy policy</a></nav><p>© ТОО «Northern Habitat»</p>',
+    '<p>© ТОО «Northern Habitat» <a href="/privacy">Политика конфиденциальности</a></p>',
+    '<p>ТОО «Northern Habitat»</p><a href="/privacy">Политика конфиденциальности</a>',
+  ]) {
+    const body = `<title>Компания</title><main><h1>Компания</h1></main><footer><div>${publisher}</div>
+      <div><p>Оператор персональных данных</p><p>ТОО «Privacy Operator»</p></div></footer>`;
+    const { http } = fixture({ pages: { [projectUrl]: { body: cmsProjectPage({ developerUrl: corporateUrl }) }, [corporateUrl]: { body } } });
+    const found = await publicWebSearchAdapter.discover({ url: projectUrl, target }, { http });
+    const parent = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records.find(record => record.url === projectUrl)!, { http }));
+    const company = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records.find(record => record.url === corporateUrl)!, { http }));
+    const identification = (parent.metadata.developerLinks as { selfIdentification: SelfIdentification }[])[0]!.selfIdentification;
+    assert.equal(identification.name, "ТОО «Northern Habitat»", publisher);
+    assert.deepEqual(company.metadata.selfIdentification, identification);
+    assert.deepEqual(company.participants, []);
+    assert.equal(company.metadata.publicProjection, undefined);
+  }
+});
+
+test("exact corporate byte revisions keep named claims coherent with immutable capture selection", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  const state = emptyState("production");
+  const demo = createDemoData();
+  const project = structuredClone(demo.projects[0]!);
+  Object.assign(project, { id: target.projectId, participants: [], companyId: null, redirectedTo: null });
+  state.projects.push(project);
+  const root = createJobInState(state, { kind: "discovery", key: "corporate-capture-request", payload: { operation: "research-request", projectId: project.id } });
+  const child = createJobInState(state, { kind: "discovery", key: "corporate-capture-source", sourceId: "public-web-search", payload: { operation: "research-source", researchRequestId: root.id } });
+  // Mirror ingestion's immutable significant-hash deduplication, then exercise
+  // the real consumer against those selected material/source captures.
+  const preserve = (normalized: NormalizedSourceRecord) => {
+    let material = state.materials.find(material => material.url === normalized.url);
+    if (!material) {
+      material = { ...structuredClone(demo.materials[0]!), id: `capture-${state.materials.length}`, url: normalized.url, sourceId: normalized.sourceId, links: [], metadata: {}, versions: [] };
+      state.materials.push(material);
+    }
+    let source = state.sourceVersions.find(source => source.url === normalized.url && source.significantHash === normalized.significantHash);
+    if (!source) {
+      source = { id: `source-${state.sourceVersions.length}`, sourceRecordId: material.id, sourceId: normalized.sourceId, externalId: normalized.externalId, url: normalized.url,
+        rawHash: normalized.rawHash, significantHash: normalized.significantHash, normalizedHash: normalized.normalizedHash, storageKey: null, publicStorageKey: null, contentType: "text/html", byteLength: 0,
+        fetchedAt: normalized.fetchedAt, sourceCreatedAt: UNKNOWN_DATE, publishedAt: UNKNOWN_DATE, sourceModifiedAt: UNKNOWN_DATE, status: "available", metadata: structuredClone(normalized.metadata) };
+      state.sourceVersions.push(source);
+    }
+    let version = material.versions.find(version => version.sourceVersionId === source!.id && version.extractionVersion === normalized.parserVersion);
+    if (!version) {
+      version = { ...structuredClone(demo.materials[0]!.versions[0]!), id: `${material.id}-v${material.versions.length}`, sourceVersionId: source.id, extractionVersion: normalized.parserVersion,
+        rawHash: normalized.rawHash, significantHash: normalized.significantHash, text: normalized.text, metadata: structuredClone(normalized.metadata), fragments: [] };
+      material.versions.push(version);
+    }
+    material.currentVersionId = version.id;
+    applySourceIdentity(state, material, normalized, target);
+    return { material, version, source };
+  };
+  const html = '<title>Компания</title><main><h1>Компания</h1></main><footer><p>© ТОО «Northern Habitat»</p></footer><script>tracking = 1</script>';
+  const captures = [];
+  let previousClaim: NamedCompanyClaim | undefined;
+  for (const body of [html, html.replace("Northern Habitat", "New Habitat"), html.replace("tracking = 1", "tracking = 2")]) {
+    const { http } = fixture({ pages: { [projectUrl]: { body: cmsProjectPage({ developerUrl: corporateUrl }) }, [corporateUrl]: { body } } });
+    const found = await publicWebSearchAdapter.discover({ url: projectUrl, target }, { http });
+    const parent = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records.find(record => record.url === projectUrl)!, { http }));
+    const companyRecord = found.records.find(record => record.url === corporateUrl)!;
+    const company = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(companyRecord, { http }));
+    const parentCapture = preserve(parent);
+    preserve(company);
+    observeNamedCompanies(state, parent, target, { requestId: root.id, sourceJobId: child.id }, parentCapture.material.id, parentCapture.source.id);
+    const claim = namedCompanyClaims(child).find(claim => claim.selfIdentification?.rawHash === company.rawHash)!;
+    assert.ok(claim);
+    assert.equal(currentNamedCompanyClaim(state, root.id, claim), true);
+    if (previousClaim) assert.equal(currentNamedCompanyClaim(state, root.id, previousClaim), false, "Another selected corporate original cannot validate an older observation");
+    const recaptured = structuredClone(companyRecord.document!);
+    recaptured.fetchedAt = "2026-10-16T13:00:00Z";
+    const repeated = await publicWebSearchAdapter.normalize({ access: availableAccess, record: { ...companyRecord, data: { ...companyRecord.data, target: { ...target, projectId: "another-project" } } }, document: recaptured });
+    assert.equal(repeated.rawHash, company.rawHash);
+    assert.equal(repeated.significantHash, company.significantHash, "Fetch time and query metadata are not corporate source changes");
+    captures.push({ parent, company });
+    previousClaim = claim;
+  }
+  assert.deepEqual(captures.map(capture => (capture.company.metadata.selfIdentification as SelfIdentification).name),
+    ["ТОО «Northern Habitat»", "ТОО «New Habitat»", "ТОО «Northern Habitat»"]);
+  assert.equal(new Set(captures.map(capture => capture.company.text)).size, 1, "Only stripped footer/script bytes changed");
+  assert.equal(new Set(captures.map(capture => capture.company.significantHash)).size, 3, "Even tracking-only raw revisions need distinct corporate originals");
+  assert.equal(new Set(captures.map(capture => capture.parent.significantHash)).size, 1, "Corporate recapture is not a parent source revision");
+  const corporate = state.materials.find(material => material.url === corporateUrl)!;
+  assert.equal(corporate.versions.length, 3);
+  for (const version of corporate.versions) {
+    const identification = version.metadata!.selfIdentification as SelfIdentification;
+    assert.equal(version.rawHash, identification.rawHash);
+    assert.equal(state.sourceVersions.find(source => source.id === version.sourceVersionId)!.rawHash, identification.rawHash);
+  }
+});
+
+test("redirected corporate observations retain both actual capture origin and original developer href", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  const finalUrl = "https://corporate.example.org/about";
+  const redirected = received(finalUrl, '<footer><p>© ТОО «Northern Habitat»</p></footer>');
+  redirected.document!.requestedUrl = corporateUrl;
+  const { http } = fixture({ pages: { [projectUrl]: { body: cmsProjectPage({ developerUrl: corporateUrl }) }, [corporateUrl]: redirected } });
+  const found = await publicWebSearchAdapter.discover({ url: projectUrl, target, limit: 40 }, { http });
+  const parent = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records.find(record => record.url === projectUrl)!, { http }));
+  const link = (parent.metadata.developerLinks as { url: string; selfIdentification: SelfIdentification }[])[0]!;
+  assert.equal(link.url, corporateUrl);
+  assert.equal(link.selfIdentification.provenance.sourceUrl, finalUrl);
+  assert.equal(link.selfIdentification.requestedUrl, corporateUrl);
+  const corporate = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records.find(record => record.url === corporateUrl)!, { http }));
+  assert.equal(corporate.url, finalUrl);
+  assert.deepEqual(corporate.metadata.selfIdentification, link.selfIdentification);
+});
+
+test("public-web exposes a target row's exact named participant without borrowing a nearby role or private prose", async () => {
+  const scope: SourceTarget = { projectId: "project-viva", projectName: "Viva Park", city: "Оскемен" };
+  const html = `<title>Сообщение о строительстве</title><main><p>Оскемен</p>
+    <p>Застройщик ТОО «Neighbor Builder» по ЖК «Foreign Park».</p><p>ТОО Cronus Stroy по ЖК Viva Park;</p>
+    <p>Оригинальное авторское описание другого проекта.</p></main><footer>ТОО «Footer Company»</footer>`;
+  const response = received(projectUrl, html);
+  const normalized = await publicWebSearchAdapter.normalize({ access: availableAccess,
+    record: { externalId: projectUrl, url: projectUrl, data: { target: scope } }, document: response.document! });
+  const named = normalized.metadata.namedParticipants as typeof normalized.participants;
+  assert.deepEqual(named.map(({ name, bin, role }) => ({ name, bin, role })), [{ name: "ТОО Cronus Stroy", bin: null, role: "mentioned" }]);
+  assert.equal(named[0]!.provenance.quote, "ТОО Cronus Stroy");
+  const publication = prepareSourcePublication(createSources().find(source => source.id === "public-web-search")!, normalized);
+  assert.ok(publication);
+  assert.doesNotMatch(JSON.stringify(named), /Neighbor|Footer|авторское/u);
+  assert.doesNotMatch(publication.text, /Neighbor|Footer|авторское/u);
+});
+
+test("bounded discovery retains both fetched identity origins ahead of unfetched attachment candidates", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  const attachments = Array.from({ length: 20 }, (_value, index) => `<a href="/document-${index}.pdf">Документ ${index}</a>`).join("");
+  const html = cmsProjectPage({ developerUrl: corporateUrl }).replace("О застройщике</a>", `О застройщике</a>${attachments}`);
+  for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+    const { http, requests } = fixture({ pages: { [projectUrl]: { body: html }, [corporateUrl]: { body: '<footer><p>© ТОО «Northern Habitat»</p></footer>' } } });
+    const found = await adapter.discover({ url: projectUrl, target, limit: 2 }, { http });
+    assert.deepEqual(found.records.map(record => record.url), [projectUrl, corporateUrl]);
+    assert.ok(found.nextCursor);
+    assert.ok(found.records.every(record => record.document));
+    assert.equal(requests.length, 2, "Preserving fetched evidence never purchases attachment or additional developer hops");
+  }
 });

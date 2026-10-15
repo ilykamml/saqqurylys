@@ -4,6 +4,7 @@ import { parseSourceDate } from "../facts.js";
 import { contentHashes, normalizeText, sha256 } from "../hash.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "../entity-match.js";
 import { validatePublicUrl } from "../http.js";
+import { legalNameKey } from "../legal-identity.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceDate, SourceParticipant, SourceRecord } from "../types.js";
 
 const MIO_DATASET_ID = "magda-ds-b80110e9-218a-42ba-b8c8-01fa5e4c82c8";
@@ -304,7 +305,7 @@ function redactEgovResult(result: HttpResult, key: string, publicUrl: string): H
     headers: Object.fromEntries(Object.entries(result.document.headers).map(([name, value]) => [name, redact(value)])) } };
 }
 
-function egovEntries(document: FetchedDocument): Map<string, EgovEntry[]> {
+function egovEntries(document: FetchedDocument): { entries: Map<string, EgovEntry[]>; returnedRows: number } {
   const response: unknown = JSON.parse(decodeText(document.body));
   if (!Array.isArray(response) || response.length > 5 || response.some((row) => !row || typeof row !== "object" || Array.isArray(row))) throw new Error("gbd_ul/v1 must return a bounded JSON array, not an error or login page");
   const entries = new Map<string, EgovEntry[]>();
@@ -321,7 +322,7 @@ function egovEntries(document: FetchedDocument): Map<string, EgovEntry[]> {
     entries.set(fields.bin, variants);
   }
   for (const variants of entries.values()) variants.sort((a, b) => a.rowVersion.localeCompare(b.rowVersion));
-  return entries;
+  return { entries, returnedRows: response.length };
 }
 
 function egovTitle(bin: string, entries: EgovEntry[]): string {
@@ -358,12 +359,12 @@ export const dataEgovAdapter: SourceAdapter = {
         continue;
       }
       try {
-        const entries = egovEntries(result.document);
+        const { entries, returnedRows } = egovEntries(result.document);
         if (bin && [...entries.keys()].some((returnedBin) => returnedBin !== bin)) throw new Error("gbd_ul/v1 returned a row without the requested exact BIN");
         for (const [returnedBin, variants] of entries) {
           if (variants.length > 1) conflicts.push(`БИН ${returnedBin}: источник содержит ${variants.length} различающихся регистрационных строк; актуальная строка не определена.`);
           records.push({ externalId: returnedBin, url: publicUrl.toString(), title: egovTitle(returnedBin, variants), kind: "official_notice", document: result.document,
-            data: { target: input.target, metadataUrl: EGOV_METADATA } });
+            data: { target: input.target, metadataUrl: EGOV_METADATA, ...(name ? { nameLookup: { query: name, returnedRows } } : {}) } });
         }
       } catch (error) { failures.push(sourceAccess("error", `${bin ? `БИН ${bin}` : "Название компании"}: ${error instanceof Error ? error.message : "gbd_ul/v1 parsing failed"}`)); }
     }
@@ -374,7 +375,7 @@ export const dataEgovAdapter: SourceAdapter = {
     if (!/^\d{12}$/.test(record.externalId)) return { access: sourceAccess("error", "Некорректный БИН ГБД ЮЛ."), record };
     if (record.document) {
       try {
-        if (!egovEntries(record.document).has(record.externalId)) throw new Error("ГБД ЮЛ: ответ не содержит точный БИН записи");
+        if (!egovEntries(record.document).entries.has(record.externalId)) throw new Error("ГБД ЮЛ: ответ не содержит точный БИН записи");
         return { access: sourceAccess("available", "Записи ГБД ЮЛ получены при обнаружении.", { checkedAt: record.document.fetchedAt }), record, document: record.document };
       } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Не удалось разобрать ГБД ЮЛ."), record }; }
     }
@@ -384,7 +385,8 @@ export const dataEgovAdapter: SourceAdapter = {
   },
   async normalize(fetched: FetchResult): Promise<NormalizedSourceRecord> {
     if (!fetched.document || fetched.access.status !== "available") throw new Error(`Cannot normalize data.egov access state ${fetched.access.status}`);
-    const entries = egovEntries(fetched.document).get(fetched.record.externalId);
+    const response = egovEntries(fetched.document);
+    const entries = response.entries.get(fetched.record.externalId);
     if (!entries?.length) throw new Error("ГБД ЮЛ: БИН записи не совпадает с точным запрошенным БИН");
     const conflictingFields = EGOV_FIELDS.filter((field) => new Set(entries.map(({ fields }) => fields[field])).size > 1);
     const sourceReported = Object.fromEntries(EGOV_FIELDS.filter((field) => !conflictingFields.includes(field)).map((field) => [field, entries[0]!.fields[field]]));
@@ -417,12 +419,20 @@ export const dataEgovAdapter: SourceAdapter = {
     }
     const text = blocks.join("\n\n");
     const target = sourceTargetFromRecord(fetched.record);
+    const nameLookup = object(fetched.record.data?.nameLookup);
+    const nameQuery = typeof nameLookup.query === "string" ? nameLookup.query : null;
+    // A name lookup's completeness/uniqueness belongs to its entire preserved response,
+    // not merely to one BIN's fields. Exact-BIN captures keep their existing semantics.
+    const registration = entries.map(({ fields }) => fields);
+    const normalizedContent = nameQuery ? { registration, nameLookup: { queryKey: legalNameKey(nameQuery), returnedRows: response.returnedRows },
+      responseRows: [...response.entries].sort(([left], [right]) => left.localeCompare(right)) } : registration;
     return { sourceId: this.id, externalId: fetched.record.externalId, url: fetched.record.url, title, kind: "official_notice", fetchedAt: fetched.document.fetchedAt,
-      ...contentHashes(fetched.document.body, entries.map(({ fields }) => fields)), parserVersion: "data-egov-gbd-ul-2", text,
+      ...contentHashes(fetched.document.body, normalizedContent), parserVersion: "data-egov-gbd-ul-3", text,
       pages: [{ number: 1, text, fragments }], extractionStatus: "ready", dates, participants, geometries: [], provenance,
       ...(target ? { identity: matchSourceTarget(text, target, fetched.document.url) } : {}),
       metadata: { datasetId: EGOV_DATASET, datasetVersion: EGOV_VERSION, metadataUrl: EGOV_METADATA, sourceReported,
         sourceReportedRows: entries, conflictingFields, currentStatusInference: "none", attachments: [],
+        ...(nameQuery ? { nameLookup: { query: nameQuery, returnedRows: response.returnedRows } } : {}),
         publicFactsPermitted: true, publicFactsBasis: `${EGOV_METADATA} — официальный набор ГБД ЮЛ; публикуется только фактическая проекция БИН, наименования, даты регистрации, ОКЭД и статуса, без ФИО руководителя и адреса. Статьи 6(4), 8(4): https://adilet.zan.kz/rus/docs/Z960000006_`, rawPublicDisplay: false },
       warnings: conflictingFields.length ? ["conflicting_source_rows"] : [] };
   },

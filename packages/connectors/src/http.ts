@@ -4,6 +4,7 @@ import { Readable, Transform } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
 import { Agent, request } from "undici";
+import { documentByteLimit } from "./documents.js";
 import type { FetchedDocument, HttpClient, HttpLimits, HttpRequestOptions, HttpResult, SourceAccess } from "./types.js";
 
 export const DEFAULT_HTTP_LIMITS: Required<HttpLimits> = {
@@ -122,6 +123,7 @@ export class SafeHttpClient implements HttpClient {
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
     let responseStatus: number | undefined;
     try {
+      const documentMaxBytes = documentByteLimit(options.documentMaxBytes);
       let url = validatePublicUrl(value, options.allowedHosts, limits.maxUrlLength);
       const requestedUrl = url.toString();
       let method = options.method ?? "GET";
@@ -204,14 +206,17 @@ export class SafeHttpClient implements HttpClient {
             await response.body.dump({ limit: 1, signal });
             throw new SourceHttpError("unsupported_media_type", `Unsupported source media type: ${contentType}`);
           }
-          if (Number(responseHeaders["content-length"]) > limits.maxBytes) {
+          // A document request does not lend its larger allowance to HTML, images or other binaries.
+          const pdfResponse = documentMaxBytes !== undefined && responseHeaders["content-type"] !== undefined && (contentType === "application/pdf" || contentType === "application/octet-stream");
+          const maxBytes = pdfResponse ? documentMaxBytes! : limits.maxBytes;
+          if (Number(responseHeaders["content-length"]) > maxBytes) {
             await response.body.dump({ limit: 1, signal });
             throw new SourceHttpError("response_too_large", "Source response exceeds byte limit");
           }
           let compressedBytes = 0;
           const meter = new Transform({ transform(chunk: Buffer, _encoding, callback) {
             compressedBytes += chunk.length;
-            callback(compressedBytes > limits.maxBytes ? new SourceHttpError("response_too_large", "Compressed source exceeds byte limit") : null, chunk);
+            callback(compressedBytes > maxBytes ? new SourceHttpError("response_too_large", "Compressed source exceeds byte limit") : null, chunk);
           } });
           const encoding = (responseHeaders["content-encoding"] ?? "identity").toLowerCase();
           const decoder = encoding === "gzip" ? createGunzip() : encoding === "br" ? createBrotliDecompress() : encoding === "deflate" ? createInflate() : undefined;
@@ -222,18 +227,25 @@ export class SafeHttpClient implements HttpClient {
           if (decoder) meter.on("error", (error) => decoder.destroy(error));
           const chunks: Buffer[] = [];
           let size = 0;
+          let pdfPrefixBytes = 0;
           try {
             for await (const chunk of stream) {
               signal.throwIfAborted();
               const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
               size += bytes.length;
-              if (size > limits.maxBytes) throw new SourceHttpError("response_too_large", "Decompressed source exceeds byte limit");
+              if (size > maxBytes) throw new SourceHttpError("response_too_large", "Decompressed source exceeds byte limit");
+              if (pdfResponse) {
+                for (let index = 0; index < bytes.length && pdfPrefixBytes < 5; index += 1, pdfPrefixBytes += 1) {
+                  if (bytes[index] !== "%PDF-".charCodeAt(pdfPrefixBytes)) throw new SourceHttpError("invalid_document", "PDF response has no PDF signature");
+                }
+              }
               chunks.push(bytes);
             }
           } finally { stream.destroy(); meter.destroy(); response.body.destroy(); }
+          if (pdfResponse && pdfPrefixBytes < 5) throw new SourceHttpError("invalid_document", "PDF response has no PDF signature");
           const filenameMatch = responseHeaders["content-disposition"]?.match(/filename\*?=(?:UTF-8''|["']?)([^;"'\r\n]+)/i);
           const filename = filenameMatch?.[1]?.split(/[\\/]/).pop()?.slice(0, 180);
-          const document: FetchedDocument = { body: Buffer.concat(chunks, size), url: url.toString(), requestedUrl, contentType,
+          const document: FetchedDocument = { body: Buffer.concat(chunks, size), url: url.toString(), requestedUrl, contentType: pdfResponse ? "application/pdf" : contentType,
             fetchedAt: checkedAt, status: response.statusCode, headers: responseHeaders, ...(filename ? { filename } : {}) };
           return { access: { status: "available", message: "Source content received", checkedAt, httpStatus: response.statusCode }, document };
         } finally { if (agent) await agent.destroy(); release(); }

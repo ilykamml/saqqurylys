@@ -7,7 +7,7 @@ import { checkAnalysisReadiness, getAnalysisConfiguration } from "./config.js";
 import { redactSensitiveText } from "./privacy.js";
 import { storeSnapshot } from "./snapshot.js";
 
-export const EVE_RUNNER_VERSION = "eve-0.79.1-evidence-4";
+export const EVE_RUNNER_VERSION = "eve-0.79.1-evidence-10";
 
 export class EveAnalysisRunner implements AnalysisRunner {
   readonly id = "eve";
@@ -16,6 +16,9 @@ export class EveAnalysisRunner implements AnalysisRunner {
   async run(request: AnalysisRequest, prepared: PreparedAnalysis, options: Parameters<AnalysisRunner["run"]>[2]): Promise<AnalysisResult> {
     const config = await getAnalysisConfiguration();
     if (config.missing.length) return { status: "needs_configuration", code: "analysis_configuration_missing", message: "Нужна настройка прокси Codex и внутреннего сервиса eve. Результат анализа не создавался.", missing: config.missing };
+    const verifiedSources = new Set(prepared.context.sourceVersions.filter(source => source.identityStatus === "verified").map(source => source.id));
+    const citableEvidence = prepared.context.evidence.filter(fragment => verifiedSources.has(fragment.sourceVersionId));
+    if (!citableEvidence.length) return { status: "failed", code: "analysis_no_public_evidence", message: "У выбранной версии нет разрешённых публичных оснований для отчёта. Модель не вызывалась." };
     const ready = await checkAnalysisReadiness();
     if (ready.status === "needs_configuration") return { status: "needs_configuration", code: ready.code, message: ready.message, missing: ready.missing };
     if (ready.status !== "ready") return { status: "failed", code: ready.code, message: ready.message };
@@ -37,6 +40,7 @@ export class EveAnalysisRunner implements AnalysisRunner {
       if (!terminal) {
         const previousSourceIds = new Set(prepared.context.previousReport?.source_versions ?? []);
         const changedIds = new Set(request.sourceVersionIds.filter((id) => !previousSourceIds.has(id)));
+        const comparePrevious = previousSourceIds.size > 0 && (previousSourceIds.size !== request.sourceVersionIds.length || changedIds.size > 0);
         const excerpts = prepared.excerpts.map((fragment) => {
           const original = prepared.context.evidence.find((item) => item.id === fragment.id);
           const source = prepared.context.sourceVersions.find((item) => item.id === fragment.sourceVersionId);
@@ -55,13 +59,15 @@ export class EveAnalysisRunner implements AnalysisRunner {
         const envelope = {
           operation: "semantic_analysis_of_preparsed_data",
           subject: request.subject, scope: prepared.context.scope,
+          projects: prepared.context.projects,
           sourceVersions: prepared.context.sourceVersions,
           materials: prepared.context.materials,
           privateReadingContexts: prepared.readingContexts.map(reading => ({ ...reading, publication: "not_permitted" })),
           facts: prepared.facts, excerpts, relevantLaw: prepared.relevantLaw,
-          materialReports: prepared.context.materialReports.filter((report) => !previousSourceIds.size || !changedIds.size || report.source_versions.some((id) => changedIds.has(id))).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
-          projectReports: (prepared.context.projectReports ?? []).filter((report) => !previousSourceIds.size || !changedIds.size || report.source_versions.some((id) => changedIds.has(id))).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
-          previousReport: prepared.context.previousReport ? { summary: prepared.context.previousReport.summary, findings: prepared.context.previousReport.findings, generated_at: prepared.context.previousReport.generated_at } : null,
+          // Dependency reports help aggregate analysis; a material's own old report is not another source.
+          materialReports: request.subject.type === "material" ? [] : prepared.context.materialReports.filter((report) => !previousSourceIds.size || !changedIds.size || report.source_versions.some((id) => changedIds.has(id))).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
+          projectReports: request.subject.type !== "company" ? [] : (prepared.context.projectReports ?? []).filter((report) => !previousSourceIds.size || !changedIds.size || report.source_versions.some((id) => changedIds.has(id))).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
+          previousReport: comparePrevious && prepared.context.previousReport ? { summary: prepared.context.previousReport.summary, findings: prepared.context.previousReport.findings, generated_at: prepared.context.previousReport.generated_at } : null,
           observationCutoffAt: prepared.context.observationCutoffAt,
           warnings: prepared.warnings,
           extractionFallback: prepared.extractionFallback,
@@ -72,6 +78,10 @@ export class EveAnalysisRunner implements AnalysisRunner {
           findings: z.array(narrativeSchema.shape.findings.element.extend({
             subject: z.object({ type: z.literal(request.subject.type), id: z.literal(request.subject.id) }).strict(),
             event_at: eventDateSchema,
+            evidence: z.array(narrativeSchema.shape.findings.element.shape.evidence.element.extend({
+              evidenceId: z.enum([...new Set(citableEvidence.map(fragment => fragment.id))] as [string, ...string[]]),
+              sourceVersionId: z.enum([...new Set(citableEvidence.map(fragment => fragment.sourceVersionId))] as [string, ...string[]]),
+            })).max(40),
           })).min(1).max(150),
           timeline: z.array(narrativeSchema.shape.timeline.element.extend({ event_at: eventDateSchema })).max(200),
         });

@@ -3,6 +3,9 @@ import type { Company, DurableJob, Material, Project, Subject } from '../../doma
 import type { AnalysisReport, LegalChunk } from '../../analysis-contracts/src/types.js';
 import { emptyState, type StoreState, type SourceRecordRow, type StoredAnalysisRun } from './state.js';
 import { loadCollectionSubject, loadSchedulerTargets } from './scheduler-targets.js';
+import { projectStateReports } from './report-projection.js';
+import { namedCompanyClaims } from './named-company-resolution.js';
+import { canonicalUrl } from '../../connectors/src/hash.js';
 
 export interface StateScope {
   collectionSubject?: Subject;
@@ -19,6 +22,7 @@ export interface StateScope {
   lawChunkIds?:string[];
   bins?: string[];
   record?: { sourceId:string;externalId?:string;recordId?:string;projectId?:string|null;materialId?:string|null };
+  namedCompanyProofs?: boolean;
   runId?:string;
   runKey?:string;
   pendingJobs?:boolean;
@@ -116,9 +120,52 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
     const signals=await client.query('SELECT payload FROM signals WHERE project_id=ANY($1::text[])',[state.projects.map(p=>p.id)]);state.signals=[...new Map([...state.signals,...signals.rows.map(r=>r.payload)].map(s=>[s.id,s])).values()];
     const facts=await client.query('SELECT f.payload FROM verified_risk_facts f JOIN unnest($1::text[],$2::text[]) target(type,id) ON f.subject_type=target.type AND f.subject_id=target.id WHERE f.dataset=$3',[types,ids,'production']);state.riskFacts=facts.rows.map(r=>r.payload);
   }
+  if(scope.namedCompanyProofs){
+    const ownedClaimIds=new Set(state.projects.flatMap(project=>project.participants.filter(participant=>participant.confirmed).flatMap(participant=>/^auto:named-company:([a-f0-9]{64});/u.exec(participant.basis)?.[1]??[])));
+    const loadedClaimIds=new Set(state.jobs.flatMap(namedCompanyClaims).map(claim=>claim.id));
+    const missingClaimIds=[...ownedClaimIds].filter(id=>!loadedClaimIds.has(id));
+    if(missingClaimIds.length){
+      // A research request may have retargeted its project without changing its jobs' original subject.
+      const jobs=await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs WHERE dataset='production'
+        AND payload->'result'->'namedCompanyClaims' @> ANY($1::jsonb[]) ORDER BY id${write?' FOR UPDATE':''}`,
+      [missingClaimIds.map(id=>JSON.stringify([{id}]))]);
+      state.jobs=[...new Map([...state.jobs,...jobs.rows.map(row=>row.payload)].map(job=>[job.id,job])).values()];
+    }
+    const claims=state.jobs.flatMap(namedCompanyClaims).filter(claim=>ownedClaimIds.has(claim.id));
+    const rootIds=[...new Set(claims.flatMap(claim=>{const id=state.jobs.find(job=>job.id===claim.sourceJobId)?.payload.researchRequestId;return typeof id==='string'&&!state.jobs.some(job=>job.id===id)?[id]:[];}))];
+    if(rootIds.length){const roots=await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs WHERE dataset='production' AND id=ANY($1::text[])${write?' FOR UPDATE':''}`,[rootIds]);state.jobs.push(...roots.rows.map(row=>row.payload));}
+    const binProofIds=state.projects.flatMap(project=>project.participants.filter(participant=>participant.confirmed)
+      .flatMap(participant=>/^auto:named-company-bin:([^;]+); capture:[^;]+;/u.exec(participant.basis)?.[1]??[]));
+    const proofIds=[...new Set([...claims.map(claim=>claim.materialId),...binProofIds])];
+    const corporateUrls=[...new Set(claims.flatMap(claim=>claim.selfIdentification&&URL.canParse(claim.selfIdentification.provenance.sourceUrl)?[canonicalUrl(claim.selfIdentification.provenance.sourceUrl)]:[]))];
+    if(proofIds.length||corporateUrls.length){
+      // Only owned claims' and mentioned-BIN assertions' captures are needed to retire an automatic graph edge.
+      const captures=await client.query<{payload:Material}>(`SELECT payload FROM materials WHERE dataset='production' AND (id=ANY($1::text[]) OR url=ANY($2::text[])) ORDER BY id${write?' FOR UPDATE':''}`,[proofIds,corporateUrls]);
+      state.materials=[...new Map([...state.materials,...captures.rows.map(row=>row.payload)].map(material=>[material.id,material])).values()];
+      const records=await client.query<{payload:SourceRecordRow}>('SELECT payload FROM source_records WHERE material_id=ANY($1::text[])',[captures.rows.map(row=>row.payload.id)]);
+      state.records=[...new Map([...state.records,...records.rows.map(row=>row.payload)].map(record=>[record.id,record])).values()];
+      const versions=await client.query<{payload:StoreState['sourceVersions'][number]}>('SELECT payload FROM source_versions WHERE source_record_id=ANY($1::text[])',[records.rows.map(row=>row.payload.id)]);
+      state.sourceVersions=[...new Map([...state.sourceVersions,...versions.rows.map(row=>row.payload)].map(version=>[version.id,version])).values()];
+    }
+  }
   if(scope.pendingJobs){const regionIds=scope.regionIds||[];const sourceIds=scope.sourceIds||[];const rows=await client.query<{payload:DurableJob}>("SELECT j.payload FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running','waiting') AND (($1::text[] <> '{}' AND j.region_id IN (WITH RECURSIVE tree AS (SELECT id FROM regions WHERE id=ANY($1::text[]) UNION ALL SELECT r.id FROM regions r JOIN tree ON r.parent_id=tree.id) SELECT id FROM tree)) OR j.source_id=ANY($2::text[]))",[regionIds,sourceIds]);state.jobs=[...new Map([...state.jobs,...rows.rows.map(r=>r.payload)].map(j=>[j.id,j])).values()];}
-  const reportIds=[...state.projects,...state.companies,...state.materials].flatMap(e=>e.report?.report?[e.report.report.id]:[]);
-  if(reportIds.length){const reports=await client.query<{payload:StoreState['reportArchive'][number];analysis_body:AnalysisReport|null}>('SELECT payload,analysis_body FROM report_versions WHERE id=ANY($1::text[])',[reportIds]);state.reportArchive=reports.rows.map(r=>r.payload);for(const row of reports.rows)if(row.analysis_body)state.analysisBodies[row.payload.id]=row.analysis_body;}
+  const reportIds=[...new Set([
+    ...[...state.projects,...state.companies,...state.materials].flatMap(e=>e.report?.report?[e.report.report.id]:[]),
+    ...state.runs.flatMap(run=>run.reportId?[run.reportId]:[]),
+  ])];
+  if(reportIds.length||entitySubjects.length){
+    const reports=await client.query<{payload:StoreState['reportArchive'][number];analysis_body:AnalysisReport|null}>(`
+      WITH latest AS (
+        SELECT DISTINCT ON(r.subject_type,r.subject_id) r.id
+        FROM report_versions r JOIN unnest($2::text[],$3::text[]) target(type,id) ON r.subject_type=target.type AND r.subject_id=target.id
+        ORDER BY r.subject_type,r.subject_id,r.version DESC
+      )
+      SELECT payload,analysis_body FROM report_versions WHERE id=ANY($1::text[]) OR id IN(SELECT id FROM latest)
+    `,[reportIds,entitySubjects.map(subject=>subject.type),entitySubjects.map(subject=>subject.id)]);
+    state.reportArchive=reports.rows.map(row=>row.payload);
+    for(const row of reports.rows)if(row.analysis_body)state.analysisBodies[row.payload.id]=row.analysis_body;
+  }
+  projectStateReports(state);
   if(scope.lawChunkIds?.length)state.lawChunks=(await client.query<{payload:LegalChunk}>('SELECT payload FROM legal_chunks WHERE id=ANY($1::text[])',[scope.lawChunkIds])).rows.map(r=>r.payload);
   if(scope.legalFor){
     const materialText=state.materials.filter(m=>scope.legalFor!.type!=='material'||m.id===scope.legalFor!.id).map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.text||'').join(' ').slice(0,16000);

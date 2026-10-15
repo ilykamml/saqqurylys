@@ -10,6 +10,7 @@ import { mutateState, type StoreState } from './state.js';
 import { loadScopedState } from './scope.js';
 import type { IngestSourceResult } from './ingest.js';
 import { sourceIdentityChecksSchema } from './source-links.js';
+import { projectReport, type ReportProjectionSource } from './report-projection.js';
 
 export type ResearchRequestStatus = 'queued' | 'collecting' | 'analysing' | 'completed' | 'partial' | 'failed' | 'cancelled';
 export interface ResearchSourceSummary { id: string; name: string; status: string; count: number; error?: string }
@@ -105,8 +106,8 @@ export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot
       return job.status === 'completed' && ['published', 'already_published'].includes(result?.status ?? '') && result?.reportId ? [result.reportId] : [];
     })])];
     if (reportIds.length && projectId) {
-      const reports = await client.query<{ payload: StoreState['reportArchive'][number] }>("SELECT payload FROM report_versions WHERE subject_type='project' AND subject_id=$1 AND id=ANY($2::text[])", [projectId, reportIds]);
-      state.reportArchive = [...new Map([...state.reportArchive, ...reports.rows.map(row => row.payload)].map(report => [report.id, report])).values()];
+      const reports = await client.query<{ payload: StoreState['reportArchive'][number]; analysis_body: ReportProjectionSource | null }>("SELECT payload,analysis_body FROM report_versions WHERE subject_type='project' AND subject_id=$1 AND id=ANY($2::text[])", [projectId, reportIds]);
+      state.reportArchive = [...new Map([...state.reportArchive, ...reports.rows.map(row => projectReport(row.payload, row.analysis_body))].map(report => [report.id, report])).values()];
     }
     return { root, request, progress, jobs: lineageJobs, state, project };
   });
@@ -266,7 +267,7 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
       }
     }
     const currentProject = state.projects.find(project => project.id === root.payload.projectId);
-    if (source && version && materialSupportsResearchProject(material, currentProject, state.companies) && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata }) && version.text.trim() && ['ready', 'partial'].includes(version.extractionStatus)) {
+    if (source && version && materialSupportsResearchProject(material, currentProject, state.companies) && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata }) && version.fragments.some(fragment => fragment.public) && version.text.trim() && ['ready', 'partial'].includes(version.extractionStatus)) {
       const analysis = enqueueAnalysisInState(state, { type: 'material', id: material.id }, [version.sourceVersionId], { immediate: true });
       analysis.payload.critical = true; analysis.payload.researchRequestId = requestId;
       if (analysis.status === 'queued' || analysis.status === 'waiting') { analysis.status = 'queued'; analysis.nextRunAt = now; analysis.error = null; }

@@ -44,8 +44,9 @@ export function validateLegalCitation(citation: LegalCitation, chunks: readonly 
 function validateFinding(finding: Finding, context: AnalysisContext, issues: string[]): void {
   const prefix = finding.id;
   if (!sameSubject(finding.subject, context.subject)) issues.push(`${prefix}: subject mismatch`);
-  const companyProjectScope = context.subject.type === "company" && context.scope.projectId === null && finding.scope.projectId !== null && context.materials.some((material) => material.projectIds.includes(finding.scope.projectId!));
-  if (!scopeWithin(finding.scope, companyProjectScope ? { ...context.scope, projectId: finding.scope.projectId } : context.scope)) issues.push(`${prefix}: scope exceeds the verified subject`);
+  if (finding.scope.projectId !== null && !context.projects.some(project => project.id === finding.scope.projectId)) issues.push(`${prefix}: project identity is not verified for this scope`);
+  const referencedProjectScope = context.subject.type !== "project" && context.scope.projectId === null && finding.scope.projectId !== null && context.materials.some((material) => (context.subject.type !== "material" || material.id === context.subject.id) && material.projectIds.includes(finding.scope.projectId!));
+  if (!scopeWithin(finding.scope, referencedProjectScope ? { ...context.scope, projectId: finding.scope.projectId } : context.scope)) issues.push(`${prefix}: scope exceeds the verified subject`);
   if (finding.type !== "uncertainty" && finding.evidence.length === 0) issues.push(`${prefix}: material assertion has no evidence`);
   if (finding.event_at !== null && !dateRange(finding.event_at)) issues.push(`${prefix}: invalid event date`);
   if (finding.event_at !== null && !finding.evidence.some((citation) => {
@@ -57,7 +58,12 @@ function validateFinding(finding: Finding, context: AnalysisContext, issues: str
     if (error) { issues.push(`${prefix}: ${error}`); continue; }
     const source = context.sourceVersions.find((entry) => entry.id === citation.sourceVersionId);
     if (!source || source.identityStatus !== "verified" || !source.subjects.some((subject) => sameSubject(subject, context.subject))) issues.push(`${prefix}: evidence identity is not verified for this subject`);
-    else if (!scopeWithin(finding.scope, source.scope)) issues.push(`${prefix}: source does not support the asserted block or company scope`);
+    else {
+      const verifiedSourceScope = source.scope.projectId === null && finding.scope.projectId !== null && source.subjects.some((subject) => subject.type === "project" && subject.id === finding.scope.projectId)
+        ? { ...source.scope, projectId: finding.scope.projectId }
+        : source.scope;
+      if (!scopeWithin(finding.scope, verifiedSourceScope)) issues.push(`${prefix}: source does not support the asserted block or company scope`);
+    }
     // A part-specific source may not be generalized to the whole project.
     if (source?.scope.partIds.length && finding.scope.partIds.length === 0) issues.push(`${prefix}: block evidence generalized to the whole project`);
     if (source?.scope.companyBins.length && finding.scope.companyBins.length === 0) issues.push(`${prefix}: legal-entity evidence generalized to the entire brand`);

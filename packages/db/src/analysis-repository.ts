@@ -46,9 +46,11 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
   const linkedMaterials=relevantMaterials(state,subject);
   const requestedIds=requested?.length?new Set(requested):null;
   const versions=linkedMaterials.flatMap(m=>{
-    if(!requestedIds){const current=m.versions.find(v=>v.id===m.currentVersionId);return current?[{m,v:current}]:[];}
+    const current=m.versions.find(v=>v.id===m.currentVersionId);
+    if(!requestedIds)return current?[{m,v:current}]:[];
     const versions=m.versions.filter(v=>requestedIds.has(v.sourceVersionId));
     const latest=new Map<string,typeof versions[number]>();for(const version of versions)latest.set(version.sourceVersionId,version);
+    if(current&&requestedIds.has(current.sourceVersionId))latest.set(current.sourceVersionId,current);
     return [...latest.values()].map(v=>({m,v}));
   });
   if(requestedIds){const actual=new Set(versions.map(({v})=>v.sourceVersionId));for(const id of requestedIds)if(!actual.has(id))throw new Error(`Версия ${id} не относится к субъекту или не найдена`);}
@@ -61,6 +63,7 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
   }
   const projectIds=project?[project.id]:company?state.projects.filter(project=>!project.redirectedTo&&(project.companyId===company.id||companyParticipates(project,company))).map(project=>project.id):material!.links.filter(link=>link.confirmed&&link.subject.type==='project').map(link=>link.subject.id);
   const involved=state.projects.filter(p=>projectIds.includes(p.id));
+  const projects=involved.filter(p=>p.identityStatus==='confirmed'&&!p.redirectedTo).map(({id,name,city})=>({id,name,city})).sort((a,b)=>a.id.localeCompare(b.id));
   const legalIds=company?company.relations.filter(relation=>relation.confirmed).map(relation=>relation.legalEntityId):[
     ...involved.flatMap(project=>project.participants.filter(participant=>participant.confirmed).map(participant=>participant.legalEntityId)),
     ...(material?material.links.filter(link=>link.confirmed).flatMap(link=>link.legalEntityId?[link.legalEntityId]:link.subject.type==='company'?state.companies.find(company=>company.id===link.subject.id)?.relations.filter(relation=>relation.confirmed).map(relation=>relation.legalEntityId)??[]:[]):[]),
@@ -76,7 +79,7 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
     const partIds=[...new Set(links.flatMap(l=>l.partIds))];
     return {id:v.sourceVersionId,materialId:m.id,contentHash:createHash('sha256').update(`${v.significantHash}:${v.extractionVersion}:${v.id}`).digest('hex'),fetchedAt:v.fetchedAt,issuedAt:v.sourceCreatedAt.value,eventAt:typeof v.metadata?.eventAt==='string'?v.metadata.eventAt:typeof record?.metadata.eventAt==='string'?record.metadata.eventAt:null,publishedAt:v.publishedAt.value,mediaType:record?.contentType??v.contentType,sourceUrl:record?.url??m.url,extractionStatus:v.extractionStatus==='ready'?'ready':v.extractionStatus==='partial'?'partial':v.extractionStatus==='needs_ocr'?'needs_ocr':'unavailable',identityStatus:subject.type==='material'||links.length&&involved.every(p=>p.identityStatus==='confirmed')?'verified':'uncertain',subjects,scope:{projectId:linkedProjects.length===1?linkedProjects[0]!:null,partIds,companyBins:[...new Set(links.map(l=>l.legalEntityId).filter((id):id is string=>!!id).flatMap(id=>state.companies.flatMap(c=>c.legalEntities).filter(e=>e.id===id).map(e=>e.bin)))]},kind:m.kind};
   });
-  const evidence:EvidenceFragment[]=selected.flatMap(({v})=>v.fragments.filter(fragment=>subject.type==='material'||fragment.public).map(({id,materialId,sourceVersionId,text,page,locator,extractionVersion,bbox})=>({id,materialId,sourceVersionId,text,page,locator,extractionVersion,bbox})));
+  const evidence:EvidenceFragment[]=selected.flatMap(({v})=>v.fragments.filter(fragment=>fragment.public).map(({id,materialId,sourceVersionId,text,page,locator,extractionVersion,bbox})=>({id,materialId,sourceVersionId,text,page,locator,extractionVersion,bbox})));
   const readingContexts=(await Promise.all(selected.map(({m,v})=>loadSourceReading(m.id,v,sourceVersions.find(source=>source.id===v.sourceVersionId)?.sourceUrl??null)))).filter((reading):reading is SourceReadingContext=>reading!==null);
   const versionIds=new Set(sourceVersions.map(v=>v.id));
   const eligibleReport=(report:AnalysisReport)=>subject.type==='material'||report.source_versions.every(id=>versionIds.has(id))&&report.findings.every(finding=>finding.evidence.every(citation=>evidence.some(fragment=>fragment.id===citation.evidenceId)));
@@ -89,11 +92,11 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
   const factors=new Map<string,(typeof candidates)[number]['fact']>();for(const row of candidates)if(!factors.has(row.fact.factor))factors.set(row.fact.factor,row.fact);
   const riskFacts=[...factors.values()];
   const cutoff=sourceVersions.map(v=>v.fetchedAt).sort().at(-1)||new Date().toISOString();
-  return {subject,scope,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,readingContexts,legalChunks:state.lawChunks,previousReport,materialReports,projectReports,riskFacts,observationCutoffAt:cutoff};
+  return {subject,scope,projects,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,readingContexts,legalChunks:state.lawChunks,previousReport,materialReports,projectReports,riskFacts,observationCutoffAt:cutoff};
 }
 
 function fingerprint(context:AnalysisContext):string {
-  return createHash('sha256').update(JSON.stringify({scope:context.scope,versions:context.sourceVersions.map(v=>[v.id,v.contentHash,v.identityStatus,v.scope]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),evidence:context.evidence.map(fragment=>[fragment.id,fragment.extractionVersion]).sort((a,b)=>a[0]!.localeCompare(b[0]!)),readings:context.readingContexts.map(reading=>[reading.materialVersionId,reading.sourceVersionId,reading.extractionVersion,reading.contentHash]).sort((a,b)=>a[0]!.localeCompare(b[0]!)),legal:context.legalChunks.map(c=>[c.id,c.contentHash,c.validFrom,c.validTo]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),risk:context.riskFacts})).digest('hex');
+  return createHash('sha256').update(JSON.stringify({scope:context.scope,projects:context.projects.map(p=>[p.id,p.name,p.city]).sort((a,b)=>a[0]!.localeCompare(b[0]!)),versions:context.sourceVersions.map(v=>[v.id,v.contentHash,v.identityStatus,v.scope,[...new Set(v.subjects.map(subject=>`${subject.type}:${subject.id}`))].sort()]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),evidence:context.evidence.map(fragment=>[fragment.id,fragment.extractionVersion]).sort((a,b)=>a[0]!.localeCompare(b[0]!)),readings:context.readingContexts.map(reading=>[reading.materialVersionId,reading.sourceVersionId,reading.extractionVersion,reading.contentHash]).sort((a,b)=>a[0]!.localeCompare(b[0]!)),legal:context.legalChunks.map(c=>[c.id,c.contentHash,c.validFrom,c.validTo]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),risk:context.riskFacts})).digest('hex');
 }
 
 function enqueueDependentsInState(state:StoreState,subject:Subject,rulesVersion:string,triggerPayload:Record<string,unknown>={}):void {
@@ -116,11 +119,17 @@ function enqueueDependentsInState(state:StoreState,subject:Subject,rulesVersion:
   const trigger=owner?.report.report?.id||'manual';
   const inherited=triggerPayload.critical===true?{critical:true,...(typeof triggerPayload.researchRequestId==='string'?{researchRequestId:triggerPayload.researchRequestId}:{})}:{};
   for(const dependent of [...new Map(dependents.map(item=>[`${item.type}:${item.id}`,item])).values()]){
-    const key=createHash('sha256').update(JSON.stringify({dependent,trigger,rulesVersion,analysisVersion:getConfig().analysisVersion})).digest('hex');
+    const specification={dependent,trigger,rulesVersion,analysisVersion:getConfig().analysisVersion};
+    let key=createHash('sha256').update(JSON.stringify(specification)).digest('hex');
+    let previous=state.jobs.find(job=>job.idempotencyKey===`dependent-${key}`);
+    while(previous?.status==='cancelled'&&typeof previous.payload.supersededByJobId==='string'){
+      key=createHash('sha256').update(JSON.stringify({...specification,replacesJobId:previous.id})).digest('hex');
+      previous=state.jobs.find(job=>job.idempotencyKey===`dependent-${key}`);
+    }
     const job=createJobInState(state,{kind:'analysis',key:`dependent-${key}`,subject:dependent,inputVersionIds:[],payload:{rulesVersion,analysisVersion:getConfig().analysisVersion,triggerReportId:trigger,...inherited}});
     if(triggerPayload.critical===true)Object.assign(job.payload,inherited);
-    for(const old of state.jobs)if(old.id!==job.id&&old.kind==='analysis'&&old.subject?.type===dependent.type&&old.subject.id===dependent.id&&old.status==='waiting'){old.status='cancelled';old.cancelRequested=true;old.error='Заменено задачей по новой опубликованной версии';}
-    if(['waiting','failed'].includes(job.status)){job.status='queued';job.error=null;job.finishedAt=null;job.nextRunAt=new Date().toISOString();}
+    for(const old of state.jobs)if(old.id!==job.id&&old.kind==='analysis'&&old.subject?.type===dependent.type&&old.subject.id===dependent.id&&old.status==='waiting'){old.status='cancelled';old.cancelRequested=true;old.payload.supersededByJobId=job.id;old.error='Заменено задачей по новой опубликованной версии';}
+    if(!job.cancelRequested&&['waiting','failed','completed'].includes(job.status)){job.status='queued';job.progress=0;job.stage=null;job.startedAt=null;job.error=null;job.finishedAt=null;job.nextRunAt=new Date().toISOString();}
   }
 }
 
@@ -128,7 +137,7 @@ function publicReport(body:AnalysisReport,state:StoreState):ReportBody {
   const statements=(values:{text:string}[])=>values.map(value=>value.text);
   const findings:ReportBody['findings']=body.findings.map(finding=>({
     id:finding.id,kind:finding.type==='analysis_inference'?'analysis':finding.type==='uncertainty'?'unknown':finding.type,
-    text:finding.title,explanation:finding.explanation,subject:finding.subject,partIds:finding.scope.partIds,
+    text:finding.title,explanation:finding.explanation,subject:finding.subject,projectId:finding.scope.projectId,partIds:finding.scope.partIds,
     eventDate:finding.event_at?{value:finding.event_at,precision:finding.event_at.includes('T')?'instant':finding.event_at.length===4?'year':finding.event_at.length===7?'month':'day',provenance:'Дата, указанная в анализируемых основаниях'}:null,
     evidenceIds:[...new Set(finding.evidence.map(e=>e.evidenceId))],
     lawReferences:finding.legal.map(citation=>{const chunk=state.lawChunks.find(l=>l.id===citation.chunkId);return {lawVersionId:citation.lawVersionId,chunkId:citation.chunkId,locator:chunk?.anchor||[chunk?.article,chunk?.paragraph,chunk?.page?`стр. ${chunk.page}`:null].filter(Boolean).join(', ')||citation.chunkId,quote:citation.quote};}),
@@ -140,7 +149,7 @@ function publicReport(body:AnalysisReport,state:StoreState):ReportBody {
     materialIds:[...new Set(body.findings.filter(f=>entry.finding_ids.includes(f.id)).flatMap(f=>f.evidence.map(e=>state.materials.find(m=>m.versions.some(v=>v.fragments.some(fragment=>fragment.id===e.evidenceId)))?.id).filter((id):id is string=>!!id)))],
     evidenceIds:[...new Set(body.findings.filter(f=>entry.finding_ids.includes(f.id)).flatMap(f=>f.evidence.map(e=>e.evidenceId)))],legalEntityId:null,partIds:body.scope.partIds,resolvesEventId:entry.resolves_finding_id,
   }));
-  return {subject:body.subject,scope:{partIds:body.scope.partIds,legalEntityIds:state.companies.flatMap(c=>c.legalEntities).filter(e=>body.scope.companyBins.includes(e.bin)).map(e=>e.id)},summary:statements(body.summary).join('\n\n'),findings,timeline,strengths:statements(body.strengths),concerns:statements(body.concerns),unknowns:statements(body.unknowns),contradictions:statements(body.contradictions),changes_since_previous:statements(body.changes_since_previous),coverage:{checkedSources:[...new Set(state.sourceVersions.filter(v=>body.source_versions.includes(v.id)).map(v=>v.sourceId))],earliestEventAt:body.coverage.earliest_event_at,checkedAt:body.observation_cutoff_at,gaps:body.coverage.gaps,period:'',complete:false},source_versions:body.source_versions,generated_at:body.generated_at,observation_cutoff_at:body.observation_cutoff_at,language:body.language,availableLanguages:body.available_languages};
+  return {subject:body.subject,scope:{partIds:body.scope.partIds,legalEntityIds:state.companies.flatMap(c=>c.legalEntities).filter(e=>body.scope.companyBins.includes(e.bin)).map(e=>e.id)},summary:statements(body.summary).join('\n\n'),findings,timeline,strengths:statements(body.strengths),concerns:statements(body.concerns),unknowns:body.unknowns,contradictions:statements(body.contradictions),changes_since_previous:statements(body.changes_since_previous),coverage:{checkedSources:[...new Set(state.sourceVersions.filter(v=>body.source_versions.includes(v.id)).map(v=>v.sourceId))],earliestEventAt:body.coverage.earliest_event_at,checkedAt:body.observation_cutoff_at,gaps:body.coverage.gaps,period:'',complete:false},source_versions:body.source_versions,generated_at:body.generated_at,observation_cutoff_at:body.observation_cutoff_at,language:body.language,availableLanguages:body.available_languages};
 }
 
 export const analysisRepository:AnalysisRepository={
@@ -154,8 +163,30 @@ export const analysisRepository:AnalysisRepository={
       const entity=input.subject.type==='project'?state.projects.find(p=>p.id===input.subject.id):input.subject.type==='company'?state.companies.find(c=>c.id===input.subject.id):state.materials.find(m=>m.id===input.subject.id);
       const existing=state.runs.find(run=>run.idempotencyKey===input.idempotencyKey);
       if(existing?.status==='published'&&existing.reportId){
+        const current=await contextFromState(state,input.subject);
+        if(entity&&existing.stages.__inputFingerprint===fingerprint(current)){
+          const cached=state.reportArchive.find(report=>report.id===existing.reportId);
+          const body=state.analysisBodies[existing.reportId];
+          if(!cached||!body)throw new Error('Сохранённый результат анализа не найден');
+          validateReport(body,current);
+          if('updateStatus'in entity){
+            const snapshot=cached.body.projectSnapshot;
+            if(!snapshot)throw new Error('Сохранённый отчёт ЖК не содержит состояния оценки');
+            entity.risk=structuredClone(snapshot.risk??null);entity.score=snapshot.score;entity.zone=snapshot.zone;
+            entity.unknownCount=snapshot.unknownCount;entity.dataAvailability=snapshot.dataAvailability;
+            entity.highlights=[...cached.body.concerns,...cached.body.strengths,...cached.body.unknowns.map(statement=>statement.text)].slice(0,3);
+            entity.reportAt=cached.publishedAt;entity.updateStatus='ready';entity.updatedAt=now;
+            const signal=state.signals.find(signal=>signal.projectId===entity.id);
+            const version=signal?.versions.find(version=>version.reportVersionId===cached.id);
+            if(signal&&version){
+              signal.currentVersionId=version.id;
+              const decision=signal.decisions.findLast(decision=>decision.signalVersionId===version.id);
+              signal.status=decision?.action==='confirm'?'confirmed':decision?.action==='return'?'returned':'new';
+            }
+          }
+          entity.report.report=structuredClone(cached);entity.report.status='ready';entity.report.lastError=null;
+        }
         job.status='completed';job.progress=100;job.finishedAt=now;job.error=null;job.result={status:'already_published',reportId:existing.reportId};
-        if(entity?.report.report?.id===existing.reportId){entity.report.status='ready';entity.report.lastError=null;if('updateStatus'in entity)entity.updateStatus='ready';}
         enqueueDependentsInState(state,input.subject,input.rulesVersion,job.payload);
         return {jobId:job.id,runId:existing.id,status:'already_published',stages:existing.stages,reportId:existing.reportId};
       }
@@ -183,9 +214,11 @@ export const analysisRepository:AnalysisRepository={
       const current=await contextFromState(state,input.subject);
       const entity=input.subject.type==='project'?state.projects.find(p=>p.id===input.subject.id):input.subject.type==='company'?state.companies.find(c=>c.id===input.subject.id):state.materials.find(m=>m.id===input.subject.id);
       if(!entity)throw new Error('Субъект отчета не найден');
-      if(run.stages.__inputFingerprint!==fingerprint(current)){
+      const currentFingerprint=fingerprint(current);
+      if(run.stages.__inputFingerprint!==currentFingerprint){
         run.status='superseded';run.finishedAt=new Date().toISOString();run.leaseUntil=null;
-        const replacement=enqueueAnalysisInState(state,input.subject,current.sourceVersions.map(v=>v.id),{immediate:true});
+        let replacement=enqueueAnalysisInState(state,input.subject,current.sourceVersions.map(v=>v.id),{immediate:true});
+        if(replacement.id===job?.id||replacement.status==='running')replacement=enqueueAnalysisInState(state,input.subject,current.sourceVersions.map(v=>v.id),{immediate:true,inputFingerprint:currentFingerprint,supersedesRunId:run.id});
         if(job?.payload.critical===true)Object.assign(replacement.payload,{critical:true,...(typeof job.payload.researchRequestId==='string'?{researchRequestId:job.payload.researchRequestId}:{})});
         if(job)job.payload.supersededByJobId=replacement.id;
         return {reportId:entity.report.report?.id||'',status:'superseded'};
@@ -200,7 +233,7 @@ export const analysisRepository:AnalysisRepository={
       entity.report={status:'ready',lastError:null,report,history:[...entity.report.history,{id:report.id,version,publishedAt:now}]};
       if('updateStatus'in entity){
         const risk:RiskAssessment={id:randomUUID(),rulesVersion:input.risk.rulesVersion,score:input.risk.score,zone:input.risk.zone,factors:input.risk.factors.map(f=>({code:f.id,weight:f.weight,state:f.state==='not_confirmed'?'refuted':f.state,explanation:f.explanation,evidenceIds:f.evidence.map(e=>e.evidenceId)})),unknownCount:input.risk.unknownFactors.length,calculatedAt:now,scope:{projectId:entity.id,partIds:input.body.scope.partIds}};
-        entity.risk=risk;entity.score=risk.score;entity.zone=risk.zone;entity.unknownCount=risk.unknownCount;entity.reportAt=now;entity.updateStatus='ready';entity.dataAvailability=input.body.coverage.extraction_complete&&risk.unknownCount===0?'sufficient':'partial';entity.highlights=[...report.body.concerns,...report.body.strengths,...report.body.unknowns].slice(0,3);entity.updatedAt=now;
+        entity.risk=risk;entity.score=risk.score;entity.zone=risk.zone;entity.unknownCount=risk.unknownCount;entity.reportAt=now;entity.updateStatus='ready';entity.dataAvailability=input.body.coverage.extraction_complete&&risk.unknownCount===0?'sufficient':'partial';entity.highlights=[...report.body.concerns,...report.body.strengths,...report.body.unknowns.map(statement=>statement.text)].slice(0,3);entity.updatedAt=now;
         const signal=state.signals.find(s=>s.projectId===entity.id);const signalVersion={id:randomUUID(),version:signal?signal.versions.length+1:1,risk,reportVersionId:report.id,evidence:state.materials.flatMap(m=>m.versions.flatMap(v=>v.fragments)).filter(e=>input.inputVersionIds.includes(e.sourceVersionId)&&e.public),createdAt:now};
         if(signal){signal.versions.push(signalVersion);signal.currentVersionId=signalVersion.id;signal.status='new';}else state.signals.push({id:randomUUID(),projectId:entity.id,projectName:entity.name,partIds:input.body.scope.partIds,status:'new',currentVersionId:signalVersion.id,versions:[signalVersion],decisions:[],synthetic:false});
         const {report:currentReport,...snapshot}=entity;report.body.projectSnapshot=structuredClone(snapshot);

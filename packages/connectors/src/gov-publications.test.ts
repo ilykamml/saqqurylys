@@ -510,3 +510,45 @@ test("later malformed rows retain exact progress and resume without replaying al
   assert.deepEqual(resumed.records.map(record => record.externalId), ["90004"]);
   assert.equal(resumed.nextCursor, undefined);
 });
+
+test("a matched official project row preserves its own quoted or bare company name without inventing developer status", async () => {
+  const target: SourceTarget = { projectId: "project-viva", projectName: "ЖК «Viva Park»", city: "Оскемен" };
+  for (const name of ["ТОО «Cronus Stroy»", "ТОО Cronus Stroy"]) {
+    const body = `<p>Управление государственного архитектурно-строительного контроля сообщает о результатах мониторинга.</p>
+      <p>Застройщик ТОО «Neighbor Builder», БИН 190740008285, по ЖК «Other Park»;</p>
+      <p>-${name} по ЖК «Viva Park»;</p>
+      <p>ТОО «Another Builder» по ЖК «Cristal»;</p>
+      <p>Сведения по ЖК «Tumar Towers Oskemen».</p>
+      <footer><p>Viva Park: оператор персональных данных ТОО «Privacy Company».</p></footer>`;
+    const f = fixture([[row(92001, body)]]);
+    const found = await govPublicationsAdapter.discover({ target }, f.context);
+    const normalized = await govPublicationsAdapter.normalize(await govPublicationsAdapter.fetch(found.records[0]!));
+    assert.equal(normalized.identity?.status, "matched", "Existing document-wide sole-city corroboration remains unchanged");
+    assert.deepEqual(normalized.identity?.subject, { type: "project", id: target.projectId });
+    const named = normalized.metadata.namedParticipants as typeof normalized.participants;
+    assert.deepEqual(named.map(({ name, bin, role }) => ({ name, bin, role })), [{ name, bin: null, role: "mentioned" }]);
+    assert.deepEqual(normalized.participants, named, "Neighbor BINs cannot bypass target scoping through ordinary ingestion");
+    assert.equal(named[0]!.provenance.sourceUrl, normalized.url);
+    assert.equal(named[0]!.provenance.quote, name);
+    assert.match(named[0]!.provenance.locator, /^html:element:\d+:row:0:text:offset:1-\d+$/u);
+    assert.doesNotMatch(JSON.stringify(named), /Neighbor|Another|Privacy|Other Park|Cristal/u);
+  }
+});
+
+test("named company observations do not grant public prose rights or turn an ambiguous source into a project match", async () => {
+  const body = '<p>ЖК «Viva Park» в Оскемене. ТОО «Cronus Stroy».</p><p>Авторское подробное описание.</p>';
+  const f = fixture([[row(92002, body, { mass_media_catalog: { items: ["third-party"], content_type_slug: "spisok_smi_gosorgana" } })]]);
+  const target: SourceTarget = { projectId: "project-viva", projectName: "Viva Park", city: "Оскемен" };
+  const found = await govPublicationsAdapter.discover({ target }, f.context);
+  const normalized = await govPublicationsAdapter.normalize(await govPublicationsAdapter.fetch(found.records[0]!));
+  assert.equal((normalized.metadata.namedParticipants as typeof normalized.participants)[0]!.provenance.quote, "ТОО «Cronus Stroy»");
+  assert.equal(normalized.metadata.publicFactsPermitted, false);
+  assert.equal(normalized.metadata.publicProjection, undefined);
+  assert.doesNotMatch(JSON.stringify(normalized.metadata.namedParticipants), /Авторское|подробное/u);
+  const ambiguous = await govPublicationsAdapter.normalize({
+    ...await govPublicationsAdapter.fetch(found.records[0]!),
+    record: { ...found.records[0]!, data: { ...found.records[0]!.data, target: { ...target, address: "ул. Сауран 17" } } },
+  });
+  assert.equal(ambiguous.identity?.status, "ambiguous");
+  assert.deepEqual(ambiguous.metadata.namedParticipants, []);
+});

@@ -73,6 +73,21 @@ test('source-backed supervision participants are query targets, never promoted d
   assert.ok(!target.developerNames?.includes(companies[3]!.name));
 });
 
+test('a confirmed mentioned organization is a legal-company check target, never a developer alias or primary company', () => {
+  const data = createDemoData();
+  const project = structuredClone(data.projects[0]!);
+  const company = structuredClone(data.companies[0]!);
+  company.dataset = 'production'; company.synthetic = false;
+  const entity = company.legalEntities[0]!;
+  project.companyId = null; project.companyName = 'Компания не установлена';
+  project.participants = [{ ...project.participants[0]!, legalEntityId: entity.id, legalEntityName: entity.name, bin: entity.bin, role: 'mentioned', confirmed: true }];
+  const target = projectTarget(project, [company]);
+  assert.deepEqual(target.bins, [entity.bin]);
+  assert.deepEqual(target.companies?.map(mapping => mapping.id), [company.id]);
+  assert.deepEqual(target.developerNames, []);
+  assert.equal(target.companyId, undefined); assert.equal(project.companyId, null);
+});
+
 test('a superseded aggregate and failed replacement cannot advertise an overlapping old report; an exact cache success can', () => {
   const data = createDemoData();
   const state = emptyState('production');

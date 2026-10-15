@@ -4,16 +4,20 @@ import { cityAliases, matchSourceTarget, projectSearchName, sourceTargetFromReco
 import { decodeText, extractHtml } from "../extraction.js";
 import { extractStructuredFacts, parseSourceDate } from "../facts.js";
 import { canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
+import { legalNameKey } from "../legal-identity.js";
 import { validatePublicUrl } from "../http.js";
+import { DOCUMENT_CAPTURE_TIMEOUT_MS, googleDriveDownloadUrl, isPdfDocument, MAX_DOCUMENT_BYTES } from "../documents.js";
 import { publicAttributedQuotation } from "../quotations.js";
 import { publicFactualProjection } from "./page.js";
 import { searchDuckDuckGoLite } from "./duckduckgo-lite.js";
-import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceRecord, SourceTarget } from "../types.js";
+import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, isDedicatedProjectPage } from "./project-page-facts.js";
+import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
-const VERSION = "public-web-3";
+const VERSION = "public-web-6";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
 const DOCUMENT_TYPES = ["text/html", "application/xhtml+xml", "application/pdf", "application/octet-stream", "text/plain", "text/markdown"];
-const DOCUMENT_HINTS = /(разреш|декларац|лиценз|экспертиз|заключен|документ|сараптама|рұқсат|permit|licen[cs]e|declaration|expertise|document|download|attachment)/iu;
+const DOCUMENT_HINTS = /(разреш|декларац|лиценз|экспертиз|заключен|документ|презентац|скачат|сараптама|рұқсат|permit|licen[cs]e|declaration|expertise|document|download|attachment|presentation)/iu;
+const DEVELOPER_HINTS = /^(?:о\s+(?:застройщике|девелопере)|(?:сайт|веб-сайт)\s+(?:застройщика|девелопера)|(?:застройщик|девелопер)|about\s+(?:the\s+)?developer|developer(?:\s+(?:website|site))?|құрылыс\s+салушы\s+туралы)(?![\p{L}\p{N}])/iu;
 const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: DuckDuckGo Lite, затем Bing RSS и Seznam при отсутствии подходящих кандидатов.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
   "Поиск неполон: пустая выдача, старый материал и недоступный источник не доказывают отсутствие разрешения на другую дату, адрес или очередь.",
@@ -36,7 +40,65 @@ interface SearchReference {
 }
 interface SearchHit { url: string; reference: SearchReference }
 interface SearchAttempt { provider: Provider; indexUrl: string; query: string; access: SourceAccess; candidates: number }
-interface PageLink { url: string; text: string; locator: string; kind: "document" | "project" }
+interface PageLink { url: string; text: string; locator: string; kind: "document" | "project" | "developer" }
+interface PublisherIdentification { name: string; bin: string | null; provenance: Provenance; rawHash: string; fetchedAt: string; requestedUrl: string }
+
+/** The corporate hop's publisher statement is separate from the project's developer anchor. */
+function publisherIdentification(document: FetchedDocument): PublisherIdentification | undefined {
+  if (!document.contentType.includes("html")) return undefined;
+  const $ = load(decodeText(document.body));
+  const elements = new Map($("*").toArray().map((node, index) => [node, index]));
+  $("script,style,noscript,template,svg,nav,header,aside,form,[hidden],[aria-hidden='true']").remove();
+  const identificationPage = /^(?:о\s+компании|о\s+нас|наша\s+компания|реквизиты|about(?:\s+us|\s+company)|company(?:\s+details)?)$/iu.test(normalizeText($("h1").first().text()));
+  const candidates: PublisherIdentification[] = [];
+  let rawHash: string | undefined;
+  const excludedContext = /(?:обработк[\p{L}]*\s+персональн|персональн[\p{L}]*\s+данн|конфиденциальност|privacy|data\s+(?:processor|controller)|партн[её]р|наши\s+клиенты|портфолио|сайт\s+(?:создан|разработан)|разработчик\s+сайта|powered\s+by|payment\s+(?:operator|recipient)|получатель\s+платеж|(?:офис|отдел|агентство)\s+продаж|sales\s+(?:office|agency|agent)|контакты|contact(?:s|\s+details))/iu;
+  $("p,li,address,small,div,[itemprop='legalName']").filter((_index, node) => !$(node).find("p,li,address,small,div,[itemprop='legalName']").length).each((_index, node) => {
+    const element = $(node);
+    if (element.closest("article,[itemprop='articleBody'],.project-card,[data-project-id],[data-layout]").length) return;
+    const owner = element.is("p,li,address,small,div") ? element : element.closest("p,li,address,small,div");
+    const contextElement = (owner.length ? owner : element).clone();
+    contextElement.find("a[href],nav").remove();
+    const context = normalizeText(contextElement.text());
+    if (!context || context.length > 1_200 || excludedContext.test(context)) return;
+    // A separate label can own a nested value. Inspect that local label, not all
+    // footer text: unrelated privacy navigation must not veto the real publisher.
+    let branch = owner.length ? owner : element;
+    while (branch.length && !branch.is("footer,[role='contentinfo'],main,body,html")) {
+      const directText = normalizeText(branch.contents().filter((_index, child) => child.type === "text").text());
+      if (excludedContext.test(directText)) return;
+      const previous = branch.prev();
+      if (previous.length && !previous.is("a,nav")) {
+        const label = previous.clone();
+        label.find("a,nav").remove();
+        const labelText = normalizeText(label.text());
+        // A different company's statement is not the label for this value.
+        if (excludedContext.test(labelText) &&
+          !extractStructuredFacts({ text: labelText, sourceUrl: document.url }).participants.some(participant => participant.name)) return;
+      }
+      branch = branch.parent();
+    }
+    const value = normalizeText(element.text());
+    const participants = extractStructuredFacts({ text: value, sourceUrl: document.url }).participants.filter(participant => participant.name);
+    if (participants.length !== 1) return;
+    const participant = participants[0]!;
+    const start = Number(participant.provenance.locator.split(":").at(-1));
+    const sectionHeading = normalizeText(element.closest("section").find("h1,h2,h3").first().text() || element.prevAll("h1,h2,h3").first().text());
+    if (/(?:наши\s+проекты|our\s+projects|портфолио|portfolio|партн[её]ры|наши\s+клиенты|конфиденциальност|персональн[\p{L}]*\s+данн|privacy)/iu.test(sectionHeading) ||
+      /(?:М?ЖК|жил(?:ой|ого|ом)\s+комплекс[ае]?|residential\s+complex)(?!\p{L})/iu.test(context.replace(participant.name!, ""))) return;
+    const legalItem = element.is("[itemprop='legalName']") && element.closest("[itemprop='publisher'],[itemtype$='/Organization']").length > 0;
+    const explicit = /(?:юридическ[\p{L}]*\s+(?:наименован|лицо)|полное\s+наименование|наименование\s+компании|реквизиты|©|copyright|all\s+rights|все\s+права|барлық\s+құқық)/iu.test(context);
+    const footer = element.closest("footer,[role='contentinfo'],[class*='copyright'],[id*='copyright'],[class*='requisite'],[id*='requisite']").length > 0;
+    const bare = (identificationPage || footer) && start === 0 &&
+      /^(?:[\s,.;—–-]*(?:БИН|BIN|БСН)\s*[:№-]?\s*\d{12})?[\s,.;—–-]*$/iu.test(value.slice(start + participant.name!.length));
+    if (!legalItem && !explicit && !bare) return;
+    candidates.push({ name: participant.name!, bin: participant.bin && /^\d{4}[4-6]\d{7}$/u.test(participant.bin) ? participant.bin : null,
+      provenance: { sourceUrl: document.url, locator: `html:element:${elements.get(node)}:text:offset:${start}-${start + participant.name!.length}`, quote: value.slice(start, start + participant.name!.length) },
+      rawHash: rawHash ??= sha256(document.body), fetchedAt: document.fetchedAt, requestedUrl: document.requestedUrl });
+  });
+  if (new Set(candidates.map(candidate => legalNameKey(candidate.name))).size !== 1 || new Set(candidates.flatMap(candidate => candidate.bin ? [candidate.bin] : [])).size > 1) return undefined;
+  return candidates.find(candidate => candidate.bin) ?? candidates[0];
+}
 
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function text(value: unknown): string { return typeof value === "string" ? normalizeText(value) : ""; }
@@ -45,9 +107,9 @@ function safeUrl(value: string, base?: string): string | null {
   try { return canonicalUrl(validatePublicUrl(new URL(value, base).toString(), undefined, LIMITS.maxUrlLength).toString()); }
   catch { return null; }
 }
-function boundedSetting(context: ConnectorContext | undefined, name: string, fallback: number, maximum: number): number {
+function boundedSetting(context: ConnectorContext | undefined, name: string, fallback: number, maximum: number, minimum = 1): number {
   const value = context?.settings?.[name] ?? fallback;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`${name} must be an integer from 1 to ${maximum}.`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Error(`${name} must be an integer from ${minimum} to ${maximum}.`);
   return value;
 }
 
@@ -169,14 +231,17 @@ function references(record: SourceRecord): SearchReference[] {
 function recordFor(url: string, target: SourceTarget | undefined, kind: "project" | "document", refs: SearchReference[] = [], extra: Record<string, unknown> = {}): SourceRecord {
   return { externalId: sha256(url), url, kind, title: refs[0]?.title, data: { ...(target ? { target } : {}), webSearch: { state: "candidate", references: refs }, ...extra } };
 }
-function pdfDocument(document: FetchedDocument): boolean {
-  return document.contentType.includes("pdf") || new TextDecoder("ascii").decode(document.body.subarray(0, 5)) === "%PDF-";
-}
 function pageLinks(document: FetchedDocument): PageLink[] {
   if (!document.contentType.includes("html")) return [];
   const html = decodeText(document.body);
   const links = extractHtml(html, document.url).links;
   const $ = load(html);
+  const developerAnchors = new Map<string, string>();
+  $("a[href]").slice(0, 1_000).each((index, node) => {
+    const element = $(node);
+    const quote = normalizeText(element.text() || element.attr("title") || element.attr("aria-label") || "");
+    if (DEVELOPER_HINTS.test(quote) || /^(?:developer|realEstateDeveloper)$/iu.test(element.attr("itemprop") ?? "")) developerAnchors.set(`html:a:${index}`, quote);
+  });
   $("object[type='application/pdf'][data], embed[type='application/pdf'][src], iframe[src], a[download]").slice(0, 50).each((index, node) => {
     const element = $(node);
     const raw = element.attr("data") ?? element.attr("src") ?? element.attr("href");
@@ -190,20 +255,30 @@ function pageLinks(document: FetchedDocument): PageLink[] {
     if (!url || found.has(url)) continue;
     let path = new URL(url).pathname;
     try { path = decodeURIComponent(path); } catch { /* A malformed escape is not executed or used as a URL override. */ }
-    const kind = /\.pdf(?:$|[?#])/iu.test(url) || DOCUMENT_HINTS.test(`${link.text} ${path}`) || link.locator.startsWith("html:document-embed:") ? "document" :
+    const kind = /\.pdf(?:$|[?#])/iu.test(url) || googleDriveDownloadUrl(url) || DOCUMENT_HINTS.test(`${link.text} ${path}`) || link.locator.startsWith("html:document-embed:") ? "document" :
+      developerAnchors.has(link.locator) ? "developer" :
       /\/(?:projects?|zhk|residential|complex|новостройки|жилые-комплексы)(?:[/-]|$)/iu.test(path) ? "project" : undefined;
-    if (kind) found.set(url, { url, text: link.text.slice(0, 500), locator: link.locator, kind });
+    if (kind) found.set(url, { url, text: (kind === "developer" ? developerAnchors.get(link.locator)! : link.text).slice(0, 500), locator: link.locator, kind });
     if (found.size >= 50) break;
   }
   return [...found.values()];
 }
-export async function acquire(url: string, context?: ConnectorContext): Promise<HttpResult> {
+export async function acquire(url: string, context?: ConnectorContext, documentCapture = false): Promise<HttpResult> {
   const checked = validatePublicUrl(url, undefined, LIMITS.maxUrlLength).toString();
-  const result = await (context?.http ?? defaultHttpClient).request(checked, { acceptedMediaTypes: DOCUMENT_TYPES, limits: LIMITS, signal: context?.signal });
+  const download = googleDriveDownloadUrl(checked);
+  const requiresPdf = Boolean(download || /\.pdf(?:$|[?#])/iu.test(checked));
+  const result = await (context?.http ?? defaultHttpClient).request(download ?? checked, { acceptedMediaTypes: DOCUMENT_TYPES,
+    limits: { ...LIMITS, ...(documentCapture || requiresPdf ? { timeoutMs: DOCUMENT_CAPTURE_TIMEOUT_MS } : {}) }, signal: context?.signal,
+    ...(documentCapture || requiresPdf ? { documentMaxBytes: MAX_DOCUMENT_BYTES } : {}) });
   if (result.access.status !== "available" || !result.document) return result.access.status === "available" ? { access: sourceAccess("error", "Target transport returned no document.") } : result;
   validatePublicUrl(result.document.url, undefined, LIMITS.maxUrlLength);
   const blocked = restriction(result.document);
-  return blocked ? { access: blocked } : result;
+  if (blocked) return { access: blocked };
+  const pdf = isPdfDocument(result.document);
+  if (requiresPdf && !pdf) return { access: sourceAccess(download ? "needs_user_action" : "unsupported",
+    "Источник не вернул публичный PDF: HTML viewer, вход и проверки доступа не считаются полученным документом и не обходятся.") };
+  if (result.document.contentType === "application/pdf" && !pdf) return { access: sourceAccess("error", "PDF response has no PDF signature.") };
+  return { ...result, document: { ...result.document, requestedUrl: checked, ...(pdf ? { contentType: "application/pdf" } : {}) } };
 }
 
 async function discover(id: AdapterId, input: DiscoveryInput, context?: ConnectorContext): Promise<DiscoveryResult> {
@@ -220,7 +295,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       } catch { return failedDiscovery(sourceAccess("needs_configuration", "Для ограничения поиска укажите публичный домен без пути и параметров."), coverage); }
     }
     const maximum = boundedSetting(context, "maxQueries", 8, 8);
-    const inspectPages = id === "project-documents" ? boundedSetting(context, "maxLandingPages", 2, 3) : 0;
+    const inspectPages = boundedSetting(context, "maxLandingPages", target ? 2 : 0, 3, 0);
     const limit = Math.min(40, Math.max(1, Number.isFinite(input.limit) ? Math.floor(input.limit!) : 15));
     if (input.cursor !== undefined && (!/^\d+$/u.test(input.cursor) || Number(input.cursor) > 80)) return failedDiscovery(sourceAccess("error", "Invalid bounded-search offset cursor."), coverage);
     const offset = Number(input.cursor ?? 0);
@@ -238,10 +313,10 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       } else if (records.size < 80) records.set(hit.url, recordFor(hit.url, target, /\.pdf(?:$|[?#])/iu.test(hit.url) ? "document" : kind, [hit.reference]));
     };
     if (input.url) {
-      const result = await acquire(input.url, context);
+      const result = await acquire(input.url, context, id === "project-documents");
       if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, coverage);
-      const url = canonicalUrl(result.document.url);
-      records.set(url, { ...recordFor(url, target, pdfDocument(result.document) ? "document" : kind), document: result.document });
+      const url = canonicalUrl(googleDriveDownloadUrl(input.url) ? input.url : result.document.url);
+      records.set(url, { ...recordFor(url, target, isPdfDocument(result.document) ? "document" : kind), document: result.document });
     } else {
       if (input.query && input.query.length > 500) return failedDiscovery(sourceAccess("needs_configuration", "Public search query exceeds 500 characters."), coverage);
       const queries = searchQueries(input, target, id === "project-documents", maximum);
@@ -262,23 +337,77 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         if (context?.signal?.aborted || disabled.size === PUBLIC_WEB_SEARCH_PROVIDERS.length) break;
       }
     }
-    // Inspect only a few actual landing pages, never search snippets, to find attachments not indexed as PDFs.
+    // The snapshot bounds ordinary search landings too; links never expand this into a portfolio crawl.
     const landingRecords = input.url ? [...records.values()] : [...records.values()].filter(record => !/\.pdf(?:$|[?#])/iu.test(record.url)).slice(0, inspectPages);
-    for (const record of landingRecords) {
-      const result = record.document ? { access: sourceAccess("available", "Previously fetched landing page."), document: record.document } : await acquire(record.url, context);
-      record.data!.landingAccess = result.access;
-      if (result.access.status !== "available" || !result.document) { landingFailures.push(`${record.url}: ${result.access.status} — ${result.access.message}`); continue; }
+    const inspect = async (record: SourceRecord): Promise<FetchedDocument | undefined> => {
+      const result = record.document ? { access: sourceAccess("available", "Previously fetched landing page."), document: record.document } :
+        await acquire(record.url, context, record.kind === "document").catch(error => ({ access: sourceAccess("error", error instanceof Error ? error.message : "Landing page request failed."), document: undefined }));
+      // A pass-local budget stop has not contacted this URL and must not poison its saved candidate.
+      if (result.access.status !== "no_coverage") record.data!.landingAccess = result.access;
+      else delete record.data!.landingAccess;
+      if (result.access.status !== "available" || !result.document) { landingFailures.push(`${record.url}: ${result.access.status} — ${result.access.message}`); return undefined; }
       record.document = result.document;
-      if (pdfDocument(result.document)) record.kind = "document";
-      for (const link of pageLinks(result.document)) {
-        if (id === "project-documents" && link.kind !== "document" || records.has(link.url) || records.size >= 80) continue;
-        records.set(link.url, recordFor(link.url, target, link.kind, references(record), { discoveredOn: result.document.url, linkLocator: link.locator, linkText: link.text }));
+      if (isPdfDocument(result.document)) record.kind = "document";
+      return result.document;
+    };
+    let developerInspected = false;
+    for (const record of landingRecords) {
+      if (record.data?.linkRelation === "developer") continue; // Already inspected as the one corporate hop, even if also indexed.
+      const document = await inspect(record);
+      if (!document) continue;
+      const links = pageLinks(document);
+      for (const link of links) {
+        if (link.kind === "developer" || id === "project-documents" && link.kind !== "document" || records.has(link.url) || records.size >= 80) continue;
+        records.set(link.url, recordFor(link.url, target, link.kind, references(record), { discoveredOn: document.url, linkLocator: link.locator, linkText: link.text }));
+      }
+      if (developerInspected || !target || !document.contentType.includes("html") || records.size >= 80 || context?.signal?.aborted) continue;
+      const developer = links.find(link => link.kind === "developer" && link.text && safeUrl(link.url) !== safeUrl(document.url));
+      if (!developer) continue;
+      const html = decodeText(document.body);
+      const extracted = extractHtml(html, document.url);
+      const identity = documentIdentity(extracted.text, target, document.url, extracted.title);
+      if (!isDedicatedProjectPage({ html, sourceUrl: document.url, target, identity })) continue;
+      developerInspected = true; // One corporate hop per bounded discovery, regardless of its outgoing links.
+      const evidence = { sourceUrl: document.url, locator: developer.locator, quote: developer.text, url: developer.url, relation: "developer", status: "candidate" };
+      const developerLink = { url: developer.url, relation: "developer", status: "candidate",
+        provenance: { sourceUrl: document.url, locator: developer.locator, quote: developer.text } };
+      record.data!.developerLinks = [developerLink];
+      const corporate = records.get(developer.url) ?? recordFor(developer.url, target, "project", references(record));
+      corporate.data = { ...corporate.data, target: undefined, publisherIdentificationOnly: true, discoveredOn: document.url, linkLocator: developer.locator, linkText: developer.text,
+        linkRelation: "developer", discoveryChain: [evidence] };
+      records.set(developer.url, corporate);
+      const companyDocument = await inspect(corporate);
+      if (!companyDocument) continue;
+      const selfIdentification = publisherIdentification(companyDocument);
+      if (selfIdentification) {
+        record.data!.developerLinks = [{ ...developerLink, selfIdentification }];
+        corporate.data.selfIdentification = selfIdentification;
+      }
+      // Attachment identity is resolved from its own fetched content, never from this link or the parent match.
+      for (const link of pageLinks(companyDocument)) {
+        if (link.kind !== "document" || records.has(link.url) || records.size >= 80) continue;
+        records.set(link.url, recordFor(link.url, target, "document", references(record), {
+          discoveredOn: companyDocument.url, linkLocator: link.locator, linkText: link.text,
+          discoveryChain: [evidence, { sourceUrl: companyDocument.url, locator: link.locator, quote: link.text, url: link.url, relation: "document", status: "candidate" }],
+        }));
       }
     }
     const failures = attempts.filter(attempt => attempt.access.status !== "available");
     const resultCoverage = { ...coverage, limitations: [...coverage.limitations,
       ...failures.map(attempt => `${attempt.provider}: ${attempt.access.status} — ${attempt.access.message}`), ...landingFailures] };
-    const selected = [...records.values()].sort((left, right) => Number(right.kind === "document" && /\.pdf(?:$|[?#])/iu.test(right.url)) - Number(left.kind === "document" && /\.pdf(?:$|[?#])/iu.test(left.url)));
+    const selected = [...records.values()];
+    const publisherCaptures = new Set<string>();
+    for (const record of selected) {
+      if (record.document && record.data?.publisherIdentificationOnly === true && record.data.selfIdentification) {
+        publisherCaptures.add(record.document.url);
+        if (typeof record.data.discoveredOn === "string") publisherCaptures.add(record.data.discoveredOn);
+      }
+    }
+    // Keep both already-fetched observation origins in the bounded intake, not just
+    // a parent name whose separate corporate capture was sliced behind attachments.
+    if (publisherCaptures.size || id === "project-documents") selected.sort((left, right) =>
+      Number(publisherCaptures.has(right.document?.url ?? right.url)) - Number(publisherCaptures.has(left.document?.url ?? left.url)) ||
+      (id === "project-documents" ? Number(right.kind === "document" && /\.pdf(?:$|[?#])/iu.test(right.url)) - Number(left.kind === "document" && /\.pdf(?:$|[?#])/iu.test(left.url)) : 0));
     for (const record of selected) record.data!.searchAttempts = attempts;
     if (!selected.length) {
       const failed = failures[0]?.access;
@@ -294,12 +423,20 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
 async function fetchPage(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {
   try {
     validatePublicUrl(record.url, undefined, LIMITS.maxUrlLength);
-    if (record.document && safeUrl(record.document.url) === safeUrl(record.url) && DOCUMENT_TYPES.includes(record.document.contentType.split(";")[0]!.trim().toLowerCase())) {
+    if (record.document && (safeUrl(record.document.url) === safeUrl(record.url) ||
+      googleDriveDownloadUrl(record.url) && safeUrl(record.document.requestedUrl) === safeUrl(record.url)) &&
+      DOCUMENT_TYPES.includes(record.document.contentType.split(";")[0]!.trim().toLowerCase())) {
+      validatePublicUrl(record.document.url, undefined, LIMITS.maxUrlLength);
       const blocked = restriction(record.document);
       if (blocked) return { access: blocked, record };
+      if (googleDriveDownloadUrl(record.url) && !isPdfDocument(record.document)) return { access: sourceAccess("needs_user_action", "Drive viewer or access page is not a captured PDF."), record };
+      if (record.document.contentType === "application/pdf" && !isPdfDocument(record.document)) return { access: sourceAccess("error", "PDF response has no PDF signature."), record };
       return { access: sourceAccess("available", "Целевая страница получена безопасным транспортом при обнаружении.", { checkedAt: record.document.fetchedAt }), record, document: record.document };
     }
-    return { ...await acquire(record.url, context), record };
+    const landingAccess = record.data?.landingAccess as SourceAccess | undefined;
+    // Preserve real source blocks, not a previous pass's local budget stop.
+    if (landingAccess && landingAccess.status !== "available" && landingAccess.status !== "no_coverage") return { access: landingAccess, record };
+    return { ...await acquire(record.url, context, record.kind === "document"), record };
   } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Target page fetch failed."), record }; }
 }
 
@@ -374,14 +511,16 @@ function scopedProjectPages(normalized: NormalizedSourceRecord, target: SourceTa
 }
 async function normalize(id: AdapterId, fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
   // An absent source title must never be filled with the search-index title for identity/fact extraction.
-  const normalized = await normalizeFetchedDocument(id, { ...fetched, record: { ...fetched.record, title: undefined } }, fetched.record.kind ?? (id === "project-documents" ? "document" : "project"), context);
+  const normalized = await normalizeFetchedDocument(id, { ...fetched, record: { ...fetched.record, title: undefined } },
+    fetched.document && isPdfDocument(fetched.document) ? "document" : fetched.record.kind ?? (id === "project-documents" ? "document" : "project"), context);
   const document = fetched.document!;
+  const html = document.contentType.includes("html") ? decodeText(document.body) : undefined;
   normalized.url = canonicalUrl(document.url);
-  if (pdfDocument(document)) normalized.kind = "document";
+  if (isPdfDocument(document)) normalized.kind = "document";
   const authors: string[] = [];
   const authorProvenance: Provenance[] = [];
-  if (document.contentType.includes("html")) {
-    const $ = load(decodeText(document.body));
+  if (html !== undefined) {
+    const $ = load(html);
     $("meta[name='author'], meta[property='article:author'], [rel='author'], [itemprop='author']").slice(0, 10).each((index, node) => {
       const element = $(node);
       const name = normalizeText(element.attr("content") ?? element.text()).slice(0, 200);
@@ -396,7 +535,9 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
         provenance: { sourceUrl: document.url, locator: `html:source-date:${index}`, quote: raw } });
     });
   }
-  const target = sourceTargetFromRecord(fetched.record);
+  const publisherIdentificationOnly = fetched.record.data?.publisherIdentificationOnly === true;
+  const selfIdentification = publisherIdentificationOnly ? publisherIdentification(document) : undefined;
+  const target = publisherIdentificationOnly ? undefined : sourceTargetFromRecord(fetched.record);
   if (target) normalized.identity = documentIdentity(normalized.text, target, document.url, normalized.title);
   const allDates = normalized.dates;
   const allParticipants = normalized.participants;
@@ -423,15 +564,48 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     }
     projectionText = scopedPages.map(page => page.text).join("\n\f\n");
   }
+  if (publisherIdentificationOnly) {
+    normalized.participants = [];
+    normalized.dates = [];
+    projectionText = "";
+  }
   normalized.dates = normalized.dates.filter((date, index, all) => all.findIndex(candidate => candidate.kind === date.kind && candidate.value === date.value) === index);
   const links = pageLinks(document);
   const refs = references(fetched.record);
-  let publication = publicFactualProjection({ sourceUrl: document.url, text: projectionText, dates: normalized.dates, participants: normalized.participants });
+  const projectPage = target && html !== undefined ? { html, sourceUrl: document.url, target, identity: normalized.identity } : undefined;
+  const projectFacts = projectPage ? extractProjectPageFacts(projectPage) : [];
+  const namedParticipants: SourceParticipant[] = projectPage ? extractNamedProjectParticipants(projectPage) :
+    target && html === undefined && normalized.identity?.status === "matched" && normalized.identity.subject?.type === "project" ?
+      normalized.participants.filter((participant): participant is SourceParticipant & { name: string } => Boolean(participant.name))
+        .map(participant => ({ ...participant, provenance: { ...participant.provenance, quote: participant.name } })) : [];
+  const savedDeveloperLinks = Array.isArray(fetched.record.data?.developerLinks) ? fetched.record.data.developerLinks : [];
+  const developerLinks = links.filter(link => link.kind === "developer").map(link => {
+    const saved = savedDeveloperLinks.find(entry => object(entry) && entry.url === link.url && object(entry.provenance) &&
+      entry.provenance.sourceUrl === document.url && entry.provenance.locator === link.locator && entry.provenance.quote === link.text);
+    const identification = object(saved) && object(saved.selfIdentification) ? saved.selfIdentification : undefined;
+    return { url: link.url, relation: "developer", status: "candidate",
+      provenance: { sourceUrl: document.url, locator: link.locator, quote: link.text },
+      ...(identification && typeof identification.name === "string" && object(identification.provenance) && identification.provenance.quote === identification.name ?
+        { selfIdentification: identification } : {}) };
+  });
+  if (projectPage) {
+    const participantKeys = new Set(normalized.participants.map(participant => `${participant.name}|${participant.bin}|${participant.role}`));
+    for (const participant of [...namedParticipants, ...extractProjectPageParticipants(projectPage)]) {
+      const key = `${participant.name}|${participant.bin}|${participant.role}`;
+      if (!participantKeys.has(key)) { participantKeys.add(key); normalized.participants.push(participant); }
+    }
+  }
+  let publication = publicFactualProjection({ sourceUrl: document.url, text: projectionText, dates: normalized.dates, participants: normalized.participants,
+    ...(projectFacts.length ? { fields: { projectFacts } } : {}) });
+  const factualProjection = publication.publicProjection;
+  if (object(factualProjection) && Array.isArray(factualProjection.provenance)) {
+    factualProjection.provenance.push(...projectFacts.flatMap(fact => [fact.provenance, ...(fact.contextProvenance ?? [])]));
+  }
   if (id === "public-web-search" && target && normalized.identity?.status === "matched" && document.contentType.includes("html") && authors.length) {
     const projection = publication.publicProjection;
     const fields: unknown = object(projection) && typeof projection.text === "string" ? JSON.parse(projection.text) : null;
     // A modification timestamp alone must not hide an otherwise useful authored project article.
-    if (!object(fields) || ![fields.participants, fields.commercial].some(values => Array.isArray(values) && values.length)) {
+    if (!object(fields) || ![fields.participants, fields.commercial, fields.projectFacts].some(values => Array.isArray(values) && values.length)) {
       const quotation = publicAttributedQuotation({ text: normalized.text, target, sourceUrl: document.url, title: normalized.title, authors });
       if (quotation) publication = { publicFactsPermitted: false, rawPublicDisplay: false, publicProjection: quotation };
     }
@@ -441,18 +615,28 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     indexUrl: refs[0]?.indexUrl ?? null, indexTitle: refs[0]?.title ?? null, indexSnippetsAreEvidence: false,
     searchAttempts: fetched.record.data?.searchAttempts ?? [], discoveredOn: fetched.record.data?.discoveredOn ?? null,
     linkLocator: fetched.record.data?.linkLocator ?? null, linkText: fetched.record.data?.linkText ?? null,
+    linkRelation: fetched.record.data?.linkRelation ?? null, discoveryChain: fetched.record.data?.discoveryChain ?? [],
+    ...(publisherIdentificationOnly ? { publisherIdentificationOnly: true, ...(selfIdentification ? { selfIdentification } : {}) } : {}),
+    namedParticipants,
     documentLinks: links.filter(link => link.kind === "document").map(link => ({ ...link, provenance: { sourceUrl: document.url, locator: link.locator, quote: link.text } })),
     projectLinks: links.filter(link => link.kind === "project").map(link => ({ ...link, provenance: { sourceUrl: document.url, locator: link.locator, quote: link.text } })),
+    developerLinks,
+    ...(projectFacts.length ? { projectFacts } : {}),
     authors, authorProvenance, sourceDomainStatus: "not_verified_official", publisherRights: "not_confirmed", absenceEstablished: false,
-    factScope: !target ? "unscoped_source" : normalized.identity?.status !== "matched" ? "unmatched_candidate" :
-      normalized.identity.subject?.type === "project" ? "matched_project_text_spans" : "exact_company_identity_only",
-    unscopedMentionedDates: allDates, unscopedMentionedParticipants: allParticipants,
+    factScope: publisherIdentificationOnly ? "corporate_publisher_identification_only" : !target ? "unscoped_source" : normalized.identity?.status !== "matched" ? "unmatched_candidate" :
+      normalized.identity.subject?.type === "project" ? projectFacts.length ? "matched_project_text_spans_and_dedicated_groups" : "matched_project_text_spans" : "exact_company_identity_only",
+    unscopedMentionedDates: publisherIdentificationOnly ? [] : allDates, unscopedMentionedParticipants: publisherIdentificationOnly ? [] : allParticipants,
     ...publication,
     rawPublicDisplay: false, aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: context?.permissions?.publicDisplay === true };
   Object.assign(normalized, contentHashes(document.body,
-    { text: normalized.text, title: normalized.title, dates: normalized.dates, participants: normalized.participants, identity: normalized.identity ?? null },
+    { text: normalized.text, title: normalized.title, dates: normalized.dates, participants: normalized.participants, projectFacts, namedParticipants, developerLinks,
+      ...(publisherIdentificationOnly ? { selfIdentification: selfIdentification ?? null } : {}), identity: normalized.identity ?? null },
     // Identity and target-scoped facts describe this query, not a change to the fetched source.
-    { text: normalized.text, title: normalized.title, dates: allDates, participants: allParticipants, authors, links }));
+    // Corporate observations require the exact immutable original, including
+    // footer-only changes. Even tracking-byte changes therefore create a source
+    // revision here; fetch time and query scope never do.
+    publisherIdentificationOnly ? { rawHash: normalized.rawHash } :
+      { text: normalized.text, title: normalized.title, dates: allDates, participants: allParticipants, authors, links }));
   normalized.warnings.push(...coverage.limitations);
   return normalized;
 }
@@ -465,7 +649,7 @@ function createAdapter(id: AdapterId): SourceAdapter {
     normalize(fetched, context) { return normalize(id, fetched, context); } };
 }
 
-/** Keyless DuckDuckGo Lite → Bing RSS → Seznam HTML; settings.maxQueries=1..8 bounds queries per index. No CAPTCHA/auth/TLS bypass. */
+/** Keyless bounded search; targeted search inspects two actual landings by default (maxLandingPages=0..3) and at most one source-backed developer hop. */
 export const publicWebSearchAdapter: SourceAdapter = createAdapter("public-web-search");
-/** Additionally inspects at most settings.maxLandingPages=1..3 actual pages (default 2) for document attachments. */
+/** Uses the same bounded landing/developer inspection to discover actual document attachments; never crawls a portfolio. */
 export const projectDocumentsAdapter: SourceAdapter = createAdapter("project-documents");

@@ -2,16 +2,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { getConfig } from '../../config/src/index.js';
+import { documentByteLimit, hasPdfSignature } from '../../connectors/src/documents.js';
+import type { DocumentByteAllowance } from '../../connectors/src/types.js';
 
 export interface StoredFile { key: string; hash: string; byteLength: number }
-export interface Storage { put(bytes: Uint8Array, visibility?: 'private' | 'public'): Promise<StoredFile>; get(key: string): Promise<Uint8Array> }
+export interface Storage { put(bytes: Uint8Array, visibility?: 'private' | 'public', options?: DocumentByteAllowance): Promise<StoredFile>; get(key: string): Promise<Uint8Array> }
 
 export class LocalStorage implements Storage {
   readonly root: string;
   constructor(root = getConfig().storageDir) { this.root = resolve(root); }
 
-  async put(bytes: Uint8Array, visibility: 'private' | 'public' = 'private'): Promise<StoredFile> {
-    if (!bytes.byteLength || bytes.byteLength > 30 * 1024 * 1024) throw new Error('Файл должен быть непустым и не превышать 30 МБ');
+  async put(bytes: Uint8Array, visibility: 'private' | 'public' = 'private', options: DocumentByteAllowance = {}): Promise<StoredFile> {
+    const documentMaxBytes = documentByteLimit(options.documentMaxBytes);
+    const maxBytes = visibility === 'private' && hasPdfSignature(bytes) && documentMaxBytes !== undefined ? documentMaxBytes : 30 * 1024 * 1024;
+    if (!bytes.byteLength || bytes.byteLength > maxBytes) throw new Error(`Файл должен быть непустым и не превышать ${maxBytes / (1024 * 1024)} МБ`);
     const hash = createHash('sha256').update(bytes).digest('hex');
     const key = `${visibility}/${hash.slice(0, 2)}/${hash}`;
     const path = join(this.root, key);

@@ -50,6 +50,7 @@ test("an empty registry search and comments cannot establish R1 or R4", () => {
 function reportFixture(): { report: AnalysisReport; context: AnalysisContext } {
   const context: AnalysisContext = {
     subject: { type: "project", id: "p1" }, scope,
+    projects: [{ id: "p1", name: "Вымышленный тестовый ЖК", city: "Оскемен" }],
     sourceVersions: [{ id: "v1", materialId: "m1", contentHash: "hash", fetchedAt: "2026-10-15T00:00:00Z", issuedAt: null, eventAt: "2026-10-01", publishedAt: null, mediaType: "text/plain", sourceUrl: "https://example.test/document", extractionStatus: "ready", identityStatus: "verified", subjects: [{ type: "project", id: "p1" }], scope, kind: "document" }],
     materials: [{ id: "m1", title: "Тестовый договор вымышленной компании", kind: "document", sourceVersionIds: ["v1"], projectIds: ["p1"], companyIds: [] }],
     evidence: [{ id: "e1", materialId: "m1", sourceVersionId: "v1", text: sourceText, page: 1, locator: "page=1", extractionVersion: "parser-1" }],
@@ -68,6 +69,14 @@ test("a correct exact fragment publishes through validation; fabricated quotes d
   assert.equal(validateReport(report, context).findings[0]?.id, "f1");
   const bad = structuredClone(report); bad.findings[0]!.evidence[0]!.quote = "Внесите десять миллионов";
   assert.throws(() => validateReport(bad, context), /fabricated or mismatched evidence quote/);
+});
+test("summary and unresolved questions cannot cite findings absent from the same report", () => {
+  const { report, context } = reportFixture();
+  report.unknowns = [{ text: "Для вывода о возврате требуется приложение.", finding_ids: ["f3"] }];
+  assert.throws(() => validateReport(report, context), /section refers to nonexistent finding f3/);
+  report.unknowns[0]!.finding_ids = ["f1"];
+  report.summary[0]!.finding_ids = ["f4"];
+  assert.throws(() => validateReport(report, context), /section refers to nonexistent finding f4/);
 });
 test("block and BIN restrictions cannot disappear in an aggregate finding", () => {
   const { report, context } = reportFixture();
@@ -118,6 +127,46 @@ test("company findings keep their project scope and cannot inherit the download 
   report.findings[0]!.scope = scope;
   report.findings[0]!.event_at = context.sourceVersions[0]!.fetchedAt;
   assert.throws(() => validateReport(report, context), /event date is not established/);
+});
+
+test("shared material findings retain only project scopes verified for the cited source", () => {
+  const { report, context } = structuredClone(reportFixture());
+  context.subject = { type: "material", id: "m1" };
+  context.scope = { ...scope, projectId: null };
+  context.projects.push({ id: "p2", name: "Второй тестовый ЖК", city: "Оскемен" });
+  context.materials[0]!.projectIds.push("p2");
+  context.sourceVersions[0]!.subjects = [context.subject, { type: "project", id: "p1" }, { type: "project", id: "p2" }];
+  context.sourceVersions[0]!.scope = context.scope;
+  report.subject = context.subject;
+  report.scope = context.scope;
+  report.findings[0]!.subject = context.subject;
+  report.findings[0]!.scope = { ...scope, projectId: "p2" };
+  assert.equal(validateReport(report, context).findings[0]!.scope.projectId, "p2");
+
+  const unsupportedSource = structuredClone(context);
+  unsupportedSource.sourceVersions[0]!.subjects = [context.subject, { type: "project", id: "p1" }];
+  assert.throws(() => validateReport(report, unsupportedSource), /source does not support/);
+
+  const unrelatedMaterial = structuredClone(context);
+  unrelatedMaterial.materials[0]!.projectIds = ["p1"];
+  assert.throws(() => validateReport(report, unrelatedMaterial), /scope exceeds the verified subject/);
+
+  const unsupportedCompany = structuredClone(context);
+  unsupportedCompany.sourceVersions[0]!.scope.companyBins = [];
+  assert.throws(() => validateReport(report, unsupportedCompany), /source does not support/);
+
+  const unconfirmedProject = structuredClone(context);
+  unconfirmedProject.projects = unconfirmedProject.projects.filter(project => project.id !== "p2");
+  assert.throws(() => validateReport(report, unconfirmedProject), error => error instanceof Error && error.name === "ReportValidationError");
+
+  const projectContext = structuredClone(context);
+  projectContext.subject = { type: "project", id: "p1" };
+  projectContext.scope = scope;
+  const projectReport = structuredClone(report);
+  projectReport.subject = projectContext.subject;
+  projectReport.scope = projectContext.scope;
+  projectReport.findings[0]!.subject = projectContext.subject;
+  assert.throws(() => validateReport(projectReport, projectContext), /scope exceeds the verified subject/);
 });
 
 test("validated technical source identifiers are not mistaken for personal identifiers", () => {

@@ -2,6 +2,7 @@ export * from "./types.js";
 export { DEFAULT_HTTP_LIMITS, SafeHttpClient, SourceHttpError, defaultHttpClient, isPublicAddress, parseRetryAfter, validatePublicUrl } from "./http.js";
 export { canonicalJson, canonicalUrl, contentHashes, normalizeText, sha256 } from "./hash.js";
 export { EXTRACTION_VERSION, decodeText, detectLanguage, extractDocument, extractHtml, extractPdf } from "./extraction.js";
+export { MAX_DOCUMENT_BYTES, documentByteLimit, hasPdfSignature, isPdfDocument, googleDriveDownloadUrl } from "./documents.js";
 export type { HtmlExtraction } from "./extraction.js";
 export { extractStructuredFacts, parseSourceDate } from "./facts.js";
 export type { StructuredFacts, StructuredFactsInput } from "./facts.js";

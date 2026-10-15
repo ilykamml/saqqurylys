@@ -107,7 +107,8 @@ export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits
   }
   if (excerpts.reduce((sum, fragment) => sum + fragment.text.length, 0) < context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId)).reduce((sum, fragment) => sum + fragment.text.length, 0)) warnings.push("В первоначальный контекст включены выбранные фрагменты. Остальные страницы доступны только через ограниченный инструмент чтения; полнота не предполагается.");
   const readingContexts: PreparedAnalysis["readingContexts"] = [];
-  for (const reading of context.readingContexts) {
+  // Aggregate inputs already include material reports; originals remain available through read_material.
+  for (const reading of context.subject.type === "material" ? context.readingContexts : []) {
     if (!validSourceIds.has(reading.sourceVersionId) || (changedSourceIds.size && !changedSourceIds.has(reading.sourceVersionId))) continue;
     const remaining = Math.max(0, limits.maxMaterialCharacters - characters);
     const text = redactSensitiveText(reading.text.slice(0, remaining), context.scope.companyBins);

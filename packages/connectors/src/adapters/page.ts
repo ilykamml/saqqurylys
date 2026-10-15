@@ -5,10 +5,13 @@ import { canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
 import { extractStructuredFacts, parseSourceDate } from "../facts.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "../entity-match.js";
 import { validatePublicUrl } from "../http.js";
+import { DOCUMENT_CAPTURE_TIMEOUT_MS, googleDriveDownloadUrl, isPdfDocument, MAX_DOCUMENT_BYTES } from "../documents.js";
 import { extractHtmlImageCandidates } from "../image-candidates.js";
+import { extractNamedProjectParticipants } from "./project-page-facts.js";
 import type { AdapterCapabilities, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, MaterialKind, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceRecord } from "../types.js";
 
 const DOCUMENT_TYPES = ["text/html", "application/xhtml+xml", "application/pdf", "text/plain", "text/markdown"];
+const DOWNLOAD_TYPES = [...DOCUMENT_TYPES, "application/octet-stream"];
 export interface PageAdapterOptions {
   id: string;
   name: string;
@@ -45,16 +48,26 @@ function pagePdfLinks(html: string, sourceUrl: string): { url: string; text: str
     if (!raw) return;
     try {
       const url = new URL(raw, sourceUrl).toString();
-      if (element.attr("type") !== "application/pdf" && !/\.pdf(?:$|[?#])/i.test(url) && !/\.pdf$/i.test(element.attr("download") ?? "")) return;
+      if (element.attr("type") !== "application/pdf" && !/\.pdf(?:$|[?#])/i.test(url) && !/\.pdf$/i.test(element.attr("download") ?? "") && !googleDriveDownloadUrl(url)) return;
       links.push({ url, text: element.text().trim() || element.attr("title") || element.attr("download") || "", locator: `html:pdf-link:${index}` });
     } catch { /* Malformed embedded references are not documents. */ }
   });
   return links;
 }
 
-async function acquirePage(url: string, domains: string[], context?: ConnectorContext): Promise<Omit<FetchResult, "record">> {
-  const response = await (context?.http ?? defaultHttpClient).request(url, { allowedHosts: domains, acceptedMediaTypes: DOCUMENT_TYPES, signal: context?.signal });
-  if (response.access.status !== "available" || !response.document || !response.document.contentType.includes("html")) return response;
+async function acquirePage(url: string, domains: string[], context?: ConnectorContext, documentCapture = false): Promise<Omit<FetchResult, "record">> {
+  validatePublicUrl(url, domains);
+  const download = googleDriveDownloadUrl(url);
+  const requiresPdf = Boolean(download || /\.pdf(?:$|[?#])/iu.test(url));
+  const response = await (context?.http ?? defaultHttpClient).request(download ?? url, { allowedHosts: domains, acceptedMediaTypes: DOWNLOAD_TYPES, signal: context?.signal,
+    ...(documentCapture || requiresPdf ? { documentMaxBytes: MAX_DOCUMENT_BYTES, limits: { timeoutMs: DOCUMENT_CAPTURE_TIMEOUT_MS } } : {}) });
+  if (response.access.status !== "available" || !response.document) return response;
+  validatePublicUrl(response.document.url, domains);
+  const pdf = isPdfDocument(response.document);
+  if (requiresPdf && !pdf) return { access: sourceAccess(download ? "needs_user_action" : "unsupported", "Источник не вернул публичный PDF; viewer, вход и CAPTCHA не считаются документом и не обходятся.") };
+  if (pdf) return { ...response, document: { ...response.document, requestedUrl: url, contentType: "application/pdf" } };
+  if (["application/pdf", "application/octet-stream"].includes(response.document.contentType)) return { access: sourceAccess("error", "PDF response has no PDF signature.") };
+  if (!response.document.contentType.includes("html")) return response;
   const html = decodeText(response.document.body);
   const render = context?.settings?.renderJavaScript === true;
   if (!render && (extractHtml(html, response.document.url).text.trim() || embeddedPageFields(response.document).fields.length || pagePdfLinks(html, response.document.url).length)) return response;
@@ -164,14 +177,15 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
           const result = await acquirePage(url.toString(), domains, context);
           if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, coverage);
           const document = result.document;
-          const id = canonicalUrl(document.url);
+          const id = canonicalUrl(googleDriveDownloadUrl(seed) ? seed : document.url);
           const html = document.contentType.includes("html") ? extractHtml(decodeText(document.body), document.url) : undefined;
           const pdfLinks = html ? pagePdfLinks(decodeText(document.body), document.url) : [];
           const pdfUrls = new Set(pdfLinks.map((link) => link.url));
           html?.links.push(...pdfLinks);
           if (!seen.has(id) && (!html || html.text.trim() || embeddedPageFields(document).fields.length)) {
             seen.add(id);
-            records.push({ externalId: id, url: document.url, kind, title: html?.title, document, data: { target: input.target } });
+            records.push({ externalId: id, url: googleDriveDownloadUrl(seed) ? document.requestedUrl : document.url, kind: isPdfDocument(document) ? "document" : kind,
+              title: html?.title, document, data: { target: input.target } });
           }
           const followPages = context?.settings?.followPageLinks !== false && kind === "news";
           const links = (html?.links ?? []).filter((link) => pdfUrls.has(link.url) || followPages && /\/(?:news|novosti|press|project|projects|akcii|akcii_view|residential|complex|zhk)(?:[/?#]|$)/i.test(new URL(link.url).pathname))
@@ -201,13 +215,15 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
         validatePublicUrl(record.url, domains);
         if (record.document) {
           validatePublicUrl(record.document.url, domains);
+          if (googleDriveDownloadUrl(record.url) && !isPdfDocument(record.document)) return { access: sourceAccess("needs_user_action", "Drive viewer or access page is not a captured PDF."), record };
+          if (record.document.contentType === "application/pdf" && !isPdfDocument(record.document)) return { access: sourceAccess("error", "PDF response has no PDF signature."), record };
           return { access: sourceAccess("available", "Содержимое сохранено при обнаружении.", { checkedAt: record.document.fetchedAt }), record, document: record.document };
         }
-        return { ...await acquirePage(record.url, domains, context), record };
+        return { ...await acquirePage(record.url, domains, context, record.kind === "document"), record };
       } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Недопустимый URL."), record }; }
     },
     async normalize(fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
-      const normalized = await normalizeFetchedDocument(options.id, fetched, fetched.record.kind ?? kind, context);
+      const normalized = await normalizeFetchedDocument(options.id, fetched, fetched.document && isPdfDocument(fetched.document) ? "document" : fetched.record.kind ?? kind, context);
       const embedded = embeddedPageFields(fetched.document!);
       for (const field of embedded.fields) {
         if (normalizeText(normalized.text).includes(normalizeText(field.text))) continue;
@@ -252,11 +268,25 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
         normalized.warnings = normalized.warnings.filter((warning) => !warning.startsWith("HTML не содержит извлеченного текста"));
       }
       normalized.dates = normalized.dates.filter((date, index, all) => all.findIndex((candidate) => candidate.kind === date.kind && candidate.value === date.value) === index);
-      Object.assign(normalized, contentHashes(fetched.document!.body, { text: normalized.text, dates: normalized.dates, participants: normalized.participants }));
       const target = sourceTargetFromRecord(fetched.record);
       if (target) normalized.identity = matchSourceTarget(`${normalized.title}\n${normalized.text}`, target, normalized.url);
-      normalized.parserVersion = `${normalized.parserVersion}/page-2`;
-      normalized.metadata = { ...normalized.metadata, discoveredOn: discoveredOn ?? null, target: target ?? null,
+      const namedParticipants = target && htmlDocument ? extractNamedProjectParticipants({
+        html: decodeText(fetched.document!.body), sourceUrl: normalized.url, target, identity: normalized.identity,
+      }) : [];
+      if (target && htmlDocument) {
+        // A page-level project match never lends a neighboring row its company, BIN or role.
+        if (normalized.identity?.status === "matched" && normalized.identity.subject?.type === "project") normalized.participants = namedParticipants;
+        else if (normalized.identity?.status === "matched" && normalized.identity.subject?.type === "company") {
+          const companyId = normalized.identity.subject.id;
+          const bins = new Set([...(target.companies ?? []).filter(company => company.id === companyId).flatMap(company => company.bins),
+            ...(target.companyId === companyId ? target.bins ?? [] : [])]);
+          normalized.participants = normalized.participants.filter(participant => participant.bin && bins.has(participant.bin)).map(participant => ({ ...participant, role: "mentioned" }));
+        } else normalized.participants = [];
+      }
+      Object.assign(normalized, contentHashes(fetched.document!.body, { text: normalized.text, dates: normalized.dates, participants: normalized.participants, namedParticipants }));
+      normalized.parserVersion = `${normalized.parserVersion}/page-3`;
+      normalized.metadata = { ...normalized.metadata, discoveredOn: discoveredOn ?? null, linkLocator: fetched.record.data?.locator ?? null, linkText: linkText ?? null,
+        target: target ?? null, namedParticipants,
         ...publicFactualProjection({ sourceUrl: normalized.url, text: normalized.text, dates: normalized.dates, participants: normalized.participants }),
         aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: context?.permissions?.publicDisplay === true };
       normalized.warnings.push(...coverage.limitations);

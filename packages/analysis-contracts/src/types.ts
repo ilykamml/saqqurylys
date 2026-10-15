@@ -155,6 +155,8 @@ export type RiskAssessment = {
 export type AnalysisContext = {
   subject: Subject;
   scope: AnalysisScope;
+  /** Current confirmed scope identities; labels are untrusted data, not evidence of events. */
+  projects: { id: string; name: string; city: string }[];
   sourceVersions: SourceVersionInput[];
   materials: MaterialInput[];
   evidence: EvidenceFragment[];

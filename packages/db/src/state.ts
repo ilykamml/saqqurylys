@@ -9,6 +9,7 @@ import type { Dataset, ReportVersion, Subject } from '../../domain/src/index.js'
 import type { AnalysisReport, LegalChunk, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import { transaction } from './client.js';
 import { loadScopedState, type StateScope } from './scope.js';
+import { projectStateReports } from './report-projection.js';
 
 export interface SourceRecordRow { id: string; sourceId: string; externalId: string; url: string; projectId: string | null; materialId: string | null; firstSeenAt: string; lastSeenAt: string; lastSuccessfulCheckAt: string | null; metadata: Record<string, unknown> }
 export interface FetchObservation { id: string; sourceRecordId: string; sourceVersionId: string | null; observedAt: string; rawHash: string | null; status: string; httpStatus: number | null; error: string | null }
@@ -49,6 +50,7 @@ async function loadPostgres(client: pg.PoolClient, dataset: Dataset): Promise<St
   }
   const reports = await client.query<{ id: string; analysis_body: AnalysisReport | null }>('SELECT id,analysis_body FROM report_versions WHERE dataset=$1 AND analysis_body IS NOT NULL', [dataset]);
   state.analysisBodies = Object.fromEntries(reports.rows.map(row => [row.id, row.analysis_body!]));
+  projectStateReports(state);
   return state;
 }
 
@@ -139,7 +141,7 @@ async function persistPostgres(client: pg.PoolClient, state: StoreState, previou
 }
 
 async function readDemo(): Promise<StoreState> {
-  try { return JSON.parse(await readFile(join(getConfig().storageDir,'demo-state.json'),'utf8')) as StoreState; }
+  try { const state=JSON.parse(await readFile(join(getConfig().storageDir,'demo-state.json'),'utf8')) as StoreState;projectStateReports(state);return state; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return demoState(); }
 }
 

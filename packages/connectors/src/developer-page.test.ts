@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createPageAdapter } from "./adapters/page.js";
 import type { ConnectorContext, HttpClient, SourceTarget } from "./types.js";
+import { MAX_DOCUMENT_BYTES } from "./documents.js";
+import { pdfFixture } from "./test-support/pdf.js";
 
 const fetchedAt = "2026-10-15T09:00:00Z";
 const target: SourceTarget = { projectId: "project-synaq", projectName: "Сынақ", city: "Астана" };
@@ -152,4 +154,158 @@ test("developer factual projection preserves price units and deadlines but exclu
   assert.ok(factual.dates.some((date: { value: string; kind: string }) => date.value === "2027-Q4" && date.kind === "planned_completion"));
   assert.equal(normalized.metadata.aiUsePermitted, false);
   assert.equal(normalized.metadata.publicDisplayPermitted, false);
+});
+
+async function normalizeTargetedPage(html: string, scope: SourceTarget) {
+  const url = "https://example.com/news/project-participants";
+  const adapter = createPageAdapter({ id: "developer-test", name: "Developer", domains: ["example.com"], kind: "news" });
+  const context = { http: pageHttp({ [url]: html }) };
+  const found = await adapter.discover({ url, target: scope }, context);
+  assert.equal(found.access.status, "available");
+  return adapter.normalize(await adapter.fetch(found.records[0]!, context), context);
+}
+
+test("generic project pages expose a target-row known-BIN mention without promoting the publisher", async () => {
+  const scope: SourceTarget = { projectId: "project-viva", projectName: "Viva Park", city: "Оскемен" };
+  const name = "ТОО «Cronus Stroy»";
+  const normalized = await normalizeTargetedPage(`<title>Сообщение</title>
+    <header>Застройщик ТОО «Publisher Builder», БИН 200140019001.</header>
+    <main><p>Оскемен</p><p>${name}, БИН 190740008285, по ЖК «Viva Park»;</p></main>`, scope);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.deepEqual(normalized.identity?.subject, { type: "project", id: scope.projectId });
+  assert.deepEqual(normalized.participants.map(({ name, bin, role }) => ({ name, bin, role })),
+    [{ name, bin: "190740008285", role: "mentioned" }]);
+  assert.deepEqual(normalized.metadata.namedParticipants, normalized.participants);
+  const participant = normalized.participants[0]!;
+  assert.equal(participant.provenance.sourceUrl, normalized.url);
+  assert.equal(participant.provenance.quote, name);
+  assert.match(participant.provenance.locator, /^html:element:\d+:row:0:text:offset:0-\d+$/u);
+  const projection = normalized.metadata.publicProjection as { text: string };
+  assert.deepEqual(JSON.parse(projection.text).participants, [{ name, bin: "190740008285", role: "mentioned" }]);
+  assert.doesNotMatch(projection.text, /Publisher|200140019001/u);
+});
+
+test("generic project matches never expose a company or BIN from a neighboring paragraph", async () => {
+  const scope: SourceTarget = { projectId: "project-viva", projectName: "Viva Park", city: "Оскемен" };
+  const normalized = await normalizeTargetedPage(`<title>Сообщение</title><main>
+    <p>ЖК «Viva Park» в Оскемене.</p>
+    <p>Застройщик ТОО «Neighbor Builder», БИН 190740008285, по ЖК «Other Park»;</p></main>`, scope);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.deepEqual(normalized.identity?.subject, { type: "project", id: scope.projectId });
+  assert.deepEqual(normalized.participants, []);
+  assert.deepEqual(normalized.metadata.namedParticipants, []);
+  assert.doesNotMatch(String(JSON.stringify(normalized.metadata.publicProjection)), /Neighbor|190740008285/u);
+  assert.match(normalized.text, /Neighbor Builder/u, "Source text remains intact; only its target-scoped assertions are filtered");
+});
+
+test("generic HTML project list rows preserve only the target's own BIN and never inherit neighboring roles", async () => {
+  const scope: SourceTarget = { projectId: "project-viva", projectName: "Viva Park", city: "Оскемен" };
+  for (const row of [
+    "ТОО Cronus Stroy по ЖК «Viva Park»;",
+    "ТОО Cronus Stroy, БИН 200140019001, по ЖК «Viva Park»;",
+  ]) {
+    const normalized = await normalizeTargetedPage(`<title>Сообщение</title><main><p>Оскемен</p>
+      <p>Застройщик ТОО «Neighbor Builder», БИН 190740008285, по ЖК «Other Park»;<br>${row}</p>
+      <ul><li>Заказчик ТОО «Another Builder», БИН 210140019001, по ЖК «Foreign Park»;</li></ul>
+      <p>Viva Park и ЖК «Foreign Park»: Застройщик ТОО «Ambiguous Builder».</p></main>`, scope);
+    assert.equal(normalized.identity?.status, "matched");
+    assert.deepEqual(normalized.participants.map(({ name, bin, role }) => ({ name, bin, role })),
+      [{ name: "ТОО Cronus Stroy", bin: row.includes("БИН") ? "200140019001" : null, role: "mentioned" }]);
+    assert.deepEqual(normalized.metadata.namedParticipants, normalized.participants);
+    assert.equal(normalized.participants[0]!.provenance.quote, "ТОО Cronus Stroy");
+    assert.match(normalized.participants[0]!.provenance.locator, /:row:1:text:offset:0-16$/u);
+    assert.doesNotMatch(JSON.stringify(normalized.participants), /Neighbor|Another|Ambiguous|190740008285|210140019001/u);
+  }
+});
+
+test("generic target-local named assertions preserve explicitly declared roles and minimal provenance", async () => {
+  for (const [label, role] of [
+    ["Застройщик", "developer"], ["Генподрядчик", "general_contractor"], ["Заказчик", "customer"], ["Уполномоченная компания", "authorized_company"],
+  ]) {
+    const name = "ТОО «Supported Builder»";
+    const normalized = await normalizeTargetedPage(`<title>Сообщение</title><main>
+      <p>ЖК Сынақ в Астане. Оригинальное авторское описание. ${label}: ${name}, БИН 190740008285.</p></main>`, target);
+    assert.equal(normalized.identity?.status, "matched");
+    assert.deepEqual(normalized.participants.map(({ name, bin, role }) => ({ name, bin, role })), [{ name, bin: "190740008285", role }]);
+    assert.deepEqual(normalized.metadata.namedParticipants, normalized.participants);
+    assert.equal(normalized.participants[0]!.provenance.sourceUrl, normalized.url);
+    assert.equal(normalized.participants[0]!.provenance.quote, `${label}: ${name}`);
+    assert.doesNotMatch(JSON.stringify(normalized.participants), /авторское/u);
+  }
+});
+
+test("generic named assertions do not relax ambiguous or conflicting project identity", async () => {
+  for (const location of ["", " в Алматы"]) {
+    const normalized = await normalizeTargetedPage(`<title>Сообщение</title><main>
+      <p>ЖК Сынақ${location}. Застройщик ТОО «Unbound Builder», БИН 190740008285.</p></main>`, target);
+    assert.equal(normalized.identity?.status, location ? "unrelated" : "ambiguous");
+    assert.deepEqual(normalized.participants, []);
+    assert.deepEqual(normalized.metadata.namedParticipants, []);
+  }
+});
+
+test("generic company-targeted pages keep company scope without inventing project assertions", async () => {
+  const scope: SourceTarget = { companyId: "company-cronus", bins: ["190740008285"] };
+  const normalized = await normalizeTargetedPage(`<title>Реестр компаний</title><main>
+    <p>Застройщик ТОО «Cronus Stroy», БИН 190740008285.</p>
+    <p>Заказчик ТОО «Neighbor Builder», БИН 200140019001.</p></main>`, scope);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.deepEqual(normalized.identity?.subject, { type: "company", id: scope.companyId });
+  assert.deepEqual(normalized.participants.map(({ name, bin, role }) => ({ name, bin, role })),
+    [{ name: "ТОО «Cronus Stroy»", bin: "190740008285", role: "mentioned" }]);
+  assert.deepEqual(normalized.metadata.namedParticipants, []);
+  assert.equal(normalized.participants[0]!.provenance.sourceUrl, normalized.url);
+  assert.match(normalized.participants[0]!.provenance.quote!, /БИН 190740008285/u);
+  assert.doesNotMatch(JSON.stringify(normalized.metadata.publicProjection), /Neighbor|200140019001/u);
+});
+
+test("configured developer pages recognize public Drive attachments without relaxing their exact-domain policy", async () => {
+  const share = "https://drive.google.com/file/d/AbCdEfGhIjKlMnOpQrStUvWxYz012345/view?usp=sharing";
+  const exported = "https://drive.google.com/uc?export=download&id=AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+  const finalUrl = "https://drive.usercontent.google.com/download?id=AbCdEfGhIjKlMnOpQrStUvWxYz012345&export=download";
+  const domains = ["example.com", "drive.google.com", "drive.usercontent.google.com"];
+  const adapter = createPageAdapter({ id: "developer-drive", name: "Developer", domains, kind: "news" });
+  const original = pdfFixture("Corporate portfolio. Past projects, not a construction permit.");
+  let downloads = 0;
+  const http: HttpClient = { async request(url, options) {
+    if (url === "https://example.com/") return { access: { status: "available", message: "Parent page", checkedAt: fetchedAt }, document: {
+      url, requestedUrl: url, fetchedAt, status: 200, headers: { "content-type": "text/html" }, contentType: "text/html",
+      body: Buffer.from(`<main>Company portfolio<a href="${share}">Portfolio</a></main>`) } };
+    assert.equal(url, exported); assert.deepEqual(options?.allowedHosts, domains);
+    assert.equal(options?.documentMaxBytes, MAX_DOCUMENT_BYTES); downloads += 1;
+    return { access: { status: "available", message: "Real PDF", checkedAt: fetchedAt }, document: {
+      url: finalUrl, requestedUrl: url, fetchedAt, status: 200, headers: { "content-type": "application/octet-stream" }, contentType: "application/octet-stream", body: original } };
+  } };
+  const context = { http };
+  const discovered = await adapter.discover({ url: "https://example.com/", target }, context);
+  const attachment = discovered.records.find(record => record.url === share)!;
+  assert.ok(attachment); assert.equal(attachment.kind, "document"); assert.equal(attachment.document, undefined);
+  assert.deepEqual(attachment.data?.target, target);
+  const fetched = await adapter.fetch(attachment, context);
+  assert.equal(fetched.access.status, "available"); assert.equal(fetched.document?.body, original);
+  assert.equal(fetched.document?.contentType, "application/pdf"); assert.equal(fetched.document?.requestedUrl, share);
+  const normalized = await adapter.normalize(fetched, context);
+  assert.equal(normalized.kind, "document"); assert.match(normalized.text, /Corporate portfolio/);
+  assert.equal(normalized.metadata.discoveredOn, "https://example.com/");
+  assert.equal(normalized.metadata.linkText, "Portfolio"); assert.equal(normalized.metadata.requestedUrl, share);
+  assert.notEqual(normalized.identity?.status, "matched"); assert.equal(normalized.metadata.publicDisplayPermitted, false);
+  const restricted = createPageAdapter({ id: "restricted-developer", name: "Developer", domains: ["example.com"], kind: "news" });
+  const outside = await restricted.fetch(attachment, context);
+  assert.equal(outside.access.status, "error"); assert.equal(outside.document, undefined); assert.equal(downloads, 1);
+});
+
+test("Drive viewer HTML is never a configured developer PDF or a reason to open an authenticated browser", async () => {
+  const share = "https://drive.google.com/file/d/AbCdEfGhIjKlMnOpQrStUvWxYz012345/view";
+  const domains = ["drive.google.com", "drive.usercontent.google.com"];
+  const adapter = createPageAdapter({ id: "developer-viewer", name: "Developer", domains, kind: "news" });
+  const viewer = { url: share, requestedUrl: share, fetchedAt, status: 200, headers: {}, contentType: "text/html", body: Buffer.from("<title>Sign in</title><main>Preview only</main>") };
+  const context: ConnectorContext = { settings: { renderJavaScript: true }, permissions: { automatedCollection: true },
+    http: { async request(url) { assert.match(url, /^https:\/\/drive\.google\.com\/uc\?/); return { access: { status: "available", message: "Viewer", checkedAt: fetchedAt }, document: viewer }; } },
+    browser: { securityPolicy: "public-network-only", async capture() { throw new Error("A viewer/login/CAPTCHA cannot trigger a browser bypass"); } } };
+  const record = { externalId: share, url: share, kind: "document" as const };
+  for (const candidate of [record, { ...record, document: viewer }]) {
+    const fetched = await adapter.fetch(candidate, context);
+    assert.equal(fetched.access.status, "needs_user_action"); assert.equal(fetched.document, undefined);
+    await assert.rejects(adapter.normalize(fetched, context), /Cannot normalize source access state/);
+  }
 });

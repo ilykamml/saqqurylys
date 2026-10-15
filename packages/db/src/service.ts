@@ -12,6 +12,8 @@ import { getPool } from './client.js';
 import { readCatalog, readCompany, readJob, readMaterial, readProject, readReferenceRows, readReport } from './reads.js';
 import type { LegalChunk } from '../../analysis-contracts/src/types.js';
 import { recordOfferFactsInState } from './offer-facts.js';
+import { projectReport, type ReportProjectionSource } from './report-projection.js';
+import type { DurableJob } from '../../domain/src/index.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -79,6 +81,17 @@ function publicMaterial(material: Material): Material {
   }
   result.metadata = publicMetadata(result.metadata);
   return result;
+}
+
+/** Source observations can contain private source assertions; job DTOs expose progress, not those assertions. */
+function publicJob(job: DurableJob): DurableJob {
+  const privateKeys: Record<string, true> = { namedCompanyClaims: true, namedParticipants: true, developerLinks: true, selfIdentification: true };
+  const redact = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(redact);
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([key]) => !privateKeys[key]).map(([key, child]) => [key, redact(child)]));
+    return value;
+  };
+  return { ...job, payload: redact(job.payload) as DurableJob['payload'], result: redact(job.result) };
 }
 
 export function projectSummary(project: Project): ProjectSummary {
@@ -160,7 +173,7 @@ export async function getMaterialsForReport(reportId: string): Promise<Material[
   const report=await readReport(reportId);if(!report)return [];
   const versions=[...new Set([...report.inputVersionIds,...report.body.source_versions])];
   const evidence=report.body.findings.flatMap(f=>f.evidenceIds);
-  if(!getConfig().demoMode){const result=await getPool().query<{payload:Material}>("SELECT DISTINCT m.payload FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return result.rows.map(row=>publicMaterial(row.payload));}
+  if(!getConfig().demoMode){const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT DISTINCT m.payload,r.analysis_body FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);return publicMaterial(row.payload);});}
   return (await readState()).materials.filter(m=>m.versions.some(v=>versions.includes(v.sourceVersionId)||v.fragments.some(e=>evidence.includes(e.id)))).map(publicMaterial);
 }
 export async function getPublicMaterialFile(id: string, versionId?: string): Promise<{bytes:Uint8Array;contentType:string;filename:string}|null> {
@@ -183,7 +196,7 @@ export async function compareProjects(ids: string[]): Promise<Comparison> {
 }
 export async function getRegions() { return readReferenceRows('regions'); }
 export async function getSources() { return readReferenceRows('sources'); }
-export async function getJobs() { return (await readReferenceRows('jobs')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,500); }
+export async function getJobs() { return (await readReferenceRows('jobs')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,500).map(publicJob); }
 export async function getSignals() { return readReferenceRows('signals'); }
 export async function getSignal(id: string, options?: {versionId?:string}): Promise<Signal|null> {
   const signal = (await getSignals()).find(s => s.id === id);
@@ -202,7 +215,7 @@ export async function getAdminOverview(): Promise<AdminOverview> {
   return {regions,sources,jobs,signals,identityQueue,audit,mode:getConfig().demoMode?'demo':'production'};
 }
 
-export async function getJob(id:string) { return readJob(id); }
+export async function getJob(id:string) { const job=await readJob(id);return job?publicJob(job):null; }
 export async function getAdminProjects(actor:Actor,filters:CatalogFilters={}):Promise<CatalogResult>{
   authorize(actor);
   if(!getConfig().demoMode)return readCatalog(filters,true);
@@ -489,6 +502,7 @@ export async function splitProject(actor: Actor, input: SplitProjectInput): Prom
     const before=structuredClone(original);const now=new Date().toISOString();const id=randomUUID();
     const selected=new Set(input.partIds);const materials=new Set(input.materialIds);
     const project:Project={...structuredClone(original),id,name:input.name.trim(),formerNames:[],parts:original.parts.filter(p=>selected.has(p.id)),participants:original.participants.filter(p=>p.partIds.some(id=>selected.has(id))).map(p=>({...p,id:randomUUID(),projectId:id,partIds:p.partIds.filter(id=>selected.has(id))})),geometries:[],deadlines:original.deadlines.filter(d=>d.partIds.length>0&&d.partIds.every(id=>selected.has(id))),bases:original.bases.filter(b=>b.partIds.length>0&&b.partIds.every(id=>selected.has(id))),materialIds:[...materials],timeline:original.timeline.filter(e=>e.partIds.length>0&&e.partIds.every(id=>selected.has(id))),report:{status:'missing',lastError:null,report:null,history:[]},risk:null,score:null,zone:null,unknownCount:6,reportAt:null,updateStatus:'missing',point:null,createdAt:now,updatedAt:now,redirectedTo:null};
+    delete project.namedCompanyPrimaryClaimId;
     original.parts=original.parts.filter(p=>!selected.has(p.id));original.deadlines=original.deadlines.filter(d=>!project.deadlines.some(p=>p.id===d.id));original.bases=original.bases.filter(b=>!project.bases.some(p=>p.id===b.id));original.timeline=original.timeline.filter(e=>!project.timeline.some(p=>p.id===e.id));original.materialIds=original.materialIds.filter(id=>!materials.has(id));original.report.status='queued';original.updateStatus='queued';
     for(const participation of original.participants)participation.partIds=participation.partIds.filter(id=>!selected.has(id));
     original.participants=original.participants.filter(p=>p.partIds.length>0);

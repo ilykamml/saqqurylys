@@ -18,7 +18,6 @@ import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import type { Actor, Source } from '../../domain/src/index.js';
 import { requireDatabaseUrl } from '../../config/src/index.js';
 import type { PipelineResult } from '../../../apps/analysis/src/pipeline.js';
-import { analysisRepository } from './analysis-repository.js';
 import { closeDatabase, getPool } from './client.js';
 import type { IngestSourceResult } from './ingest.js';
 import { migrate } from './migrate.js';
@@ -87,12 +86,13 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
     assert.match(port, /^\d+$/);
     process.env.REDIS_URL = `redis://127.0.0.1:${port}/0`;
     // LocalStorage is created at module initialization. Import its consumers only after the isolated environment is set.
-    const [{ processAnalysisJob }, { scheduleDueJobs }, { ingestSourceRecord }, { cancelJob, retryJob }, { LocalStorage, storage }] = await Promise.all([
+    const [{ processAnalysisJob }, { scheduleDueJobs }, { ingestSourceRecord }, { cancelJob, retryJob }, { LocalStorage, storage }, { analysisRepository }] = await Promise.all([
       import('../../../apps/analysis/src/pipeline.js'),
       import('../../../apps/collector/src/worker.js'),
       import('./ingest.js'),
       import('./service.js'),
       import('./storage.js'),
+      import('./analysis-repository.js'),
     ]);
     assert.ok(storage instanceof LocalStorage);
     assert.equal(storage.root, directory);

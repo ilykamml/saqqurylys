@@ -1,4 +1,4 @@
-import { createPlaywrightBrowserBridge, SafeHttpClient } from '../../../packages/connectors/src/index.js';
+import { createPlaywrightBrowserBridge, DEFAULT_HTTP_LIMITS, documentByteLimit, SafeHttpClient } from '../../../packages/connectors/src/index.js';
 import type { ConnectorContext } from '../../../packages/connectors/src/types.js';
 import type { Source } from '../../../packages/domain/src/index.js';
 import { sourceCredentials } from './targets.js';
@@ -12,9 +12,9 @@ export function createConnectorContext(source: Source, signal?: AbortSignal): Co
   const ads = ['meta-ads', 'google-ads'].includes(source.adapterId);
   const renderedPage = (source.adapterId === 'developer-page' || source.adapterId.startsWith('developer-')) && source.config.renderJavaScript === true && pageHosts.length > 0;
   return {
-    http: { request: (url, options = {}) => httpClient.request(url, { ...options, limits: { ...options.limits,
+    http: { request: (url, options = {}) => httpClient.request(url, { ...options, documentMaxBytes: documentByteLimit(options.documentMaxBytes), limits: { ...options.limits,
       minIntervalMs: Math.max(source.schedule.minDelayMs, options.limits?.minIntervalMs || 0),
-      maxBytes: Math.min(30 * 1024 * 1024, options.limits?.maxBytes || 30 * 1024 * 1024) } }) },
+      maxBytes: Math.min(30 * 1024 * 1024, options.limits?.maxBytes ?? DEFAULT_HTTP_LIMITS.maxBytes) } }) },
     signal, settings: source.config, credentials: sourceCredentials(source),
     permissions: { automatedCollection: source.config.automatedCollection === true, aiUse: source.config.aiUse === true, publicDisplay: source.config.publicDisplay === true },
     confirmedDomains: Array.isArray(source.config.confirmedDomains) ? source.config.confirmedDomains.filter((value): value is string => typeof value === 'string') : [],

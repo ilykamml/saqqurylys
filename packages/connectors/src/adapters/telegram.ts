@@ -3,7 +3,7 @@ import { z } from "zod";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, sourceAccess, sourceCoverage } from "../common.js";
 import { decodeText, extractHtml } from "../extraction.js";
 import { canonicalUrl, contentHashes, sha256 } from "../hash.js";
-import { extractStructuredFacts, parseSourceDate } from "../facts.js";
+import { extractBuildingFacts, extractStructuredFacts, parseSourceDate } from "../facts.js";
 import { validatePublicUrl } from "../http.js";
 import { matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
 import { bestImageSrcset, createImageCandidate } from "../image-candidates.js";
@@ -105,7 +105,7 @@ async function discoverTelegramChannels(target: SourceTarget, context: Connector
   const limitations = new Set(COVERAGE.limitations);
   let unavailable: DiscoveryResult["access"] | undefined;
   for (const query of [...new Set(queries)]) {
-    const result = await publicWebSearchAdapter.discover({ query, target, domain: "t.me", limit: 40 }, { ...context, settings: { maxQueries: 1 } });
+    const result = await publicWebSearchAdapter.discover({ query, target, domain: "t.me", limit: 40 }, { ...context, settings: { maxQueries: 1, maxLandingPages: 0 } });
     for (const limitation of result.coverage.limitations) limitations.add(limitation);
     if (result.access.status !== "available" && result.access.status !== "no_coverage") {
       unavailable ??= result.access;
@@ -130,12 +130,6 @@ function postIdentity(post: TelegramPost, target: SourceTarget): SourceIdentityM
     reasons: ["В превью есть изображение без извлеченного текста; принадлежность требует проверки самого медиа, а не строки поиска или имени канала."] } : identity;
 }
 
-const BUILDING_FACTS = [
-  { kind: "floors", unit: "floor", maximum: 200, pattern: /(?:этажность|қабаттылық)\s*[:–-]?\s*(\d{1,3})(?!\d)|(?<!\d)(\d{1,3})\s*[-–]?\s*(?:этаж(?:ей|а|ный|ное|ных)?|қабат(?:ты)?)(?!\p{L})/giu },
-  { kind: "apartments", unit: "apartment", maximum: 100_000, pattern: /(?<!\d)(\d{1,6})\s*(?:квартир(?:а|ы)?|пәтер)(?!\p{L})/giu },
-  { kind: "area", unit: "m2", maximum: 10_000_000, pattern: /(?:общая\s+площадь|площадь(?:\s+квартиры)?|ауданы)\s*[:–-]?\s*(\d{1,7}(?:[.,]\d{1,2})?)\s*(?:м[²2]|кв\.?\s*м)(?!\p{L})/giu },
-] as const;
-
 /** Keep original offsets while excluding other explicitly named ЖК sections and unresolved identities. */
 function postPublication(post: TelegramPost, target: SourceTarget | undefined, identity: SourceIdentityMatch | undefined): Record<string, unknown> {
   if (!target || identity?.status !== "matched" || identity.subject?.type !== "project") return {};
@@ -149,11 +143,7 @@ function postPublication(post: TelegramPost, target: SourceTarget | undefined, i
   const facts = extractStructuredFacts({ text, sourceUrl: post.url });
   const dates = facts.dates.filter(date => /^(?:planned_completion|as_of|issued_at|signed_at)$/.test(date.kind));
   const participants = facts.participants.filter(participant => !participant.name || !/@|https?:|телефон|whatsapp|ИИН|IIN|ЖСН|(?:\+?\d[\s()-]*){10,}/iu.test(participant.name));
-  const building = BUILDING_FACTS.flatMap(rule => [...text.matchAll(rule.pattern)].flatMap(match => {
-    const value = Number((match[1] ?? match[2])!.replace(",", "."));
-    return value > 0 && value <= rule.maximum ? [{ kind: rule.kind, value, unit: rule.unit,
-      provenance: { sourceUrl: post.url, locator: `text:offset:${match.index}-${match.index + match[0].length}`, quote: match[0] } }] : [];
-  })).slice(0, 100);
+  const building = extractBuildingFacts({ text, sourceUrl: post.url });
   // A publication timestamp alone never turns a narrative or contact-only post into a public fact.
   const publication = publicFactualProjection({ sourceUrl: post.url, text, dates, participants, ...(building.length ? { fields: { building } } : {}) });
   const projection = publication.publicProjection as { provenance: unknown[] } | undefined;

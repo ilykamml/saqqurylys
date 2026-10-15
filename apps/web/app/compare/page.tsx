@@ -37,7 +37,7 @@ export default async function ComparePage({ searchParams }: { searchParams: Prom
     { label: t.payments, cells: projects.map((_, index) => cell(publishedMaterialViews[index]!.terms.map(term => term.text).join("\n"), publishedMaterialViews[index]!.terms.map(term => ({ href: term.href, label: term.title })))) },
     { label: t.strengths, cells: projects.map(project => cell(project.report.report?.body.strengths.join("\n") ?? "")) },
     { label: t.concerns, cells: projects.map(project => cell(project.report.report?.body.concerns.join("\n") ?? "")) },
-    { label: t.unknowns, cells: projects.map(project => cell(project.report.report?.body.unknowns.join("\n") ?? "")) },
+    { label: t.unknowns, cells: projects.map(project => cell(project.report.report?.body.unknowns.map(statement => statement.text).join("\n") ?? "")) },
     { label: t.changes, cells: projects.map(project => cell(project.report.report?.body.changes_since_previous.join("\n") ?? "")) },
     { label: t.score, cells: projects.map(project => cell(project.risk ? (project.risk.score === 0 && project.risk.unknownCount >= 6 ? (lang === "kz" ? "Мәлімет жеткіліксіз" : "Недостаточно данных") : `${project.risk.score}\n${t.unknowns}: ${project.risk.unknownCount}`) : t.notEstablished)) },
     { label: t.freshness, cells: projects.map(project => cell(`${date(project.report.report?.publishedAt, lang)}\n${label(project.report.status, lang)}\n${t.cutoff}: ${date(project.report.report?.observationCutoffAt, lang)}`, project.report.report ? [{ href: href(`/reports/${encodeURIComponent(project.report.report.id)}`, lang), label: `${t.report} — ${t.version} ${project.report.report.version}` }] : [])) },

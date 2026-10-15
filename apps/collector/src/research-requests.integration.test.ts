@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,12 +9,20 @@ import test from 'node:test';
 import { Worker } from 'bullmq';
 import Redis from 'ioredis';
 import pg from 'pg';
+import { z } from 'zod';
 import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
 import type { DurableJob, Project } from '../../../packages/domain/src/index.js';
 import type { DiscoveryInput, DiscoveryResult, FetchResult, SourceRecord } from '../../../packages/connectors/src/types.js';
 import { createDemoData, createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import type { ResearchProgress } from '../../../packages/db/src/research-requests.js';
+import { legalNameKey } from '../../../packages/connectors/src/legal-identity.js';
+import { mockPublicHttp } from '../../../packages/connectors/src/test-support/http.js';
+import { pdfFixture } from '../../../packages/connectors/src/test-support/pdf.js';
+import { searchPreview } from './search-preview.js';
+import type { PreviewEvent } from './search-preview.js';
+import { namedCompanyClaims } from '../../../packages/db/src/named-company-resolution.js';
+import { projectTarget } from './targets.js';
 
 const execute = promisify(execFile);
 
@@ -304,6 +312,423 @@ test('admin research without a preexisting project persists first native materia
                 await mutateState(state=>{state.materials.find(item=>item.id===material.id)!.metadata=originalMetadata;},{scope:{materialIds:[material.id]}});
               }
             });
+          }
+        });
+        await st.test('a landing not requested because of the pass budget is fetched on the resumed pass', async caseTest => {
+          const original = (await readState({ sourceIds: [source.id, 'homeportal-search'] })).sources;
+          const originalWeb = original.find(candidate => candidate.id === source.id)!;
+          const originalNative = original.find(candidate => candidate.id === 'homeportal-search')!;
+          await mutateState(state => {
+            const webSource = state.sources.find(candidate => candidate.id === source.id)!;
+            webSource.schedule.maxRequestsPerRun = 2;
+            webSource.config = { ...webSource.config, maxQueries: 1 };
+            state.sources.find(candidate => candidate.id === 'homeportal-search')!.discoveryEnabled = false;
+          }, { scope: { sourceIds: [source.id, 'homeportal-search'] } });
+          try {
+            const name = 'Речной Бюджет 730';
+            const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name, cityId: 'oskemen' });
+            await runCollectionJob(request.id);
+            const child = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2 AND payload->'payload'->>'operation'='research-source'", [source.id, request.id])).rows[0]!.payload;
+            const landing = `https://example.org/pass-budget/${request.id}`;
+            const calls: string[] = [];
+            const { SafeHttpClient } = await import('../../../packages/connectors/src/index.js');
+            caseTest.mock.method(SafeHttpClient.prototype, 'request', async (url: string) => {
+              calls.push(url);
+              const now = new Date().toISOString();
+              if (new URL(url).hostname.includes('duckduckgo')) return { access: { status: 'forbidden' as const, message: 'Captured index denial', checkedAt: now, httpStatus: 403 } };
+              const index = new URL(url).hostname === 'www.bing.com';
+              assert.ok(index || url === landing);
+              const text = index
+                ? `<rss><channel><item><title>${name} в Оскемене</title><link>${landing}</link><description>${name} в Оскемене — жилой комплекс.</description></item></channel></rss>`
+                : `<html><title>${name}</title><main><h1>${name}</h1><p>${name} в Оскемене. Цена от 650000 тенге за м2.</p></main></html>`;
+              return { access: { status: 'available' as const, message: 'Captured source response', checkedAt: now },
+                document: { body: new TextEncoder().encode(text), url, requestedUrl: url, contentType: index ? 'application/rss+xml' : 'text/html', fetchedAt: now, status: 200, headers: {} } };
+            });
+            await runCollectionJob(child.id);
+            assert.equal(calls.includes(landing), false, 'The first pass used its budget on actual search requests, not the landing');
+            const paused = (await readState({ jobIds: [child.id] })).jobs[0]!;
+            assert.equal(paused.status, 'queued');
+            assert.equal((await readResearchRequest(request.id))!.materialCount, 0);
+            await runCollectionJob(child.id);
+            const resumed = (await readResearchRequest(request.id))!;
+            assert.equal(calls.filter(url => url === landing).length, 1, 'The next pass must make the previously deferred actual request');
+            assert.equal(resumed.materials.some(material => material.association === 'confirmed'), true);
+          } finally {
+            await mutateState(state => {
+              const webSource = state.sources.find(candidate => candidate.id === source.id)!;
+              webSource.schedule = originalWeb.schedule; webSource.config = originalWeb.config;
+              state.sources.find(candidate => candidate.id === 'homeportal-search')!.discoveryEnabled = originalNative.discoveryEnabled;
+            }, { scope: { sourceIds: [source.id, 'homeportal-search'] } });
+          }
+        });
+        await st.test('company collection resumes when a non-native project page establishes the company after the first empty lookup', async caseTest => {
+          const companySource = createSources().find(source => source.id === 'gov4c-legal')!;
+          companySource.enabled = true; companySource.discoveryEnabled = true; companySource.schedule.minDelayMs = 0;
+          companySource.config = { ...companySource.config, automatedCollection: true, aiUse: false };
+          const nativeEnabled = (await readState({ sourceIds: ['homeportal-search'] })).sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled;
+          await mutateState(state => {
+            state.sources.push(companySource);
+            state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = false;
+          }, { scope: { sourceIds: ['homeportal-search', companySource.id] } });
+          try {
+            const projectName = 'Поздний Речной Берег 729';
+            const companyName = 'ТОО «Поздний Застройщик 729»';
+            const bin = '987654321098';
+            const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: projectName, cityId: 'oskemen' });
+            await runCollectionJob(request.id);
+            const children = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rows.map(row => row.payload);
+            const companyJob = children.find(job => job.sourceId === companySource.id)!;
+            const webJob = children.find(job => job.sourceId === source.id)!;
+            await runCollectionJob(companyJob.id);
+            assert.equal((await readState({ jobIds: [companyJob.id] })).jobs[0]!.status, 'needs_configuration');
+
+            const url = `https://example.org/late-company/${request.id}`;
+            const html = `<html><title>${projectName}</title><main><h1>${projectName}</h1><p>${projectName} в Оскемене. Застройщик ${companyName}, БИН ${bin}.</p></main></html>`;
+            const fetchedAt = new Date().toISOString();
+            const document = { body: new TextEncoder().encode(html), url, requestedUrl: url, contentType: 'text/html', fetchedAt, status: 200, headers: {} };
+            const web = getAdapter(source.adapterId)!;
+            caseTest.mock.method(web, 'discover', async (input: DiscoveryInput = {}): Promise<DiscoveryResult> => ({
+              access: { status: 'available', message: 'Captured non-native project page', checkedAt: fetchedAt },
+              records: [{ externalId: request.id, url, kind: 'project', document, data: { target: input.target } }],
+              coverage: { complete: false, description: 'Captured project source', limitations: [] },
+            }));
+            await runCollectionJob(webJob.id);
+            const projectId = (await readResearchRequest(request.id))!.projectId!;
+            const project = (await readState({ projectIds: [projectId] })).projects.find(project => project.id === projectId)!;
+            assert.equal(project.participants.some(participant => participant.confirmed), true, 'The fetched page established a real project participant before the registry is resumed');
+            assert.equal((await readState({ jobIds: [companyJob.id] })).jobs[0]!.status, 'queued', 'A registry that lacked BIN must resume after another source establishes the participant');
+
+            const registry = getAdapter(companySource.adapterId)!;
+            const discoverCompany = registry.discover.bind(registry);
+            const lookups: string[] = [];
+            caseTest.mock.method(registry, 'discover', async (input: DiscoveryInput = {}, context: Parameters<typeof discoverCompany>[1]) => discoverCompany(input, { ...context, http: { async request(url: string) {
+              assert.equal(new URL(url).searchParams.get('bin'), bin);
+              lookups.push(url);
+              const at = new Date().toISOString();
+              return { access: { status: 'available' as const, message: 'Captured official exact BIN response', checkedAt: at },
+                document: { body: new TextEncoder().encode(JSON.stringify({ resultCode: '1', organization: companyName })), url, requestedUrl: url, contentType: 'application/json', fetchedAt: at, status: 200, headers: {} } };
+            } } }));
+            await runCollectionJob(companyJob.id);
+            const detail = (await readResearchRequest(request.id))!;
+            assert.equal(detail.materials.some(material => material.sourceName === companySource.name && material.association === 'confirmed'), true);
+            assert.equal(lookups.length, 1);
+            await reconcileResearchRequest(request.id);
+            assert.equal((await readState({ jobIds: [companyJob.id] })).jobs[0]!.status, 'completed', 'A completed lookup is not rescheduled for the same participant');
+          } finally {
+            await mutateState(state => {
+              const retained = state.sources.find(source => source.id === companySource.id)!;
+              retained.enabled = false; retained.discoveryEnabled = false;
+              state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = nativeEnabled;
+            }, { scope: { sourceIds: [companySource.id, 'homeportal-search'] } });
+          }
+        });
+        await st.test('late source-named companies resolve through bounded registry lookup without crossing concurrent project claims', async caseTest => {
+          const dataSource = createSources().find(source => source.id === 'data-egov')!;
+          const checkSource = createSources().find(source => source.id === 'gov4c-legal')!;
+          for (const item of [dataSource, checkSource]) { item.enabled = true; item.discoveryEnabled = true; item.schedule.minDelayMs = 0; item.config = { ...item.config, automatedCollection: true, aiUse: false }; }
+          const nativeEnabled = (await readState({ sourceIds: ['homeportal-search'] })).sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled;
+          await mutateState(state => {
+            state.sources.push(dataSource);
+            Object.assign(state.sources.find(source => source.id === checkSource.id)!, checkSource);
+            state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = false;
+          }, { scope: { sourceIds: ['homeportal-search', checkSource.id] } });
+          try {
+            // Storage-dependent modules must load after this test's isolated STORAGE_DIR/DATABASE_URL boundary.
+            const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
+            const { getJob, getMaterial } = await import('../../../packages/db/src/service.js');
+            const web = getAdapter(source.adapterId)!;
+            const discoverWeb = web.discover.bind(web);
+            const registry = getAdapter(dataSource.adapterId)!;
+            const discoverRegistry = registry.discover.bind(registry);
+            const names = ['ТОО «Cronus Stroy 731»', 'ТОО «Соседний застройщик 732»'];
+            const bins = ['220740007731', '220740007732'];
+            const projectNames = ['Viva Park 731', 'Соседний Берег 732'];
+            const articleUrl = 'https://www.gov.kz/memleket/entities/test/press/news/details/named-company-731';
+            const html = `<html><title>Долевое строительство в Оскемене</title><main><h1>Долевое строительство в Оскемене</h1><p>${names[0]} по ЖК «${projectNames[0]}»;</p><p>${names[1]} по ЖК «${projectNames[1]}»;</p></main><footer>Оператор персональных данных ТОО «Приватный оператор 731». PRIVATE_OPERATOR_PROSE</footer></html>`;
+            let currentHtml = html;
+            caseTest.mock.method(web, 'discover', async (input: DiscoveryInput = {}): Promise<DiscoveryResult> => {
+              const at = new Date().toISOString();
+              const document = { body: new TextEncoder().encode(currentHtml), url: articleUrl, requestedUrl: articleUrl, contentType: 'text/html', fetchedAt: at, status: 200, headers: {} };
+              return { access: { status: 'available', message: 'Captured target-scoped official company assertions', checkedAt: at },
+                records: [{ externalId: articleUrl, url: articleUrl, kind: 'news', document, data: { target: input.target } }],
+                coverage: { complete: false, description: 'Captured official article', limitations: [] } };
+            });
+            const lookups: string[] = [];
+            let rowsFor = (name: string): unknown[] => {
+              const index = names.findIndex(candidate => legalNameKey(candidate) === legalNameKey(name));
+              assert.ok(index >= 0, 'Only actual target-local legal names can reach the registry');
+              return [...(index === 0 ? [{ bin: '220740007799', id: '799', nameru: 'ТОО «Неподходящий результат 799»', statusru: 'Зарегистрирован' }] : []),
+                { bin: bins[index], id: String(731 + index), nameru: names[index], statusru: 'Зарегистрирован' }];
+            };
+            let beforeResponse: (() => Promise<void>) | undefined;
+            let gated = false;
+            caseTest.mock.method(registry, 'discover', async (input: DiscoveryInput = {}, context: Parameters<typeof discoverRegistry>[1]) => {
+              assert.equal(input.target, undefined); assert.equal(input.externalIds, undefined); assert.equal(input.limit, 5);
+              assert.ok(input.query); lookups.push(input.query!);
+              if (beforeResponse) await beforeResponse();
+              return discoverRegistry(input, { ...context, credentials: gated ? {} : { apiKey: 'fixture-private-key' }, http: { async request(url: string) {
+                const parsed = new URL(url); const query = JSON.parse(parsed.searchParams.get('source')!);
+                assert.equal(query.size, 5); assert.equal(query.query.match, undefined, 'No BIN/project target may override the legal-name lookup');
+                const at = new Date().toISOString();
+                return { access: { status: 'available' as const, message: 'Captured full bounded registry response', checkedAt: at },
+                  document: { body: new TextEncoder().encode(JSON.stringify(rowsFor(input.query!))), url, requestedUrl: url, contentType: 'application/json', fetchedAt: at, status: 200, headers: {} } };
+              } } });
+            });
+            const requests = await Promise.all(projectNames.map(name => createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name, cityId: 'oskemen' })));
+            const jobs: DurableJob[][] = [];
+            for (const request of requests) {
+              await runCollectionJob(request.id);
+              jobs.push((await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rows.map(row => row.payload));
+            }
+            const dataJobs = jobs.map(items => items.find(job => job.sourceId === dataSource.id)!);
+            const checkJobs = jobs.map(items => items.find(job => job.sourceId === checkSource.id)!);
+            const webJobs = jobs.map(items => items.find(job => job.sourceId === source.id)!);
+            for (const job of [...dataJobs, ...checkJobs]) await runCollectionJob(job.id);
+            assert.deepEqual(lookups, [], 'An initial no-company research must not query the residential project name as a legal name');
+            const noNameResult = (await readState({ jobIds: [dataJobs[0]!.id] })).jobs.find(job => job.id === dataJobs[0]!.id)!.result;
+            const progressSchema = z.object({ targets: z.array(z.unknown()).optional(), nameOutcomes: z.array(z.object({ status: z.string() })).optional() });
+            const noNameProgress = progressSchema.parse(noNameResult);
+            await Promise.all(webJobs.map(job => runCollectionJob(job.id)));
+            for (let index = 0; index < requests.length; index++) {
+              const state = await readState({ jobIds: [webJobs[index]!.id, dataJobs[index]!.id] });
+              const observed = namedCompanyClaims(state.jobs.find(job => job.id === webJobs[index]!.id)!);
+              assert.deepEqual(observed.map(claim => [claim.name, claim.bin, claim.role]), [[names[index], null, 'mentioned']]);
+              const resumed = state.jobs.find(job => job.id === dataJobs[index]!.id)!;
+              assert.equal(resumed.status, 'queued');
+              const resumedProgress = progressSchema.parse(resumed.result);
+              assert.deepEqual(resumedProgress.targets, noNameProgress.targets, 'Late names wake the same child without resetting discovery targets');
+            }
+            const original = (await getPool().query<{ payload: unknown }>("SELECT v.payload FROM source_versions v JOIN source_records r ON r.id=v.source_record_id WHERE r.source_id=$1 AND r.external_id=$2 ORDER BY v.id", [source.id, articleUrl])).rows.map(row => row.payload);
+            const materialId = (await getPool().query<{ material_id: string }>('SELECT material_id FROM source_records WHERE source_id=$1 AND external_id=$2', [source.id, articleUrl])).rows[0]!.material_id;
+            const originalMaterialVersions = (await readState({ materialIds: [materialId] })).materials.find(material => material.id === materialId)!.versions;
+            await Promise.all(dataJobs.map(job => runCollectionJob(job.id)));
+            for (let index = 0; index < requests.length; index++) {
+              const detail = (await readResearchRequest(requests[index]!.id))!;
+              const state = await readState({ projectIds: [detail.projectId!], jobIds: [dataJobs[index]!.id, checkJobs[index]!.id] });
+              const project = state.projects.find(project => project.id === detail.projectId)!;
+              assert.deepEqual(project.participants.map(participant => [participant.bin, participant.role, participant.confirmed]), [[bins[index], 'mentioned', true]]);
+              assert.equal(project.companyId, null); assert.equal(project.companyName, 'Компания не установлена');
+              assert.deepEqual(projectTarget(project, state.companies).developerNames, []);
+              assert.deepEqual(projectTarget(project, state.companies).bins, [bins[index]]);
+              assert.match(project.participants[0]!.basis, /role-source:sv-/); assert.match(project.participants[0]!.basis, /registry:sv-/);
+              assert.equal(state.jobs.find(job => job.id === checkJobs[index]!.id)!.status, 'queued', 'The ordinary late-BIN path must now schedule company checks');
+              const dataProgress = progressSchema.parse(state.jobs.find(job => job.id === dataJobs[index]!.id)!.result);
+              assert.deepEqual(dataProgress.nameOutcomes?.map(outcome => outcome.status), ['resolved']);
+              const company = state.companies.find(company => company.legalEntities.some(entity => entity.bin === bins[index]))!;
+              assert.deepEqual(company.projectIds, [project.id], 'A common source document must not cross-link neighboring project companies');
+            }
+            assert.deepEqual(lookups.slice().sort(), names.slice().sort());
+            const check = getAdapter(checkSource.adapterId)!; const discoverCheck = check.discover.bind(check);
+            const checkedBins: string[] = [];
+            caseTest.mock.method(check, 'discover', async (input: DiscoveryInput = {}, context: Parameters<typeof discoverCheck>[1]) => discoverCheck(input, { ...context, http: { async request(url: string) {
+              const bin = new URL(url).searchParams.get('bin')!; assert.ok(bins.includes(bin)); checkedBins.push(bin);
+              const at = new Date().toISOString();
+              return { access: { status: 'available' as const, message: 'Captured ordinary exact-BIN company check', checkedAt: at },
+                document: { body: new TextEncoder().encode(JSON.stringify({ resultCode: '1', organization: names[bins.indexOf(bin)] })), url, requestedUrl: url, contentType: 'application/json', fetchedAt: at, status: 200, headers: {} } };
+            } } }));
+            for (const job of checkJobs) await runCollectionJob(job.id);
+            assert.deepEqual(checkedBins.slice().sort(), bins.slice().sort());
+            const registryRecords = await getPool().query<{ project_id: string | null; material_id: string }>('SELECT project_id,material_id FROM source_records WHERE source_id=$1', [dataSource.id]);
+            assert.ok(registryRecords.rows.length >= 3, 'Every bounded candidate is inspected/preserved, not just a convenient first row');
+            for (const record of registryRecords.rows) {
+              assert.equal(record.project_id, null);
+              const material = (await readState({ materialIds: [record.material_id] })).materials.find(material => material.id === record.material_id)!;
+              assert.equal(material.links.some(link => link.subject.type === 'project'), false, 'A registry entry does not prove a project/developer role');
+            }
+            assert.deepEqual((await getPool().query<{ payload: unknown }>("SELECT v.payload FROM source_versions v JOIN source_records r ON r.id=v.source_record_id WHERE r.source_id=$1 AND r.external_id=$2 ORDER BY v.id", [source.id, articleUrl])).rows.map(row => row.payload), original);
+            assert.deepEqual((await readState({ materialIds: [materialId] })).materials.find(material => material.id === materialId)!.versions, originalMaterialVersions);
+            assert.equal(JSON.stringify((await getJob(webJobs[0]!.id))!.result).includes('namedCompanyClaims'), false);
+            assert.equal(JSON.stringify((await getMaterial(materialId))!.metadata).includes('namedParticipants'), false);
+            for (const request of requests) await reconcileResearchRequest(request.id);
+            assert.equal(lookups.length, 2, 'Processed legal names never repeat during reconciliation');
+
+            await caseTest.test('developer role, corporate self-name and registry BIN use three separately preserved sources', async selfTest => {
+              const name = 'ТОО «Собственное имя 739»'; const projectName = 'Корпоративный Парк 739'; const bin = '220740007739';
+              const projectUrl = 'https://project.example/corporate-park-739'; const corporateUrl = 'https://builder.example/about';
+              const parentHtml = `<html><title>${projectName}</title><main><h1>ЖК ${projectName}</h1><p>ЖК ${projectName} в Оскемене.</p></main><footer><a href="${corporateUrl}">О застройщике</a></footer></html>`;
+              const corporateHtml = `<html><title>О компании</title><main><h1>О компании</h1><p>PRIVATE_CORPORATE_PROSE</p></main><footer><p>${name}</p></footer></html>`;
+              rowsFor = query => { assert.equal(query, name); return [{ bin, nameru: name, id: '739', statusru: 'Зарегистрирован' }]; };
+              selfTest.mock.method(web, 'discover', async (input: DiscoveryInput = {}, context: Parameters<typeof discoverWeb>[1]) => discoverWeb(input, {
+                ...context, settings: { ...context?.settings, maxQueries: 1 }, http: { async request(url: string) {
+                  const host = new URL(url).hostname; const index = host === 'www.bing.com'; const lite = host === 'lite.duckduckgo.com';
+                  assert.ok(index || lite || url === projectUrl || url === corporateUrl, 'Only the bounded search, project and its developer link may be fetched');
+                  const body = lite ? '<html><div class="no-results">No results found</div></html>'
+                    : index ? `<rss><channel><item><title>${projectName} в Оскемене</title><link>${projectUrl}</link><description>${projectName} в Оскемене</description></item></channel></rss>`
+                      : url === projectUrl ? parentHtml : corporateHtml;
+                  const at = new Date().toISOString();
+                  return { access: { status: 'available' as const, message: 'Captured project and corporate self-identification documents', checkedAt: at },
+                    document: { body: new TextEncoder().encode(body), url, requestedUrl: url, contentType: index ? 'text/xml' : 'text/html', fetchedAt: at, status: 200, headers: {} } };
+                } },
+              }));
+              const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: projectName });
+              await runCollectionJob(request.id);
+              const children = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rows.map(row => row.payload);
+              const dataJob = children.find(job => job.sourceId === dataSource.id)!; const webJob = children.find(job => job.sourceId === source.id)!;
+              await runCollectionJob(dataJob.id); await runCollectionJob(webJob.id);
+              const collected = (await readResearchRequest(request.id))!;
+              const before = await readState({ jobIds: [webJob.id], materialIds: collected.materials.map(material => material.id) });
+              const observation = namedCompanyClaims(before.jobs.find(job => job.id === webJob.id)!)[0]!;
+              assert.ok(observation, 'A DOM-revalidated developer anchor outside the filtered parent body still owns its named claim');
+              assert.equal(observation.bin, null); assert.equal(observation.role, 'developer'); assert.equal(observation.selfIdentification?.bin, null);
+              const corporateBefore = before.materials.find(material => material.url === corporateUrl)!;
+              const parentBefore = before.materials.find(material => material.url === projectUrl)!;
+              assert.ok(parentBefore);
+              assert.equal(parentBefore.versions.some(version => version.text.includes('О застройщике') || version.fragments.some(fragment => fragment.text.includes('О застройщике'))), false,
+                'The private anchor proof is not fabricated as selected parent text or a public fragment');
+              const preservedParent = structuredClone(parentBefore.versions);
+              assert.ok(corporateBefore); assert.equal(corporateBefore.links.some(link => link.subject.type === 'project'), false);
+              const preserved = structuredClone(corporateBefore.versions);
+              await runCollectionJob(dataJob.id);
+              const detail = (await readResearchRequest(request.id))!;
+              const after = await readState({ projectIds: [detail.projectId!], materialIds: [corporateBefore.id, parentBefore.id], jobIds: [webJob.id] });
+              const project = after.projects.find(project => project.id === detail.projectId)!;
+              assert.deepEqual(project.participants.map(participant => [participant.bin, participant.role]), [[bin, 'developer']]);
+              assert.ok(project.companyId); assert.match(project.participants[0]!.basis, /role-source:sv-/);
+              assert.match(project.participants[0]!.basis, /self-name:sv-/); assert.match(project.participants[0]!.basis, /registry:sv-/);
+              const corporateAfter = after.materials.find(material => material.id === corporateBefore.id)!;
+              assert.deepEqual(corporateAfter.versions, preserved, 'Resolving a BIN never rewrites the self-name document or its original null-BIN facts');
+              assert.deepEqual(after.materials.find(material => material.id === parentBefore.id)!.versions, preservedParent, 'Resolving a BIN never rewrites the parent role capture');
+              assert.deepEqual(namedCompanyClaims(after.jobs.find(job => job.id === webJob.id)!)[0], observation, 'The original null-BIN observation stays immutable');
+              assert.deepEqual(corporateAfter.links.map(link => link.subject.type), ['company']);
+              assert.equal(JSON.stringify(await getMaterial(corporateAfter.id)).includes('PRIVATE_CORPORATE_PROSE'), false);
+            });
+
+            for (const failure of ['saturated', 'ambiguous', 'withdrawn', 'credentials', 'privacy-only'] as const) await caseTest.test(failure, async () => {
+              const name = `ТОО «Проверяемая компания ${failure} 735»`; const projectName = `Новый Берег ${failure} 735`;
+              currentHtml = failure === 'privacy-only' ? `<html><title>${projectName}</title><main>${projectName} в Оскемене.</main><footer>Оператор персональных данных ${name}.</footer></html>`
+                : `<html><title>${projectName}</title><main><p>${projectName} в Оскемене. Застройщик ${name}.</p></main></html>`;
+              rowsFor = () => failure === 'saturated' ? Array.from({ length: 5 }, () => ({ bin: '220740007735', id: '735', nameru: name }))
+                : failure === 'ambiguous' ? [{ bin: '220740007736', id: '736', nameru: name }, { bin: '220740007737', id: '737', nameru: name }]
+                : [{ bin: '220740007738', id: '738', nameru: name }];
+              gated = failure === 'credentials';
+              const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: projectName });
+              await runCollectionJob(request.id);
+              const children = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rows.map(row => row.payload);
+              const dataJob = children.find(job => job.sourceId === dataSource.id)!; const webJob = children.find(job => job.sourceId === source.id)!;
+              await runCollectionJob(dataJob.id);
+              const beforeLookups = lookups.length;
+              await runCollectionJob(webJob.id);
+              const detail = (await readResearchRequest(request.id))!;
+              if (failure === 'withdrawn') beforeResponse = async () => {
+                beforeResponse = undefined;
+                const project = (await readState({ projectIds: [detail.projectId!] })).projects.find(project => project.id === detail.projectId)!;
+                const target = projectTarget(project);
+                const at = new Date().toISOString();
+                const document = { body: new TextEncoder().encode(`<html><title>${projectName}</title><main>${projectName} в Оскемене. Сведения об участниках отозваны.</main></html>`), url: articleUrl, requestedUrl: articleUrl, contentType: 'text/html', fetchedAt: at, status: 200, headers: {} };
+                const record = { externalId: articleUrl, url: articleUrl, kind: 'news' as const, document, data: { target } };
+                const normalized = await web.normalize(await web.fetch(record));
+                await ingestSourceRecord({ normalized, document, target, regionId: 'oskemen' });
+              };
+              await runCollectionJob(dataJob.id);
+              const state = await readState({ projectIds: [detail.projectId!], jobIds: [dataJob.id] });
+              assert.deepEqual(state.projects.find(project => project.id === detail.projectId)!.participants, [], 'Incomplete, ambiguous, withdrawn and privacy-only observations never establish participation');
+              if (failure === 'privacy-only') assert.equal(lookups.length, beforeLookups);
+              else assert.equal(lookups.length, beforeLookups + 1);
+              await reconcileResearchRequest(request.id); await reconcileResearchRequest(request.id);
+              const finished = (await readState({ jobIds: [dataJob.id] })).jobs.find(job => job.id === dataJob.id)!;
+              assert.equal(finished.status, failure === 'credentials' ? 'needs_configuration' : 'completed');
+              assert.equal(lookups.length, beforeLookups + (failure === 'privacy-only' ? 0 : 1), 'Rejected names and missing credentials do not loop on reconciliation');
+            });
+          } finally {
+            await mutateState(state => {
+              for (const id of [dataSource.id, checkSource.id]) { const source = state.sources.find(source => source.id === id)!; source.enabled = false; source.discoveryEnabled = false; }
+              state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = nativeEnabled;
+            }, { scope: { sourceIds: [dataSource.id, checkSource.id, 'homeportal-search'] } });
+          }
+        });
+        await st.test('research document capture crosses former byte caps, preserves private originals and keeps HTML at 15 MiB', async documentTest => {
+          const originals = (await readState({ sourceIds: [source.id, 'homeportal-search'] })).sources;
+          const originalWeb = originals.find(item => item.id === source.id)!;
+          const originalNative = originals.find(item => item.id === 'homeportal-search')!;
+          await mutateState(state => {
+            const web = state.sources.find(item => item.id === source.id)!;
+            web.schedule.minDelayMs = 0; web.schedule.maxRequestsPerRun = 12;
+            web.config = { ...web.config, maxQueries: 1, maxLandingPages: 2, aiUse: false, publicDisplay: false };
+            state.sources.find(item => item.id === 'homeportal-search')!.discoveryEnabled = false;
+          }, { scope: { sourceIds: [source.id, 'homeportal-search'] } });
+          try {
+            const { agent } = mockPublicHttp(documentTest);
+            const projectName = 'Archive Portfolio 746';
+            const original = pdfFixture(`${projectName} in Oskemen. Corporate marketing portfolio, not a construction permit.`, 33 * 1024 * 1024);
+            const rawHash = createHash('sha256').update(original).digest('hex');
+            for (const direct of [false, true]) await documentTest.test(direct ? 'prefetched Drive PDF survives queued discovery archive' : 'parent anchor is automatically downloaded and privately archived', async () => {
+              const id = direct ? 'DirectPdfArchive746AbCdEfGhIjKlMn' : 'LinkedPdfArchive746AbCdEfGhIjKlMn';
+              const share = `https://drive.google.com/file/d/${id}/view?usp=sharing`;
+              const parent = `https://documents.example.com/project-${id}`;
+              const finalUrl = `https://drive.usercontent.google.com/download?id=${id}&export=download`;
+              if (!direct) agent.get('https://documents.example.com').intercept({ path: `/project-${id}` }).reply(200,
+                `<title>${projectName}</title><main><h1>${projectName}</h1><p>${projectName} в Оскемене.</p><a href="${share}">Portfolio</a></main>`,
+                { headers: { 'content-type': 'text/html' } });
+              agent.get('https://drive.google.com').intercept({ path: `/uc?export=download&id=${id}` }).reply(303, '', { headers: { location: finalUrl } });
+              agent.get('https://drive.usercontent.google.com').intercept({ path: `/download?id=${id}&export=download` }).reply(200, original,
+                { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="portfolio.pdf"', 'content-length': String(original.length) } });
+              const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: projectName, website: direct ? share : parent });
+              await runCollectionJob(request.id);
+              const child = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2 AND payload->'payload'->>'operation'='research-source'", [source.id, request.id])).rows[0]!.payload;
+              await runCollectionJob(child.id);
+              const captures = await getPool().query<{ storage_key: string; material_id: string; payload: { rawHash: string; byteLength: number; contentType: string; publicStorageKey: string | null; metadata: Record<string, unknown> } }>(
+                "SELECT v.storage_key,r.material_id,v.payload FROM source_versions v JOIN source_records r ON r.id=v.source_record_id WHERE r.source_id=$1 AND v.payload->'metadata'->>'requestedUrl'=$2", [source.id, share]);
+              assert.equal(captures.rowCount, 1, JSON.stringify((await readState({ jobIds: [child.id] })).jobs[0]?.result));
+              const capture = captures.rows[0]!;
+              assert.match(capture.storage_key, /^private\//); assert.equal(capture.payload.byteLength, original.length);
+              assert.equal(capture.payload.rawHash, rawHash); assert.equal(capture.payload.contentType, 'application/pdf');
+              assert.equal(capture.payload.publicStorageKey, null); assert.equal(capture.payload.metadata.finalUrl, finalUrl);
+              assert.equal(capture.payload.metadata.responseContentType, 'application/octet-stream');
+              assert.equal(capture.payload.metadata.rawPublicDisplay, false);
+              if (!direct) { assert.equal(capture.payload.metadata.discoveredOn, parent); assert.equal(capture.payload.metadata.linkText, 'Portfolio'); }
+              const archived = await storage.get(capture.storage_key);
+              assert.equal(archived.length, original.length); assert.equal(createHash('sha256').update(archived).digest('hex'), rawHash);
+              const detail = (await readResearchRequest(request.id))!;
+              assert.ok(detail.materials.some(material => material.id === capture.material_id));
+              assert.equal(detail.sources.find(item => item.id === source.id)?.status, 'completed');
+            });
+            const htmlId = 'OversizedDriveHtml746AbCdEfGhIjKlMn';
+            const share = `https://drive.google.com/file/d/${htmlId}/view`;
+            agent.get('https://drive.google.com').intercept({ path: `/uc?export=download&id=${htmlId}` }).reply(200, '<title>Sign in</title>',
+              { headers: { 'content-type': 'text/html', 'content-length': String(15 * 1024 * 1024 + 1) } });
+            const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: 'Oversized Viewer 746', website: share });
+            await runCollectionJob(request.id);
+            const child = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2 AND payload->'payload'->>'operation'='research-source'", [source.id, request.id])).rows[0]!.payload;
+            await runCollectionJob(child.id);
+            const rejected = (await readResearchRequest(request.id))!.sources.find(item => item.id === source.id)!;
+            assert.equal(rejected.count, 0); assert.match(rejected.error ?? '', /response_too_large/);
+            assert.equal((await getPool().query("SELECT id FROM source_versions WHERE source_id=$1 AND payload->'metadata'->>'requestedUrl'=$2", [source.id, share])).rowCount, 0);
+            await documentTest.test('fast preview still rejects PDFs over 8 MiB and validates PDF magic without archiving', async () => {
+              const configured = (await readState({})).sources;
+              const sourceIds = configured.map(item => item.id);
+              const before = (await getPool().query('SELECT count(*) AS total FROM source_versions')).rows[0]!.total;
+              await mutateState(state => { for (const item of state.sources) if (item.id !== source.id) item.enabled = false; }, { scope: { sourceIds } });
+              try {
+                for (const impostor of [false, true]) {
+                  const id = impostor ? 'PreviewFalsePdf746AbCdEfGhIjKlMn' : 'PreviewLargePdf746AbCdEfGhIjKlMn';
+                  const share = `https://drive.google.com/file/d/${id}/view`;
+                  await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.url = share; }, { scope: { sourceIds: [source.id] } });
+                  agent.get('https://drive.google.com').intercept({ path: `/uc?export=download&id=${id}` }).reply(200,
+                    impostor ? '<title>Sign in</title>' : '%PDF-1.4\n',
+                    { headers: { 'content-type': 'application/pdf', ...(impostor ? {} : { 'content-length': String(8 * 1024 * 1024 + 1) }) } });
+                  const events: PreviewEvent[] = [];
+                  await searchPreview(projectName, event => events.push(event));
+                  const done = events.find((event): event is Extract<PreviewEvent, { type: 'source' }> => event.type === 'source' && event.sourceId === source.id && event.phase === 'done');
+                  assert.equal(done?.access?.status, 'error');
+                  assert.match(done?.access?.message ?? '', impostor ? /invalid_document/ : /response_too_large/);
+                  assert.equal(events.some(event => event.type === 'record' && event.sourceId === source.id), false);
+                }
+                assert.equal((await getPool().query('SELECT count(*) AS total FROM source_versions')).rows[0]!.total, before);
+              } finally {
+                await mutateState(state => {
+                  for (const original of configured) state.sources.find(item => item.id === original.id)!.enabled = original.enabled;
+                  const web = state.sources.find(item => item.id === source.id)!;
+                  if (originalWeb.config.url === undefined) delete web.config.url; else web.config.url = originalWeb.config.url;
+                }, { scope: { sourceIds } });
+              }
+            });
+            agent.assertNoPendingInterceptors();
+          } finally {
+            await mutateState(state => {
+              const web = state.sources.find(item => item.id === source.id)!;
+              web.config = originalWeb.config; web.schedule = originalWeb.schedule;
+              state.sources.find(item => item.id === 'homeportal-search')!.discoveryEnabled = originalNative.discoveryEnabled;
+            }, { scope: { sourceIds: [source.id, 'homeportal-search'] } });
           }
         });
         for (const race of ['fetch', 'commit'] as const) await st.test(race, async raceTest => {

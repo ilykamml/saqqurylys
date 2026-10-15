@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import { validatePublicUrl, isPublicAddress, parseRetryAfter } from "./http.js";
 import { importDocument } from "./adapters/page.js";
 import { extractDocument, extractHtml } from "./extraction.js";
-import { extractStructuredFacts, parseSourceDate } from "./facts.js";
+import { extractStructuredFacts, parseSourceDate, type BuildingFact } from "./facts.js";
 import { contentHashes } from "./hash.js";
 import { extractGuaranteeRows } from "./adapters/khc.js";
 import { validateGeometry } from "./adapters/wfs.js";
 import { HomeportalAdapter } from "./adapters/homeportal.js";
 import { createAdvertisingAdapter } from "./adapters/browser.js";
 import { telegramPreviewAdapter } from "./adapters/telegram.js";
-import type { ExtractedPage, HttpClient, TextFragment } from "./types.js";
+import type { ConnectorContext, ExtractedPage, HttpClient, SourceDate, TextFragment } from "./types.js";
 
 const bytes = new TextEncoder();
 
@@ -62,6 +62,38 @@ test("Russian and Kazakh dates keep date precision and BIN remains a string", ()
   assert.equal(facts.participants[0]!.role, "developer");
   assert.equal(facts.dates[0]!.precision, "day");
   assert.match(facts.participants[0]!.provenance.quote!, /001040000001/);
+});
+
+test("Telegram keeps shared building projection and abbreviated completion quarters local to the matched project", async () => {
+  for (const [quarter, value] of [["4 квартал 2027", "2027-Q4"], ["4 кв. 2026 года", "2026-Q4"], ["III кв.2026", "2026-Q3"]]) {
+    // Same target, numeric facts and unrelated-project boundary as the Telegram projection regressions.
+    const message = `ЖК Сынақ в Астане.<br>Цена от 420 000 тг/м²; первоначальный взнос 20%; 12 этажей, 240 квартир, площадь 56,5 м².<br>Сдача ${quarter}.<br>ЖК Өзге в Алматы. 30 этажей; 999 квартир; сдача 4 кв.2030.`;
+    const fetchedAt = "2026-10-15T09:00:00Z";
+    let requests = 0;
+    const http: HttpClient = { async request(url) {
+      requests += 1;
+      return { access: { status: "available", message: "OK", checkedAt: fetchedAt }, document: {
+        url, requestedUrl: url, contentType: "text/html", fetchedAt, status: 200, headers: {},
+        body: bytes.encode(`<section class="tgme_channel_history"><div class="tgme_widget_message" data-post="testchannel/12"><div class="tgme_widget_message_text">${message}</div></div></section>`),
+      } };
+    } };
+    const context: ConnectorContext = { http, settings: { channels: ["testchannel"] }, permissions: { automatedCollection: true } };
+    const result = await telegramPreviewAdapter.discover({ target: { projectId: "project-synaq", projectName: "Сынақ", city: "Астана" }, url: "https://t.me/testchannel/12" }, context);
+    assert.equal(result.access.status, "available");
+    assert.equal(result.records.length, 1);
+    const normalized = await telegramPreviewAdapter.normalize(await telegramPreviewAdapter.fetch(result.records[0]!, context), context);
+    assert.equal(normalized.identity?.status, "matched");
+    assert.equal(normalized.metadata.publicFactsPermitted, true);
+    const projection = normalized.metadata.publicProjection as { text: string };
+    const facts = JSON.parse(projection.text) as { building: BuildingFact[]; dates: SourceDate[] };
+    assert.deepEqual(facts.building.map(fact => [fact.kind, fact.value, fact.unit]), [["floors", 12, "floor"], ["apartments", 240, "apartment"], ["area", 56.5, "m2"]]);
+    assert.deepEqual(facts.dates.filter(date => date.kind === "planned_completion").map(date => [date.value, date.precision]), [[value, "quarter"]]);
+    for (const [index, quote] of ["12 этажей", "240 квартир", "площадь 56,5 м²"].entries()) {
+      const start = normalized.text.indexOf(quote);
+      assert.deepEqual(facts.building[index]!.provenance, { sourceUrl: normalized.url, locator: `text:offset:${start}-${start + quote.length}`, quote });
+    }
+    assert.equal(requests, 1);
+  }
 });
 
 test("WFS MultiPolygon keeps shape, damaged rings are not replaced", () => {

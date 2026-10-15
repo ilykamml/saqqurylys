@@ -6,6 +6,7 @@ import { getAdapter } from '../../../packages/connectors/src/index.js';
 import type { ConnectorContext, DiscoveryInput, DocumentExtraction, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import { matchSourceTarget } from '../../../packages/connectors/src/entity-match.js';
 import { EXTRACTION_VERSION } from '../../../packages/connectors/src/extraction.js';
+import { isPdfDocument, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/src/documents.js';
 import { publicAttributedQuotation } from '../../../packages/connectors/src/quotations.js';
 import type { DurableJob, Source, Subject } from '../../../packages/domain/src/index.js';
 import { preprocessDocument } from '../../analysis/src/preprocess.js';
@@ -37,7 +38,7 @@ async function serializeRecords(records:SourceRecord[]):Promise<QueuedDiscoveryR
     if(document){
       discoveryDocument=documents.get(document);
       if(!discoveryDocument){
-        const stored=await storage.put(document.body,'private');
+        const stored=await storage.put(document.body,'private',isPdfDocument(document)?{documentMaxBytes:MAX_DOCUMENT_BYTES}:undefined);
         const {body,...metadata}=document;
         discoveryDocument={...metadata,storageKey:stored.key};
         documents.set(document,discoveryDocument);
@@ -80,6 +81,8 @@ async function retainedPublisherFetch(source:Source,fetched:FetchResult,observat
 
 async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:ConnectorContext,record:SourceRecord,options:{regionId?:string|null;target?:SourceTarget;externalIds?:DiscoveryInput['externalIds'];materialId?:string;recordId?:string;immediateAnalysis?:boolean;jobId?:string;research?:ResearchIngestOptions;researchSaved?:(saved:IngestSourceResult)=>Promise<void>}):Promise<{access:SourceAccess;saved?:IngestSourceResult;attachments?:SourceRecord[];target?:SourceTarget}>{
   context.signal?.throwIfAborted();
+  const publisherIdentificationOnly=options.research&&record.data?.publisherIdentificationOnly===true;
+  if(publisherIdentificationOnly)options.target=undefined;
   const fetchRecord=targetRecord(record,options.target);
   if(options.externalIds)fetchRecord.data={...fetchRecord.data,externalIds:options.externalIds};
   let fetched=await adapter.fetch(fetchRecord,context);
@@ -102,13 +105,13 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   // Structured parsers can mark a readable table partial because rows/columns are missing.
   // Generic OCR must not replace their row projection, locators or parser identity.
   if(fetched.document?.contentType.includes('pdf')&&['needs_ocr','partial'].includes(normalized.extractionStatus)&&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim())){
-    const processed=await preprocessDocument({bytes:fetched.document.body,mediaType:fetched.document.contentType,filename:fetched.document.filename,sourceUrl:record.url,materialId:options.materialId||`pending-${record.externalId}`,sourceVersionId:`pending-${record.externalId}`,signal:context.signal});
+    const processed=await preprocessDocument({bytes:fetched.document.body,mediaType:fetched.document.contentType,filename:fetched.document.filename,sourceUrl:record.url,materialId:options.materialId||`pending-${record.externalId}`,sourceVersionId:`pending-${record.externalId}`,signal:context.signal,...(isPdfDocument(fetched.document)?{documentMaxBytes:MAX_DOCUMENT_BYTES}:{})});
     extraction=processed.extraction;preprocessingIssue=processed.configurationIssue;
     applyPreprocessedDocument(normalized,extraction,preprocessingIssue);
     if(options.research)normalized.identity=undefined;
   }
   const prepareResearch=async()=>{
-    const research=options.research;if(!research)return;
+    const research=options.research;if(!research||publisherIdentificationOnly)return;
     const target=await prepareResearchNormalized(normalized,{...research,target:options.target??research.target});
     if(JSON.stringify(target)!==JSON.stringify(options.target)){
       // Reparse actual bytes for the canonical scope; pending-target facts are not simply relabelled.
@@ -129,7 +132,8 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
       if(!alreadySaved&&options.target&&normalized.identity?.status==='unrelated'&&!normalized.metadata.retainedPublisherCapture)return;
       return ingestSourceRecord({normalized,document:fetched.document,regionId:options.regionId,target:options.target,
         projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
-        materialId:options.materialId,recordId:options.recordId,immediateAnalysis:options.immediateAnalysis,observation});
+        materialId:options.materialId,recordId:options.recordId,immediateAnalysis:options.immediateAnalysis,observation,
+        research:options.research?{requestId:options.research.requestId,sourceJobId:options.research.sourceJobId}:undefined});
     };
     try{return await save();}
     catch(error){
@@ -182,7 +186,8 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
         const fields:unknown=kind==='facts'&&projection&&typeof projection==='object'&&'text' in projection&&typeof projection.text==='string'?JSON.parse(projection.text):undefined;
         const participants=fields&&typeof fields==='object'&&'participants' in fields?fields.participants:undefined;
         const commercial=fields&&typeof fields==='object'&&'commercial' in fields?fields.commercial:undefined;
-        if(kind!=='quotation'&&!(Array.isArray(participants)&&participants.length)&&!(Array.isArray(commercial)&&commercial.length)){
+        const projectFacts=fields&&typeof fields==='object'&&'projectFacts' in fields?fields.projectFacts:undefined;
+        if(kind!=='quotation'&&!(Array.isArray(participants)&&participants.length)&&!(Array.isArray(commercial)&&commercial.length)&&!(Array.isArray(projectFacts)&&projectFacts.length)){
           const quotation=publicAttributedQuotation({text:normalized.text,target:options.target!,sourceUrl:fetched.document.url,title:normalized.title,authors});
           if(quotation){normalized.metadata.publicProjection=quotation;normalized.metadata.publicFactsPermitted=false;normalized.metadata.rawPublicDisplay=false;}
         }

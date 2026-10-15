@@ -36,17 +36,21 @@ export function createJobInState(state: StoreState, input: { kind: JobKind; key:
   return job;
 }
 
-export function enqueueAnalysisInState(state: StoreState, subject: Subject, inputVersionIds: string[], options?: { immediate?: boolean; dependencies?: string[]; rulesVersion?: string }): DurableJob {
+export function enqueueAnalysisInState(state: StoreState, subject: Subject, inputVersionIds: string[], options?: { immediate?: boolean; dependencies?: string[]; rulesVersion?: string; inputFingerprint?: string; supersedesRunId?: string }): DurableJob {
   const config = getConfig();
   const versions = [...new Set(inputVersionIds)].sort();
-  const extractions=state.materials.flatMap(m=>m.versions.filter(v=>versions.includes(v.sourceVersionId)).map(v=>[v.id,v.extractionVersion]));
+  const extractions=state.materials.flatMap(m=>m.versions.filter(v=>versions.includes(v.sourceVersionId)).map(v=>[v.id,v.extractionVersion,v.id===m.currentVersionId]));
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
   const bindings=subject.type==='material'?state.materials.find(m=>m.id===subject.id)?.links:project?{identity:project.identityStatus,companyId:project.companyId,parts:project.parts.map(p=>({id:p.id,name:p.name,stage:p.stage})),participants:project.participants}:state.companies.find(c=>c.id===subject.id)?.relations;
-  const key = createHash('sha256').update(canonicalJson({ subject: { type: subject.type, id: subject.id }, versions, extractions, bindings, risk:state.riskFacts.filter(f=>f.subject.type===subject.type&&f.subject.id===subject.id), laws:state.lawChunks.map(c=>[c.id,c.contentHash]), rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion, model: process.env.ANALYSIS_MODEL || 'unconfigured' })).digest('hex');
+  const key = createHash('sha256').update(canonicalJson({ subject: { type: subject.type, id: subject.id }, versions, extractions, bindings, ...(options?.inputFingerprint ? { inputFingerprint: options.inputFingerprint } : {}), ...(options?.supersedesRunId ? { supersedesRunId: options.supersedesRunId } : {}), risk:state.riskFacts.filter(f=>f.subject.type===subject.type&&f.subject.id===subject.id), laws:state.lawChunks.map(c=>[c.id,c.contentHash]), rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion, model: process.env.ANALYSIS_MODEL || 'unconfigured' })).digest('hex');
   const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
   const schedule=material?state.sources.find(s=>s.id===material.sourceId)?.schedule:null;
   const nextRunAt = options?.immediate ? new Date().toISOString() : nextAnalysisWindow(schedule?.timezone||config.timezone,schedule?.analysisHour??config.analysisHour);
-  return createJobInState(state, { kind: 'analysis', key: `analysis-${key}`, subject, inputVersionIds: versions, nextRunAt, dependencies: options?.dependencies, payload: { rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion } });
+  const job=createJobInState(state, { kind: 'analysis', key: `analysis-${key}`, subject, inputVersionIds: versions, nextRunAt, dependencies: options?.dependencies, payload: { rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion } });
+  if(options?.immediate&&job.status==='completed'&&!job.cancelRequested){
+    job.status='queued';job.progress=0;job.stage=null;job.startedAt=null;job.finishedAt=null;job.error=null;job.nextRunAt=nextRunAt;
+  }
+  return job;
 }
 
 export function nextAnalysisWindow(timezone: string, hour: number, from = new Date()): string {

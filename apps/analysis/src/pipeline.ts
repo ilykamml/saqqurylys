@@ -32,7 +32,8 @@ export async function processAnalysisJob(input: AnalysisRequest, dependencies: {
   const request: AnalysisRequest = { ...input, rulesVersion, sourceVersionIds: context.sourceVersions.map((version) => version.id).sort() };
   const keyInput = {
     subject: { type: request.subject.type, id: request.subject.id }, scope: context.scope,
-    versions: context.sourceVersions.map((version) => [version.id, version.contentHash, version.identityStatus, version.scope]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    projects: context.projects.map((project) => [project.id, project.name, project.city]).sort((a, b) => a[0]!.localeCompare(b[0]!)),
+    versions: context.sourceVersions.map((version) => [version.id, version.contentHash, version.identityStatus, version.scope, [...new Set(version.subjects.map(subject => `${subject.type}:${subject.id}`))].sort()]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     extractions: context.evidence.map((fragment) => [fragment.id, fragment.extractionVersion]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     readings: context.readingContexts.map((reading) => [reading.materialVersionId, reading.sourceVersionId, reading.extractionVersion, reading.contentHash]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     legal: context.legalChunks.map((chunk) => [chunk.id, chunk.contentHash, chunk.validFrom, chunk.validTo]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),

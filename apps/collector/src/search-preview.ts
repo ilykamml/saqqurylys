@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { getConfig } from '../../../packages/config/src/index.js';
 import { listAdapters, validatePublicUrl } from '../../../packages/connectors/src/index.js';
+import { selectNamedRegistration } from '../../../packages/connectors/src/legal-identity.js';
 import type { AccessStatus, BrowserCaptureInput, ConnectorContext, DiscoveryInput, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceTarget } from '../../../packages/connectors/src/types.js';
 import { prepareSourcePublication } from '../../../packages/db/src/publication.js';
 import { readState, type StoreState } from '../../../packages/db/src/state.js';
@@ -105,10 +106,13 @@ function boundedContext(source: Source, adapter: SourceAdapter, parentSignal?: A
       signal.throwIfAborted();
       if (++requests > requestLimit) return { access: { status: 'no_coverage', message: 'Достигнут лимит запросов короткого поиска, полный обход не выполнялся', checkedAt: new Date().toISOString() } };
       if (!base.http) throw new Error('Общий HTTP-контекст не настроен');
-      return base.http.request(url, { ...options, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
+      const maxBytes = Math.min(SEARCH_PREVIEW_LIMITS.maxBytes, adapter.capabilities.limits.maxBytes, options.limits?.maxBytes ?? Infinity);
+      return base.http.request(url, { ...options,
+        documentMaxBytes: options.documentMaxBytes === undefined ? undefined : Math.min(options.documentMaxBytes, maxBytes),
+        signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
         limits: { ...options.limits,
           timeoutMs: Math.min(SEARCH_PREVIEW_LIMITS.requestTimeoutMs, adapter.capabilities.limits.timeoutMs, options.limits?.timeoutMs ?? Infinity),
-          maxBytes: Math.min(SEARCH_PREVIEW_LIMITS.maxBytes, adapter.capabilities.limits.maxBytes, options.limits?.maxBytes ?? Infinity),
+          maxBytes,
         } });
     } },
     ...(base.browser ? { browser: { securityPolicy: 'public-network-only' as const, capture: (input: BrowserCaptureInput) => {
@@ -169,12 +173,6 @@ function publicRecord(group: SourceGroup, normalized: NormalizedSourceRecord, ta
 
 function projectKey(value: string): string {
   return value.normalize('NFKC').toLocaleLowerCase('ru').replace(/^(?:жк|мжк|жилой комплекс)\s+/u, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-}
-
-function legalNameKey(value: string): string {
-  return value.normalize('NFKC').toLocaleLowerCase('ru')
-    .replace(/товарищество с ограниченной ответственностью|акционерное общество|жауапкершілігі шектеулі серіктестігі/gu, ' ')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/^(?:тоо|ао|жшс)\s+|\s+(?:тоо|ао|жшс)$/gu, '').replace(/\s+/gu, ' ').trim();
 }
 
 function resolvedProject(normalized: NormalizedSourceRecord, initial: SourceTarget, city: Region): ResolvedTarget {
@@ -316,21 +314,15 @@ export async function searchPreview(query: string, emit: (event: PreviewEvent) =
       const previews = new Map<NormalizedSourceRecord, PreviewRecord>();
       const found = await run(companyLookup, companyLookup.source ? discoveryInput(companyLookup.source, city, resolved, parsed.query) : { query: parsed.query, target: resolved.target },
         (normalized, display) => { previews.set(normalized, display); }, 5);
-      const exact = found.filter(item => {
-        const reported = item.metadata.sourceReported as Record<string, unknown> | undefined;
-        const names = [reported?.nameru, reported?.namekz, ...item.participants.map(participant => participant.name)];
-        return item.participants.some(participant => participant.bin && CORPORATE_BIN.test(participant.bin))
-          && names.some(name => typeof name === 'string' && legalNameKey(name) === legalNameKey(parsed.query));
-      });
-      if (exact.length === 1 && found.length < 5 && accessBySource.get(companyLookup.descriptor.id)?.status === 'available') {
-        const selected = exact[0]!;
-        const participant = selected.participants.find(item => item.bin && CORPORATE_BIN.test(item.bin))!;
-        const id = `preview:bin:${participant.bin}`;
-        resolved = { target: { companyId: id, city: city.name, bins: [participant.bin!], developerNames: [participant.name!],
-          companies: [{ id, names: [participant.name!], bins: [participant.bin!] }] }, externalIds: {} };
-        emit({ type: 'record', sourceId: companyLookup.descriptor.id, record: { ...previews.get(selected)!, association: 'confirmed_company' } });
+      const selected = accessBySource.get(companyLookup.descriptor.id)?.status === 'available' ? selectNamedRegistration(parsed.query, found) : null;
+      if (selected) {
+        const { record, name, bin } = selected;
+        const id = `preview:bin:${bin}`;
+        resolved = { target: { companyId: id, city: city.name, bins: [bin], developerNames: [name],
+          companies: [{ id, names: [name], bins: [bin] }] }, externalIds: {} };
+        emit({ type: 'record', sourceId: companyLookup.descriptor.id, record: { ...previews.get(record)!, association: 'confirmed_company' } });
         emit({ type: 'target', status: 'confirmed', message: 'Юридическое лицо найдено по полному названию, связанные проверки используют его БИН',
-          name: participant.name!, bins: [participant.bin!], participants: [`${participant.name} — БИН ${participant.bin}`] });
+          name, bins: [bin], participants: [`${name} — БИН ${bin}`] });
       }
     }
   }

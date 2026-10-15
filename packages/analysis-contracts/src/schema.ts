@@ -22,8 +22,9 @@ export const findingSchema = z.object({
 }).strict();
 export const statementSchema = z.object({ text, finding_ids: z.array(id).min(1).max(40) }).strict();
 export const narrativeSchema = z.object({
-  summary: z.array(statementSchema).min(1).max(20),
+  // Generate definitions before sections that reference them.
   findings: z.array(findingSchema).min(1).max(150),
+  summary: z.array(statementSchema).min(1).max(20),
   timeline: z.array(z.object({ event_at: date.nullable(), text, finding_ids: z.array(id).min(1).max(30), resolves_finding_id: id.nullable() }).strict()).max(200),
   strengths: z.array(statementSchema).max(50),
   concerns: z.array(statementSchema).max(50),

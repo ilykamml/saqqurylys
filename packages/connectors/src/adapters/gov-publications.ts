@@ -5,6 +5,7 @@ import { decodeText, extractHtml } from "../extraction.js";
 import { parseSourceDate } from "../facts.js";
 import { canonicalUrl, contentHashes, sha256 } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
+import { extractNamedProjectParticipants } from "./project-page-facts.js";
 import type { ConnectorContext, DiscoveryInput, FetchedDocument, HttpClient, HttpResult, SourceAdapter, SourceIdentityMatch, SourceRecord, SourceTarget } from "../types.js";
 
 const ORIGIN = "https://www.gov.kz";
@@ -296,6 +297,22 @@ export const govPublicationsAdapter: SourceAdapter = {
       .map(link => ({ ...link, provenance: { sourceUrl: fetched.record.url, locator: link.locator, quote: link.text } }));
     const target = sourceTargetFromRecord(fetched.record);
     if (target) normalized.identity = identityFor(`${normalized.title}\n${normalized.text}`, target, normalized.url);
+    const projectMatched = normalized.identity?.status === "matched" && normalized.identity.subject?.type === "project";
+    const namedParticipants = target && htmlSource !== undefined ? extractNamedProjectParticipants({
+      html: htmlSource, sourceUrl: normalized.url, target, identity: normalized.identity,
+    }) : projectMatched ? normalized.participants.flatMap(participant => participant.name && participant.provenance.quote &&
+      !/персональн[\p{L}]*\s+данн|конфиденциальност|privacy/iu.test(participant.provenance.quote) &&
+      normalized.identity!.evidence.some(entry => entry.quote?.includes(participant.provenance.quote!)) ?
+        [{ ...participant, provenance: { ...participant.provenance, quote: participant.name } }] : []) : [];
+    if (target) {
+      if (projectMatched) normalized.participants = namedParticipants;
+      else if (normalized.identity?.status === "matched" && normalized.identity.subject?.type === "company") {
+        const companyId = normalized.identity.subject.id;
+        const bins = new Set([...(target.companies ?? []).filter(company => company.id === companyId).flatMap(company => company.bins),
+          ...(target.companyId === companyId ? target.bins ?? [] : [])]);
+        normalized.participants = normalized.participants.filter(participant => participant.bin && bins.has(participant.bin)).map(participant => ({ ...participant, role: "mentioned" }));
+      } else normalized.participants = [];
+    }
     if (publication?.bodyAvailable !== false && publication) normalized.provenance.push({ sourceUrl: evidenceUrl, locator: `${String(publication.locator ?? "json:news")}.body` });
     if (publication?.bodyAvailable === false) normalized.warnings.push("API предоставил заголовок без body; текст получен с оригинальной HTML-страницы публикации, а не из отсутствующего поля.");
     const rawAttachment = fetched.record.data?.attachment;
@@ -306,8 +323,8 @@ export const govPublicationsAdapter: SourceAdapter = {
         ...(typeof attachment.quote === "string" ? { quote: attachment.quote } : {}) });
     }
     normalized.imageCandidates = normalized.imageCandidates?.map(image => ({ ...image, placement: "article" }));
-    normalized.parserVersion += "/gov-publications-1";
-    normalized.metadata = { ...normalized.metadata, publication: publication ?? null, attachment: attachment ?? null, documents, target: target ?? null,
+    normalized.parserVersion += "/gov-publications-2";
+    normalized.metadata = { ...normalized.metadata, publication: publication ?? null, attachment: attachment ?? null, documents, target: target ?? null, namedParticipants,
       aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: false, rawPublicDisplay: false, publicFactsPermitted: false };
     const sourceMetadata = normalized.metadata.htmlMetadata as Record<string, unknown> | undefined;
     const informationalNotice = !isAttachment && publication?.bodyAvailable === true && publication.externallyAttributed === false &&
@@ -323,7 +340,7 @@ export const govPublicationsAdapter: SourceAdapter = {
       normalized.metadata.publicProjection = { kind: "facts", text: normalized.text, basis, sourceUrl: normalized.url, provenance: normalized.provenance };
     }
     normalized.warnings.push(...coverage.limitations);
-    Object.assign(normalized, contentHashes(fetched.document!.body, { text: normalized.text, dates: normalized.dates, participants: normalized.participants },
+    Object.assign(normalized, contentHashes(fetched.document!.body, { text: normalized.text, dates: normalized.dates, participants: normalized.participants, namedParticipants },
       { title: normalized.title, text: normalized.text, dates: normalized.dates.map(({ kind, value, precision }) => ({ kind, value, precision })), documents: documents.map(({ url }) => url) }));
     return normalized;
   },

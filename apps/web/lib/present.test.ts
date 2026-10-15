@@ -1,0 +1,202 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { createDemoData } from "../../../packages/domain/src/demo";
+import { projectReport } from "../../../packages/db/src/report-projection";
+import test from "node:test";
+import { date, dictionary } from "./i18n";
+
+// Presentation functions run on the server; isolate indexed project reads without loading a database.
+const dbStubUrl = `data:text/javascript,${encodeURIComponent(`
+  export const projects = new Map();
+  export const projectReads = [];
+  export async function getProject(id) { projectReads.push(id); return projects.get(id) ?? null; }
+  export const getMaterial = () => { throw new Error("Unexpected material read"); };
+  export const getMaterialsForReport = () => { throw new Error("Unexpected report materials read"); };
+  export const getReport = () => { throw new Error("Unexpected report read"); };
+`)}`;
+const { projects: projectFixtures, projectReads } = await import(dbStubUrl);
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  if (specifier === "server-only") return { url: "data:text/javascript,export {}", shortCircuit: true };
+  if (specifier === "@saq/db") return { url: dbStubUrl, shortCircuit: true };
+  return nextResolve(specifier, context);
+} });
+// Static loading would evaluate the server-only marker before the test hook is installed.
+const { evidenceViews, reportView, sourcedDate } = await import("./present");
+hooks.deregister();
+
+for (const lang of ["ru", "kz"] as const) {
+  test(`historical findings in one article show their own confirmed project names (${lang})`, async () => {
+    const { materials, projects } = createDemoData();
+    const report = structuredClone(materials[0]!.report.report!);
+    const original = report.body.findings[0]!;
+    const owner = structuredClone(projects[0]!.report.report!.body.projectSnapshot!);
+    owner.name = "PARK LINE";
+    const other = { ...structuredClone(projects[1]!), name: "Viva Park" };
+    report.body.projectSnapshot = owner;
+    report.body.findings = [
+      { ...original, id: "park" },
+      { ...original, id: "viva" },
+      { ...original, id: "viva-unknown", kind: "unknown" },
+    ];
+    for (const finding of report.body.findings) Reflect.deleteProperty(finding, "projectId");
+    const analysis = {
+      findings: [
+        { id: "viva-unknown", scope: { projectId: other.id } },
+        { id: "viva", scope: { projectId: other.id } },
+        { id: "park", scope: { projectId: owner.id } },
+      ],
+      unknowns: [{ text: "Нужен документ Viva Park", finding_ids: ["viva-unknown"] }],
+    };
+    projectFixtures.clear();
+    projectReads.length = 0;
+    projectFixtures.set(other.id, other);
+    // Owner labels come from the immutable snapshot, not today's catalogue.
+    projectFixtures.set(owner.id, { ...projects[0], name: "Changed current name" });
+    const before = JSON.stringify(report);
+    const projected = projectReport(report, analysis);
+    const view = await reportView(projected, materials, lang);
+    assert.deepEqual(view.findings.map(finding => finding.scope), ["PARK LINE", "Viva Park", "Viva Park"]);
+    assert.equal(view.unknownGroups[0]!.findings[0]!.scope, "Viva Park");
+    assert.deepEqual(projectReads, [other.id]);
+    assert.equal(JSON.stringify(report), before);
+  });
+
+  test(`explicit project scopes never expose unconfirmed, redirected or missing labels (${lang})`, async () => {
+    const { materials, projects } = createDemoData();
+    const report = structuredClone(materials[0]!.report.report!);
+    const original = report.body.findings[0]!;
+    report.body.findings = [{ ...original, projectId: "opaque-project-id" }];
+    for (const project of [
+      { ...projects[0]!, id: "opaque-project-id", identityStatus: "draft" },
+      { ...projects[0]!, id: "opaque-project-id", identityStatus: "needs_review" },
+      { ...projects[0]!, id: "opaque-project-id", redirectedTo: "other-opaque-id" },
+      null,
+    ]) {
+      projectFixtures.clear();
+      if (project) projectFixtures.set("opaque-project-id", project);
+      const view = await reportView(report, materials, lang);
+      assert.equal(view.findings[0]!.scope, dictionary(lang).notEstablished);
+    }
+    const snapshot = structuredClone(projects[0]!.report.report!.body.projectSnapshot!);
+    snapshot.redirectedTo = "other-opaque-id";
+    report.body.projectSnapshot = snapshot;
+    report.body.findings[0]!.projectId = snapshot.id;
+    projectReads.length = 0;
+    assert.equal((await reportView(report, materials, lang)).findings[0]!.scope, dictionary(lang).notEstablished);
+    assert.deepEqual(projectReads, []);
+  });
+  test(`uncertainties are grouped by explicit links without moving substantive findings (${lang})`, async () => {
+    const { materials } = createDemoData();
+    const report = structuredClone(materials[0]!.report.report!);
+    const original = report.body.findings[0]!;
+    report.body.findings = [original, { ...original, id: "unknown-a", kind: "unknown" }, { ...original, id: "unknown-b", kind: "unknown" }, { ...original, id: "unlinked", kind: "unknown" }];
+    report.body.unknowns = [
+      { text: "one", finding_ids: [original.id, "unknown-a"] },
+      { text: "two", finding_ids: ["unknown-b"] },
+      { text: "three", finding_ids: ["unknown-a", "unknown-b"] },
+      { text: "unlinked text", finding_ids: [original.id] },
+    ];
+    const view = await reportView(report, materials, lang);
+    assert.equal(view.unknownGroups.length, 2);
+    const moved = view.unknownGroups.flatMap(group => group.findings.map(finding => finding.id));
+    assert.deepEqual(moved, ["unknown-a", "unknown-b"]);
+    assert.equal(new Set(moved).size, moved.length);
+    assert.deepEqual(view.findings.filter(finding => !moved.includes(finding.id)).map(finding => finding.id), [original.id, "unlinked"]);
+    assert.deepEqual(view.unknownGroups[0]!.findings[0]!.evidence.map(item => item.id), original.evidenceIds);
+    assert.equal(view.unknownGroups.flatMap(group => group.texts).length, report.body.unknowns.length);
+    report.body.unknowns = report.body.unknowns.map(statement => ({ ...statement, finding_ids: [] }));
+    assert.equal((await reportView(report, materials, lang)).unknownGroups.flatMap(group => group.findings).length, 0);
+  });
+
+  test(`selected-part uncertainty text is scoped before overlapping links are grouped (${lang})`, async () => {
+    const { materials } = createDemoData();
+    const report = structuredClone(materials[0]!.report.report!);
+    const original = report.body.findings[0]!;
+    report.body.findings = [
+      { ...original, partIds: ["part-a"] },
+      { ...original, id: "unknown-a", kind: "unknown", partIds: ["part-a"] },
+      { ...original, id: "unknown-b", kind: "unknown", partIds: ["part-b"] },
+      { ...original, id: "global", kind: "unknown", partIds: [] },
+      { ...original, id: "unlinked", kind: "unknown", partIds: ["part-a"] },
+    ];
+    report.body.unknowns = [
+      { text: "A-only assertion", finding_ids: ["unknown-a"] },
+      { text: "B-only assertion", finding_ids: ["unknown-b"] },
+      { text: "Shared assertion", finding_ids: ["unknown-a", "unknown-b"] },
+      { text: "Project-wide assertion", finding_ids: ["global"] },
+      { text: "Substantive link", finding_ids: [original.id] },
+      { text: "Unlinked text", finding_ids: [] },
+    ];
+    const before = JSON.stringify(report);
+    const full = await reportView(report, materials, lang);
+    assert.deepEqual(full.unknownGroups[0]!.texts, ["A-only assertion", "B-only assertion", "Shared assertion"]);
+    assert.deepEqual(full.unknowns, report.body.unknowns.map(statement => statement.text));
+    for (const [partId, expectedTexts, expectedMoved] of [
+      ["part-a", ["A-only assertion", "Shared assertion", "Project-wide assertion", "Substantive link"], ["unknown-a", "global"]],
+      ["part-b", ["B-only assertion", "Shared assertion", "Project-wide assertion"], ["unknown-b", "global"]],
+    ] as const) {
+      const view = await reportView(report, materials, lang, partId);
+      assert.deepEqual(view.unknowns, expectedTexts);
+      assert.deepEqual(view.unknownGroups.flatMap(group => group.texts), expectedTexts);
+      const moved = view.unknownGroups.flatMap(group => group.findings);
+      assert.deepEqual(moved.map(finding => finding.id), expectedMoved);
+      assert.equal(new Set(moved.map(finding => finding.id)).size, moved.length);
+      assert.deepEqual(view.findings.filter(finding => !moved.some(item => item.id === finding.id)).map(finding => finding.id), partId === "part-a" ? [original.id, "unlinked"] : []);
+      for (const finding of moved) {
+        assert.deepEqual(finding.evidence.map(item => item.id), original.evidenceIds);
+        for (const evidence of finding.evidence) {
+          const target = new URL(evidence.href, "https://example.test");
+          assert.equal(target.searchParams.get("report"), report.id);
+          assert.equal(decodeURIComponent(target.hash), `#fragment-${evidence.id}`);
+        }
+      }
+    }
+    assert.equal(JSON.stringify(report), before);
+  });
+
+  test(`historical string reports without analysis bodies remain readable with their findings and citations (${lang})`, async () => {
+    const { materials } = createDemoData();
+    const report = structuredClone(materials[0]!.report.report!);
+    report.body.language = lang === "kz" ? "kk" : "ru";
+    const texts = report.body.unknowns.map(statement => statement.text);
+    Object.assign(report.body, { unknowns: texts });
+    const before = JSON.stringify(report);
+    const projected = projectReport(report, undefined);
+    const view = await reportView(projected, materials, lang);
+    assert.deepEqual(view.unknowns, texts);
+    assert.deepEqual(view.unknownGroups.map(group => group.texts), texts.map(text => [text]));
+    assert.deepEqual(view.unknownGroups.flatMap(group => group.findings), []);
+    assert.deepEqual(view.findings.map(finding => finding.id), report.body.findings.map(finding => finding.id));
+    assert.deepEqual(view.findings[0]!.evidence.map(item => item.id), report.body.findings[0]!.evidenceIds);
+    assert.equal(projected.body.language, lang === "kz" ? "kk" : "ru");
+    assert.equal(JSON.stringify(report), before);
+  });
+
+  test(`HTML evidence retains historical links without exposing parser locators or extraction IDs (${lang})`, () => {
+    const { materials } = createDemoData();
+    const material = materials[0]!;
+    material.kind = "news";
+    const version = material.versions[0]!;
+    version.contentType = "text/html; charset=utf-8";
+    version.fragments[0]!.page = 1;
+    version.fragments[0]!.locator = "public-quotation:text";
+    const item = evidenceViews([material], lang, "historical-report")[0]!;
+    const target = new URL(item.href, "https://example.test");
+    assert.equal(target.searchParams.get("version"), version.id);
+    assert.equal(target.searchParams.get("report"), "historical-report");
+    assert.equal(decodeURIComponent(target.hash), `#fragment-${version.fragments[0]!.id}`);
+    for (const technical of [version.extractionVersion, version.sourceVersionId, version.fragments[0]!.locator]) {
+      assert.equal(`${item.locator} ${item.version}`.includes(technical), false);
+    }
+    assert.equal(/\b1\b/.test(item.locator), false);
+    version.contentType = "text/plain; charset=utf-8";
+    version.metadata = { ...version.metadata, publicTextOnly: true };
+    assert.equal(evidenceViews([material], lang, "historical-report")[0]!.locator, item.locator);
+    version.contentType = "application/json";
+    version.metadata = { ...version.metadata, publicTextOnly: false };
+    assert.equal(evidenceViews([material], lang, "historical-report")[0]!.locator, item.locator);
+    version.contentType = "application/pdf";
+    assert.match(evidenceViews([material], lang, "historical-report")[0]!.locator, /\b1\b/);
+    assert.equal(sourcedDate(version.publishedAt, lang, false), date(version.publishedAt.value, lang));
+  });
+}

@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { ANALYSIS_VERSION, RULES_VERSION, subjectSchema } from "../../../packages/analysis-contracts/src/index.js";
+import { getConfig } from "../../../packages/config/src/index.js";
 import * as db from "../../../packages/db/src/index.js";
 import { checkAnalysisReadiness, getAnalysisConfiguration } from "./config.js";
 import { EveAnalysisRunner, EVE_RUNNER_VERSION } from "./eve-runner.js";
@@ -13,6 +14,7 @@ import { startAnalysisWorker } from "./worker.js";
 
 async function main(): Promise<void> {
   const command = process.argv[2] ?? "status";
+  if ((command === "worker" || command === "run") && getConfig().demoMode) throw new Error("Для реального анализа укажите DEMO_MODE=false.");
   if (command === "status") {
     const readiness = await checkAnalysisReadiness();
     const config = await getAnalysisConfiguration();
