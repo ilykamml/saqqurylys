@@ -8,6 +8,7 @@ import { mutateState, type StoreState } from './state.js';
 import { storage } from './storage.js';
 import { transaction } from './client.js';
 import { recordOfferFactsInState } from './offer-facts.js';
+import { mayUseMaterialInAi } from './ai-permissions.js';
 
 export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean }
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
@@ -66,7 +67,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const project=identifyProject(state,input,recordId);
     let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
     const publicDisplay=source.config.publicDisplay===true&&normalized.metadata.publicDisplayPermitted!==false;
-    const allowedAi=normalized.sourceId!=='telegram-web'||normalized.metadata.aiUsePermitted===true;
+    const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
     const publicCopy=raw.length&&publicDisplay?await storage.put(raw,'public'):null;
     if(!material){
       material={id:`material-${createHash('sha256').update(recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};
@@ -82,8 +83,9 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(!existing)state.sourceVersions.push({id:sourceVersionId,sourceRecordId:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,rawHash:normalized.rawHash,significantHash:normalized.significantHash,normalizedHash:normalized.normalizedHash,storageKey:original?.key||null,publicStorageKey:publicCopy?.key||null,contentType:input.document?.contentType||'text/plain; charset=utf-8',byteLength:raw.length,fetchedAt:normalized.fetchedAt,sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),sourceModifiedAt:sourcedDate(normalized.dates,['source_modified_at']),status:'available',metadata:{...normalized.metadata,provenance:normalized.provenance,warnings:normalized.warnings}});
     const versionNumber=material.versions.length+1;
     const versionId=`${material.id}-v${versionNumber}`;
-    const evidence:Evidence[]=normalized.pages.flatMap(page=>page.fragments.length?page.fragments.map((fragment,index)=>({id:`${versionId}-p${page.number}-${index}`,materialId:material!.id,sourceVersionId,extractionVersion:normalized.parserVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:material!.rights==='public'})):page.text?[{id:`${versionId}-p${page.number}-0`,materialId:material!.id,sourceVersionId,extractionVersion:normalized.parserVersion,page:page.number,locator:`page:${page.number}`,text:page.text,bbox:null,public:material!.rights==='public'}]:[]);
-    if(!evidence.length&&normalized.text)evidence.push({id:`${versionId}-text`,materialId:material.id,sourceVersionId,extractionVersion:normalized.parserVersion,page:null,locator:'normalized:text',text:normalized.text,public:material.rights==='public'});
+    const publicEvidence=publicDisplay&&material.rights==='public';
+    const evidence:Evidence[]=normalized.pages.flatMap(page=>page.fragments.length?page.fragments.map((fragment,index)=>({id:`${versionId}-p${page.number}-${index}`,materialId:material!.id,sourceVersionId,extractionVersion:normalized.parserVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:publicEvidence})):page.text?[{id:`${versionId}-p${page.number}-0`,materialId:material!.id,sourceVersionId,extractionVersion:normalized.parserVersion,page:page.number,locator:`page:${page.number}`,text:page.text,bbox:null,public:publicEvidence}]:[]);
+    if(!evidence.length&&normalized.text)evidence.push({id:`${versionId}-text`,materialId:material.id,sourceVersionId,extractionVersion:normalized.parserVersion,page:null,locator:'normalized:text',text:normalized.text,public:publicEvidence});
     material.versions.push({id:versionId,sourceVersionId,version:versionNumber,title:normalized.title,text:normalized.text,extractionVersion:normalized.parserVersion,extractionStatus:normalized.extractionStatus==='unsupported'?'failed':normalized.extractionStatus,fragments:evidence,createdAt:new Date().toISOString(),sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),fetchedAt:normalized.fetchedAt,storageKey:original?.key||null,publicStorageKey:publicCopy?.key||null,contentType:input.document?.contentType||'text/plain; charset=utf-8',rawHash:normalized.rawHash,significantHash:normalized.significantHash,metadata:structuredClone(normalized.metadata),terms:[]});
     material.currentVersionId=versionId;material.title=normalized.title;material.metadata={...material.metadata,...normalized.metadata,warnings:normalized.warnings};
     if(project){
@@ -117,7 +119,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     recordOfferFactsInState(state,material);
     const canAnalyze=allowedAi&&(material.rights==='public'||material.rights==='metadata_only');
     const job=canAnalyze?enqueueAnalysisInState(state,{type:'material',id:material.id},[sourceVersionId],{immediate:input.immediateAnalysis}):null;
-    if(!allowedAi){material.report.status='needs_configuration';material.report.lastError='Для использования текста Telegram в ИИ требуется отдельное разрешение.';}
+    if(!allowedAi){material.report.status='needs_configuration';material.report.lastError='Для использования материала в ИИ требуется отдельное разрешение источника.';}
     source.recordsCount+=newRecord?1:0;source.versionsCount+=existing?0:1;
     return {sourceVersionId,materialId:material.id,projectId:project?.id||null,changed:!existing,extractionChanged:true,analysisJobId:job?.id||null};
   },{scope:{record:{sourceId:normalized.sourceId,externalId:normalized.externalId,recordId:input.recordId||undefined,projectId:input.projectId,materialId:input.materialId},bins:normalized.participants.flatMap(p=>p.bin?[p.bin]:[])}});
@@ -151,10 +153,13 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const previous=material.versions.filter(v=>v.sourceVersionId===input.sourceVersionId).at(-1);if(!previous)throw new Error('Исходная версия извлечения не найдена');
     const existing=material.versions.find(v=>v.sourceVersionId===input.sourceVersionId&&v.extractionVersion===input.extraction.parserVersion);if(existing)return {materialVersionId:existing.id,analysisJobId:null};
     const number=material.versions.length+1;const id=`${material.id}-v${number}`;const extraction=input.extraction;
-    const fragments:Evidence[]=extraction.pages.flatMap(page=>page.fragments.map((fragment,index)=>({id:`${id}-p${page.number}-${index}`,materialId:material.id,sourceVersionId:input.sourceVersionId,extractionVersion:extraction.parserVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:material.rights==='public'})));
+    const publicEvidence=material.rights==='public'&&previous.metadata?.publicDisplayPermitted!==false&&!previous.fragments.some(fragment=>!fragment.public)&&(!!previous.publicStorageKey||previous.fragments.some(fragment=>fragment.public));
+    const source=state.sources.find(item=>item.id===material.sourceId);
+    const allowedAi=!!source&&mayUseMaterialInAi(source,{...material.metadata,...previous.metadata});
+    const fragments:Evidence[]=extraction.pages.flatMap(page=>page.fragments.map((fragment,index)=>({id:`${id}-p${page.number}-${index}`,materialId:material.id,sourceVersionId:input.sourceVersionId,extractionVersion:extraction.parserVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:publicEvidence})));
     material.versions.push({...previous,id,version:number,text:extraction.text,extractionVersion:extraction.parserVersion,extractionStatus:extraction.status==='unsupported'?'failed':extraction.status,fragments,createdAt:new Date().toISOString(),metadata:{...previous.metadata,extractionWarnings:extraction.warnings}});
     if(material.currentVersionId===previous.id)material.currentVersionId=id;
     if(material.currentVersionId===id)recordOfferFactsInState(state,material);
-    const job=material.currentVersionId===id?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
+    const job=allowedAi&&material.currentVersionId===id?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
   },{scope:{materialIds:[input.materialId]}});
 }

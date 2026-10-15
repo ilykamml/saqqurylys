@@ -40,7 +40,7 @@ export function enqueueAnalysisInState(state: StoreState, subject: Subject, inpu
   const extractions=state.materials.flatMap(m=>m.versions.filter(v=>versions.includes(v.sourceVersionId)).map(v=>[v.id,v.extractionVersion]));
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
   const bindings=subject.type==='material'?state.materials.find(m=>m.id===subject.id)?.links:project?{identity:project.identityStatus,companyId:project.companyId,parts:project.parts.map(p=>({id:p.id,name:p.name,stage:p.stage})),participants:project.participants}:state.companies.find(c=>c.id===subject.id)?.relations;
-  const key = createHash('sha256').update(JSON.stringify({ subject, versions, extractions, bindings, risk:state.riskFacts.filter(f=>f.subject.type===subject.type&&f.subject.id===subject.id), laws:state.lawChunks.map(c=>[c.id,c.contentHash]), rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion, model: process.env.ANALYSIS_MODEL || 'unconfigured' })).digest('hex');
+  const key = createHash('sha256').update(JSON.stringify({ subject: { type: subject.type, id: subject.id }, versions, extractions, bindings, risk:state.riskFacts.filter(f=>f.subject.type===subject.type&&f.subject.id===subject.id), laws:state.lawChunks.map(c=>[c.id,c.contentHash]), rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion, model: process.env.ANALYSIS_MODEL || 'unconfigured' })).digest('hex');
   const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
   const schedule=material?state.sources.find(s=>s.id===material.sourceId)?.schedule:null;
   const nextRunAt = options?.immediate ? new Date().toISOString() : nextAnalysisWindow(schedule?.timezone||config.timezone,schedule?.analysisHour??config.analysisHour);
@@ -51,9 +51,9 @@ export function nextAnalysisWindow(timezone: string, hour: number, from = new Da
   const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', minute: '2-digit' });
   const initial = Object.fromEntries(formatter.formatToParts(from).map(part => [part.type, part.value]));
   if (Number(initial.hour) === hour) return from.toISOString();
-  // Search UTC minutes rather than guessing the timezone offset; this also handles DST transitions.
+  // Search UTC minutes, including the next day when DST skips the requested local hour.
   const candidate = new Date(Math.floor(from.getTime() / 60_000) * 60_000 + 60_000);
-  for (let minute = 0; minute < 26 * 60; minute++) {
+  for (let minute = 0; minute < 50 * 60; minute++) {
     const parts = Object.fromEntries(formatter.formatToParts(candidate).map(part => [part.type, part.value]));
     if (Number(parts.hour) === hour && parts.minute === '00') return candidate.toISOString();
     candidate.setUTCMinutes(candidate.getUTCMinutes() + 1);
@@ -75,7 +75,7 @@ export async function dispatchPendingJobs(): Promise<{ dispatched: number; waiti
     if (!existing) {
       await queue.add(job.kind, data, { jobId: job.id, delay: Math.max(0, new Date(job.nextRunAt).getTime() - Date.now()), attempts: job.maxAttempts, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 14 * 86400, count: 5000 }, removeOnFail: { age: 30 * 86400, count: 5000 } });
       dispatched++;
-    } else if(job.status==='queued'){
+    } else {
       const status=await existing.getState();
       if(status==='failed'||status==='completed'){
         const delay=Math.max(0,new Date(job.nextRunAt).getTime()-Date.now());

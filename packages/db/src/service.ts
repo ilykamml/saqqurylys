@@ -71,7 +71,11 @@ function publicMaterial(material: Material): Material {
     version.publicStorageKey = null;
     if(version.metadata)version.metadata=publicMetadata(version.metadata);
     if (result.rights !== 'public') { version.text = ''; version.fragments = []; version.terms = []; }
-    else version.fragments = version.fragments.filter(fragment => fragment.public);
+    else {
+      const hasPrivateFragments=version.fragments.some(fragment=>!fragment.public);
+      version.fragments=version.fragments.filter(fragment=>fragment.public);
+      if(hasPrivateFragments||!version.fragments.length){version.text=version.fragments.map(fragment=>fragment.text).join('\n');version.terms=[];}
+    }
   }
   result.metadata = publicMetadata(result.metadata);
   return result;

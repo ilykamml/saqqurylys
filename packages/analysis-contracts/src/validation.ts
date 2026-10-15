@@ -110,8 +110,18 @@ export function validateReport(value: unknown, context: AnalysisContext): Analys
   for (const id of report.coverage.checked_source_version_ids) if (!sourceIds.includes(id)) issues.push("coverage includes an unknown source version");
   if (report.coverage.extraction_complete && context.sourceVersions.some((entry) => entry.extractionStatus !== "ready")) issues.push("partial or missing extraction reported as complete");
   if (report.coverage.legal_corpus_complete) issues.push("complete legal corpus coverage is not established by a retrieved selection");
-  const publicTexts = [report.summary, report.findings, report.timeline, report.strengths, report.concerns, report.unknowns, report.contradictions, report.changes_since_previous, report.coverage];
-  if (hasSensitiveData(JSON.stringify(publicTexts), context.scope.companyBins)) issues.push("public report exposes personal identifiers or contacts");
+  // Subject, scope and citation identifiers are already matched against the trusted snapshot.
+  // Inspect authored text, not serialized technical IDs that can contain a 12-digit hash run.
+  const publicTexts = [
+    ...report.findings.flatMap(finding => [finding.id, finding.title, finding.explanation, ...finding.evidence.map(citation => citation.quote), ...finding.legal.map(citation => citation.quote)]),
+    ...[report.summary, report.timeline, report.strengths, report.concerns, report.unknowns, report.contradictions, report.changes_since_previous].flatMap(section => section.map(item => item.text)),
+    ...report.coverage.gaps,
+  ];
+  if (report.coverage.earliest_event_at !== null) {
+    if (!dateRange(report.coverage.earliest_event_at)) issues.push("coverage contains an invalid earliest event date");
+    publicTexts.push(report.coverage.earliest_event_at);
+  }
+  if (publicTexts.some(text => hasSensitiveData(text, context.scope.companyBins))) issues.push("public report exposes personal identifiers or contacts");
   if (issues.length) throw new ReportValidationError(issues);
   return report;
 }

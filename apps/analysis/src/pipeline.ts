@@ -31,7 +31,7 @@ export async function processAnalysisJob(input: AnalysisRequest, dependencies: {
   const context = await dependencies.repository.readAnalysisContext(input.subject, input.sourceVersionIds.length ? input.sourceVersionIds : undefined);
   const request: AnalysisRequest = { ...input, rulesVersion, sourceVersionIds: context.sourceVersions.map((version) => version.id).sort() };
   const keyInput = {
-    subject: request.subject, scope: context.scope,
+    subject: { type: request.subject.type, id: request.subject.id }, scope: context.scope,
     versions: context.sourceVersions.map((version) => [version.id, version.contentHash, version.identityStatus, version.scope]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     extractions: context.evidence.map((fragment) => [fragment.id, fragment.extractionVersion]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     legal: context.legalChunks.map((chunk) => [chunk.id, chunk.contentHash, chunk.validFrom, chunk.validTo]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),

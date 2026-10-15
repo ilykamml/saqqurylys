@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { DelayedError, Worker } from 'bullmq';
 import Redis from 'ioredis';
 import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
-import { getAdapter, SafeHttpClient } from '../../../packages/connectors/src/index.js';
-import type { ConnectorContext, SourceAccess, SourceRecord } from '../../../packages/connectors/src/types.js';
+import { createPlaywrightBrowserBridge, getAdapter, SafeHttpClient } from '../../../packages/connectors/src/index.js';
+import type { ConnectorContext, DiscoveryInput, FetchedDocument, SourceAccess, SourceRecord } from '../../../packages/connectors/src/types.js';
 import type { DurableJob, Source } from '../../../packages/domain/src/index.js';
 import { preprocessDocument } from '../../analysis/src/preprocess.js';
 import { ingestSourceRecord, recordSourceAccess, saveMaterialExtraction } from '../../../packages/db/src/ingest.js';
@@ -13,16 +13,50 @@ import { closeDatabase } from '../../../packages/db/src/client.js';
 import { readJob } from '../../../packages/db/src/reads.js';
 import { storage } from '../../../packages/db/src/storage.js';
 
-export interface CollectionRequest { sourceId: string; regionId?: string; limit?: number; externalId?: string; url?: string; immediateAnalysis?: boolean; cursor?: string }
+export interface CollectionRequest { sourceId: string; regionId?: string; limit?: number; externalId?: string; url?: string; query?: string; domain?: string; advertiserId?: string; immediateAnalysis?: boolean; cursor?: string }
 const httpClient=new SafeHttpClient();
 
 function contextFor(source:Source,signal?:AbortSignal):ConnectorContext {
-  return {http:{request:(url,options={})=>httpClient.request(url,{...options,limits:{...options.limits,minIntervalMs:Math.max(source.schedule.minDelayMs,options.limits?.minIntervalMs||0),maxBytes:Math.min(30*1024*1024,options.limits?.maxBytes||30*1024*1024)}})},signal,permissions:{automatedCollection:source.config.automatedCollection===true,aiUse:source.config.aiUse===true,publicDisplay:source.config.publicDisplay===true},confirmedDomains:Array.isArray(source.config.confirmedDomains)?source.config.confirmedDomains as string[]:[],confirmedAdvertiserIds:Array.isArray(source.config.confirmedAdvertiserIds)?source.config.confirmedAdvertiserIds as string[]:[]};
+  const browser=source.config.browser&&typeof source.config.browser==='object'&&!Array.isArray(source.config.browser)?source.config.browser as Record<string,unknown>:undefined;
+  return {
+    http:{request:(url,options={})=>httpClient.request(url,{...options,limits:{...options.limits,minIntervalMs:Math.max(source.schedule.minDelayMs,options.limits?.minIntervalMs||0),maxBytes:Math.min(30*1024*1024,options.limits?.maxBytes||30*1024*1024)}})},
+    signal,permissions:{automatedCollection:source.config.automatedCollection===true,aiUse:source.config.aiUse===true,publicDisplay:source.config.publicDisplay===true},
+    confirmedDomains:Array.isArray(source.config.confirmedDomains)?source.config.confirmedDomains.filter((value):value is string=>typeof value==='string'):[],
+    confirmedAdvertiserIds:Array.isArray(source.config.confirmedAdvertiserIds)?source.config.confirmedAdvertiserIds.filter((value):value is string=>typeof value==='string'):[],
+    ...(['meta-ads','google-ads'].includes(source.adapterId)&&source.config.automatedCollection===true?
+      {browser:createPlaywrightBrowserBridge({executablePath:typeof browser?.executablePath==='string'?browser.executablePath:undefined,minIntervalMs:source.schedule.minDelayMs})}:{}),
+  };
 }
 
-function serializeRecord(record:SourceRecord):Record<string,unknown> {
-  const {document,...rest}=record;
-  return rest;
+function discoveryFor(source:Source,input:DiscoveryInput):DiscoveryInput {
+  if(!['meta-ads','google-ads'].includes(source.adapterId))return input;
+  if(input.url!==undefined||input.query!==undefined||input.domain!==undefined||input.advertiserId!==undefined)return input;
+  const config=source.config;
+  return {...input,url:input.url??(typeof config.url==='string'?config.url:undefined),query:input.query??(typeof config.query==='string'?config.query:undefined),
+    domain:input.domain??(typeof config.domain==='string'?config.domain:undefined),advertiserId:input.advertiserId??(typeof config.advertiserId==='string'?config.advertiserId:undefined)};
+}
+
+interface StoredDiscoveryDocument extends Omit<FetchedDocument,'body'> { storageKey:string }
+interface QueuedDiscoveryRecord { record:SourceRecord; discoveryDocument?:StoredDiscoveryDocument }
+
+async function serializeRecords(records:SourceRecord[]):Promise<QueuedDiscoveryRecord[]> {
+  const documents=new Map<FetchedDocument,StoredDiscoveryDocument>();
+  const serialized:QueuedDiscoveryRecord[]=[];
+  for(const record of records){
+    const {document,...rest}=record;
+    let discoveryDocument:StoredDiscoveryDocument|undefined;
+    if(document&&record.kind==='advertisement'){
+      discoveryDocument=documents.get(document);
+      if(!discoveryDocument){
+        const stored=await storage.put(document.body,'private');
+        const {body,...metadata}=document;
+        discoveryDocument={...metadata,storageKey:stored.key};
+        documents.set(document,discoveryDocument);
+      }
+    }
+    serialized.push({record:rest,...(discoveryDocument?{discoveryDocument}:{})});
+  }
+  return serialized;
 }
 
 function accessJobState(access:SourceAccess):DurableJob['status'] {
@@ -42,14 +76,14 @@ export async function collectOnce(input:CollectionRequest,signal?:AbortSignal):P
   const coverage=source.coverage.find(c=>c.regionId===input.regionId);
   const limit=Math.max(1,Math.min(source.schedule.maxRequestsPerRun,input.limit||getConfig().collectorMaxRequests));
   const context=contextFor(source,signal);
-  const result=input.externalId&&input.url?{access:{status:'available' as const,message:'Запрошена конкретная запись',checkedAt:new Date().toISOString()},records:[{externalId:input.externalId,url:input.url} as SourceRecord],nextCursor:undefined}:await adapter.discover({region:region?{id:region.id,name:region.name,externalIds:coverage?.externalIds||region.externalIds}:undefined,externalIds:coverage?.externalIds,cursor:input.cursor,limit,url:input.url},context);
+  const result=input.externalId&&input.url&&!['meta-ads','google-ads'].includes(source.adapterId)?{access:{status:'available' as const,message:'Запрошена конкретная запись',checkedAt:new Date().toISOString()},records:[{externalId:input.externalId,url:input.url} as SourceRecord],nextCursor:undefined}:await adapter.discover(discoveryFor(source,{region:region?{id:region.id,name:region.name,externalIds:coverage?.externalIds||region.externalIds}:undefined,externalIds:coverage?.externalIds,cursor:input.cursor,limit,url:input.url,query:input.query,domain:input.domain,advertiserId:input.advertiserId}),context);
   await recordSourceAccess(source.id,result.access,{regionId:input.regionId});
   if(result.access.status!=='available')return {discovered:0,changed:0,unchanged:0,materials:[],access:result.access};
-  let changed=0;let unchanged=0;const materials:string[]=[];
+  let changed=0;let unchanged=0;const materials:string[]=[];let access=result.access;
   for(const record of result.records.slice(0,limit)){
     if(signal?.aborted)throw signal.reason;
     const fetched=await adapter.fetch(record,context);await recordSourceAccess(source.id,fetched.access,{externalId:record.externalId,url:record.url,regionId:input.regionId});
-    if(fetched.access.status!=='available')continue;
+    if(fetched.access.status!=='available'){access=fetched.access;continue;}
     const normalized=await adapter.normalize(fetched,context);
     if(fetched.document?.contentType.includes('pdf')&&['needs_ocr','partial'].includes(normalized.extractionStatus)){
       const processed=await preprocessDocument({bytes:fetched.document.body,mediaType:fetched.document.contentType,filename:fetched.document.filename,sourceUrl:record.url,materialId:`pending-${record.externalId}`,sourceVersionId:`pending-${record.externalId}`,signal});
@@ -59,7 +93,7 @@ export async function collectOnce(input:CollectionRequest,signal?:AbortSignal):P
     if(saved.changed||saved.extractionChanged)changed++;else unchanged++;
     materials.push(saved.materialId);
   }
-  return {discovered:result.records.length,changed,unchanged,materials,access:result.access};
+  return {discovered:result.records.length,changed,unchanged,materials,access};
 }
 
 export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise<unknown>{
@@ -76,16 +110,17 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   const context=contextFor(source,signal);
   if(['discovery','history','nightly'].includes(job.kind)){
     const coverage=source.coverage.find(c=>c.regionId===job.regionId);
-    const result=await adapter.discover({region:region?{id:region.id,name:region.name,externalIds:coverage?.externalIds||region.externalIds}:undefined,externalIds:coverage?.externalIds,cursor:typeof job.payload.cursor==='string'?job.payload.cursor:undefined,limit:Math.min(source.schedule.maxRequestsPerRun,Number(job.payload.limit)||source.schedule.maxRequestsPerRun),url:typeof job.payload.url==='string'?job.payload.url:undefined},context);
+    const result=await adapter.discover(discoveryFor(source,{region:region?{id:region.id,name:region.name,externalIds:coverage?.externalIds||region.externalIds}:undefined,externalIds:coverage?.externalIds,cursor:typeof job.payload.cursor==='string'?job.payload.cursor:undefined,limit:Math.min(source.schedule.maxRequestsPerRun,Number(job.payload.limit)||source.schedule.maxRequestsPerRun),url:typeof job.payload.url==='string'?job.payload.url:undefined,query:typeof job.payload.query==='string'?job.payload.query:undefined,domain:typeof job.payload.domain==='string'?job.payload.domain:undefined,advertiserId:typeof job.payload.advertiserId==='string'?job.payload.advertiserId:undefined}),context);
     await recordSourceAccess(source.id,result.access,{regionId:job.regionId});
     if(result.access.status!=='available'){
       if(result.access.status==='rate_limited'){await setJobState(job.id,{status:'queued',error:result.access.message,nextRunAt:new Date(Date.now()+(result.access.retryAfterSeconds||60)*1000).toISOString()});throw new Error(`rate_limited: ${result.access.message}`);}
       await setJobState(job.id,{status:accessJobState(result.access),error:result.access.message,result:{access:result.access,coverage:result.coverage}});return {access:result.access};
     }
+    const records=await serializeRecords(result.records);
     await mutateState(current=>{
-      for(const record of result.records){
+      for(const {record,discoveryDocument} of records){
         const key=createHash('sha256').update(`${job.id}:${record.externalId}`).digest('hex');
-        createJobInState(current,{kind:'fetch',key:`discovered-${key}`,sourceId:source.id,regionId:job.regionId,payload:{record:serializeRecord(record),discoveryJobId:job.id},nextRunAt:new Date(Date.now()+current.jobs.filter(j=>j.sourceId===source.id&&j.status==='queued').length*source.schedule.minDelayMs).toISOString()});
+        createJobInState(current,{kind:'fetch',key:`discovered-${key}`,sourceId:source.id,regionId:job.regionId,payload:{record,...(discoveryDocument?{discoveryDocument}:{}),discoveryJobId:job.id},nextRunAt:new Date(Date.now()+current.jobs.filter(j=>j.sourceId===source.id&&j.status==='queued').length*source.schedule.minDelayMs).toISOString()});
       }
       if(result.nextCursor)createJobInState(current,{kind:job.kind,key:`page-${job.id}-${result.nextCursor}`,sourceId:source.id,regionId:job.regionId,payload:{...job.payload,cursor:result.nextCursor},nextRunAt:new Date(Date.now()+source.schedule.minDelayMs).toISOString()});
       const target=current.regions.find(r=>r.id===job.regionId);if(target)target.fillStatus=result.nextCursor?'running':'partial';
@@ -103,6 +138,10 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   if(job.kind==='fetch'||job.kind==='extract'){
     const record=job.payload.record as unknown as SourceRecord|undefined;
     if(!record?.externalId||!record.url)throw new Error('Задание получения не содержит стабильный ID и URL');
+    if(record.kind==='advertisement'&&job.payload.discoveryDocument){
+      const {storageKey,...metadata}=job.payload.discoveryDocument as StoredDiscoveryDocument;
+      record.document={...metadata,body:await storage.get(storageKey)};
+    }
     const fetched=await adapter.fetch(record,context);
     await recordSourceAccess(source.id,fetched.access,{recordId:typeof job.payload.recordId==='string'?job.payload.recordId:undefined,externalId:record.externalId,url:record.url,regionId:job.regionId});
     if(fetched.access.status!=='available'){

@@ -10,7 +10,8 @@ const discoveryInputSchema = z.object({
   region: z.object({ id: z.string().optional(), name: z.string().optional(), externalIds: z.record(z.string(), z.union([z.string(), z.number()])).optional() }).optional(),
   externalIds: z.record(z.string(), z.union([z.string(), z.number()])).optional(),
   cursor: z.string().max(300).optional(), limit: z.number().int().min(1).max(100).optional(),
-  url: z.string().max(2_048).optional(), query: z.string().max(200).optional(), typeName: z.string().max(120).optional(),
+  url: z.string().max(2_048).optional(), query: z.string().max(200).optional(), domain: z.string().max(253).optional(),
+  advertiserId: z.string().max(200).optional(), typeName: z.string().max(120).optional(),
   bbox: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(),
 }).strict();
 

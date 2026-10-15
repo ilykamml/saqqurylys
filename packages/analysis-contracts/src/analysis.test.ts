@@ -119,3 +119,28 @@ test("company findings keep their project scope and cannot inherit the download 
   report.findings[0]!.event_at = context.sourceVersions[0]!.fetchedAt;
   assert.throws(() => validateReport(report, context), /event date is not established/);
 });
+
+test("validated technical source identifiers are not mistaken for personal identifiers", () => {
+  const { report, context } = structuredClone(reportFixture());
+  const sourceId = "sv-d6bc736694320447bfcb06ee93fc27d8";
+  context.sourceVersions[0]!.id = sourceId;
+  context.evidence[0]!.sourceVersionId = sourceId;
+  context.materials[0]!.sourceVersionIds = [sourceId];
+  report.source_versions = [sourceId];
+  report.coverage.checked_source_version_ids = [sourceId];
+  report.findings[0]!.evidence[0]!.sourceVersionId = sourceId;
+  assert.equal(validateReport(report, context).source_versions[0], sourceId);
+});
+
+test("personal identifiers and contacts remain forbidden in public authored text", () => {
+  for (const privateText of ["ИИН 736694320447", "Напишите person@example.test", "Телефон +7 777 123 45 67"]) {
+    for (const field of ["summary", "finding", "gap", "coverageDate"] as const) {
+      const { report, context } = structuredClone(reportFixture());
+      if (field === "summary") report.summary[0]!.text = privateText;
+      else if (field === "finding") report.findings[0]!.explanation = privateText;
+      else if (field === "coverageDate") report.coverage.earliest_event_at = privateText;
+      else report.coverage.gaps.push(privateText);
+      assert.throws(() => validateReport(report, context), /public report exposes personal identifiers or contacts/);
+    }
+  }
+});

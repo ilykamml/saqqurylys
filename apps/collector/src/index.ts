@@ -11,7 +11,7 @@ async function main():Promise<void>{
   for(let i=0;i<args.length;i++){
     const key=args[i]!;
     if(key==='--once'){options.once='true';continue;}
-    if(!['--source','--region','--limit','--external-id','--url','--job'].includes(key)||!args[i+1])throw new Error('Использование: --once --source homeportal-search --region oskemen --limit 2; или --once --source homeportal-detail --external-id 1398 --url https://homeportal.kz/ru/projects/1398; без аргументов запускается worker');
+    if(!['--source','--region','--limit','--external-id','--url','--query','--domain','--advertiser-id','--job'].includes(key)||!args[i+1])throw new Error('Использование: --once --source homeportal-search --region oskemen --limit 2; реклама: --once --source meta-ads --query "точное название" или --source google-ads --domain example.kz или --advertiser-id подтвержденный-ID; --url задает конкретную страницу; без аргументов запускается worker');
     options[key.slice(2)]=args[++i]!;
   }
   if(options.once){
@@ -20,7 +20,7 @@ async function main():Promise<void>{
       else{
         if(!options.source)throw new Error('Для --once укажите --source');
         if(options.limit&&(!/^\d+$/.test(options.limit)||Number(options.limit)<1||Number(options.limit)>1000))throw new Error('--limit должен быть от 1 до 1000');
-        const result=await collectOnce({sourceId:options.source,regionId:options.region,limit:options.limit?Number(options.limit):2,externalId:options['external-id'],url:options.url,immediateAnalysis:true});
+        const result=await collectOnce({sourceId:options.source,regionId:options.region,limit:options.limit?Number(options.limit):2,externalId:options['external-id'],url:options.url,query:options.query,domain:options.domain,advertiserId:options['advertiser-id'],immediateAnalysis:true});
         console.info(JSON.stringify(result,null,2));
         if(result.access.status!=='available')process.exitCode=2;
       }

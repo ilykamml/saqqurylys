@@ -128,6 +128,8 @@ export interface DiscoveryInput {
   limit?: number;
   url?: string;
   query?: string;
+  domain?: string;
+  advertiserId?: string;
   typeName?: string;
   bbox?: [number, number, number, number];
 }
@@ -186,17 +188,20 @@ export interface BrowserCaptureInput {
   timeoutMs: number;
   signal?: AbortSignal;
 }
+export interface BrowserCaptureResult {
+  finalUrl: string;
+  html: string;
+  capturedAt: string;
+  verifiedFilters: Record<string, string>;
+  records?: BrowserAdvertisement[];
+  /** True only when the source explicitly shows an empty result state, not merely when no cards were parsed. */
+  emptyResultsVerified?: boolean;
+  access: SourceAccess;
+}
 /** Implementations must apply the same DNS, navigation and subresource policy as SafeHttpClient. */
 export interface BrowserBridge {
   securityPolicy: "public-network-only";
-  capture(input: BrowserCaptureInput): Promise<{
-    finalUrl: string;
-    html: string;
-    capturedAt: string;
-    verifiedFilters: Record<string, string>;
-    records?: BrowserAdvertisement[];
-    access?: SourceAccess;
-  }>;
+  capture(input: BrowserCaptureInput): Promise<BrowserCaptureResult>;
 }
 export interface BrowserAdvertisement {
   id: string;
