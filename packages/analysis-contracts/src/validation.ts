@@ -1,0 +1,117 @@
+import { reportSchema } from "./schema.js";
+import type { AnalysisContext, AnalysisReport, AnalysisScope, EvidenceCitation, EvidenceFragment, Finding, LegalChunk, LegalCitation, Subject } from "./types.js";
+
+export class ReportValidationError extends Error {
+  constructor(readonly issues: string[]) { super(`Report rejected: ${issues.join("; ")}`); this.name = "ReportValidationError"; }
+}
+export function sameSubject(left: Subject, right: Subject): boolean { return left.type === right.type && left.id === right.id; }
+function scopeWithin(inner: AnalysisScope, outer: AnalysisScope): boolean {
+  return (inner.projectId === null || inner.projectId === outer.projectId) && inner.partIds.every((id) => outer.partIds.includes(id)) && inner.companyBins.every((bin) => outer.companyBins.includes(bin));
+}
+function sameScope(left: AnalysisScope, right: AnalysisScope): boolean {
+  return scopeWithin(left, right) && scopeWithin(right, left);
+}
+/** Date precision stays a range: a year is not silently converted into an exact event timestamp. */
+export function dateRange(value: string): [number, number] | null {
+  let start: number;
+  let end: number;
+  if (/^\d{4}$/.test(value)) { start = Date.parse(`${value}-01-01T00:00:00.000Z`); end = Date.parse(`${Number(value) + 1}-01-01T00:00:00.000Z`) - 1; }
+  else if (/^\d{4}-\d{2}$/.test(value)) { const [year, month] = value.split("-").map(Number); if (!year || !month || month > 12) return null; start = Date.UTC(year, month - 1, 1); end = Date.UTC(year, month, 1) - 1; }
+  else if (/^\d{4}-\d{2}-\d{2}$/.test(value)) { start = Date.parse(`${value}T00:00:00.000Z`); if (!Number.isFinite(start) || new Date(start).toISOString().slice(0, 10) !== value) return null; end = start + 86_400_000 - 1; }
+  else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) { start = Date.parse(value); end = start; }
+  else return null;
+  return Number.isFinite(start) && Number.isFinite(end) ? [start, end] : null;
+}
+export function lawAppliesAt(chunk: LegalChunk, at: string): boolean {
+  const range = dateRange(at);
+  const from = chunk.validFrom ? dateRange(chunk.validFrom) : null;
+  const to = chunk.validTo ? dateRange(chunk.validTo) : null;
+  return !!range && chunk.versionEstablished && chunk.textComplete && !!from && range[0] >= from[0] && (!to || range[1] <= to[1]);
+}
+export function validateEvidenceCitation(citation: EvidenceCitation, fragments: readonly EvidenceFragment[]): string | null {
+  const fragment = fragments.find((entry) => entry.id === citation.evidenceId);
+  if (!fragment || fragment.sourceVersionId !== citation.sourceVersionId) return "unknown evidence fragment or source version";
+  if (!citation.quote.trim() || !Number.isInteger(citation.start) || !Number.isInteger(citation.end) || citation.start < 0 || citation.end > fragment.text.length || citation.end <= citation.start || fragment.text.slice(citation.start, citation.end) !== citation.quote) return "fabricated or mismatched evidence quote";
+  return null;
+}
+export function validateLegalCitation(citation: LegalCitation, chunks: readonly LegalChunk[]): string | null {
+  const chunk = chunks.find((entry) => entry.id === citation.chunkId);
+  if (!chunk || chunk.lawVersionId !== citation.lawVersionId) return "unknown legal edition, article or chunk";
+  if (!citation.quote.trim() || citation.start < 0 || citation.end <= citation.start || citation.end > chunk.text.length || chunk.text.slice(citation.start, citation.end) !== citation.quote) return "fabricated legal quote";
+  if (!lawAppliesAt(chunk, citation.applicableAt)) return "legal edition is not established, incomplete or does not cover the event date";
+  return null;
+}
+function validateFinding(finding: Finding, context: AnalysisContext, issues: string[]): void {
+  const prefix = finding.id;
+  if (!sameSubject(finding.subject, context.subject)) issues.push(`${prefix}: subject mismatch`);
+  const companyProjectScope = context.subject.type === "company" && context.scope.projectId === null && finding.scope.projectId !== null && context.materials.some((material) => material.projectIds.includes(finding.scope.projectId!));
+  if (!scopeWithin(finding.scope, companyProjectScope ? { ...context.scope, projectId: finding.scope.projectId } : context.scope)) issues.push(`${prefix}: scope exceeds the verified subject`);
+  if (finding.type !== "uncertainty" && finding.evidence.length === 0) issues.push(`${prefix}: material assertion has no evidence`);
+  if (finding.event_at !== null && !dateRange(finding.event_at)) issues.push(`${prefix}: invalid event date`);
+  if (finding.event_at !== null && !finding.evidence.some((citation) => {
+    const source = context.sourceVersions.find((entry) => entry.id === citation.sourceVersionId);
+    return source?.eventAt === finding.event_at || source?.issuedAt === finding.event_at;
+  })) issues.push(`${prefix}: event date is not established by the cited source metadata; fetchedAt cannot substitute for it`);
+  for (const citation of finding.evidence) {
+    const error = validateEvidenceCitation(citation, context.evidence);
+    if (error) { issues.push(`${prefix}: ${error}`); continue; }
+    const source = context.sourceVersions.find((entry) => entry.id === citation.sourceVersionId);
+    if (!source || source.identityStatus !== "verified" || !source.subjects.some((subject) => sameSubject(subject, context.subject))) issues.push(`${prefix}: evidence identity is not verified for this subject`);
+    else if (!scopeWithin(finding.scope, source.scope)) issues.push(`${prefix}: source does not support the asserted block or company scope`);
+    // A part-specific source may not be generalized to the whole project.
+    if (source?.scope.partIds.length && finding.scope.partIds.length === 0) issues.push(`${prefix}: block evidence generalized to the whole project`);
+    if (source?.scope.companyBins.length && finding.scope.companyBins.length === 0) issues.push(`${prefix}: legal-entity evidence generalized to the entire brand`);
+    if (source?.scope.projectId && finding.scope.projectId === null) issues.push(`${prefix}: project-specific evidence generalized to the entire company`);
+  }
+  for (const citation of finding.legal) {
+    const error = validateLegalCitation(citation, context.legalChunks);
+    if (error) issues.push(`${prefix}: ${error}`);
+    if (!finding.event_at || finding.event_at !== citation.applicableAt) issues.push(`${prefix}: legal applicability must use the finding's established event date`);
+  }
+  if (finding.legal_conclusion && (finding.legal.length === 0 || finding.evidence.length === 0 || !finding.event_at)) issues.push(`${prefix}: legal conclusion requires material evidence, event date and applicable legal text`);
+}
+function hasSensitiveData(value: string, companyBins: readonly string[]): boolean {
+  const numericIds = value.match(/(?<!\d)\d{12}(?!\d)/g) ?? [];
+  return numericIds.some((id) => !companyBins.includes(id)) || /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(value) || /(?:\+7|8)[ ()-]*\d{3}[ ()-]*\d{3}[ ()-]*\d{2}[ ()-]*\d{2}(?!\d)/.test(value);
+}
+
+/** All checks run before a single publication transaction. The model never authorizes publication itself. */
+export function validateReport(value: unknown, context: AnalysisContext): AnalysisReport {
+  const parsed = reportSchema.safeParse(value);
+  if (!parsed.success) throw new ReportValidationError(parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`));
+  const report = parsed.data as AnalysisReport;
+  const issues: string[] = [];
+  if (!sameSubject(report.subject, context.subject) || !sameScope(report.scope, context.scope)) issues.push("report subject or scope differs from the trusted snapshot");
+  if (report.authored_fixture) issues.push("runner output may not masquerade as an authored demo fixture");
+  const sourceIds = context.sourceVersions.map((entry) => entry.id).sort();
+  if (JSON.stringify([...report.source_versions].sort()) !== JSON.stringify(sourceIds)) issues.push("report input versions differ from the immutable snapshot");
+  if (report.observation_cutoff_at !== context.observationCutoffAt) issues.push("observation cutoff differs from the trusted snapshot");
+  const generated = dateRange(report.generated_at);
+  const cutoff = dateRange(report.observation_cutoff_at);
+  if (!generated || !cutoff || generated[1] < cutoff[0]) issues.push("invalid generated date or observation cutoff");
+  for (const source of context.sourceVersions) {
+    const fetched = dateRange(source.fetchedAt);
+    if (!fetched || !cutoff || fetched[0] > cutoff[1]) issues.push(`source ${source.id}: fetched after observation cutoff`);
+  }
+  const findingIds = new Set<string>();
+  for (const finding of report.findings) {
+    if (findingIds.has(finding.id)) issues.push(`duplicate finding ${finding.id}`);
+    findingIds.add(finding.id);
+    validateFinding(finding, context, issues);
+  }
+  for (const section of [report.summary, report.strengths, report.concerns, report.unknowns, report.contradictions, report.changes_since_previous, report.timeline]) {
+    for (const item of section) for (const id of item.finding_ids) if (!findingIds.has(id)) issues.push(`section refers to nonexistent finding ${id}`);
+  }
+  for (const event of report.timeline) {
+    if (event.event_at !== null && !dateRange(event.event_at)) issues.push("timeline contains invalid event date");
+    if (event.event_at !== null && !report.findings.some((finding) => event.finding_ids.includes(finding.id) && finding.event_at === event.event_at)) issues.push("timeline date has no matching cited finding");
+    if (event.resolves_finding_id && !findingIds.has(event.resolves_finding_id) && !context.previousReport?.findings.some((entry) => entry.id === event.resolves_finding_id)) issues.push("resolution refers to nonexistent historical finding");
+  }
+  for (const id of report.coverage.checked_source_version_ids) if (!sourceIds.includes(id)) issues.push("coverage includes an unknown source version");
+  if (report.coverage.extraction_complete && context.sourceVersions.some((entry) => entry.extractionStatus !== "ready")) issues.push("partial or missing extraction reported as complete");
+  if (report.coverage.legal_corpus_complete) issues.push("complete legal corpus coverage is not established by a retrieved selection");
+  const publicTexts = [report.summary, report.findings, report.timeline, report.strengths, report.concerns, report.unknowns, report.contradictions, report.changes_since_previous, report.coverage];
+  if (hasSensitiveData(JSON.stringify(publicTexts), context.scope.companyBins)) issues.push("public report exposes personal identifiers or contacts");
+  if (issues.length) throw new ReportValidationError(issues);
+  return report;
+}

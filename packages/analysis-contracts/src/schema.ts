@@ -1,0 +1,54 @@
+import { z } from "zod";
+
+const id = z.string().min(1).max(240);
+const text = z.string().min(1).max(12_000);
+const date = z.string().min(4).max(40);
+export const subjectSchema = z.object({ type: z.enum(["material", "project", "company"]), id }).strict();
+export const scopeSchema = z.object({ projectId: id.nullable(), partIds: z.array(id).max(100), companyBins: z.array(z.string().regex(/^\d{12}$/)).max(100) }).strict();
+export const citationSchema = z.object({ evidenceId: id, sourceVersionId: id, quote: text, start: z.number().int().nonnegative(), end: z.number().int().positive() }).strict();
+export const legalCitationSchema = z.object({ chunkId: id, lawVersionId: id, quote: text, start: z.number().int().nonnegative(), end: z.number().int().positive(), applicableAt: date }).strict();
+export const findingSchema = z.object({
+  id,
+  type: z.enum(["source_fact", "author_claim", "analysis_inference", "uncertainty"]),
+  subject: subjectSchema,
+  scope: scopeSchema,
+  event_at: date.nullable(),
+  title: z.string().min(1).max(400),
+  explanation: text,
+  evidence: z.array(citationSchema).max(40),
+  legal: z.array(legalCitationSchema).max(20),
+  legal_conclusion: z.boolean(),
+  extraction_confidence: z.enum(["high", "medium", "low"]).nullable(),
+}).strict();
+export const statementSchema = z.object({ text, finding_ids: z.array(id).min(1).max(40) }).strict();
+export const narrativeSchema = z.object({
+  summary: z.array(statementSchema).min(1).max(20),
+  findings: z.array(findingSchema).min(1).max(150),
+  timeline: z.array(z.object({ event_at: date.nullable(), text, finding_ids: z.array(id).min(1).max(30), resolves_finding_id: id.nullable() }).strict()).max(200),
+  strengths: z.array(statementSchema).max(50),
+  concerns: z.array(statementSchema).max(50),
+  unknowns: z.array(statementSchema).max(50),
+  contradictions: z.array(statementSchema).max(50),
+  changes_since_previous: z.array(statementSchema).max(50),
+  coverage: z.object({
+    checked_source_version_ids: z.array(id).max(500),
+    earliest_event_at: date.nullable(),
+    gaps: z.array(text).max(80),
+    extraction_complete: z.boolean(),
+    legal_corpus_complete: z.boolean(),
+  }).strict(),
+}).strict();
+export const reportSchema = narrativeSchema.extend({
+  schema_version: z.literal("1.0"),
+  subject: subjectSchema,
+  scope: scopeSchema,
+  language: z.enum(["ru", "kk"]),
+  available_languages: z.array(z.enum(["ru", "kk"])).min(1).max(2),
+  source_versions: z.array(id).max(500),
+  generated_at: date,
+  observation_cutoff_at: date,
+  rules_version: id,
+  analysis_version: id,
+  runner_version: id,
+  authored_fixture: z.boolean(),
+}).strict();

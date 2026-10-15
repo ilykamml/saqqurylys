@@ -12,6 +12,9 @@ saq-qurylys-agent-kit.zip
 .github/copilot-instructions.md
 .git
 .eve
+**/.eve
+**/.workflow-data
+**/.output
 .env
 .env.*
 !.env.example
@@ -23,6 +26,7 @@ playwright/.auth
 node_modules
 **/node_modules
 .next
+**/.next
 dist
 coverage
 *.local

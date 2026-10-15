@@ -1,0 +1,555 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { getConfig } from '../../config/src/index.js';
+import type { Actor, AddMaterialInput, AdminOverview, AuditEntry, CatalogFilters, CatalogResult, Company, Comparison, CreateProjectInput, Geometry, ImportGeometryInput, LinkMaterialInput, Material, MergeProjectsInput, Project, ProjectSummary, RefreshInput, RegionUpdate, ReportState, ReviewSignalInput, Signal, SourceUpdate, SplitProjectInput, Subject } from '../../domain/src/index.js';
+import { STAGE_LABELS } from '../../domain/src/index.js';
+import { UNKNOWN_DATE } from '../../domain/src/demo.js';
+import { extractDocument } from '../../connectors/src/extraction.js';
+import { createJobInState, enqueueAnalysisInState, getQueue } from './queue.js';
+import { mutateState, readState, type StoreState } from './state.js';
+import { storage } from './storage.js';
+import { validateGeometry } from '../../connectors/src/adapters/wfs.js';
+import { getPool } from './client.js';
+import { readCatalog, readCompany, readJob, readMaterial, readProject, readReferenceRows, readReport } from './reads.js';
+import type { LegalChunk } from '../../analysis-contracts/src/types.js';
+import { recordOfferFactsInState } from './offer-facts.js';
+
+export class DataError extends Error {
+  constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
+}
+
+function authorize(actor: Actor, adminOnly = false): void {
+  if (!actor?.id || !['admin','analyst'].includes(actor.role)) throw new DataError('Требуется учетная запись сотрудника',403);
+  if (adminOnly && actor.role !== 'admin') throw new DataError('Операция доступна только администратору',403);
+}
+
+function validateReason(reason: string): string {
+  if (typeof reason !== 'string' || !reason.trim() || reason.length > 4000) throw new DataError('Укажите причину изменения, не более 4000 символов');
+  return reason.trim();
+}
+
+function audit(state: StoreState, actor: Actor, action: string, subject: Subject | {type:string;id:string}, reason: string, before: unknown, after: unknown): AuditEntry {
+  const entry: AuditEntry = { id: randomUUID(), actorId: actor.id, actorRole: actor.role, action, subjectType: subject.type, subjectId: subject.id, reason: validateReason(reason), before, after, createdAt: new Date().toISOString() };
+  state.audit.push(entry);
+  return entry;
+}
+
+export function validatePublicUrl(input: string): string {
+  if (input.length > 4096) throw new DataError('Слишком длинный URL');
+  let url: URL;
+  try { url = new URL(input); } catch { throw new DataError('Неверный URL'); }
+  if (!['https:','http:'].includes(url.protocol) || url.username || url.password) throw new DataError('Допустимы только HTTP и HTTPS без учетных данных в ссылке');
+  const host = url.hostname.replace(/^\[|\]$/g,'').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host === '::1' || host === '0.0.0.0' || /^(127|10|0)\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || host.includes(':')&&/^f[cd]/i.test(host)) throw new DataError('Внутренние адреса сервера запрещены');
+  url.hash = '';
+  return url.toString();
+}
+
+const sensitiveKey=/secret|token|password|cookie|session|authorization|api.?key|private.?key|storage.?key|(^|_)iin($|_)|phone|email/i;
+function hasSensitiveKeys(value:unknown):boolean{
+  return Array.isArray(value)?value.some(hasSensitiveKeys):!!value&&typeof value==='object'&&Object.entries(value).some(([key,child])=>sensitiveKey.test(key)||hasSensitiveKeys(child));
+}
+function safeMetadata(value:unknown):unknown{
+  if(Array.isArray(value))return value.map(safeMetadata);
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).filter(([key])=>!sensitiveKey.test(key)&&!/^raw$|^original$/i.test(key)).map(([key,child])=>[key,safeMetadata(child)]));
+  return value;
+}
+function publicMetadata(metadata:Record<string,unknown>):Record<string,unknown>{
+  return safeMetadata(Object.fromEntries(Object.entries(metadata).filter(([key])=>['court','procedure','publication','filename','warnings','extractionWarnings','sourceExternalId'].includes(key)))) as Record<string,unknown>;
+}
+function redactGeometryOriginals(project:Omit<Project,'report'>):void{
+  for(const geometry of [...project.geometries,...project.parts.flatMap(part=>part.geometries)])delete geometry.original;
+}
+function publicProject(project:Project):Project{
+  const result=structuredClone(project);redactGeometryOriginals(result);const snapshot=result.report.report?.body.projectSnapshot;if(snapshot)redactGeometryOriginals(snapshot);return result;
+}
+
+function publicMaterial(material: Material): Material {
+  const result = structuredClone(material);
+  for (const version of result.versions) {
+    version.publicFileAvailable = result.rights === 'public' && !!version.publicStorageKey;
+    version.storageKey = null;
+    version.publicStorageKey = null;
+    if(version.metadata)version.metadata=publicMetadata(version.metadata);
+    if (result.rights !== 'public') { version.text = ''; version.fragments = []; version.terms = []; }
+    else version.fragments = version.fragments.filter(fragment => fragment.public);
+  }
+  result.metadata = publicMetadata(result.metadata);
+  return result;
+}
+
+export function projectSummary(project: Project): ProjectSummary {
+  const { id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset } = project;
+  return { id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset };
+}
+
+function subjectEntity(state: StoreState, subject: Subject): Project | Company | Material {
+  const entity = subject.type === 'project' ? state.projects.find(p => p.id === subject.id) : subject.type === 'company' ? state.companies.find(c => c.id === subject.id) : state.materials.find(m => m.id === subject.id);
+  if (!entity) throw new DataError('Сущность не найдена',404);
+  return entity;
+}
+
+function scheduleDiscovery(state: StoreState, regionId: string, key: string): void {
+  const region = state.regions.find(r => r.id === regionId);
+  if (!region?.discoveryEnabled) return;
+  let count = 0;
+  for (const source of state.sources.filter(s => s.enabled && s.discoveryEnabled)) {
+    const coverage = source.coverage.find(c => c.regionId === regionId);
+    if (coverage?.supported || !coverage || source.config.globalDiscovery === true) {
+      const global=source.config.globalDiscovery===true;
+      createJobInState(state,{kind:'discovery',key:global?`${key}-${source.id}-global`:`${key}-${source.id}-${regionId}`,sourceId:source.id,regionId:global?null:regionId,payload:{ externalIds:coverage?.externalIds || {}, limit:source.schedule.maxRequestsPerRun }});
+      count++;
+    }
+  }
+  region.fillStatus = count ? 'queued' : 'partial';
+}
+
+export async function getCatalog(filters: CatalogFilters = {}): Promise<CatalogResult> {
+  if(!getConfig().demoMode)return readCatalog(filters);
+  const state = await readState();
+  const page = Math.max(1, Math.min(100000, Number.isFinite(Number(filters.page)) ? Math.trunc(Number(filters.page)) : 1));
+  const pageSize = Math.max(1, Math.min(100, Number.isFinite(Number(filters.pageSize)) ? Math.trunc(Number(filters.pageSize)) : 20));
+  const search = (filters.q || '').trim().toLocaleLowerCase('ru');
+  const regionId = filters.regionId || filters.region;
+  const visible = state.projects.filter(project => {
+    if (project.redirectedTo || project.identityStatus !== 'confirmed') return false;
+    if (!filters.includeHistory && ['commissioned','cancelled'].includes(project.stage)) return false;
+    if (!state.regions.some(r => (r.id === project.cityId || r.id === project.regionId) && r.publicEnabled) || state.regions.some(r => (r.id === project.cityId || r.id === project.regionId) && !r.publicEnabled)) return false;
+    if (regionId && project.regionId !== regionId && project.cityId !== regionId) return false;
+    if (filters.cityId && project.cityId !== filters.cityId) return false;
+    if (filters.stage && project.stage !== filters.stage) return false;
+    if (filters.zone && project.zone !== filters.zone) return false;
+    if (filters.basis && !project.basisKinds.includes(filters.basis as Project['basisKinds'][number])) return false;
+    if (filters.factor && !project.risk?.factors.some(f => f.code === filters.factor && f.state === 'confirmed')) return false;
+    if (filters.dataAvailability && project.dataAvailability !== filters.dataAvailability) return false;
+    return !search || [project.name,...project.formerNames,project.address,project.companyName,...project.participants.map(p => `${p.legalEntityName} ${p.bin}`)].join(' ').toLocaleLowerCase('ru').includes(search);
+  });
+  return { items:visible.slice((page-1)*pageSize,page*pageSize).map(projectSummary),total:visible.length,page,pageSize,mode:state.dataset };
+}
+
+export async function getProject(id: string): Promise<Project | null> { const project=await readProject(id);return project?publicProject(project):null; }
+export async function getCompany(id: string): Promise<Company | null> {
+  const company=await readCompany(id);if(!company)return null;
+  if(getConfig().demoMode){
+    const state=await readState();
+    company.projects=state.projects.filter(p=>p.companyId===id&&!p.redirectedTo&&p.identityStatus==='confirmed').map(projectSummary);
+    company.materialIds=[...new Set([...company.materialIds,...state.materials.filter(m=>m.links.some(l=>l.confirmed&&l.subject.type==='company'&&l.subject.id===id)).map(m=>m.id)])];
+  }else{
+    const projects=await getPool().query<{payload:Project}>("SELECT payload FROM projects WHERE company_id=$1 AND dataset='production' AND redirected_to IS NULL AND identity_status='confirmed' ORDER BY created_at",[id]);
+    company.projects=projects.rows.map(row=>projectSummary(row.payload));
+    const materials=await getPool().query<{id:string}>("SELECT DISTINCT m.id FROM materials m JOIN material_links l ON l.material_id=m.id WHERE m.dataset='production' AND l.confirmed AND l.subject_type='company' AND l.subject_id=$1",[id]);
+    company.materialIds=[...new Set([...company.materialIds,...materials.rows.map(m=>m.id)])];
+  }
+  company.projectIds=company.projects.map(p=>p.id);
+  return company;
+}
+export async function getMaterial(id: string, options?: {versionId?:string}): Promise<Material | null> {
+  const material = await readMaterial(id);
+  if (!material) return null;
+  if (options?.versionId && !material.versions.some(v => v.id === options.versionId || v.sourceVersionId === options.versionId)) throw new DataError('Версия материала не найдена',404);
+  if (options?.versionId) material.selectedVersionId = material.versions.find(v => v.id === options.versionId || v.sourceVersionId === options.versionId)!.id;
+  return publicMaterial(material);
+}
+export async function getReport(id: string) { const report=await readReport(id);if(report?.body.projectSnapshot)redactGeometryOriginals(report.body.projectSnapshot);return report; }
+export async function getMaterialsForReport(reportId: string): Promise<Material[]> {
+  const report=await readReport(reportId);if(!report)return [];
+  const versions=[...new Set([...report.inputVersionIds,...report.body.source_versions])];
+  const evidence=report.body.findings.flatMap(f=>f.evidenceIds);
+  if(!getConfig().demoMode){const result=await getPool().query<{payload:Material}>("SELECT DISTINCT m.payload FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return result.rows.map(row=>publicMaterial(row.payload));}
+  return (await readState()).materials.filter(m=>m.versions.some(v=>versions.includes(v.sourceVersionId)||v.fragments.some(e=>evidence.includes(e.id)))).map(publicMaterial);
+}
+export async function getPublicMaterialFile(id: string, versionId?: string): Promise<{bytes:Uint8Array;contentType:string;filename:string}|null> {
+  const material = await readMaterial(id);
+  if (!material || material.rights !== 'public') return null;
+  const version = material.versions.find(v => v.id === (versionId || material.currentVersionId) || v.sourceVersionId === versionId);
+  if (!version?.publicStorageKey || !version.publicStorageKey.startsWith('public/')) return null;
+  return { bytes:await storage.get(version.publicStorageKey),contentType:version.contentType,filename:`${material.id}-${version.version}${version.contentType.includes('pdf') ? '.pdf' : '.txt'}` };
+}
+export async function compareProjects(ids: string[]): Promise<Comparison> {
+  const unique=[...new Set(ids)];if(unique.length<2||unique.length>4)throw new DataError('Выберите от двух до четырех разных ЖК');
+  const current=await Promise.all(unique.map(readProject));
+  if(current.some(p=>!p||p.identityStatus!=='confirmed'||p.redirectedTo))throw new DataError('Один из проектов не опубликован или не найден',404);
+  const projects=current.map(entity=>{
+    const project=entity!;const snapshot=project.report.report?.body.projectSnapshot;
+    if(snapshot)return {...structuredClone(snapshot),report:project.report};
+    return {...project,parts:[],participants:[],deadlines:[],bases:[],geometries:[],materialIds:[],timeline:[],risk:null,score:null,zone:null,unknownCount:6,dataAvailability:'missing' as const,highlights:['Опубликованного отчета с зафиксированными данными пока нет.']};
+  });
+  return {projects:projects.map(publicProject),generatedAt:new Date().toISOString(),mode:getConfig().demoMode?'demo':'production'};
+}
+export async function getRegions() { return readReferenceRows('regions'); }
+export async function getSources() { return readReferenceRows('sources'); }
+export async function getJobs() { return (await readReferenceRows('jobs')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,500); }
+export async function getSignals() { return readReferenceRows('signals'); }
+export async function getSignal(id: string, options?: {versionId?:string}): Promise<Signal|null> {
+  const signal = (await getSignals()).find(s => s.id === id);
+  if (!signal) return null;
+  if (options?.versionId && !signal.versions.some(v => v.id === options.versionId)) throw new DataError('Версия сигнала не найдена',404);
+  return signal;
+}
+export async function getAuditEntries() { return (await readReferenceRows('audit')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,500); }
+export async function getIdentityQueue() { return readReferenceRows('identityQueue'); }
+export async function getLegalChunk(id: string) {
+  if(!getConfig().demoMode){const result=await getPool().query<{payload:LegalChunk}>('SELECT payload FROM legal_chunks WHERE id=$1 OR law_version_id=$1 ORDER BY (id=$1) DESC,id LIMIT 1',[id]);return result.rows[0]?.payload||null;}
+  const chunks=(await readState()).lawChunks;return chunks.find(chunk=>chunk.id===id)||chunks.find(chunk=>chunk.lawVersionId===id)||null;
+}
+export async function getAdminOverview(): Promise<AdminOverview> {
+  const [regions,sources,jobs,signals,identityQueue,audit]=await Promise.all([getRegions(),getSources(),getJobs(),getSignals(),getIdentityQueue(),getAuditEntries()]);
+  return {regions,sources,jobs,signals,identityQueue,audit,mode:getConfig().demoMode?'demo':'production'};
+}
+
+export async function getJob(id:string) { return readJob(id); }
+export async function getAdminProjects(actor:Actor,filters:CatalogFilters={}):Promise<CatalogResult>{
+  authorize(actor);
+  if(!getConfig().demoMode)return readCatalog(filters,true);
+  const state=await readState();const q=(filters.q||'').trim().toLocaleLowerCase('ru');const page=Math.max(1,Math.trunc(filters.page||1));const pageSize=Math.max(1,Math.min(100,Math.trunc(filters.pageSize||50)));
+  const projects=state.projects.filter(p=>(!q||[p.id,p.name,...p.formerNames,p.address,p.companyName].join(' ').toLocaleLowerCase('ru').includes(q))&&(!filters.regionId||p.regionId===filters.regionId||p.cityId===filters.regionId)&&(!filters.stage||p.stage===filters.stage));
+  return {items:projects.slice((page-1)*pageSize,page*pageSize).map(projectSummary),total:projects.length,page,pageSize,mode:state.dataset};
+}
+
+export async function resolveIdentityCandidate(actor:Actor,input:{id:string;action:'confirm'|'dismiss';reason:string}){
+  authorize(actor,true);
+  return mutateState(state=>{
+    const candidate=state.identityQueue.find(c=>c.id===input.id);if(!candidate)throw new DataError('Находка не найдена',404);
+    if(!['confirm','dismiss'].includes(input.action))throw new DataError('Неизвестное решение');
+    const before=structuredClone(candidate);candidate.status='resolved';
+    if(input.action==='confirm'&&candidate.projectId){
+      const project=state.projects.find(p=>p.id===candidate.projectId);if(!project||!project.name||!project.address||project.address==='Адрес не установлен')throw new DataError('Для публикации нужны установленные название и адрес');
+      project.identityStatus='confirmed';
+      for(const material of state.materials)for(const link of material.links)if(link.subject.type==='project'&&link.subject.id===project.id&&(!candidate.materialId||material.id===candidate.materialId)){link.confirmed=true;link.basis=`${link.basis}. Проверил сотрудник: ${input.reason}`;recordOfferFactsInState(state,material);const version=material.versions.find(v=>v.id===material.currentVersionId);if(version)enqueueAnalysisInState(state,{type:'material',id:material.id},[version.sourceVersionId],{immediate:true});}
+    }
+    audit(state,actor,'resolve_identity',{type:'identity',id:candidate.id},input.reason,before,{...candidate,action:input.action});return candidate;
+  },{scope:{identityIds:[input.id],projectIds:[]}});
+}
+
+export async function createProject(actor: Actor, input: CreateProjectInput): Promise<Project> {
+  authorize(actor);
+  const name = input.name.trim();
+  const address = input.address.trim();
+  if (!name || name.length > 300 || !address || address.length > 1000) throw new DataError('Укажите название и адрес допустимой длины');
+  if (input.stage && !(input.stage in STAGE_LABELS)) throw new DataError('Неизвестная стадия проекта');
+  const sourceUrls = [...new Set((input.sourceUrls || []).map(validatePublicUrl))];
+  return mutateState(state => {
+    const region = state.regions.find(r => r.id === input.regionId);
+    const city = state.regions.find(r => r.id === input.cityId);
+    if (!region || !city || city.kind !== 'city') throw new DataError('Выберите существующие регион и город');
+    if (city.parentId !== region.id && city.id !== region.id) throw new DataError('Город не относится к выбранному региону');
+    const company = input.companyId ? state.companies.find(c => c.id === input.companyId) : null;
+    if (input.companyId && !company) throw new DataError('Компания не найдена');
+    const now = new Date().toISOString();
+    const id = randomUUID();
+    const report: ReportState = { status:'missing',lastError:null,report:null,history:[] };
+    const project: Project = { id,name,formerNames:[],address,regionId:region.id,cityId:city.id,city:city.name,stage:input.stage || 'unknown',companyId:company?.id || null,companyName:company?.name || 'Компания не установлена',score:null,zone:null,unknownCount:6,highlights:['Новая карточка: сведения требуют обогащения'],reportAt:null,updateStatus:'missing',point:null,basisKinds:['unknown'],dataAvailability:'missing',synthetic:state.dataset==='demo',dataset:state.dataset,description:input.description || '',parts:[],participants:[],geometries:[],deadlines:[],bases:[],materialIds:[],timeline:[],report,risk:null,sourceUrls,identityStatus:'confirmed',redirectedTo:null,createdAt:now,updatedAt:now };
+    state.projects.push(project);
+    for (const url of sourceUrls) createJobInState(state,{kind:'fetch',key:`project-source-${id}-${createHash('sha256').update(url).digest('hex')}`,sourceId:'document-import',regionId:city.id,subject:{type:'project',id},payload:{record:{externalId:url,url},projectId:id}});
+    const candidates = state.projects.filter(p => p.id !== id && p.name.toLocaleLowerCase('ru') === name.toLocaleLowerCase('ru'));
+    for (const candidate of candidates) state.identityQueue.push({id:randomUUID(),kind:'duplicate',projectId:id,candidateProjectId:candidate.id,materialId:null,reason:'Совпало имя; тождество не установлено',status:'pending',createdAt:now});
+    audit(state,actor,'create_project',{type:'project',id},input.reason || 'Добавление проекта сотрудником',null,project);
+    return project;
+  },{scope:{companyIds:input.companyId?[input.companyId]:[],projectName:name}});
+}
+
+export async function addMaterial(actor: Actor, input: AddMaterialInput): Promise<Material> {
+  authorize(actor);
+  validateReason(input.reason);
+  if (!input.title.trim() || input.title.length > 500) throw new DataError('Укажите название материала, не более 500 символов');
+  const url = input.url ? validatePublicUrl(input.url) : null;
+  if (!input.bytes?.length && !input.text?.trim() && !url) throw new DataError('Добавьте текст, файл или ссылку');
+  if (input.bytes && input.bytes.byteLength > 15*1024*1024) throw new DataError('Файл превышает 15 МБ');
+  if (input.text && input.text.length > 2_000_000) throw new DataError('Текст превышает допустимый размер');
+  const bytes = input.bytes?.length ? input.bytes : input.text?.trim() ? Buffer.from(input.text,'utf8') : null;
+  const contentType = input.bytes?.length ? input.contentType || 'application/octet-stream' : 'text/plain; charset=utf-8';
+  const image = /^image\/(png|jpeg|tiff)$/.test(contentType);
+  const extraction = bytes && !image ? await extractDocument({bytes,mediaType:contentType,filename:input.filename,sourceUrl:url || undefined,limits:{maxBytes:15*1024*1024,maxPages:250,maxTextCharacters:2_000_000}}) : null;
+  if (extraction?.status === 'unsupported') throw new DataError('Этот формат не поддерживается. Импортируйте PDF, HTML, текст или скан. Геометрию добавляйте отдельной операцией.');
+  const original = bytes ? await storage.put(bytes,'private') : null;
+  const publicCopy = bytes && input.rights === 'public' ? await storage.put(bytes,'public') : null;
+  return mutateState(state => {
+    const now = new Date().toISOString();
+    const prior = input.materialId ? state.materials.find(m=>m.id===input.materialId) : undefined;
+    if(input.materialId&&!prior)throw new DataError('Материал для новой версии не найден',404);
+    const sourceId = prior?.sourceId || input.sourceId || 'document-import';
+    const source = state.sources.find(s => s.id === sourceId);
+    if (!source) throw new DataError('Источник не найден');
+    if (input.subject) subjectEntity(state,input.subject);
+    if(input.subject?.type==='project')for(const partId of input.partIds||[])if(!(subjectEntity(state,input.subject) as Project).parts.some(part=>part.id===partId))throw new DataError('Блок не принадлежит проекту');
+    if(input.legalEntityId&&!state.companies.some(c=>c.legalEntities.some(e=>e.id===input.legalEntityId)))throw new DataError('Юридическое лицо не найдено');
+    const hash = original?.hash || createHash('sha256').update(url || '').digest('hex');
+    const metadata=structuredClone(input.metadata||prior?.versions.at(-1)?.metadata||{});
+    if(hasSensitiveKeys(metadata))throw new DataError('Не добавляйте секреты, ИИН и личные контакты в публичный контекст документа');
+    const extractionVersion=`${extraction?.parserVersion||'pending-ocr-1'}-context-${createHash('sha256').update(JSON.stringify(metadata)).digest('hex').slice(0,16)}`;
+    const duplicate = prior?.versions.find(v=>v.rawHash===hash&&v.extractionVersion===extractionVersion);
+    if(duplicate)return publicMaterial(prior!);
+    const sameInput = !input.materialId && state.materials.find(m=>m.sourceId===sourceId&&m.title===input.title.trim()&&m.versions.some(v=>v.rawHash===hash));
+    if(sameInput)return publicMaterial(sameInput);
+    const id=prior?.id||randomUUID();
+    const oldRecord=prior?state.records.find(r=>r.materialId===prior.id):undefined;
+    const recordId=oldRecord?.id||`record-${id}`;
+    const externalId=oldRecord?.externalId||(bytes?`import:${id}`:url||id);
+    const significantHash=extraction?.status==='ready'?createHash('sha256').update(extraction.text.replace(/\s+/g,' ').trim()).digest('hex'):hash;
+    const sameSource=state.sourceVersions.find(v=>v.sourceRecordId===recordId&&v.significantHash===significantHash);
+    const sourceVersionId=sameSource?.id||`source-${id}-${createHash('sha256').update(significantHash).digest('hex').slice(0,24)}`;
+    if(sameSource&&prior?.versions.some(v=>v.sourceVersionId===sameSource.id&&v.extractionVersion===extractionVersion))return publicMaterial(prior);
+    const versionNumber=(prior?.versions.length||0)+1;
+    const versionId=`material-${id}-${versionNumber}`;
+    const links=prior?.links||[];
+    if(input.subject&&!links.some(l=>l.subject.id===input.subject!.id&&l.subject.type===input.subject!.type))links.push({id:randomUUID(),subject:input.subject,partIds:input.partIds||[],legalEntityId:input.legalEntityId||null,basis:input.basis||'Явная привязка сотрудником',confirmed:true,validFrom:null,validTo:null});
+    const material:Material=prior||{id,title:input.title.trim(),kind:input.kind,sourceId,sourceName:source.name,url,author:input.author||null,language:input.language||(extraction?.language==='kk'?'kk':extraction?.language==='ru'?'ru':'unknown'),rights:input.rights||'restricted',versions:[],currentVersionId:'',links,report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:state.dataset==='demo',dataset:state.dataset,originalPublicationId:null,repostIds:[],metadata:{filename:input.filename||null,extractionWarnings:extraction?.warnings||[]}};
+    if(!prior)state.materials.push(material);
+    if(input.rights&&prior&&input.rights!==prior.rights)throw new DataError('Для изменения прав показа создайте отдельную разрешенную обезличенную копию; старые права не меняются задним числом.');
+    material.title=input.title.trim();
+    material.metadata={...material.metadata,...metadata};
+    if(!oldRecord)state.records.push({id:recordId,sourceId,externalId,url:url||`import:${id}`,projectId:input.subject?.type==='project'?input.subject.id:null,materialId:id,firstSeenAt:now,lastSeenAt:now,lastSuccessfulCheckAt:bytes?now:null,metadata:{manual:true}});
+    if(!oldRecord)source.recordsCount++;
+    else {oldRecord.lastSeenAt=now;if(bytes)oldRecord.lastSuccessfulCheckAt=now;}
+    if(bytes&&original){
+      if(!sameSource)state.sourceVersions.push({id:sourceVersionId,sourceRecordId:recordId,sourceId,externalId,url:url||oldRecord?.url||`import:${id}`,rawHash:hash,significantHash,normalizedHash:significantHash,storageKey:original.key,publicStorageKey:publicCopy?.key||null,contentType,byteLength:bytes.byteLength,fetchedAt:now,sourceCreatedAt:input.sourceCreatedAt||UNKNOWN_DATE,publishedAt:input.publishedAt||UNKNOWN_DATE,sourceModifiedAt:UNKNOWN_DATE,status:'available',metadata:{manual:true}});
+      if(!sameSource)source.versionsCount++;
+      const fragments=(extraction?.pages||[]).flatMap(page=>page.fragments.length?page.fragments.map((fragment,index)=>({id:`${versionId}-p${page.number}-${index}`,materialId:id,sourceVersionId,extractionVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:material.rights==='public'})):page.text?[{id:`${versionId}-p${page.number}-0`,materialId:id,sourceVersionId,extractionVersion,page:page.number,locator:`page:${page.number}`,text:page.text,bbox:null,public:material.rights==='public'}]:[]);
+      material.versions.push({id:versionId,sourceVersionId,version:versionNumber,title:material.title,text:extraction?.text||'',extractionVersion,extractionStatus:extraction?.status==='ready'?'ready':image||extraction?.needsOcrPages.length?'needs_ocr':'partial',fragments,createdAt:now,sourceCreatedAt:input.sourceCreatedAt||UNKNOWN_DATE,publishedAt:input.publishedAt||UNKNOWN_DATE,fetchedAt:now,storageKey:original.key,publicStorageKey:publicCopy?.key||null,contentType,rawHash:hash,significantHash,metadata,terms:[]});
+      material.currentVersionId=versionId;
+      recordOfferFactsInState(state,material);
+      if(image||extraction?.needsOcrPages.length)createJobInState(state,{kind:'extract',key:`extract-${sourceVersionId}-${extractionVersion}`,sourceId,subject:{type:'material',id},payload:{storageKey:original.key,contentType,filename:input.filename||null,recordId,materialId:id,sourceVersionId}});
+      else enqueueAnalysisInState(state,{type:'material',id},[sourceVersionId],{immediate:true});
+    }else createJobInState(state,{kind:'fetch',key:`import-url-${id}-${randomUUID()}`,sourceId,subject:{type:'material',id},payload:{record:{externalId,url,kind:input.kind==='telegram'?'telegram_post':input.kind},materialId:id,recordId}});
+    if(input.subject&&input.subject.type!=='material'){const entity=subjectEntity(state,input.subject) as Project|Company;if(!entity.materialIds.includes(id))entity.materialIds.push(id);if('updatedAt'in entity)entity.updatedAt=now;}
+    audit(state,actor,prior?'add_material_version':'add_material',{type:'material',id},input.reason,prior?{previousVersion:prior.versions.at(-2)?.id||null}:null,{title:material.title,kind:material.kind,links:material.links,hash:original?.hash||null,versionId});
+    return publicMaterial(material);
+  },{scope:{materialIds:input.materialId?[input.materialId]:[],subjects:input.subject?[input.subject]:[],sourceIds:[input.sourceId||'document-import']}});
+}
+
+export async function linkMaterial(actor: Actor, input: LinkMaterialInput): Promise<Material> {
+  authorize(actor);
+  validateReason(input.reason);
+  if (!input.basis.trim()) throw new DataError('Укажите основание связи');
+  return mutateState(state => {
+    const material = state.materials.find(m => m.id===input.materialId);
+    if (!material) throw new DataError('Материал не найден',404);
+    const entity=subjectEntity(state,input.subject);
+    if (input.subject.type==='project') for (const id of input.partIds || []) if (!(entity as Project).parts.some(p => p.id===id)) throw new DataError('Блок не относится к проекту');
+    const before=structuredClone(material.links);
+    if (input.replaceLinkId && !material.links.some(l => l.id===input.replaceLinkId)) throw new DataError('Исправляемая связь не найдена');
+    const affected=material.links.filter(l => l.id===input.replaceLinkId).map(l => l.subject);
+    material.links=material.links.filter(l => l.id!==input.replaceLinkId);
+    material.links.push({id:randomUUID(),subject:input.subject,partIds:input.partIds || [],legalEntityId:input.legalEntityId || null,basis:input.basis.trim(),confirmed:input.confirmed,validFrom:null,validTo:null});
+    if ('materialIds' in entity && !entity.materialIds.includes(material.id)) entity.materialIds.push(material.id);
+    for (const subject of affected) { const prior=subjectEntity(state,subject); if ('materialIds' in prior && !material.links.some(l=>l.subject.id===subject.id&&l.subject.type===subject.type)) prior.materialIds=prior.materialIds.filter(id=>id!==material.id); }
+    const current=material.versions.find(v=>v.id===material.currentVersionId);const versions=current?[current.sourceVersionId]:[];
+    recordOfferFactsInState(state,material);
+    enqueueAnalysisInState(state,{type:'material',id:material.id},versions,{immediate:true});
+    for (const subject of [...affected,input.subject]) { const target=subjectEntity(state,subject); target.report.status='queued'; if ('updateStatus' in target) target.updateStatus='queued'; }
+    audit(state,actor,'link_material',{type:'material',id:material.id},input.reason,before,material.links);
+    return publicMaterial(material);
+  },{scope:{materialIds:[input.materialId],subjects:[input.subject]}});
+}
+
+export async function updateRegion(actor: Actor, input: RegionUpdate) {
+  authorize(actor,true);
+  return mutateState(state => {
+    const region=state.regions.find(r=>r.id===input.id);
+    if (!region) throw new DataError('Регион не найден',404);
+    const before=structuredClone(region);
+    if (input.discoveryEnabled!==undefined) region.discoveryEnabled=input.discoveryEnabled;
+    if (input.publicEnabled!==undefined) region.publicEnabled=input.publicEnabled;
+    if (input.schedulesEnabled!==undefined) region.schedulesEnabled=input.schedulesEnabled;
+    if(input.externalIds){if(Object.values(input.externalIds).some(v=>!['string','number'].includes(typeof v)))throw new DataError('Коды источников должны быть строками или числами');region.externalIds={...input.externalIds};}
+    if (region.discoveryEnabled && (!before.discoveryEnabled || input.discoveryEnabled===true)) scheduleDiscovery(state,region.id,`enable-${region.id}-${new Date().toISOString()}`);
+    if (!region.discoveryEnabled||!region.schedulesEnabled) { region.fillStatus=region.discoveryEnabled?'partial':'disabled';const descendants=new Set([region.id]);let added=true;while(added){added=false;for(const child of state.regions)if(child.parentId&&descendants.has(child.parentId)&&!descendants.has(child.id)){descendants.add(child.id);added=true;}}for(const job of state.jobs)if(job.regionId&&descendants.has(job.regionId)&&['discovery','fetch','history','nightly'].includes(job.kind)&&['queued','running','waiting'].includes(job.status)){job.cancelRequested=true;job.status='cancelled';job.finishedAt=new Date().toISOString();} }
+    audit(state,actor,'update_region',{type:'region',id:region.id},input.reason,before,region);
+    return region;
+  },{scope:{regionIds:[input.id],pendingJobs:true}});
+}
+export async function enableAllKazakhstan(actor: Actor, input: {reason:string} = {reason:'Включение мониторинга Казахстана'}) {
+  authorize(actor,true);
+  return mutateState(state => {
+    const now=new Date().toISOString();
+    const before=structuredClone(state.regions);
+    for (const region of state.regions) {region.discoveryEnabled=true;region.publicEnabled=true;region.schedulesEnabled=true;if(region.kind!=='country')scheduleDiscovery(state,region.id,`enable-all-${now}`);}
+    audit(state,actor,'enable_all_regions',{type:'region',id:'kz'},input.reason,before,state.regions);
+    return state.regions;
+  },{scope:{regionIds:['kz'],pendingJobs:true}});
+}
+export async function updateSource(actor: Actor, input: SourceUpdate) {
+  authorize(actor,true);
+  return mutateState(state => {
+    const source=state.sources.find(s=>s.id===input.id);
+    if (!source) throw new DataError('Источник не найден',404);
+    const before=structuredClone(source);
+    if (input.enabled!==undefined) source.enabled=input.enabled;
+    if (input.discoveryEnabled!==undefined) source.discoveryEnabled=input.discoveryEnabled;
+    if (input.schedule) source.schedule={...source.schedule,...input.schedule};
+    const s=source.schedule;
+    if (!Number.isFinite(s.intervalHours)||s.intervalHours<1||s.intervalHours>720||!Number.isInteger(s.analysisHour)||s.analysisHour<0||s.analysisHour>23||!Number.isInteger(s.concurrency)||s.concurrency<1||s.concurrency>8||!Number.isFinite(s.minDelayMs)||s.minDelayMs<250||s.minDelayMs>3600000||!Number.isInteger(s.maxRequestsPerRun)||s.maxRequestsPerRun<1||s.maxRequestsPerRun>1000) throw new DataError('Недопустимые лимиты расписания');
+    new Intl.DateTimeFormat('ru',{timeZone:s.timezone}).format();
+    if (input.config) { if (hasSensitiveKeys(input.config)) throw new DataError('Секреты задаются через окружение, а не публичную конфигурацию источника'); source.config={...source.config,...input.config}; }
+    if(input.coverage){const ids=new Set<string>();for(const coverage of input.coverage){if(!state.regions.some(r=>r.id===coverage.regionId)||ids.has(coverage.regionId)||typeof coverage.supported!=='boolean'||typeof coverage.note!=='string'||!coverage.externalIds||Object.values(coverage.externalIds).some(v=>!['string','number'].includes(typeof v)))throw new DataError('Проверьте охват, уникальные регионы и внешние коды');ids.add(coverage.regionId);}source.coverage=structuredClone(input.coverage);}
+    if(!source.enabled)for(const job of state.jobs)if(job.sourceId===source.id&&['queued','running','waiting'].includes(job.status)){job.status='cancelled';job.cancelRequested=true;job.finishedAt=new Date().toISOString();}
+    audit(state,actor,'update_source',{type:'source',id:source.id},input.reason,before,source);
+    return source;
+  },{scope:{sourceIds:[input.id],pendingJobs:true}});
+}
+export async function requestRefresh(actor: Actor, input: RefreshInput) {
+  authorize(actor);
+  return mutateState(state => {
+    validateReason(input.reason);
+    if (input.sourceId && !state.sources.some(s=>s.id===input.sourceId)) throw new DataError('Источник не найден');
+    if (input.regionId && !state.regions.some(r=>r.id===input.regionId)) throw new DataError('Регион не найден');
+    let job;
+    if (input.subject && (!input.kind || input.kind==='analysis')) {
+      const entity=subjectEntity(state,input.subject);
+      const materials=input.subject.type==='material' ? [entity as Material] : state.materials.filter(m=>m.links.some(l=>l.confirmed&&l.subject.type===input.subject!.type&&l.subject.id===input.subject!.id));
+      const versions=materials.map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.sourceVersionId).filter((id):id is string=>!!id);
+      job=enqueueAnalysisInState(state,input.subject,versions,{immediate:true});
+    } else {
+      if (!input.sourceId) throw new DataError('Выберите источник или сущность для обновления');
+      job=createJobInState(state,{kind:input.kind || 'discovery',key:`manual-${randomUUID()}`,sourceId:input.sourceId,regionId:input.regionId,subject:input.subject,payload:{manual:true}});
+    }
+    audit(state,actor,'request_refresh',{type:'job',id:job.id},input.reason,null,{kind:job.kind,subject:job.subject});
+    return job;
+  },{scope:{subjects:input.subject?[input.subject]:[],expandSubjects:true,legalFor:input.subject,sourceIds:input.sourceId?[input.sourceId]:[]}});
+}
+export async function retryJob(actor: Actor, value: string | {id?:string;jobId?:string;reason:string}, reason?:string) {
+  authorize(actor);
+  const input=typeof value==='string'?{id:value,reason:reason || ''}:value;
+  return mutateState(state => {
+    const job=state.jobs.find(j=>j.id===(input.id || input.jobId));
+    if (!job) throw new DataError('Задание не найдено',404);
+    if (job.status==='running') throw new DataError('Задание уже выполняется');
+    const before=structuredClone(job);
+    job.status='queued';job.error=null;job.finishedAt=null;job.cancelRequested=false;job.nextRunAt=new Date().toISOString();
+    for (const run of state.runs.filter(r=>r.jobId===job.id&&r.status!=='published')) {run.leaseUntil=null;run.status='failed';}
+    audit(state,actor,'retry_job',{type:'job',id:job.id},input.reason,before,job);
+    return job;
+  },{scope:{jobIds:[input.id||input.jobId||'']}});
+}
+export async function cancelJob(actor: Actor, value: string | {id?:string;jobId?:string;reason:string}, reason?:string) {
+  authorize(actor);
+  const input=typeof value==='string'?{id:value,reason:reason || ''}:value;
+  const result=await mutateState(state=>{
+    const job=state.jobs.find(j=>j.id===(input.id || input.jobId));
+    if (!job) throw new DataError('Задание не найдено',404);
+    if (job.status==='completed') throw new DataError('Завершенное задание нельзя остановить');
+    const before=structuredClone(job);
+    job.cancelRequested=true;job.status='cancelled';job.finishedAt=new Date().toISOString();
+    audit(state,actor,'cancel_job',{type:'job',id:job.id},input.reason,before,job);
+    return job;
+  },{scope:{jobIds:[input.id||input.jobId||'']}});
+  if (!getConfig().demoMode) { const queued=await getQueue(result.kind==='analysis'?'analysis':'collector').getJob(result.id); if (queued && (await queued.getState())!=='active') await queued.remove(); }
+  return result;
+}
+export async function reviewSignal(actor: Actor, input: ReviewSignalInput): Promise<Signal> {
+  authorize(actor);
+  validateReason(input.reason);
+  if (!['confirm','return'].includes(input.action)) throw new DataError('Неизвестное решение');
+  return mutateState(state=>{
+    const signal=state.signals.find(s=>s.id===input.signalId);
+    if (!signal) throw new DataError('Сигнал не найден',404);
+    if (signal.currentVersionId!==input.versionId) throw new DataError('Сигнал изменился. Откройте новую версию перед решением.',409);
+    const before=signal.status;
+    signal.status=input.action==='confirm'?'confirmed':'returned';
+    signal.decisions.push({id:randomUUID(),signalVersionId:input.versionId,action:input.action,reason:input.reason.trim(),actorId:actor.id,actorRole:actor.role,createdAt:new Date().toISOString()});
+    audit(state,actor,'review_signal',{type:'signal',id:signal.id},input.reason,before,{status:signal.status,versionId:input.versionId});
+    return signal;
+  },{scope:{signalIds:[input.signalId]}});
+}
+
+export async function mergeProjects(actor: Actor, input: MergeProjectsInput): Promise<Project> {
+  authorize(actor,true);
+  return mutateState(state=>{
+    if(input.fromId===input.toId)throw new DataError('Нельзя объединить объект с самим собой');
+    const from=state.projects.find(p=>p.id===input.fromId);const to=state.projects.find(p=>p.id===input.toId);
+    if(!from||!to)throw new DataError('Проекты не найдены',404);
+    if(from.redirectedTo||to.redirectedTo)throw new DataError('Сначала выберите действующие карточки');
+    const before={from:structuredClone(from),to:structuredClone(to),links:state.materials.map(m=>({id:m.id,links:structuredClone(m.links)}))};
+    to.formerNames=[...new Set([...to.formerNames,from.name,...from.formerNames])];
+    to.parts.push(...from.parts);to.participants.push(...from.participants.map(p=>({...p,projectId:to.id})));to.geometries.push(...from.geometries);to.deadlines.push(...from.deadlines);to.bases.push(...from.bases);to.timeline.push(...from.timeline);to.materialIds=[...new Set([...to.materialIds,...from.materialIds])];to.sourceUrls=[...new Set([...to.sourceUrls,...from.sourceUrls])];
+    from.parts=[];from.participants=[];from.geometries=[];from.deadlines=[];from.bases=[];from.timeline=[];from.redirectedTo=to.id;
+    for(const material of state.materials)for(const link of material.links)if(link.subject.type==='project'&&link.subject.id===from.id)link.subject.id=to.id;
+    for(const record of state.records)if(record.projectId===from.id)record.projectId=to.id;
+    for(const candidate of state.identityQueue)if(candidate.projectId===from.id||candidate.candidateProjectId===from.id)candidate.status='resolved';
+    to.report.status='queued';to.updateStatus='queued';to.updatedAt=new Date().toISOString();
+    const versions=state.materials.filter(m=>to.materialIds.includes(m.id)).map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.sourceVersionId).filter((v):v is string=>!!v);
+    enqueueAnalysisInState(state,{type:'project',id:to.id},versions,{immediate:true});
+    audit(state,actor,'merge_projects',{type:'project',id:to.id},input.reason,before,{fromId:from.id,toId:to.id});
+    return to;
+  },{scope:{projectIds:[input.fromId,input.toId]}});
+}
+export async function splitProject(actor: Actor, input: SplitProjectInput): Promise<Project> {
+  authorize(actor,true);
+  if(!input.name.trim())throw new DataError('Укажите название выделенного проекта');
+  return mutateState(state=>{
+    const original=state.projects.find(p=>p.id===input.projectId);
+    if(!original)throw new DataError('Проект не найден',404);
+    if(!input.partIds.length&&!input.materialIds.length)throw new DataError('Выберите блоки или материалы для выделения');
+    if(input.partIds.some(id=>!original.parts.some(p=>p.id===id))||input.materialIds.some(id=>!original.materialIds.includes(id)))throw new DataError('Выбранные данные не принадлежат исходному проекту');
+    const before=structuredClone(original);const now=new Date().toISOString();const id=randomUUID();
+    const selected=new Set(input.partIds);const materials=new Set(input.materialIds);
+    const project:Project={...structuredClone(original),id,name:input.name.trim(),formerNames:[],parts:original.parts.filter(p=>selected.has(p.id)),participants:original.participants.filter(p=>p.partIds.some(id=>selected.has(id))).map(p=>({...p,id:randomUUID(),projectId:id,partIds:p.partIds.filter(id=>selected.has(id))})),geometries:[],deadlines:original.deadlines.filter(d=>d.partIds.length>0&&d.partIds.every(id=>selected.has(id))),bases:original.bases.filter(b=>b.partIds.length>0&&b.partIds.every(id=>selected.has(id))),materialIds:[...materials],timeline:original.timeline.filter(e=>e.partIds.length>0&&e.partIds.every(id=>selected.has(id))),report:{status:'missing',lastError:null,report:null,history:[]},risk:null,score:null,zone:null,unknownCount:6,reportAt:null,updateStatus:'missing',point:null,createdAt:now,updatedAt:now,redirectedTo:null};
+    original.parts=original.parts.filter(p=>!selected.has(p.id));original.deadlines=original.deadlines.filter(d=>!project.deadlines.some(p=>p.id===d.id));original.bases=original.bases.filter(b=>!project.bases.some(p=>p.id===b.id));original.timeline=original.timeline.filter(e=>!project.timeline.some(p=>p.id===e.id));original.materialIds=original.materialIds.filter(id=>!materials.has(id));original.report.status='queued';original.updateStatus='queued';
+    for(const participation of original.participants)participation.partIds=participation.partIds.filter(id=>!selected.has(id));
+    original.participants=original.participants.filter(p=>p.partIds.length>0);
+    for(const material of state.materials)for(const link of material.links)if(link.subject.type==='project'&&link.subject.id===original.id&&materials.has(material.id)){link.subject.id=id;link.partIds=link.partIds.filter(id=>selected.has(id));}
+    state.projects.push(project);
+    for(const subject of [{type:'project' as const,id:original.id},{type:'project' as const,id}]){
+      const entity=state.projects.find(p=>p.id===subject.id)!;const versions=state.materials.filter(m=>entity.materialIds.includes(m.id)).map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.sourceVersionId).filter((v):v is string=>!!v);enqueueAnalysisInState(state,subject,versions,{immediate:true});
+    }
+    audit(state,actor,'split_project',{type:'project',id:original.id},input.reason,before,{original,newProjectId:id,partIds:input.partIds,materialIds:input.materialIds});
+    return project;
+  },{scope:{projectIds:[input.projectId]}});
+}
+export async function importGeometry(actor: Actor,input:ImportGeometryInput):Promise<Geometry[]>{
+  authorize(actor);
+  if(input.sourceCrs!=='EPSG:4326')throw new DataError('Для отображения импортируйте GeoJSON WGS84, EPSG:4326. Исходную систему координат сохраните в объяснении преобразования.');
+  if(!input.method.trim())throw new DataError('Укажите происхождение геометрии');
+  const document=input.geojson;
+  const geometries=document.type==='FeatureCollection'?document.features?.map(feature=>feature.geometry):document.type==='Feature'?[document.geometry]:[{type:document.type,coordinates:document.coordinates}];
+  if(!geometries?.length||geometries.length>100||geometries.some(g=>!g))throw new DataError('Коллекция должна содержать от 1 до 100 непустых геометрий');
+  for(const geometry of geometries){
+    if(!geometry||!validateGeometry(geometry).valid)throw new DataError('Некорректные координаты или незамкнутое кольцо GeoJSON');
+    if(input.kind==='project_point'&&geometry.type!=='Point')throw new DataError('Точка проекта должна иметь тип Point');
+    if(input.kind!=='project_point'&&!['Polygon','MultiPolygon'].includes(geometry.type))throw new DataError('Контур должен быть Polygon или MultiPolygon');
+  }
+  return mutateState(state=>{
+    const project=state.projects.find(p=>p.id===input.projectId);if(!project)throw new DataError('Проект не найден',404);
+    if(!state.sources.some(s=>s.id===input.sourceId))throw new DataError('Источник не найден');
+    const part=input.partId?project.parts.find(p=>p.id===input.partId):null;if(input.partId&&!part)throw new DataError('Блок не найден');
+    const imported:Geometry[]=geometries.map(geojson=>({id:randomUUID(),kind:input.kind,geojson:geojson!,sourceCrs:input.sourceCrs,sourceId:input.sourceId,accuracy:input.accuracy,method:input.method,relation:input.relation,original:document}));
+    (part?part.geometries:project.geometries).push(...imported);
+    if(input.kind==='project_point'&&!part)project.point=imported[0]!.geojson.coordinates as [number,number];
+    audit(state,actor,'import_geometry',{type:'project',id:project.id},input.reason,null,imported);
+    return imported;
+  },{scope:{subjects:[{type:'project',id:input.projectId}]}});
+}
+
+export const listProjects=getCatalog;
+export const listRegions=getRegions;
+export const listSources=getSources;
+export const listJobs=getJobs;
+export const listSignals=getSignals;
+export const getAudit=getAuditEntries;
+export function getService() {
+  return { getCatalog,listProjects,getAdminProjects,getProject,getCompany,getMaterial,getReport,getMaterialsForReport,getPublicMaterialFile,compareProjects,getRegions,listRegions,getSources,listSources,getJob,getJobs,listJobs,getSignals,listSignals,getSignal,getAuditEntries,getAudit,getIdentityQueue,resolveIdentityCandidate,getLegalChunk,getAdminOverview,createProject,addProjectPart,createRegion,addMaterial,importMaterial:addMaterial,linkMaterial,updateRegion,enableAllKazakhstan,updateSource,requestRefresh,retryJob,cancelJob,reviewSignal,mergeProjects,splitProject,importGeometry };
+}
+
+export async function addProjectPart(actor:Actor,input:{projectId:string;name:string;stage?:Project['stage'];reason:string}):Promise<Project['parts'][number]>{
+  authorize(actor);
+  if(!input.name.trim()||input.name.length>300||input.stage&&!(input.stage in STAGE_LABELS))throw new DataError('Укажите допустимые название и стадию блока');
+  return mutateState(state=>{
+    const project=state.projects.find(p=>p.id===input.projectId);if(!project)throw new DataError('Проект не найден',404);
+    if(project.parts.some(p=>p.name.toLocaleLowerCase('ru')===input.name.trim().toLocaleLowerCase('ru')))throw new DataError('Блок с таким названием уже есть в проекте');
+    const part:Project['parts'][number]={id:randomUUID(),name:input.name.trim(),stage:input.stage||'unknown',deadlines:[],bases:[],geometries:[]};project.parts.push(part);project.updatedAt=new Date().toISOString();
+    for(const material of state.materials)recordOfferFactsInState(state,material);
+    enqueueAnalysisInState(state,{type:'project',id:project.id},state.materials.flatMap(m=>{const current=m.versions.find(v=>v.id===m.currentVersionId);return current?[current.sourceVersionId]:[];}),{immediate:true});
+    audit(state,actor,'add_project_part',{type:'project',id:project.id},input.reason,null,part);return part;
+  },{scope:{subjects:[{type:'project',id:input.projectId}],expandSubjects:true}});
+}
+
+export async function createRegion(actor:Actor,input:{id?:string;name:string;nameKk:string;parentId:string;kind?:'region'|'city';externalIds?:Record<string,string|number>;reason:string}){
+  authorize(actor,true);
+  if(!input.name.trim()||!input.nameKk.trim()||input.name.length>300||input.nameKk.length>300)throw new DataError('Укажите названия на русском и казахском');
+  return mutateState(state=>{
+    const parent=state.regions.find(r=>r.id===input.parentId);if(!parent)throw new DataError('Родительский регион не найден');
+    const kind=input.kind||'city';if(parent.kind==='city'||kind==='region'&&parent.kind!=='country')throw new DataError('Проверьте уровень справочника');
+    const id=input.id?.trim()||randomUUID();if(!/^[a-zA-Z0-9_-]{1,80}$/.test(id)||state.regions.some(r=>r.id===id))throw new DataError('Идентификатор региона уже занят или недопустим');
+    const region={id,name:input.name.trim(),nameKk:input.nameKk.trim(),kind,parentId:parent.id,discoveryEnabled:parent.discoveryEnabled,publicEnabled:parent.publicEnabled,schedulesEnabled:parent.schedulesEnabled,fillStatus:'partial' as const,timezone:parent.timezone,externalIds:input.externalIds||{}};
+    state.regions.push(region);scheduleDiscovery(state,id,`new-region-${id}`);audit(state,actor,'create_region',{type:'region',id},input.reason,null,region);return region;
+  },{scope:{regionIds:[input.parentId]}});
+}

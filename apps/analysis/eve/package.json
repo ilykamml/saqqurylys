@@ -1,0 +1,8 @@
+{
+  "name": "@saq/analysis-eve",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "eve": "0.79.1"
+  }
+}

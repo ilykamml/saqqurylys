@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "preserve",
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "allowJs": false,
+    "types": ["node"],
+    "paths": {
+      "@saq/domain": ["./packages/domain/src/index.ts"],
+      "@saq/db": ["./packages/db/src/index.ts"],
+      "@saq/config": ["./packages/config/src/index.ts"],
+      "@saq/connectors": ["./packages/connectors/src/index.ts"],
+      "@saq/analysis-contracts": ["./packages/analysis-contracts/src/index.ts"],
+      "@saq/ui": ["./packages/ui/src/index.ts"]
+    }
+  },
+  "include": ["apps/**/*.ts", "apps/**/*.tsx", "packages/**/*.ts", "packages/**/*.tsx", "scripts/**/*.ts"],
+  "exclude": ["node_modules", "apps/web/.next", ".agent-private"]
+}

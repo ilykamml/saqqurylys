@@ -1,0 +1,115 @@
+import { createHash } from 'node:crypto';
+import { Queue } from 'bullmq';
+import Redis from 'ioredis';
+import { getConfig, requireRedisUrl } from '../../config/src/index.js';
+import type { DurableJob, JobKind, Subject } from '../../domain/src/index.js';
+import { mutateState, type StoreState } from './state.js';
+import { getPool, transaction } from './client.js';
+
+export const COLLECTOR_QUEUE = 'saq-collector';
+export const ANALYSIS_QUEUE = 'saq-analysis';
+let connection: Redis | undefined;
+const queues: Partial<Record<'collector' | 'analysis', Queue>> = {};
+
+export function getQueue(kind: 'collector' | 'analysis'): Queue {
+  connection ??= new Redis(requireRedisUrl(), { maxRetriesPerRequest: null, lazyConnect: true, retryStrategy: times => Math.min(times * 200, 3000) });
+  const existing = queues[kind];
+  if (existing) return existing;
+  const queue = new Queue(kind === 'analysis' ? ANALYSIS_QUEUE : COLLECTOR_QUEUE, { connection });
+  queues[kind] = queue;
+  return queue;
+}
+
+export function createJobInState(state: StoreState, input: { kind: JobKind; key: string; subject?: Subject | null; sourceId?: string | null; regionId?: string | null; inputVersionIds?: string[]; payload?: Record<string, unknown>; nextRunAt?: string; dependencies?: string[] }): DurableJob {
+  const existing = state.jobs.find(job => job.idempotencyKey === input.key);
+  if (existing) return existing;
+  const now = new Date().toISOString();
+  const id = `job-${createHash('sha256').update(input.key).digest('hex').slice(0, 40)}`;
+  const job: DurableJob = { id, kind: input.kind, status: 'queued', idempotencyKey: input.key, subject: input.subject || null, sourceId: input.sourceId || null, regionId: input.regionId || null, payload: input.payload || {}, attempts: 0, maxAttempts: 5, progress: 0, stage: null, error: null, result: null, createdAt: now, startedAt: null, finishedAt: null, nextRunAt: input.nextRunAt || now, dependencies: input.dependencies || [], costUsd: null, inputVersionIds: [...new Set(input.inputVersionIds || [])].sort(), cancelRequested: false };
+  state.jobs.push(job);
+  if (job.subject) {
+    const entity = job.subject.type === 'project' ? state.projects.find(p => p.id === job.subject!.id) : job.subject.type === 'company' ? state.companies.find(c => c.id === job.subject!.id) : state.materials.find(m => m.id === job.subject!.id);
+    if (entity && job.kind === 'analysis') { entity.report.status = 'queued'; if ('updateStatus' in entity) entity.updateStatus = 'queued'; }
+  }
+  return job;
+}
+
+export function enqueueAnalysisInState(state: StoreState, subject: Subject, inputVersionIds: string[], options?: { immediate?: boolean; dependencies?: string[]; rulesVersion?: string }): DurableJob {
+  const config = getConfig();
+  const versions = [...new Set(inputVersionIds)].sort();
+  const extractions=state.materials.flatMap(m=>m.versions.filter(v=>versions.includes(v.sourceVersionId)).map(v=>[v.id,v.extractionVersion]));
+  const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
+  const bindings=subject.type==='material'?state.materials.find(m=>m.id===subject.id)?.links:project?{identity:project.identityStatus,companyId:project.companyId,parts:project.parts.map(p=>({id:p.id,name:p.name,stage:p.stage})),participants:project.participants}:state.companies.find(c=>c.id===subject.id)?.relations;
+  const key = createHash('sha256').update(JSON.stringify({ subject, versions, extractions, bindings, risk:state.riskFacts.filter(f=>f.subject.type===subject.type&&f.subject.id===subject.id), laws:state.lawChunks.map(c=>[c.id,c.contentHash]), rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion, model: process.env.ANALYSIS_MODEL || 'unconfigured' })).digest('hex');
+  const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
+  const schedule=material?state.sources.find(s=>s.id===material.sourceId)?.schedule:null;
+  const nextRunAt = options?.immediate ? new Date().toISOString() : nextAnalysisWindow(schedule?.timezone||config.timezone,schedule?.analysisHour??config.analysisHour);
+  return createJobInState(state, { kind: 'analysis', key: `analysis-${key}`, subject, inputVersionIds: versions, nextRunAt, dependencies: options?.dependencies, payload: { rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion } });
+}
+
+export function nextAnalysisWindow(timezone: string, hour: number, from = new Date()): string {
+  const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', minute: '2-digit' });
+  const initial = Object.fromEntries(formatter.formatToParts(from).map(part => [part.type, part.value]));
+  if (Number(initial.hour) === hour) return from.toISOString();
+  // Search UTC minutes rather than guessing the timezone offset; this also handles DST transitions.
+  const candidate = new Date(Math.floor(from.getTime() / 60_000) * 60_000 + 60_000);
+  for (let minute = 0; minute < 26 * 60; minute++) {
+    const parts = Object.fromEntries(formatter.formatToParts(candidate).map(part => [part.type, part.value]));
+    if (Number(parts.hour) === hour && parts.minute === '00') return candidate.toISOString();
+    candidate.setUTCMinutes(candidate.getUTCMinutes() + 1);
+  }
+  throw new Error('Не удалось вычислить время ночной обработки');
+}
+
+export async function dispatchPendingJobs(): Promise<{ dispatched: number; waiting: number }> {
+  if (getConfig().demoMode) return { dispatched: 0, waiting: 0 };
+  const pending=await getPool().query<{payload:DurableJob;blocked:boolean}>("SELECT j.payload,EXISTS(SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id WHERE dependency.status IS DISTINCT FROM 'completed') AS blocked FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running') AND NOT j.cancel_requested ORDER BY j.next_run_at LIMIT 1000");
+  let dispatched = 0;
+  let waiting = 0;
+  for (const row of pending.rows) {
+    const job=row.payload;
+    if(row.blocked){waiting++;continue;}
+    const queue = getQueue(job.kind === 'analysis' ? 'analysis' : 'collector');
+    const data = job.kind === 'analysis' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: job.payload.rulesVersion || getConfig().analysisRulesVersion, analysisVersion: job.payload.analysisVersion || getConfig().analysisVersion } : { jobId: job.id };
+    const existing = await queue.getJob(job.id);
+    if (!existing) {
+      await queue.add(job.kind, data, { jobId: job.id, delay: Math.max(0, new Date(job.nextRunAt).getTime() - Date.now()), attempts: job.maxAttempts, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 14 * 86400, count: 5000 }, removeOnFail: { age: 30 * 86400, count: 5000 } });
+      dispatched++;
+    } else if(job.status==='queued'){
+      const status=await existing.getState();
+      if(status==='failed'||status==='completed'){
+        const delay=Math.max(0,new Date(job.nextRunAt).getTime()-Date.now());
+        if(delay){await existing.remove();await queue.add(job.kind,data,{jobId:job.id,delay,attempts:job.maxAttempts,backoff:{type:'exponential',delay:5000},removeOnComplete:{age:14*86400,count:5000},removeOnFail:{age:30*86400,count:5000}});}
+        else await existing.retry(status);
+        dispatched++;
+      }
+    }
+  }
+  return { dispatched, waiting };
+}
+
+export async function setJobState(id: string, update: Partial<Pick<DurableJob, 'status' | 'stage' | 'progress' | 'error' | 'result' | 'costUsd' | 'nextRunAt'>>): Promise<DurableJob> {
+  const apply=(job:DurableJob):DurableJob=>{
+    if(job.cancelRequested&&update.status==='running')throw new Error('Задание остановлено оператором');
+    if(update.status==='running'){job.attempts++;job.startedAt||=new Date().toISOString();}
+    Object.assign(job,update);
+    if(job.cancelRequested)job.status='cancelled';
+    if(['completed','failed','cancelled','needs_configuration','needs_user_action'].includes(job.status))job.finishedAt=new Date().toISOString();
+    return job;
+  };
+  if(getConfig().demoMode)return mutateState(state=>{const job=state.jobs.find(j=>j.id===id);if(!job)throw new Error('Задание не найдено');return apply(job);});
+  return transaction(async client=>{
+    const row=await client.query<{payload:DurableJob}>("SELECT payload FROM jobs WHERE id=$1 AND dataset='production' FOR UPDATE",[id]);
+    if(!row.rows[0])throw new Error('Задание не найдено');
+    const job=apply(row.rows[0].payload);
+    await client.query('UPDATE jobs SET status=$2,attempts=$3,progress=$4,stage=$5,error=$6,started_at=$7,finished_at=$8,next_run_at=$9,cost_usd=$10,payload=$11 WHERE id=$1',[id,job.status,job.attempts,job.progress,job.stage,job.error,job.startedAt,job.finishedAt,job.nextRunAt,job.costUsd,JSON.stringify(job)]);
+    return job;
+  });
+}
+
+export async function closeQueues(): Promise<void> {
+  await Promise.all(Object.values(queues).map(queue => queue.close()));
+  delete queues.collector;
+  delete queues.analysis;
+  if (connection) { const current = connection; connection = undefined; await current.quit(); }
+}

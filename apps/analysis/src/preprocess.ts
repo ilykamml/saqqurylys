@@ -1,0 +1,135 @@
+import { createHash } from "node:crypto";
+import { extractDocument, extractStructuredFacts } from "../../../packages/connectors/src/index.js";
+import type { ExtractDocumentInput, DocumentExtraction } from "../../../packages/connectors/src/index.js";
+import type { AnalysisContext, AnalysisLimits, EvidenceCitation, EvidenceFragment, PreparedAnalysis, PreparedFact } from "../../../packages/analysis-contracts/src/index.js";
+import { retrieveLegalChunks } from "./legal.js";
+import { TesseractOcrEngine } from "./ocr.js";
+import type { OcrEngine } from "./ocr.js";
+import { redactSensitiveText } from "./privacy.js";
+
+export async function preprocessDocument(input: ExtractDocumentInput & { materialId: string; sourceVersionId: string }, ocr: OcrEngine = new TesseractOcrEngine()): Promise<{ extraction: DocumentExtraction; evidence: EvidenceFragment[]; configurationIssue: string | null }> {
+  const extraction = await extractDocument(input);
+  const isPdf = input.bytes[0] === 37 && input.bytes[1] === 80 && input.bytes[2] === 68 && input.bytes[3] === 70 && input.bytes[4] === 45;
+  const mediaType = isPdf ? "application/pdf" : input.mediaType.split(";")[0]!.trim().toLowerCase();
+  let configurationIssue: string | null = null;
+  let extractionVersion = extraction.parserVersion;
+  const wasPartial = extraction.status === "partial";
+  if (["image/png", "image/jpeg", "image/tiff"].includes(mediaType) && !extraction.needsOcrPages.length) extraction.needsOcrPages = [1];
+  if (extraction.needsOcrPages.length) {
+    const result = await ocr.extract({ bytes: input.bytes, mediaType, pageNumbers: extraction.needsOcrPages, signal: input.signal });
+    for (const page of result.pages) {
+      const index = extraction.pages.findIndex((entry) => entry.number === page.number);
+      const original = index >= 0 ? extraction.pages[index] : undefined;
+      const scaleX = original?.width && page.width ? original.width / page.width : 1;
+      const scaleY = original?.height && page.height ? original.height / page.height : 1;
+      const fragments = scaleX === 1 && scaleY === 1 ? page.fragments : page.fragments.map((fragment) => ({ ...fragment, bounds: fragment.bounds ? [fragment.bounds[0] * scaleX, fragment.bounds[1] * scaleY, fragment.bounds[2] * scaleX, fragment.bounds[3] * scaleY] as [number, number, number, number] : undefined }));
+      const merged = { ...original, ...page, width: original?.width ?? page.width, height: original?.height ?? page.height, fragments };
+      if (index >= 0) extraction.pages[index] = merged;
+      else extraction.pages.push(merged);
+    }
+    extraction.pages.sort((a, b) => a.number - b.number);
+    extraction.text = extraction.pages.map((page) => page.text).join("\n\n");
+    extraction.needsOcrPages = extraction.needsOcrPages.filter((number) => !result.pages.some((page) => page.number === number && page.text.trim()));
+    extraction.status = extraction.needsOcrPages.length || wasPartial ? "partial" : "ready";
+    extraction.warnings.push(...result.warnings);
+    if (result.status === "needs_configuration") configurationIssue = result.message;
+    else if (result.status === "failed") extraction.warnings.push(result.message);
+    extractionVersion += `+${result.parserVersion}`;
+    extraction.parserVersion = extractionVersion;
+  }
+  const evidence = extraction.pages.filter((page) => page.text.trim()).map((page): EvidenceFragment => ({
+    id: `fragment_${createHash("sha256").update(`${input.sourceVersionId}:${extractionVersion}:${page.number}:${page.text}`).digest("hex").slice(0, 32)}`,
+    materialId: input.materialId, sourceVersionId: input.sourceVersionId,
+    page: page.number, text: page.text, locator: mediaType === "text/html" ? `section=${page.number}` : `page=${page.number}`,
+    extractionVersion, bbox: page.width && page.height ? [0, 0, page.width, page.height] : null,
+  }));
+  return { extraction, evidence, configurationIssue };
+}
+
+const CONDITION_PATTERNS: Readonly<Record<Exclude<PreparedFact["kind"], "bin" | "date">, RegExp>> = {
+  payment: /оплат|плат[её]ж|предоплат|брон[ьи]|взнос|төлем|алдын ала төле/iu,
+  refund: /возврат|возвращ|удержан|қайтар/iu,
+  deadline: /срок|ввод|завершен|передач|мерзім|пайдалануға/iu,
+  price_change: /изменени[ея]\s+(?:стоимости|цены)|увеличени[ея]\s+цен|бағаны өзгерт/iu,
+  additional_payment: /дополнительн\S*\s+(?:оплат|плат[её]ж|взнос)|доплат|қосымша төлем/iu,
+  liability: /ответственност|неустойк|пен[яию]|штраф|жауапкершілік|айыппұл/iu,
+  unilateral_change: /односторонн|без согласия|біржақты/iu,
+  acceptance: /при[её]мк|акт[а-я]*\s+(?:при[её]м|передач)|қабылдау/iu,
+  appendix: /приложени|дополнени|қосымша/iu,
+  object: /блок|очеред[ьи]|квартир|кадастр|участ[ок]|пәтер|кезек/iu,
+};
+
+
+/** Dates and participants reuse connector parsers. The model receives extracted terms, not an extraction assignment. */
+export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits, extractionFallback: PreparedAnalysis["extractionFallback"] = { allowed: false, reason: null }): PreparedAnalysis {
+  if (context.materials.length > limits.maxMaterials) throw new Error(`Analysis material limit exceeded (${limits.maxMaterials})`);
+  if (extractionFallback.allowed && (!extractionFallback.reason || extractionFallback.reason.trim().length < 20)) throw new Error("AI extraction fallback requires an explicit, material-specific explanation");
+  const facts: PreparedFact[] = [];
+  const warnings: string[] = [];
+  const validSourceIds = new Set(context.sourceVersions.filter((version) => version.identityStatus === "verified").map((version) => version.id));
+  const previousSourceIds = new Set(context.previousReport?.source_versions ?? []);
+  const changedSourceIds = new Set(context.sourceVersions.filter((version) => !previousSourceIds.has(version.id)).map((version) => version.id));
+  const preparationEvidence = context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId) && (!changedSourceIds.size || changedSourceIds.has(fragment.sourceVersionId)));
+  for (const fragment of preparationEvidence) {
+    const parsed = extractStructuredFacts({ text: fragment.text, pages: [{ number: fragment.page ?? 1, text: fragment.text, fragments: [] }] });
+    const cite = (quote: string): EvidenceCitation | null => {
+      const start = fragment.text.indexOf(quote);
+      return start < 0 ? null : { evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start, end: start + quote.length };
+    };
+    for (const participant of parsed.participants) {
+      if (!participant.bin || !context.scope.companyBins.includes(participant.bin)) continue;
+      const evidence = cite(participant.provenance.quote ?? participant.bin);
+      if (evidence) facts.push({ kind: "bin", value: participant.bin, evidence });
+    }
+    for (const date of parsed.dates) {
+      const evidence = cite(date.provenance.quote ?? date.value);
+      if (evidence) facts.push({ kind: "date", value: `${date.value} (${date.precision}, ${date.kind})`, evidence });
+    }
+    // Clause extraction remains deliberately literal: no legality or missing-clause judgment here.
+    for (const match of fragment.text.matchAll(/[^\n]+?(?:[.!?](?=\s|$)|\n|$)/gu)) {
+      const clause = match[0].trim();
+      if (!clause || clause.length > 6_000) continue;
+      const evidence = cite(clause);
+      if (!evidence) continue;
+      for (const [kind, pattern] of Object.entries(CONDITION_PATTERNS)) if (pattern.test(clause)) facts.push({ kind: kind as PreparedFact["kind"], value: clause, evidence });
+    }
+  }
+  const excerpts: EvidenceFragment[] = [];
+  let characters = 0;
+  const relevantIds = new Set(facts.map((fact) => fact.evidence.evidenceId));
+  const ordered = [...preparationEvidence].sort((left, right) => Number(relevantIds.has(right.id)) - Number(relevantIds.has(left.id)) || left.id.localeCompare(right.id));
+  for (const fragment of ordered) {
+    if (!validSourceIds.has(fragment.sourceVersionId)) continue;
+    const remaining = limits.maxMaterialCharacters - characters;
+    if (remaining <= 0) break;
+    const text = redactSensitiveText(fragment.text.slice(0, Math.min(remaining, 10_000)), context.scope.companyBins);
+    excerpts.push({ ...fragment, text }); characters += text.length;
+  }
+  if (excerpts.reduce((sum, fragment) => sum + fragment.text.length, 0) < context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId)).reduce((sum, fragment) => sum + fragment.text.length, 0)) warnings.push("В первоначальный контекст включены выбранные фрагменты. Остальные страницы доступны только через ограниченный инструмент чтения; полнота не предполагается.");
+  if (context.sourceVersions.some((version) => version.identityStatus !== "verified")) warnings.push("Сведения с неподтвержденной привязкой к объекту нельзя использовать как установленный факт.");
+  if (context.sourceVersions.some((version) => version.extractionStatus !== "ready")) warnings.push("Извлечение части материалов неполное. Непрочитанное условие нельзя объявлять отсутствующим.");
+  const dates = [...new Set(context.sourceVersions.filter((version) => !changedSourceIds.size || changedSourceIds.has(version.id)).flatMap((version) => version.eventAt ? [version.eventAt] : version.issuedAt ? [version.issuedAt] : []))];
+  const query = facts.slice(0, 50).map((fact) => fact.value).join(" ") || context.materials.map((material) => material.title).join(" ");
+  const relevantLaw: PreparedAnalysis["relevantLaw"] = [];
+  for (const at of dates.slice(0, 20)) {
+    const selection = retrieveLegalChunks(context.legalChunks, { query, applicableAt: at, limit: 8 });
+    for (const chunk of selection.chunks) if (!relevantLaw.some((previous) => previous.id === chunk.id)) relevantLaw.push(chunk);
+    warnings.push(...selection.warnings);
+  }
+  if (!dates.length) warnings.push("Дата юридически значимого события не установлена. Дата загрузки не заменяет ее; применимая редакция нормы не выбрана.");
+  if (!context.legalChunks.length) warnings.push("Официальный правовой корпус еще не загружен. Законность нельзя оценивать по памяти модели.");
+  const boundedFacts: PreparedFact[] = [];
+  let factCharacters = 0;
+  for (const fact of facts) {
+    const size = fact.value.length + fact.evidence.quote.length;
+    if (factCharacters + size > 10_000 || boundedFacts.length >= 100) break;
+    boundedFacts.push(fact); factCharacters += size;
+  }
+  const boundedLaw: PreparedAnalysis["relevantLaw"] = [];
+  let lawCharacters = 0;
+  for (const chunk of relevantLaw) {
+    if (lawCharacters + chunk.text.length > 10_000) break;
+    boundedLaw.push(chunk); lawCharacters += chunk.text.length;
+  }
+  return { context, facts: boundedFacts, excerpts, relevantLaw: boundedLaw, warnings: [...new Set(warnings)], extractionFallback };
+}

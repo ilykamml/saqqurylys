@@ -12,6 +12,8 @@ CLAUDE.md
 GEMINI.md
 /.github/copilot-instructions.md
 /.eve/
+**/.eve/
+.workflow-data/
 /storage/
 /downloads/
 /browser-profiles/
@@ -26,5 +28,7 @@ GEMINI.md
 # Generated dependencies and build output
 node_modules/
 .next/
+next-env.d.ts
 dist/
 coverage/
+.output/

@@ -1,0 +1,81 @@
+# Combine with compose.yaml; infrastructure-only development does not load this file.
+x-app: &app
+  build: .
+  image: saq-qurylys-app:local
+  env_file: .env
+  environment: &runtime-env
+    DATABASE_URL: postgresql://saq:${POSTGRES_PASSWORD}@db:5432/saq
+    REDIS_URL: redis://redis:6379
+    STORAGE_DIR: /app/storage
+    ANALYSIS_BASE_URL: http://codex-proxy:8317/v1
+    ANALYSIS_API_KEY_FILE: /app/.eve/codex-proxy/client-key
+    ANALYSIS_EVE_URL: http://analysis-eve:3002
+  volumes:
+    - application-storage:/app/storage
+    - proxy-state:/app/.eve/codex-proxy
+  restart: unless-stopped
+services:
+  migrate:
+    <<: *app
+    command: ["npm", "run", "db:migrate"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+  web:
+    <<: *app
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  collector:
+    <<: *app
+    command: ["npm", "run", "collector"]
+    environment:
+      <<: *runtime-env
+      DEMO_MODE: "false"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  codex-proxy:
+    <<: *app
+    command: ["sh", "-c", "npm run proxy:setup && npm run proxy:start"]
+    environment:
+      <<: *runtime-env
+      CODEX_PROXY_HOST: "0.0.0.0"
+    ports:
+      - "127.0.0.1:${CODEX_PROXY_PORT:-8317}:8317"
+  analysis-eve:
+    <<: *app
+    command: ["npm", "run", "analysis:eve", "--", "start"]
+    environment:
+      <<: *runtime-env
+      ANALYSIS_EVE_HOST: "0.0.0.0"
+      DEMO_MODE: "false"
+    volumes:
+      - application-storage:/app/storage
+      - proxy-state:/app/.eve/codex-proxy
+      - eve-workflows:/app/apps/analysis/eve/.eve/.workflow-data
+    depends_on:
+      codex-proxy:
+        condition: service_started
+  analysis:
+    <<: *app
+    command: ["npm", "run", "analysis", "--", "worker"]
+    environment:
+      <<: *runtime-env
+      DEMO_MODE: "false"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      analysis-eve:
+        condition: service_started
+volumes:
+  application-storage:
+  proxy-state:
+  eve-workflows:

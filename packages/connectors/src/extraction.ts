@@ -1,0 +1,141 @@
+import { Worker } from "node:worker_threads";
+import { load } from "cheerio";
+import { normalizeText } from "./hash.js";
+import type { DocumentExtraction, ExtractDocumentInput, ExtractedPage, TextFragment } from "./types.js";
+
+export const EXTRACTION_VERSION = "deterministic-document-1";
+
+export function detectLanguage(text: string): DocumentExtraction["language"] {
+  const kazakh = (text.match(/[әғқңөұүһіӘҒҚҢӨҰҮҺІ]/g) ?? []).length;
+  const russian = (text.match(/[ыэёъщцЫЭЁЪЩЦ]/g) ?? []).length;
+  if (!/[А-Яа-яӘәҒғҚқҢңӨөҰұҮүҺһІі]/.test(text)) return "unknown";
+  return kazakh ? (russian > kazakh * 3 ? "mixed" : "kk") : "ru";
+}
+
+export function decodeText(bytes: Uint8Array): string {
+  const prefix = new TextDecoder().decode(bytes.subarray(0, 2_048));
+  const declared = prefix.match(/charset\s*=\s*["']?([a-z0-9_-]+)/i)?.[1];
+  const charset = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : declared ?? "utf-8";
+  try { return new TextDecoder(charset).decode(bytes); } catch { return new TextDecoder("utf-8").decode(bytes); }
+}
+
+export interface HtmlExtraction extends DocumentExtraction {
+  title: string;
+  links: { url: string; text: string; locator: string }[];
+  metadata: Record<string, string>;
+}
+
+export function extractHtml(html: string, sourceUrl = "https://source.invalid/", maxCharacters = 4_000_000): HtmlExtraction {
+  const $ = load(html);
+  const title = normalizeText($("meta[property='og:title']").attr("content") ?? $("title").first().text() ?? "");
+  const metadata: Record<string, string> = {};
+  $("meta[property], meta[name]").each((_index, node) => {
+    const key = $(node).attr("property") ?? $(node).attr("name");
+    const content = $(node).attr("content");
+    if (key && content && /^(?:article:|og:|date|author|description|language)/i.test(key)) metadata[key] = content;
+  });
+  const links: HtmlExtraction["links"] = [];
+  $("a[href]").each((index, node) => {
+    try {
+      const url = new URL($(node).attr("href")!, sourceUrl);
+      if ((url.protocol === "https:" || url.protocol === "http:") && links.length < 1_000) {
+        links.push({ url: url.toString(), text: normalizeText($(node).text() || $(node).attr("title") || ""), locator: `html:a:${index}` });
+      }
+    } catch { /* An invalid link does not invalidate the readable document. */ }
+  });
+  $("script, style, noscript, template, svg, nav, header, footer, aside, form, [hidden], [aria-hidden='true'], .cookie-banner, .cookie-consent, .view-count, [data-counter], .share-buttons, .social-share").remove();
+  let root = $("article, main, [itemprop='articleBody'], .page-content, .article-content").first();
+  if (!root.length) root = $("body");
+  const fragments: TextFragment[] = [];
+  let text = "";
+  let limited = false;
+  let pending = "";
+  let anchor: string | undefined;
+  const flush = () => {
+    const value = normalizeText(pending);
+    pending = "";
+    if (!value || limited) return;
+    if (text.length + value.length + (text ? 2 : 0) > maxCharacters) { limited = true; return; }
+    if (text) text += "\n\n";
+    const start = text.length;
+    text += value;
+    fragments.push({ text: value, start, end: text.length, locator: anchor ? `html:id:${anchor}` : `html:block:${fragments.length}` });
+  };
+  interface HtmlNode { type: string; data?: string; name?: string; children?: HtmlNode[]; attribs?: Record<string, string> }
+  const walk = (nodes: HtmlNode[], depth: number) => {
+    if (depth > 256) { limited = true; return; }
+    for (const node of nodes) {
+      if (limited) break;
+      if (node.type === "text") { pending += node.data ?? ""; continue; }
+      if (node.type !== "tag") continue;
+      const block = /^(?:address|article|blockquote|br|dd|div|dl|dt|figcaption|figure|h[1-6]|hr|li|main|ol|p|pre|section|table|tbody|td|th|thead|tr|ul)$/.test(node.name ?? "");
+      if (block) flush();
+      const previousAnchor = anchor;
+      anchor = node.attribs?.id ?? anchor;
+      walk(node.children ?? [], depth + 1);
+      if (block) flush();
+      anchor = previousAnchor;
+    }
+  };
+  walk(root.contents().toArray(), 0);
+  flush();
+  return { status: limited || !text ? "partial" : "ready", text, pages: [{ number: 1, text, fragments }], needsOcrPages: [],
+    language: detectLanguage(text), parserVersion: EXTRACTION_VERSION, title, links, metadata,
+    warnings: [...(limited ? ["HTML text character or nesting limit reached"] : []),
+      ...(!text ? ["HTML не содержит извлеченного текста; возможна динамическая страница. Нужен разрешенный браузер или импорт, отсутствие условий не установлено."] : [])] };
+}
+
+interface PdfWorkerResult { pages?: ExtractedPage[]; needsOcrPages?: number[]; warnings?: string[]; totalPages?: number; limited?: boolean; error?: string }
+
+export async function extractDocument(input: ExtractDocumentInput): Promise<DocumentExtraction> {
+  const maxBytes = Math.min(input.limits?.maxBytes ?? 32 * 1024 * 1024, 32 * 1024 * 1024);
+  if (!input.bytes.length || input.bytes.length > maxBytes) throw new RangeError("Document is empty or exceeds the extraction byte limit");
+  input.signal?.throwIfAborted();
+  const maxPages = Math.max(1, Math.min(500, input.limits?.maxPages ?? 250));
+  const maxTextCharacters = Math.max(1, Math.min(8_000_000, input.limits?.maxTextCharacters ?? 4_000_000));
+  const mediaType = input.mediaType.split(";")[0]!.toLowerCase().trim();
+  const signature = new TextDecoder("ascii").decode(input.bytes.subarray(0, 5));
+  if (mediaType === "application/pdf" || signature === "%PDF-") {
+    const copied = Uint8Array.from(input.bytes);
+    const worker = new Worker(new URL("./pdf-worker.mjs", import.meta.url), {
+      workerData: { bytes: copied, maxPages, maxTextCharacters }, transferList: [copied.buffer],
+      resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 },
+    });
+    const timeoutMs = Math.max(1, Math.min(120_000, input.limits?.timeoutMs ?? 60_000));
+    let result: PdfWorkerResult;
+    const completion = Promise.withResolvers<PdfWorkerResult>();
+    let received = false;
+    const timer = setTimeout(() => { completion.reject(new Error("PDF extraction time limit reached")); }, timeoutMs);
+    const abort = () => { completion.reject(input.signal?.reason ?? new Error("PDF extraction aborted")); };
+    input.signal?.addEventListener("abort", abort, { once: true });
+    worker.once("message", (message: PdfWorkerResult) => { received = true; completion.resolve(message); });
+    worker.once("error", completion.reject);
+    worker.once("exit", (code) => { if (!received) completion.reject(new Error(`PDF parser exited without a result, code ${code}`)); });
+    if (input.signal?.aborted) abort();
+    try { result = await completion.promise; }
+    finally { clearTimeout(timer); input.signal?.removeEventListener("abort", abort); await worker.terminate(); }
+    if (result.error) throw new Error(`PDF extraction failed: ${result.error}`);
+    const pages = result.pages ?? [];
+    const needsOcrPages = result.needsOcrPages ?? [];
+    const text = pages.map((page) => page.text).join("\n\f\n");
+    const partial = result.limited || (result.totalPages ?? 0) > pages.length;
+    return { status: needsOcrPages.length === pages.length ? "needs_ocr" : partial || needsOcrPages.length ? "partial" : "ready",
+      text, pages, needsOcrPages, language: detectLanguage(text), parserVersion: EXTRACTION_VERSION, warnings: result.warnings ?? [] };
+  }
+  const text = decodeText(input.bytes);
+  if (mediaType === "text/html" || mediaType === "application/xhtml+xml") return extractHtml(text, input.sourceUrl, maxTextCharacters);
+  if (mediaType === "text/plain" || mediaType === "text/markdown" || mediaType === "text/csv") {
+    const truncated = text.length > maxTextCharacters;
+    const value = normalizeText(text.slice(0, maxTextCharacters));
+    return { status: truncated || !value ? "partial" : "ready", text: value,
+      pages: [{ number: 1, text: value, fragments: value ? [{ text: value, start: 0, end: value.length, locator: "text:0" }] : [] }],
+      needsOcrPages: [], language: detectLanguage(value), parserVersion: EXTRACTION_VERSION,
+      warnings: [...(truncated ? ["Text character limit reached"] : []), ...(!value ? ["Документ не содержит читаемого текста; отсутствие условий не установлено."] : [])] };
+  }
+  return { status: "unsupported", text: "", pages: [], needsOcrPages: [], language: "unknown", parserVersion: EXTRACTION_VERSION,
+    warnings: [`Unsupported document type: ${mediaType}; import PDF, HTML or plain text`] };
+}
+
+export async function extractPdf(bytes: Uint8Array, limits?: ExtractDocumentInput["limits"], signal?: AbortSignal): Promise<DocumentExtraction> {
+  return extractDocument({ bytes, mediaType: "application/pdf", limits, signal });
+}

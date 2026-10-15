@@ -1,0 +1,33 @@
+import { NextResponse } from "next/server";
+import { compareProjects, DataError, getCatalog, getCompany, getMaterial, getProject, getRegions, getReport } from "@saq/db";
+import type { RiskFactor } from "@saq/domain";
+
+export const dynamic = "force-dynamic";
+export async function GET(request: Request, context: { params: Promise<{ resource: string }> }) {
+  const { resource } = await context.params;
+  const query = new URL(request.url).searchParams;
+  const id = query.get("id") ?? "";
+  const factor = query.get("factor");
+  let result: unknown;
+  try {
+    switch (resource) {
+      case "catalogue": result = await getCatalog({ q: query.get("q")?.slice(0, 200), regionId: query.get("regionId") ?? undefined, cityId: query.get("cityId") ?? undefined, stage: query.get("stage") ?? undefined, zone: query.get("zone") ?? undefined, basis: query.get("basis") ?? undefined, dataAvailability: query.get("dataAvailability") ?? undefined, factor: factor && /^R[1-6]$/.test(factor) ? factor as RiskFactor["code"] : undefined, includeHistory: query.get("includeHistory") === "true" || ["commissioned", "cancelled"].includes(query.get("stage") ?? ""), page: Math.max(1, Number(query.get("page")) || 1), pageSize: Math.min(50, Math.max(1, Number(query.get("pageSize")) || 12)) }); break;
+      case "projects": {
+        const project = id ? await getProject(id) : null;
+        result = project?.identityStatus === "confirmed" ? project : null;
+        break;
+      }
+      case "companies": result = id ? await getCompany(id) : null; break;
+      case "materials": result = id ? await getMaterial(id, { versionId: query.get("version") ?? undefined }) : null; break;
+      case "reports": result = id ? await getReport(id) : null; break;
+      case "regions": result = (await getRegions()).filter(region => region.publicEnabled); break;
+      case "compare": {
+        const ids = [...new Set(query.getAll("ids").flatMap(value => value.split(",")).filter(Boolean))];
+        if (ids.length < 2 || ids.length > 4) return NextResponse.json({ error: "Choose 2 to 4 projects" }, { status: 400 });
+        result = await compareProjects(ids); break;
+      }
+      default: return NextResponse.json({ error: "not_found" }, { status: 404 });
+    }
+    return result === null ? NextResponse.json({ error: "not_found" }, { status: 404 }) : NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) { return NextResponse.json({ error: error instanceof DataError ? error.message : "Сохраненные данные недоступны. Анализ не запускался." }, { status: error instanceof DataError ? error.status : 503 }); }
+}
