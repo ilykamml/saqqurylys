@@ -1,0 +1,39 @@
+import { z } from 'zod';
+import type { SourceImageCandidate } from '../../../packages/connectors/src/types.js';
+
+export const IMAGE_REVIEW_MODEL = 'gpt-6-luna';
+export const IMAGE_REVIEW_POLICY_VERSION = 'image-review-1';
+
+export interface ImageReviewInput {
+  image: { bytes: Uint8Array; mediaType: 'image/jpeg' };
+  project: { id: string; name: string; city: string; address: string; developerNames: string[] };
+  origin: {
+    sourceId: string;
+    sourceUrl: string;
+    imageUrl: string;
+    caption?: string;
+    alt?: string;
+    placement: SourceImageCandidate['placement'];
+    identityStatus: 'matched' | 'ambiguous';
+    nativeProjectGallery: boolean;
+  };
+  references?: { bytes: Uint8Array; mediaType: 'image/jpeg' }[];
+}
+
+export const imageReviewVerdictSchema = z.object({
+  relevance: z.enum(['project', 'unrelated', 'uncertain']),
+  category: z.enum(['construction', 'completed', 'render', 'floorplan', 'interior', 'map', 'person', 'logo', 'other']),
+  beautyScore: z.number().int().min(0).max(100),
+  confidence: z.number().min(0).max(1),
+  reason: z.string().trim().min(1).max(1600),
+}).strict();
+
+export type ImageReviewVerdict = z.infer<typeof imageReviewVerdictSchema>;
+
+export interface ImageReviewResult {
+  verdict: ImageReviewVerdict;
+  model: string;
+  policyVersion: string;
+  reviewedAt: string;
+  usage: { inputTokens: number | null; outputTokens: number | null; costUsd: number | null };
+}

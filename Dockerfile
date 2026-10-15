@@ -2,10 +2,13 @@ FROM node:24-bookworm-slim AS runtime
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates poppler-utils tesseract-ocr tesseract-ocr-rus tesseract-ocr-kaz \
+    && apt-get install -y --no-install-recommends ca-certificates poppler-utils tesseract-ocr tesseract-ocr-rus tesseract-ocr-kaz python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 RUN npm ci
+COPY packages/images/requirements.txt /tmp/saq-image-requirements.txt
+RUN python3 -m venv /app/.eve/images-venv \
+    && /app/.eve/images-venv/bin/python -m pip install --no-cache-dir -r /tmp/saq-image-requirements.txt
 COPY tsconfig.json ./
 COPY apps ./apps
 COPY packages ./packages

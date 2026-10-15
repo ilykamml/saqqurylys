@@ -106,6 +106,15 @@ export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits
     excerpts.push({ ...fragment, text }); characters += text.length;
   }
   if (excerpts.reduce((sum, fragment) => sum + fragment.text.length, 0) < context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId)).reduce((sum, fragment) => sum + fragment.text.length, 0)) warnings.push("В первоначальный контекст включены выбранные фрагменты. Остальные страницы доступны только через ограниченный инструмент чтения; полнота не предполагается.");
+  const readingContexts: PreparedAnalysis["readingContexts"] = [];
+  for (const reading of context.readingContexts) {
+    if (!validSourceIds.has(reading.sourceVersionId) || (changedSourceIds.size && !changedSourceIds.has(reading.sourceVersionId))) continue;
+    const remaining = Math.max(0, limits.maxMaterialCharacters - characters);
+    const text = redactSensitiveText(reading.text.slice(0, remaining), context.scope.companyBins);
+    readingContexts.push({ ...reading, text, truncated: text.length < reading.text.length });
+    characters += text.length;
+  }
+  if (readingContexts.some(reading => reading.truncated)) warnings.push("Часть закрытого текста чтения не вошла в начальный контекст. Продолжение доступно через read_material с purpose=private_reading; короткая публичная цитата не определяет полноту статьи.");
   if (context.sourceVersions.some((version) => version.identityStatus !== "verified")) warnings.push("Сведения с неподтвержденной привязкой к объекту нельзя использовать как установленный факт.");
   if (context.sourceVersions.some((version) => version.extractionStatus !== "ready")) warnings.push("Извлечение части материалов неполное. Непрочитанное условие нельзя объявлять отсутствующим.");
   const dates = [...new Set(context.sourceVersions.filter((version) => !changedSourceIds.size || changedSourceIds.has(version.id)).flatMap((version) => version.eventAt ? [version.eventAt] : version.issuedAt ? [version.issuedAt] : []))];
@@ -131,5 +140,5 @@ export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits
     if (lawCharacters + chunk.text.length > 10_000) break;
     boundedLaw.push(chunk); lawCharacters += chunk.text.length;
   }
-  return { context, facts: boundedFacts, excerpts, relevantLaw: boundedLaw, warnings: [...new Set(warnings)], extractionFallback };
+  return { context, facts: boundedFacts, excerpts, readingContexts, relevantLaw: boundedLaw, warnings: [...new Set(warnings)], extractionFallback };
 }

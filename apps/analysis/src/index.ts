@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { ANALYSIS_VERSION, RULES_VERSION, subjectSchema } from "../../../packages/analysis-contracts/src/index.js";
 import * as db from "../../../packages/db/src/index.js";
 import { checkAnalysisReadiness, getAnalysisConfiguration } from "./config.js";
-import { EveAnalysisRunner } from "./eve-runner.js";
+import { EveAnalysisRunner, EVE_RUNNER_VERSION } from "./eve-runner.js";
 import { chunkLegalDocument } from "./legal.js";
 import { processAnalysisJob } from "./pipeline.js";
 import { preprocessDocument } from "./preprocess.js";
@@ -16,7 +16,7 @@ async function main(): Promise<void> {
   if (command === "status") {
     const readiness = await checkAnalysisReadiness();
     const config = await getAnalysisConfiguration();
-    console.log(JSON.stringify({ ...readiness, runner: "eve-0.79.1-evidence-1", limits: config.limits }, null, 2));
+    console.log(JSON.stringify({ ...readiness, runner: EVE_RUNNER_VERSION, limits: config.limits }, null, 2));
     process.exitCode = readiness.status === "ready" ? 0 : 2;
     return;
   }

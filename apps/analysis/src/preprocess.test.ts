@@ -14,7 +14,7 @@ test("code prepares literal contract terms, BIN and dates without model extracti
     subject: { type: "material", id: "m1" }, scope,
     sourceVersions: [{ id: "v1", materialId: "m1", contentHash: "hash", fetchedAt: "2026-10-15T01:00:00Z", issuedAt: null, eventAt: null, publishedAt: null, mediaType: "text/plain", sourceUrl: "https://example.test/document", extractionStatus: "ready", identityStatus: "verified", subjects: [{ type: "material", id: "m1" }], scope, kind: "document" }],
     materials: [{ id: "m1", title: "Договор", kind: "document", sourceVersionIds: ["v1"], projectIds: ["p1"], companyIds: [] }],
-    evidence: [{ id: "f1", materialId: "m1", sourceVersionId: "v1", text, page: 1, locator: "page=1", extractionVersion: "parser-1" }], legalChunks: [], previousReport: null, materialReports: [], riskFacts: [], observationCutoffAt: "2026-10-15T01:00:00Z",
+    evidence: [{ id: "f1", materialId: "m1", sourceVersionId: "v1", text, page: 1, locator: "page=1", extractionVersion: "parser-1" }], readingContexts: [], legalChunks: [], previousReport: null, materialReports: [], riskFacts: [], observationCutoffAt: "2026-10-15T01:00:00Z",
   };
   const result = prepareAnalysis(context, limits);
   assert.equal(result.extractionFallback.allowed, false);

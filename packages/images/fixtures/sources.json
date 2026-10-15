@@ -1,0 +1,19 @@
+{
+  "empire-state-2017.jpg": {
+    "title": "Empire State Building (aerial view)",
+    "author": "Sam Valadi",
+    "source": "https://commons.wikimedia.org/wiki/File:Empire_State_Building_(aerial_view).jpg",
+    "download": "https://upload.wikimedia.org/wikipedia/commons/1/10/Empire_State_Building_%28aerial_view%29.jpg",
+    "license": "Public domain, as reported by Wikimedia Commons extmetadata on 2026-10-15",
+    "changes": "None; downloaded JPEG decodes to 846x1270. Test transformations are generated only in memory."
+  },
+  "empire-state-2015.jpg": {
+    "title": "ESBandDowntown2015 / Midtown Manhattan late January 2015",
+    "author": "Anthony Quintano",
+    "source": "https://commons.wikimedia.org/wiki/File:ESBandDowntown2015.jpg",
+    "download": "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0c/ESBandDowntown2015.jpg/960px-ESBandDowntown2015.jpg",
+    "license": "CC BY 2.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
+    "changes": "Wikimedia 960-pixel thumbnail; no additional changes."
+  }
+}

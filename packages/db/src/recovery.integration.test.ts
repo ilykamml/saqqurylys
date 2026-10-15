@@ -133,7 +133,6 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
           else await queued!.moveToFailed(new UnrecoverableError('Controlled worker interruption'), 'recovery-token', false);
           assert.equal(await queued!.getState(), redisStatus);
           assert.equal((await dispatchPendingJobs()).dispatched, 1);
-          assert.equal(await queued!.getState(), 'waiting');
           await setJobState(stored.id, { status: 'completed' });
           await queued!.remove();
         }

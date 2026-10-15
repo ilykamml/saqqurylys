@@ -1,0 +1,275 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { getConfig } from '../../config/src/index.js';
+import { validatePublicUrl } from '../../connectors/src/http.js';
+import type { Actor, Company, DurableJob, Material, Project, Source } from '../../domain/src/index.js';
+import { getPool, transaction } from './client.js';
+import { mayUseMaterialInAi } from './ai-permissions.js';
+import { createJobInState, enqueueAnalysisInState } from './queue.js';
+import { mutateState, type StoreState } from './state.js';
+import { loadScopedState } from './scope.js';
+import type { IngestSourceResult } from './ingest.js';
+import { sourceIdentityChecksSchema } from './source-links.js';
+
+export type ResearchRequestStatus = 'queued' | 'collecting' | 'analysing' | 'completed' | 'partial' | 'failed' | 'cancelled';
+export interface ResearchSourceSummary { id: string; name: string; status: string; count: number; error?: string }
+export interface ResearchMaterialSummary { id: string; title: string; url: string | null; sourceName: string; observedAt: string; association: 'confirmed' | 'candidate'; excerpt?: string }
+export interface ResearchRequestSummary {
+  id: string; name: string; cityId: string; city: string; status: ResearchRequestStatus;
+  createdAt: string; firstResultAt: string | null; finishedAt: string | null;
+  projectId: string | null; projectUrl: string | null; reportUrl: string | null;
+  sources: ResearchSourceSummary[]; materialCount: number; error?: string;
+}
+export interface ResearchRequestDetail extends ResearchRequestSummary { materials: ResearchMaterialSummary[] }
+export interface ResearchRequestInput { name: string; cityId?: string; website?: string; knownFacts?: string }
+export interface PersistedResearchInput extends ResearchRequestInput { cityId: string; city: string; actorId: string }
+export interface ResearchProgress {
+  status: ResearchRequestStatus; firstResultAt: string | null; finishedAt: string | null;
+  planned: boolean; expanded: boolean; materialIds: string[]; aggregateJobId?: string; reportId?: string;
+}
+export interface ResearchSnapshot { root: DurableJob; request: PersistedResearchInput; progress: ResearchProgress; jobs: DurableJob[]; state: StoreState; project: Project | undefined }
+
+export class ResearchInputError extends Error {}
+const optionalText = (max: number) => z.string().trim().max(max).optional().transform(value => value || undefined);
+export const researchRequestSchema = z.object({
+  name: z.string().trim().min(1).max(200), cityId: optionalText(200),
+  website: optionalText(4_096).refine(value => { if (!value) return true; try { validatePublicUrl(value); return true; } catch { return false; } }, 'Укажите публичный HTTP(S) URL без учетных данных'),
+  knownFacts: optionalText(8_000),
+}).strict();
+
+export function isResearchRequest(job: DurableJob): boolean { return job.kind === 'discovery' && job.payload.operation === 'research-request'; }
+export function researchProgress(job: DurableJob): ResearchProgress {
+  const result = job.result as Partial<ResearchProgress> | null;
+  return { status: result?.status ?? 'queued', firstResultAt: result?.firstResultAt ?? null, finishedAt: result?.finishedAt ?? null,
+    planned: result?.planned === true, expanded: result?.expanded === true, materialIds: Array.isArray(result?.materialIds) ? result.materialIds.filter((id): id is string => typeof id === 'string') : [],
+    ...(typeof result?.aggregateJobId === 'string' ? { aggregateJobId: result.aggregateJobId } : {}),
+    ...(typeof result?.reportId === 'string' ? { reportId: result.reportId } : {}) };
+}
+
+/** User notes remain request context. They never become an address, participant, source URL or evidence. */
+export async function createResearchRequest(actor: Actor, input: ResearchRequestInput): Promise<{ id: string; statusUrl: string }> {
+  if (actor.role !== 'admin') throw new ResearchInputError('Требуются права администратора');
+  if (getConfig().demoMode) throw new ResearchInputError('Исследование реальных источников требует DEMO_MODE=false');
+  const parsed = researchRequestSchema.safeParse(input);
+  if (!parsed.success) throw new ResearchInputError(parsed.error.issues[0]?.message ?? 'Проверьте поля запроса');
+  return mutateState(state => {
+    const active = state.regions.filter(city => city.kind === 'city' && city.discoveryEnabled && city.schedulesEnabled && !state.regions.some(parent => parent.id === city.parentId && parent.kind !== 'country' && (!parent.discoveryEnabled || !parent.schedulesEnabled))).sort((a, b) => a.id.localeCompare(b.id));
+    const city = parsed.data.cityId ? active.find(candidate => candidate.id === parsed.data.cityId) : active[0];
+    if (!city) throw new ResearchInputError(parsed.data.cityId ? 'Указанный город не найден или его мониторинг выключен' : 'Нет активного города исследования');
+    const now = new Date().toISOString();
+    const projectId = `project-research-${randomUUID()}`;
+    const project: Project = { id: projectId, name: parsed.data.name, formerNames: [], address: '', regionId: city.parentId ?? city.id, cityId: city.id, city: city.name,
+      stage: 'unknown', companyId: null, companyName: 'Компания не установлена', score: null, zone: null, unknownCount: 6, highlights: [], reportAt: null,
+      updateStatus: 'missing', point: null, basisKinds: ['unknown'], dataAvailability: 'missing', synthetic: false, dataset: 'production',
+      description: 'Запрос исследования. Сведения и принадлежность устанавливаются только по сохраненным источникам.', parts: [], participants: [], geometries: [],
+      deadlines: [], bases: [], materialIds: [], timeline: [], report: { status: 'missing', lastError: null, report: null, history: [] }, risk: null, sourceUrls: [],
+      identityStatus: 'needs_review', redirectedTo: null, createdAt: now, updatedAt: now };
+    state.projects.push(project);
+    const request: PersistedResearchInput = { ...parsed.data, cityId: city.id, city: city.name, actorId: actor.id };
+    const root = createJobInState(state, { kind: 'discovery', key: `research-${randomUUID()}`, subject: { type: 'project', id: projectId }, regionId: city.id,
+      payload: { operation: 'research-request', projectId, request, critical: true, sourceJobIds: [] } });
+    root.payload.researchRequestId = root.id;
+    root.result = { status: 'queued', firstResultAt: null, finishedAt: null, planned: false, expanded: false, materialIds: [] } satisfies ResearchProgress;
+    state.audit.push({ id: randomUUID(), actorId: actor.id, actorRole: actor.role, action: 'research-request', subjectType: 'project', subjectId: projectId,
+      reason: 'Автономное исследование по запросу администратора', before: null, after: { researchRequestId: root.id, name: request.name, cityId: city.id }, createdAt: now });
+    return { id: root.id, statusUrl: `/api/admin/research/${encodeURIComponent(root.id)}` };
+  }, { scope: {} });
+}
+
+export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot | null> {
+  if (getConfig().demoMode) return null;
+  return transaction(async client => {
+    await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const rootRows = await client.query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE dataset='production' AND id=$1", [id]);
+    const root = rootRows.rows[0]?.payload;
+    if (!root || !isResearchRequest(root)) return null;
+    const request = root.payload.request as PersistedResearchInput;
+    const progress = researchProgress(root);
+    const sourceJobIds = Array.isArray(root.payload.sourceJobIds) ? root.payload.sourceJobIds.filter((value): value is string => typeof value === 'string') : [];
+    const rows = await client.query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE dataset='production' AND id=ANY($1::text[]) ORDER BY created_at,id", [sourceJobIds]);
+    const jobs = rows.rows.map(row => row.payload);
+    const materialIds = [...new Set([...progress.materialIds, ...jobs.flatMap(job => {
+      const result = job.result as { materials?: unknown; materialId?: unknown } | null;
+      return [...(Array.isArray(result?.materials) ? result.materials.filter((value): value is string => typeof value === 'string') : []), ...(typeof result?.materialId === 'string' ? [result.materialId] : [])];
+    })])];
+    const projectId = typeof root.payload.projectId === 'string' ? root.payload.projectId : undefined;
+    const state = await loadScopedState(client, { jobIds: [id, ...jobs.map(job => job.id)], projectIds: projectId ? [projectId] : [], materialIds });
+    const project = state.projects.find(candidate => candidate.id === projectId);
+    const lineageJobs = [...new Map([...jobs, ...state.jobs.filter(job => job.id !== id && job.payload.researchRequestId === id)].map(job => [job.id, job])).values()];
+    const reportJobs = state.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === projectId && job.payload.researchRequestId === id);
+    const finalJob = progress.aggregateJobId ? researchAnalysisLeaf(state.jobs, progress.aggregateJobId) : undefined;
+    if (finalJob && !reportJobs.some(job => job.id === finalJob.id)) reportJobs.push(finalJob);
+    const reportIds = [...new Set([...(progress.reportId ? [progress.reportId] : []), ...reportJobs.flatMap(job => {
+      const parsed = researchAnalysisResultSchema.safeParse(job.result);
+      const result = parsed.success ? parsed.data : undefined;
+      return job.status === 'completed' && ['published', 'already_published'].includes(result?.status ?? '') && result?.reportId ? [result.reportId] : [];
+    })])];
+    if (reportIds.length && projectId) {
+      const reports = await client.query<{ payload: StoreState['reportArchive'][number] }>("SELECT payload FROM report_versions WHERE subject_type='project' AND subject_id=$1 AND id=ANY($2::text[])", [projectId, reportIds]);
+      state.reportArchive = [...new Map([...state.reportArchive, ...reports.rows.map(row => row.payload)].map(report => [report.id, report])).values()];
+    }
+    return { root, request, progress, jobs: lineageJobs, state, project };
+  });
+}
+
+const researchAnalysisResultSchema = z.object({ status: z.string().optional(), reportId: z.string().optional(), message: z.string().optional() }).passthrough();
+/** A superseded pipeline return is not a publication; only its exact replacement can settle the request. */
+function researchAnalysisLeaf(jobs: DurableJob[], id: string): DurableJob | undefined {
+  const seen = new Set<string>();
+  let job = jobs.find(job => job.id === id);
+  while (job?.status === 'completed') {
+    const result = researchAnalysisResultSchema.safeParse(job.result);
+    if (!result.success || result.data.status !== 'superseded') break;
+    if (seen.has(job.id) || typeof job.payload.supersededByJobId !== 'string') return undefined;
+    seen.add(job.id);
+    job = jobs.find(candidate => candidate.id === job!.payload.supersededByJobId);
+  }
+  return job;
+}
+export function researchAnalysisSucceeded(job: DurableJob, jobs: DurableJob[]): boolean {
+  const leaf = researchAnalysisLeaf(jobs, job.id);
+  const parsed = researchAnalysisResultSchema.safeParse(leaf?.result);
+  const result = parsed.success ? parsed.data : undefined;
+  return leaf?.status === 'completed' && ['published', 'already_published'].includes(result?.status ?? '') && !!result?.reportId;
+}
+export interface ResearchReportOutcome { status: 'pending' | 'published' | 'failed'; reportId: string | null; error?: string }
+export function researchReportOutcome(snapshot: ResearchSnapshot): ResearchReportOutcome {
+  if (!snapshot.progress.aggregateJobId) return { status: 'pending', reportId: null };
+  const job = researchAnalysisLeaf(snapshot.state.jobs, snapshot.progress.aggregateJobId);
+  if (job && ['queued', 'running'].includes(job.status)) return { status: 'pending', reportId: null };
+  const parsed = researchAnalysisResultSchema.safeParse(job?.result);
+  const result = parsed.success ? parsed.data : undefined;
+  const reportId = result?.reportId;
+  const report = [snapshot.project?.report.report, ...snapshot.state.reportArchive].find(report => report && report.id === reportId && report.subject.type === 'project' && report.subject.id === snapshot.project?.id);
+  if (job && researchAnalysisSucceeded(job, snapshot.state.jobs) && report) return { status: 'published', reportId: report.id };
+  return { status: 'failed', reportId: null, error: job?.error || result?.message || 'Материалы сохранены, но новая версия проектного отчета не опубликована. Состояние анализа доступно в журнале заданий.' };
+}
+
+function materialSupportsResearchProject(material: Material, project: Project | undefined, companies: Company[]): boolean {
+  const links = material.links.filter(link => link.confirmed && link.subject.type === 'project');
+  return links.some(link => link.subject.id === project?.id) || !links.length && material.links.some(link => link.confirmed && link.subject.type === 'company' && project?.participants.some(participant => participant.confirmed && (link.legalEntityId ? participant.legalEntityId === link.legalEntityId : companies.some(company => company.id === link.subject.id && company.relations.some(relation => relation.confirmed && relation.legalEntityId === participant.legalEntityId)))));
+}
+
+function secrets(sources: Source[]): string[] {
+  return [...new Set(sources.flatMap(source => {
+    const names = source.config.credentialsEnv;
+    return names && typeof names === 'object' && !Array.isArray(names) ? Object.values(names).flatMap(name => typeof name === 'string' && process.env[name] ? [process.env[name]!] : []) : [];
+  }))].filter(value => value.length > 3);
+}
+function publicUrl(value: string | null, hidden: string[]): string | null {
+  if (!value || hidden.some(secret => value.includes(secret))) return null;
+  try { const url = validatePublicUrl(value); for (const key of [...url.searchParams.keys()]) if (/token|secret|password|signature|api.?key|authorization|cookie|session/i.test(key)) url.searchParams.delete(key); return url.href; } catch { return null; }
+}
+function publicText(value: string, hidden: string[], limit = 700): string {
+  let text = value;
+  for (const secret of hidden) text = text.split(secret).join('[скрыто]');
+  return text.replace(/https?:\/\/[^\s<>"']+/g, value => publicUrl(value, hidden) ?? '[закрытая ссылка]')
+    .replace(/(?:authorization|set-cookie|cookie|x-api-key)\s*[:=][^\r\n]*/gi, '[закрытые данные]')
+    .replace(/(?:private|public)\/[a-f0-9]{2}\/[a-f0-9]{64}|\/(?:home|tmp|var|storage)\/[^\s<>"']+/g, '[внутренний путь]')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').slice(0, limit);
+}
+export function researchMaterialIds(snapshot: ResearchSnapshot): string[] { return [...new Set([...snapshot.progress.materialIds, ...snapshot.jobs.flatMap(job => {
+  const result = job.result as { materials?: unknown } | null;
+  return Array.isArray(result?.materials) ? result.materials.filter((value): value is string => typeof value === 'string') : [];
+})])]; }
+export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetail {
+  const { root, request, progress, state, project } = snapshot;
+  const hidden = secrets(state.sources);
+  const ids = new Set(researchMaterialIds(snapshot));
+  const materials = state.materials.filter(material => {
+    if (!ids.has(material.id)) return false;
+    const version = material.versions.find(version => version.id === material.currentVersionId);
+    if (!version) return false;
+    const checks = material.metadata.identityChecks;
+    if (project && version.significantHash === material.metadata.identityContentHash && checks && typeof checks === 'object' && !Array.isArray(checks)) {
+      const check = sourceIdentityChecksSchema.valueType.safeParse((checks as Record<string, unknown>)[`project:${project.id}`]);
+      if (check.success && check.data.status === 'unrelated') return false;
+    }
+    return true;
+  });
+  const visibleIds = new Set(materials.map(material => material.id));
+  const sourceJobs = snapshot.jobs.filter(job => job.payload.operation === 'research-source');
+  const sources: ResearchSourceSummary[] = sourceJobs.map(job => {
+    const result = job.result as { access?: { status?: string; message?: string }; materials?: string[] } | null;
+    const count = new Set((result?.materials ?? []).filter(id => visibleIds.has(id))).size;
+    const status = job.status === 'running' ? 'collecting' : job.status === 'completed' ? result?.access?.status && result.access.status !== 'available' ? result.access.status : count ? 'completed' : 'no_results' : job.status;
+    const error = job.error || (result?.access?.status !== 'available' ? result?.access?.message : undefined);
+    return { id: job.sourceId!, name: state.sources.find(source => source.id === job.sourceId)?.name ?? job.sourceId!, status, count, ...(error ? { error: publicText(error, hidden) } : {}) };
+  });
+  const reports = [...state.reportArchive, ...(project?.report.report ? [project.report.report] : [])];
+  const final = researchReportOutcome(snapshot);
+  let reportId = progress.reportId ?? (final.status === 'published' ? final.reportId : null);
+  if (!reportId && !progress.finishedAt) {
+    const publishedIds = new Set(snapshot.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === project?.id && job.payload.researchRequestId === root.id && job.status === 'completed').flatMap(job => {
+      const parsed = researchAnalysisResultSchema.safeParse(job.result);
+      const result = parsed.success ? parsed.data : undefined;
+      return ['published', 'already_published'].includes(result?.status ?? '') && result?.reportId ? [result.reportId] : [];
+    }));
+    reportId = reports.filter(report => report.subject.type === 'project' && report.subject.id === project?.id && publishedIds.has(report.id)).sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))[0]?.id ?? null;
+  }
+  const report = reports.find(report => report.id === reportId && report.subject.type === 'project' && report.subject.id === project?.id);
+  const status = root.cancelRequested || root.status === 'cancelled' ? 'cancelled' : root.status === 'failed' ? materials.length ? 'partial' : 'failed' : progress.status;
+  return { id: root.id, name: request.name, cityId: request.cityId, city: request.city, status, createdAt: root.createdAt,
+    firstResultAt: progress.firstResultAt, finishedAt: progress.finishedAt, projectId: project?.id ?? null,
+    projectUrl: project?.identityStatus === 'confirmed' ? `/projects/${encodeURIComponent(project.id)}` : null,
+    reportUrl: report ? `/reports/${encodeURIComponent(report.id)}` : null, sources, materialCount: materials.length,
+    ...(root.error ? { error: publicText(root.error, hidden) } : {}),
+    materials: materials.map((material): ResearchMaterialSummary => {
+      const version = material.versions.find(version => version.id === material.currentVersionId)!;
+      const excerpt = material.rights === 'public' ? version.fragments.filter(fragment => fragment.public).map(fragment => fragment.text).join('\n') : undefined;
+      const confirmed = materialSupportsResearchProject(material, project, state.companies);
+      return { id: material.id, title: publicText(material.title, hidden, 500), url: publicUrl(material.url, hidden), sourceName: material.sourceName,
+        observedAt: version.fetchedAt, association: confirmed ? 'confirmed' : 'candidate', ...(excerpt ? { excerpt: publicText(excerpt, hidden, 1_200) } : {}) };
+    }).sort((a, b) => a.observedAt.localeCompare(b.observedAt) || a.id.localeCompare(b.id)) };
+}
+export async function readResearchRequest(id: string): Promise<ResearchRequestDetail | null> { const snapshot = await loadResearchSnapshot(id); return snapshot ? researchDetail(snapshot) : null; }
+export async function listResearchRequests(): Promise<ResearchRequestSummary[]> {
+  if (getConfig().demoMode) return [];
+  const roots = await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE dataset='production' AND payload->'payload'->>'operation'='research-request' ORDER BY created_at DESC LIMIT 50");
+  const summaries: ResearchRequestSummary[] = [];
+  for (const { id } of roots.rows) { const item = await readResearchRequest(id); if (item) { const { materials: _materials, ...summary } = item; summaries.push(summary); } }
+  return summaries;
+}
+
+/** Record each real ingestion before the next source/record is attempted, not at the end of a sweep. */
+export async function recordResearchMaterial(requestId: string, sourceJobId: string, saved: IngestSourceResult): Promise<void> {
+  await mutateState(state => {
+    const root = state.jobs.find(job => job.id === requestId); const child = state.jobs.find(job => job.id === sourceJobId);
+    const material = state.materials.find(material => material.id === saved.materialId);
+    if (!root || !child || !material) throw new Error('Происхождение материала исследования не найдено');
+    const progress = researchProgress(root); const now = new Date().toISOString();
+    progress.materialIds = [...new Set([...progress.materialIds, saved.materialId])]; progress.firstResultAt ??= now;
+    if (!progress.finishedAt) progress.status = 'collecting'; root.result = progress;
+    const previous = child.result as { materials?: string[] } | null;
+    child.result = { ...(previous ?? {}), materials: [...new Set([...(previous?.materials ?? []), saved.materialId])] };
+    material.metadata.researchRequestId = requestId;
+    material.metadata.researchRequestIds = [...new Set([...(Array.isArray(material.metadata.researchRequestIds) ? material.metadata.researchRequestIds.filter((id): id is string => typeof id === 'string') : []), requestId])];
+    const source = state.sources.find(source => source.id === material.sourceId);
+    const version = material.versions.find(version => version.id === material.currentVersionId);
+    const project = saved.projectId ? state.projects.find(project => project.id === saved.projectId) : undefined;
+    if (project && version && material.metadata.identityContentHash === version.significantHash) {
+      const checks = sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
+      const match = checks.success ? checks.data[`project:${project.id}`] : undefined;
+      if (match?.status === 'matched' && match.subject?.type === 'project' && match.subject.id === project.id
+        && material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id)) {
+        project.identityStatus = 'confirmed';
+        if (material.url && !project.sourceUrls.includes(material.url)) project.sourceUrls.push(material.url);
+      }
+    }
+    if (project && material.metadata.researchNativeIdentityConfirmed === true && ['homeportal-search', 'homeportal-detail'].includes(material.sourceId)) {
+      project.identityStatus = 'confirmed';
+      if (material.url && !project.sourceUrls.includes(material.url)) project.sourceUrls.push(material.url);
+      const facts = material.metadata.sourceReported;
+      const parts = facts && typeof facts === 'object' && 'parts' in facts && Array.isArray(facts.parts) ? facts.parts : [];
+      for (const part of parts) if (part && typeof part === 'object' && 'name' in part && typeof part.name === 'string' && part.name.trim() && !project.parts.some(existing => existing.name === part.name)) {
+        project.parts.push({ id: `${project.id}-part-${createHash('sha256').update(part.name).digest('hex').slice(0, 16)}`, name: part.name, stage: project.stage, deadlines: [], bases: [], geometries: [] });
+      }
+    }
+    const currentProject = state.projects.find(project => project.id === root.payload.projectId);
+    if (source && version && materialSupportsResearchProject(material, currentProject, state.companies) && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata }) && version.text.trim() && ['ready', 'partial'].includes(version.extractionStatus)) {
+      const analysis = enqueueAnalysisInState(state, { type: 'material', id: material.id }, [version.sourceVersionId], { immediate: true });
+      analysis.payload.critical = true; analysis.payload.researchRequestId = requestId;
+      if (analysis.status === 'queued' || analysis.status === 'waiting') { analysis.status = 'queued'; analysis.nextRunAt = now; analysis.error = null; }
+    }
+  }, { scope: { jobIds: [requestId, sourceJobId], materialIds: [saved.materialId], projectIds: saved.projectId ? [saved.projectId] : [] } });
+}

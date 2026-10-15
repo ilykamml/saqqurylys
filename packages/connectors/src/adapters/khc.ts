@@ -3,7 +3,8 @@ import { decodeText, extractHtml } from "../extraction.js";
 import { canonicalJson, contentHashes, normalizeText } from "../hash.js";
 import { parseSourceDate } from "../facts.js";
 import { validatePublicUrl } from "../http.js";
-import type { ConnectorContext, DiscoveryResult, ExtractedPage, FetchResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceParticipant, SourceRecord, TextFragment } from "../types.js";
+import { matchSourceTarget, sourceTargetFromRecord } from "../entity-match.js";
+import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceParticipant, SourceRecord, TextFragment } from "../types.js";
 
 const REGISTER_PAGE = "https://khc.kz/ru/equity/uslugi/357/3260/";
 const COVERAGE = sourceCoverage("Текущий опубликованный PDF реестра договоров гарантии по строящимся объектам КЖК.", [
@@ -24,10 +25,27 @@ export interface GuaranteeRow {
   guaranteeCase: "not_extracted";
   status: "extracted" | "needs_review";
   cells: string[];
+  fieldProvenance: Record<string, Provenance[]>;
   provenance: Provenance[];
   warnings: string[];
 }
-export interface GuaranteeExtraction { rows: GuaranteeRow[]; asOf: SourceDate | null; advertisedCount: number | null; warnings: string[] }
+export interface GuaranteeExtraction { rows: GuaranteeRow[]; asOf: SourceDate | null; advertisedCount: number | null; missingRowNumbers: number[]; warnings: string[] }
+
+function cellText(fragments: TextFragment[]): string {
+  const ordered = fragments.filter((fragment) => fragment.text.trim() && fragment.bounds && fragment.bounds[3] > 0).sort((a, b) => {
+    const pageA = Number(a.locator?.match(/^page:(\d+)/)?.[1] ?? 0);
+    const pageB = Number(b.locator?.match(/^page:(\d+)/)?.[1] ?? 0);
+    return pageA - pageB || (Math.abs(a.bounds![1] - b.bounds![1]) < 2 ? a.bounds![0] - b.bounds![0] : a.bounds![1] - b.bounds![1]);
+  });
+  let text = "";
+  let previous: TextFragment | undefined;
+  for (const fragment of ordered) {
+    const separator = previous && (previous.locator?.split(":")[1] !== fragment.locator?.split(":")[1] || Math.abs(previous.bounds![1] - fragment.bounds![1]) >= 2) ? "\n" : text && fragment.bounds![0] - (previous!.bounds![0] + previous!.bounds![2]) > 1 ? " " : "";
+    text += separator + fragment.text;
+    previous = fragment;
+  }
+  return normalizeText(text);
+}
 
 /** Layout profile is selected by actual header text and relative page coordinates, never row prose or a model. */
 export function extractGuaranteeRows(pages: ExtractedPage[], sourceUrl: string): GuaranteeExtraction {
@@ -53,7 +71,7 @@ export function extractGuaranteeRows(pages: ExtractedPage[], sourceUrl: string):
   const pending: { row: GuaranteeRow; cells: TextFragment[][] }[] = [];
   for (const page of pages) {
     const scale = (page.width ?? 792) / 792;
-    const located = page.fragments.filter((fragment) => fragment.bounds);
+    const located = page.fragments.filter((fragment) => fragment.bounds && fragment.bounds[3] > 0 && fragment.text.trim());
     const hasHeaders = ["НОМЕР", "ЗАСТРОЙЩИК", "НАИМЕНОВАНИЕ", "ПЛОЩАДЬ"].every((header) => located.some((fragment) => fragment.text.toUpperCase().includes(header)));
     if (!hasHeaders || !page.width || page.width < 700 || page.width > 900) {
       warnings.push(`Страница ${page.number}: профиль таблицы не распознан, строки не выдумываются.`);
@@ -86,30 +104,29 @@ export function extractGuaranteeRows(pages: ExtractedPage[], sourceUrl: string):
         const column = cuts.findIndex((cut, index) => index < 10 && fragment.bounds![0] >= cut && fragment.bounds![0] < cuts[index + 1]!);
         if (column >= 0) cells[column]!.push(fragment);
       }
-      const ordinal = cells[0]!.map((fragment) => fragment.text.trim()).find((text) => /^\d{1,4}$/.test(text));
-      if (!ordinal) { warnings.push(`Страница ${page.number}: у строки не извлечен номер, требуется проверка оригинала.`); continue; }
+      const ordinal = cellText(cells[0]!).replace(/[ \t]/g, "");
+      if (!/^\d{1,4}$/.test(ordinal)) { warnings.push(`Страница ${page.number}: у строки не извлечен однозначный номер, требуется проверка оригинала.`); continue; }
       const row: GuaranteeRow = { rowNumber: Number(ordinal), contractNumber: null, contractText: "", signedAt: null, developerName: null,
         authorizedCompanyName: null, projectName: null, projectDescription: "", scope: null, completionDate: null, guaranteeCase: "not_extracted", status: "needs_review",
-        cells: [], provenance: [{ sourceUrl, page: page.number, locator: `pdf:page:${page.number}:row:${ordinal}`, bounds: [cuts[0]!, segment.top, cuts[10]! - cuts[0]!, segment.bottom - segment.top] }], warnings: [] };
+        cells: [], fieldProvenance: {}, provenance: [{ sourceUrl, page: page.number, locator: `pdf:page:${page.number}:row:${ordinal}`, bounds: [cuts[0]!, segment.top, cuts[10]! - cuts[0]!, segment.bottom - segment.top] }], warnings: [] };
       pending.push({ row, cells });
     }
   }
   for (const { row, cells } of pending) {
-    row.cells = cells.map((fragments) => {
-      const ordered = [...fragments].sort((a, b) => {
-        const pageA = Number(a.locator?.match(/^page:(\d+)/)?.[1] ?? 0);
-        const pageB = Number(b.locator?.match(/^page:(\d+)/)?.[1] ?? 0);
-        return pageA - pageB || (Math.abs(a.bounds![1] - b.bounds![1]) < 2 ? a.bounds![0] - b.bounds![0] : a.bounds![1] - b.bounds![1]);
-      });
-      let text = "";
-      let previous: TextFragment | undefined;
-      for (const fragment of ordered) {
-        const separator = previous && (previous.locator?.split(":")[1] !== fragment.locator?.split(":")[1] || Math.abs(previous.bounds![1] - fragment.bounds![1]) >= 2) ? "\n" : text && fragment.bounds![0] - (previous!.bounds![0] + previous!.bounds![2]) > 1 ? " " : "";
-        text += separator + fragment.text;
-        previous = fragment;
+    row.cells = cells.map(cellText);
+    const fields = ["rowNumber", "contractNumber", "signedAt", "developerName", "authorizedCompanyName", "projectDescription", "floors", "area", "apartments", "completionDate"];
+    for (const [index, fragments] of cells.entries()) {
+      const byPage = new Map<number, TextFragment[]>();
+      for (const fragment of fragments) {
+        const page = Number(fragment.locator?.match(/^page:(\d+)/)?.[1] ?? row.provenance[0]!.page);
+        const group = byPage.get(page) ?? [];
+        group.push(fragment);
+        byPage.set(page, group);
       }
-      return normalizeText(text);
-    });
+      row.fieldProvenance[fields[index]!] = [...byPage].map(([page, parts]) => ({
+        sourceUrl, page, locator: `pdf:page:${page}:row:${row.rowNumber}:column:${index}`, quote: cellText(parts),
+      }));
+    }
     row.contractText = row.cells[1]!;
     row.contractNumber = row.contractText.match(/ДПГ\s*-?\s*\d[\d\s/-]*\/\s*\d+/i)?.[0].replace(/\s+/g, "") ?? null;
     row.signedAt = parseSourceDate(row.cells[2]!.replace(/\s+/g, " "))?.value ?? null;
@@ -126,17 +143,20 @@ export function extractGuaranteeRows(pages: ExtractedPage[], sourceUrl: string):
   }
   const seen = new Set<number>();
   for (const row of rows) { if (seen.has(row.rowNumber)) { row.status = "needs_review"; row.warnings.push("Номер строки повторяется в извлечении."); } seen.add(row.rowNumber); }
+  const missingRowNumbers = advertisedCount !== null && advertisedCount <= 10_000 ?
+    Array.from({ length: advertisedCount }, (_unused, index) => index + 1).filter((number) => !seen.has(number)) : [];
+  if (missingRowNumbers.length) warnings.push(`В извлеченном исходном PDF не обнаружены строки с номерами: ${missingRowNumbers.join(", ")}. Пропуски не заполняются.`);
   if (advertisedCount !== null && rows.length !== advertisedCount) warnings.push(`В заголовке указано ${advertisedCount} договоров, извлечено ${rows.length} строк. Полнота не подтверждена.`);
   if (!rows.length) warnings.push("Строки реестра не извлечены; отсутствие гарантии по этому результату устанавливать нельзя.");
   if (!asOf) warnings.push("Дата состояния реестра не установлена; дата загрузки не подставляется вместо нее.");
-  return { rows, asOf, advertisedCount, warnings };
+  return { rows, asOf, advertisedCount, missingRowNumbers, warnings };
 }
 
 export const khcGuaranteeAdapter: SourceAdapter = {
   id: "khc-guarantee-register", name: "КЖК, актуальный реестр гарантий",
   capabilities: adapterCapabilities({ transports: ["html", "pdf", "http"], discovery: true, access: "public", coverage: COVERAGE.description,
     rights: { status: "official_documents", note: "Хранить официальный URL, редакцию, дату состояния и исходный файл." }, limitations: COVERAGE.limitations }),
-  async discover(_input = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
+  async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
     const result = await (context?.http ?? defaultHttpClient).request(REGISTER_PAGE, { allowedHosts: ["khc.kz", "www.khc.kz"], acceptedMediaTypes: ["text/html"], signal: context?.signal });
     if (!result.document || result.access.status !== "available") return failedDiscovery(result.access, COVERAGE);
     const html = extractHtml(decodeText(result.document.body), result.document.url);
@@ -147,7 +167,7 @@ export const khcGuaranteeAdapter: SourceAdapter = {
     try { validatePublicUrl(link.url, ["khc.kz", "www.khc.kz"]); }
     catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Недопустимая ссылка реестра."), COVERAGE); }
     return { access: result.access, records: [{ externalId: "current-construction-guarantee-register", url: link.url, title: link.text, kind: "document",
-      data: { discoveredOn: REGISTER_PAGE, locator: link.locator, discoveredAt: result.document.fetchedAt } }], coverage: COVERAGE };
+      data: { discoveredOn: REGISTER_PAGE, locator: link.locator, discoveredAt: result.document.fetchedAt, target: input.target } }], coverage: COVERAGE };
   },
   async fetch(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {
     // Rediscovery is deliberate: a scheduled record may retain yesterday's PDF URL.
@@ -156,26 +176,48 @@ export const khcGuaranteeAdapter: SourceAdapter = {
     const current = discovery.records[0];
     const result = await (context?.http ?? defaultHttpClient).request(current.url, { allowedHosts: ["khc.kz", "www.khc.kz"], acceptedMediaTypes: ["application/pdf", "application/octet-stream"], signal: context?.signal });
     if (result.document) result.document.contentType = "application/pdf";
-    return { ...result, record: current };
+    return { ...result, record: { ...current, data: { ...current.data, target: record.data?.target } } };
   },
   async normalize(fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
     const normalized = await normalizeFetchedDocument("khc-guarantee-register", fetched, "document", context);
     const parsed = extractGuaranteeRows(normalized.pages, fetched.document!.url);
-    const participants: SourceParticipant[] = parsed.rows.flatMap((row) => [
-      { name: row.developerName, bin: null, role: "developer", provenance: row.provenance[0]! },
-      { name: row.authorizedCompanyName, bin: null, role: "authorized_company", provenance: row.provenance[0]! },
+    const target = sourceTargetFromRecord(fetched.record);
+    const matchedRows = target ? parsed.rows.map((row) => ({ row, identity: matchSourceTarget(row.cells.join("\n"), target, fetched.document!.url) })) : [];
+    const selectedMatches = matchedRows.filter(({ identity }) => identity.status === "matched");
+    const rows = target ? selectedMatches.map(({ row }) => row) : parsed.rows;
+    if (target) normalized.identity = selectedMatches[0]?.identity ?? {
+      status: matchedRows.some(({ identity }) => identity.status === "ambiguous") ? "ambiguous" : "unrelated",
+      subject: null, method: "programmatic", evidence: [],
+      reasons: ["Отдельная строка опубликованного реестра не сопоставлена с заданным объектом; отсутствие гарантии не устанавливается."],
+    };
+    const participants: SourceParticipant[] = rows.flatMap((row) => [
+      { name: row.developerName, bin: null, role: "developer", provenance: row.fieldProvenance.developerName?.[0] ?? row.provenance[0]! },
+      { name: row.authorizedCompanyName, bin: null, role: "authorized_company", provenance: row.fieldProvenance.authorizedCompanyName?.[0] ?? row.provenance[0]! },
     ]).filter((participant) => participant.name);
-    normalized.dates = [...(parsed.asOf ? [parsed.asOf] : []), ...parsed.rows.flatMap((row): SourceDate[] => [
-      ...(row.signedAt ? [{ kind: "signed_at", value: row.signedAt, precision: "day" as const, timeZone: null, provenance: row.provenance[0]! }] : []),
-      ...(row.completionDate ? [{ kind: "planned_completion", value: row.completionDate, precision: "day" as const, timeZone: null, provenance: row.provenance[0]! }] : []),
+    normalized.dates = [...(parsed.asOf ? [parsed.asOf] : []), ...rows.flatMap((row): SourceDate[] => [
+      ...(row.signedAt ? [{ kind: "signed_at", value: row.signedAt, precision: "day" as const, timeZone: null, provenance: row.fieldProvenance.signedAt?.[0] ?? row.provenance[0]! }] : []),
+      ...(row.completionDate ? [{ kind: "planned_completion", value: row.completionDate, precision: "day" as const, timeZone: null, provenance: row.fieldProvenance.completionDate?.[0] ?? row.provenance[0]! }] : []),
     ])];
+    normalized.text = [normalized.title, parsed.asOf?.provenance.quote, ...rows.map((row) => row.cells.join("\n"))].filter(Boolean).join("\n\n");
+    normalized.pages = rows.length ? rows.map((row) => {
+      const text = row.cells.join("\n");
+      return { number: row.provenance[0]!.page ?? 1, text,
+        fragments: [{ text, start: 0, end: text.length, locator: row.provenance[0]!.locator }] };
+    }) : [{ number: 1, text: normalized.text, fragments: [{ text: normalized.text, start: 0, end: normalized.text.length, locator: "pdf:register-heading" }] }];
+    normalized.provenance = [...(parsed.asOf ? [parsed.asOf.provenance] : []), ...rows.flatMap((row) => Object.values(row.fieldProvenance).flat())];
     normalized.participants = participants;
-    normalized.metadata = { ...normalized.metadata, rows: parsed.rows, asOf: parsed.asOf, advertisedCount: parsed.advertisedCount,
-      extractedRowCount: parsed.rows.length, registerPageUrl: REGISTER_PAGE, complete: false };
-    const semantic = { asOf: parsed.asOf?.value ?? null, advertisedCount: parsed.advertisedCount, rows: parsed.rows.map(({ rowNumber, cells }) => ({ rowNumber, cells })),
+    normalized.metadata = { ...normalized.metadata, rows, asOf: parsed.asOf, advertisedCount: parsed.advertisedCount,
+      extractedRowCount: parsed.rows.length, selectedRowCount: rows.length, targetFiltered: Boolean(target),
+      missingRowNumbers: parsed.missingRowNumbers, registerPageUrl: REGISTER_PAGE, complete: false,
+      parserRowsComplete: parsed.rows.length > 0 && parsed.rows.every((row) => row.status === "extracted") && new Set(parsed.rows.map((row) => row.rowNumber)).size === parsed.rows.length,
+      declaredCountMatches: parsed.advertisedCount !== null && parsed.rows.length === parsed.advertisedCount,
+      publicFactsPermitted: Boolean(target) && rows.length > 0, publicFactsBasis: `${REGISTER_PAGE} — официальный опубликованный КЖК реестр договоров гарантии; разрешена только фактическая проекция сопоставленных целевых строк: поля договоров, организаций, объектов и дат, не копия оформления или всего реестра. Статьи 6(4), 8(1), 8(4): https://adilet.zan.kz/rus/docs/Z960000006_`,
+      rawPublicDisplay: false };
+    const semantic = { asOf: parsed.asOf?.value ?? null, advertisedCount: parsed.advertisedCount, rows: rows.map(({ rowNumber, cells }) => ({ rowNumber, cells })),
+      targetProjectId: target?.projectId ?? null, targetCompanyId: target?.companyId ?? null,
       textWhenUnparsed: parsed.rows.length ? null : normalizeText(normalized.text) };
-    Object.assign(normalized, contentHashes(fetched.document!.body, { ...semantic, parser: "khc-table-2" }));
-    normalized.parserVersion = "khc-table-2";
+    Object.assign(normalized, contentHashes(fetched.document!.body, { ...semantic, parser: "khc-table-3" }));
+    normalized.parserVersion = "khc-table-3";
     if (!parsed.rows.length || parsed.rows.some((row) => row.status === "needs_review") ||
       parsed.advertisedCount !== null && parsed.rows.length !== parsed.advertisedCount) {
       normalized.extractionStatus = normalized.extractionStatus === "needs_ocr" ? "needs_ocr" : "partial";

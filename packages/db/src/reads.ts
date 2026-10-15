@@ -41,10 +41,12 @@ export async function readCatalog(filters:CatalogFilters,admin=false):Promise<Ca
   if(filters.zone)clauses.push(`p.payload->>'zone'=${parameter(filters.zone)}`);
   if(filters.basis)clauses.push(`p.payload->'basisKinds' ? ${parameter(filters.basis)}`);
   if(filters.dataAvailability)clauses.push(`p.payload->>'dataAvailability'=${parameter(filters.dataAvailability)}`);
+  if(filters.reportStatus)clauses.push(`p.payload->'report'->>'status'=${parameter(filters.reportStatus)}`);
   if(filters.factor)clauses.push(`EXISTS(SELECT 1 FROM jsonb_array_elements(p.payload->'risk'->'factors') f WHERE f->>'code'=${parameter(filters.factor)} AND f->>'state'='confirmed')`);
   const where=clauses.join(' AND ');
   const count=await getPool().query<{total:string}>(`SELECT count(*) AS total FROM projects p WHERE ${where}`,values);
-  const rows=await getPool().query<{payload:Project}>(`SELECT p.payload FROM projects p WHERE ${where} ORDER BY p.name,p.id LIMIT ${parameter(pageSize)} OFFSET ${parameter((page-1)*pageSize)}`,values);
+  const order=filters.sort==='updated_asc'?'p.updated_at ASC,p.id':'p.updated_at DESC,p.id';
+  const rows=await getPool().query<{payload:Project}>(`SELECT p.payload FROM projects p WHERE ${where} ORDER BY ${order} LIMIT ${parameter(pageSize)} OFFSET ${parameter((page-1)*pageSize)}`,values);
   const items=rows.rows.map(({payload:p})=>{const {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset}=p;return {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset};});
   return {items,total:Number(count.rows[0]!.total),page,pageSize,mode:'production'};
 }

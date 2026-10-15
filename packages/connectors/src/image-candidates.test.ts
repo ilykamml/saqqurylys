@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { bestImageSrcset, createImageCandidate, extractAdvertisementImageCandidates, extractHomeportalImageCandidates, extractHtmlImageCandidates } from "./image-candidates.js";
+import { HomeportalAdapter } from "./adapters/homeportal.js";
+import { createPageAdapter } from "./adapters/page.js";
+import { googleNewsAdapter } from "./adapters/google-news.js";
+import { createAdvertisingAdapter } from "./adapters/browser.js";
+import { telegramPreviewAdapter } from "./adapters/telegram.js";
+import type { BrowserAdvertisement, FetchResult, HttpClient } from "./types.js";
+
+const sourceUrl = "https://publisher.example.com/news/project";
+const fetchedAt = "2026-10-15T10:00:00Z";
+function fetched(body: string, url = sourceUrl, contentType = "text/html"): FetchResult {
+  return { access: { status: "available", message: "OK", checkedAt: fetchedAt }, record: { externalId: "project", url },
+    document: { body: new TextEncoder().encode(body), url, requestedUrl: url, contentType, fetchedAt, status: 200, headers: {} } };
+}
+
+test("image URL boundary rejects executable/local/credential-bearing URLs without inventing replacements", () => {
+  const details = { placement: "article" as const, provenance: { sourceUrl, locator: "html:img" } };
+  for (const url of ["data:image/svg+xml,<svg/>", "blob:https://publisher.example.com/id", "javascript:alert(1)", "http://127.0.0.1/image.jpg", "http://[::1]/image.jpg", "http://localhost/image.jpg", "https://user:password@cdn.example.com/a.jpg", "https://cdn.example.com/a.svg", "https://cdn.example.com:8080/a.jpg", "https://cdn.example.com/a\n.jpg"]) {
+    assert.equal(createImageCandidate(url, sourceUrl, details), undefined, url);
+  }
+  assert.equal(createImageCandidate("/photos/house 1.jpg", sourceUrl, details)?.url, "https://publisher.example.com/photos/house%201.jpg");
+});
+
+test("srcset chooses largest real width/density variant and rejects mixed descriptors and private endpoints", () => {
+  assert.deepEqual(bestImageSrcset("/small.jpg 320w, //cdn.example.com/large.jpg 1600w, /middle.jpg 800w", sourceUrl), { url: "https://cdn.example.com/large.jpg", width: 1600 });
+  assert.deepEqual(bestImageSrcset("/one.jpg 1x, /three.jpg 3x, /two.jpg 2x", sourceUrl), { url: "https://publisher.example.com/three.jpg" });
+  assert.equal(bestImageSrcset("/a.jpg 400w, /b.jpg 2x", sourceUrl), undefined);
+  assert.equal(bestImageSrcset("data:image/png;base64,AA 4x, http://127.0.0.1/a.jpg 3x, /public.jpg 2x", sourceUrl)?.url, "https://publisher.example.com/public.jpg");
+  assert.equal(bestImageSrcset("/cdn/photo.jpg?crop=0,0,800,600 800w, /large.jpg 1600w", sourceUrl)?.width, 1600);
+});
+
+test("unsupported picture formats do not hide the available JPEG fallback", () => {
+  for (const picture of [
+    '<picture><source type="image/avif" srcset="/image?id=avif 1600w"><img src="/house.jpg" width="800" height="600"></picture>',
+    '<picture><source srcset="/house.avif 1600w"><img src="/house.jpg" width="800" height="600"></picture>',
+    '<picture><img srcset="/house.avif 1600w" src="/house.jpg" width="800" height="600"></picture>',
+  ]) {
+    assert.deepEqual(extractHtmlImageCandidates(`<article>${picture}</article>`, sourceUrl).map(image => image.url), ["https://publisher.example.com/house.jpg"]);
+  }
+});
+
+test("article images preserve attribution, caption and dimensions but ignore page chrome and related cards", () => {
+  const html = `<head><meta property="og:image" content="/original.webp"><meta property="og:image:width" content="1280"><meta property="og:image:height" content="720"><meta property="og:image:alt" content="Строительство"></head>
+    <body><header><img src="/header.jpg"></header><img src="/unscoped.jpg"><main><article><div class="article-body"><figure><picture><source srcset="/small.webp 400w, /largest.webp 1800w"><img src="/thumb.jpg" alt="ЖК PARK LINE" width="900" height="600" data-author="Фото автора"></picture><figcaption>Фасад, октябрь 2026</figcaption></figure>
+    <img src="/tracking-pixel.gif" width="1" height="1"><div class="avatar"><img src="/author.jpg"></div><div class="related-news"><img src="/other-project.jpg"></div><div class="read-more"><img src="/read-also.jpg"></div><img src="data:image/svg+xml,&lt;svg/&gt;"></div><img src="/outside-body.jpg"></article></main></body>`;
+  const images = extractHtmlImageCandidates(html, sourceUrl);
+  assert.deepEqual(images.map((image) => image.url), ["https://publisher.example.com/original.webp", "https://publisher.example.com/largest.webp"]);
+  assert.equal(images[0]!.width, 1280);
+  assert.equal(images[0]!.height, 720);
+  assert.equal(images[0]!.alt, "Строительство");
+  assert.equal(images[1]!.caption, "Фасад, октябрь 2026");
+  assert.equal(images[1]!.alt, "ЖК PARK LINE");
+  assert.equal(images[1]!.author, "Фото автора");
+  assert.equal(images[1]!.width, 1800);
+  assert.ok(images.every((image) => image.provenance.sourceUrl === sourceUrl && image.provenance.locator.startsWith("html:")));
+  assert.deepEqual(extractHtmlImageCandidates('<img src="/whole-page.jpg">', sourceUrl), []);
+});
+
+test("structured article image is retained, publisher logo/ImageObject outside an article is not swept", () => {
+  const html = `<script type="application/ld+json">${JSON.stringify({ "@graph": [
+    { "@type": "Organization", logo: "https://cdn.example.com/logo.jpg" },
+    { "@type": "ImageObject", url: "https://cdn.example.com/unscoped.jpg" },
+    { "@type": "NewsArticle", author: { name: "Автор текста" }, image: [{ "@type": "ImageObject", contentUrl: "/house.jpg", caption: "Подлинная подпись", creditText: "Фотограф", width: 1600, height: 900 }] },
+  ] })}</script><script type="application/ld+json">broken</script><script>globalThis.__saqImageExecuted=true</script>`;
+  const images = extractHtmlImageCandidates(html, sourceUrl);
+  assert.equal(images.length, 1);
+  assert.equal(images[0]!.url, "https://publisher.example.com/house.jpg");
+  assert.equal(images[0]!.caption, "Подлинная подпись");
+  assert.equal(images[0]!.author, "Фотограф");
+  assert.match(images[0]!.provenance.locator, /@graph\[2\].image\[0\].contentUrl/);
+  assert.equal(Reflect.has(globalThis, "__saqImageExecuted"), false);
+});
+
+test("observed Homeportal image_link schema uses original rather than derivative, with root-relative fallback", async () => {
+  const url = "https://api.homeportal.kz/api/v1/objects-detail/1505";
+  const data = { basicData: { name: 'МЖК "PARK LINE"', address: "Усть-Каменогорск, Есенберлина 56" }, images: [
+    { id: 5956, object_id: 1505, image_url: "storage/object-images/1505/house 239.png", image_link: "https://api.homeportal.kz/storage/object-images/1505/house 239.png", preview_link: "https://api.homeportal.kz/storage/object-images/1505/house_preview.png" },
+    { image_url: "storage/object-images/1505/second.jpg" }, { image_link: "http://127.0.0.1/private.jpg" },
+  ] };
+  const adapter = new HomeportalAdapter("homeportal-detail");
+  const result = fetched(JSON.stringify({ success: true, data }), url, "application/json");
+  result.record.externalId = "1505";
+  const normalized = await adapter.normalize(result);
+  assert.equal(normalized.imageCandidates?.length, 2);
+  assert.deepEqual(normalized.imageCandidates, extractHomeportalImageCandidates(data, url));
+  assert.equal(normalized.imageCandidates[0]!.url, "https://api.homeportal.kz/storage/object-images/1505/house%20239.png");
+  assert.equal(normalized.imageCandidates[1]!.url, "https://api.homeportal.kz/storage/object-images/1505/second.jpg");
+  assert.equal(normalized.imageCandidates[0]!.placement, "project_gallery");
+  assert.equal(normalized.imageCandidates[0]!.provenance.locator, "json:$.data.images[0].image_link");
+  assert.equal(normalized.imageCandidates[0]!.caption, undefined);
+  assert.equal(normalized.metadata.rawPublicDisplay, false);
+  const changed = await adapter.normalize({ ...result, document: { ...result.document!, body: new TextEncoder().encode(JSON.stringify({ success: true, data: { ...data, images: [{ image_link: "https://api.homeportal.kz/storage/object-images/1505/new.jpg" }] } })) } });
+  assert.equal(changed.significantHash, normalized.significantHash);
+  assert.equal(changed.imageCandidates?.[0]!.url, "https://api.homeportal.kz/storage/object-images/1505/new.jpg");
+});
+
+test("ordinary page normalizer emits image-only updates without changing factual/text hashes", async () => {
+  const adapter = createPageAdapter({ id: "developer-test", name: "Developer", domains: ["publisher.example.com"], kind: "project" });
+  const first = await adapter.normalize(fetched('<title>ЖК PARK LINE</title><main><p>Строительство в Усть-Каменогорске.</p></main><div class="project-gallery"><img src="/first.jpg"></div>'));
+  const second = await adapter.normalize(fetched('<title>ЖК PARK LINE</title><main><p>Строительство в Усть-Каменогорске.</p></main><div class="project-gallery"><img src="/second.jpg"></div>'));
+  assert.equal(first.significantHash, second.significantHash);
+  assert.equal(first.normalizedHash, second.normalizedHash);
+  assert.notEqual(first.rawHash, second.rawHash);
+  assert.equal(first.imageCandidates?.[0]!.url, "https://publisher.example.com/first.jpg");
+  assert.equal(second.imageCandidates?.[0]!.url, "https://publisher.example.com/second.jpg");
+  assert.equal(second.imageCandidates?.[0]!.placement, "project_gallery");
+});
+
+test("ordinary news normalizer uses fetched publisher images, never search-index image markup", async () => {
+  let available = true;
+  const http: HttpClient = { async request(url) {
+    if (new URL(url).hostname === "news.google.com") {
+      const result = fetched(`<rss><channel><item><title>ЖК PARK LINE</title><link>${sourceUrl}</link><guid>project</guid><description><![CDATA[<img src="https://index.example.com/thumbnail.jpg">Индекс]]></description><source url="https://publisher.example.com">Издание</source></item></channel></rss>`, url, "application/xml");
+      return { access: result.access, document: result.document };
+    }
+    if (!available) return { access: { status: "forbidden", message: "403", checkedAt: fetchedAt } };
+    const result = fetched('<title>ЖК PARK LINE</title><meta property="og:image" content="/publisher-original.jpg"><article><p>ЖК PARK LINE в Усть-Каменогорске.</p></article>', url);
+    return { access: result.access, document: result.document };
+  } };
+  const context = { http, settings: { provider: "rss", rssCollectionPermitted: true } };
+  const discovery = await googleNewsAdapter.discover({ query: "PARK LINE" }, context);
+  const normalized = await googleNewsAdapter.normalize(await googleNewsAdapter.fetch(discovery.records[0]!, context), context);
+  assert.equal(normalized.imageCandidates?.[0]!.url, "https://publisher.example.com/publisher-original.jpg");
+  assert.equal(normalized.imageCandidates?.[0]!.provenance.sourceUrl, sourceUrl);
+  assert.equal(normalized.metadata.publicDisplayPermission, false);
+  available = false;
+  const indexOnly = await googleNewsAdapter.normalize(await googleNewsAdapter.fetch(discovery.records[0]!, context), context);
+  assert.deepEqual(indexOnly.imageCandidates, []);
+});
+
+const ad: BrowserAdvertisement = { id: "CR123", url: "https://adstransparency.google.com/advertiser/AR1/creative/CR123?region=KZ", text: "First shown: 1 October 2026", advertiserId: "AR1", destinationUrls: [],
+  provenance: { sourceUrl: "https://adstransparency.google.com/advertiser/AR1?region=KZ", locator: "html:creative-detail" } };
+
+test("ad extraction scopes creative cards and captured frames, ignoring other ads and inline screenshots", async () => {
+  const html = `<header><img src="https://cdn.example.com/header.jpg"></header><creative-details><img src="https://cdn.example.com/creative.jpg"><video poster="https://cdn.example.com/poster.jpg"></video></creative-details>
+    <script type="application/json" data-saq-captured-frames>${JSON.stringify({ frames: [{ url: "https://displayads-formats.googleusercontent.com/frame", html: '<img src="https://cdn.example.com/frame.jpg"><img src="data:image/png;base64,AAAA">' }], visual: { mediaType: "image/png", base64: "AAAA" } })}</script>`;
+  const candidates = extractAdvertisementImageCandidates(html, ad.url, ad);
+  assert.deepEqual(candidates.map((image) => image.url), ["https://cdn.example.com/creative.jpg", "https://cdn.example.com/poster.jpg", "https://cdn.example.com/frame.jpg"]);
+  assert.ok(candidates.every((image) => image.placement === "advertisement"));
+  const result = fetched(html, ad.url);
+  result.record = { externalId: ad.id, url: ad.url, data: { advertisement: ad, verifiedFilters: { country: "KZ" } } };
+  const normalized = await createAdvertisingAdapter("google-ads").normalize(result, { permissions: { automatedCollection: true } });
+  assert.deepEqual(normalized.imageCandidates, candidates);
+  const library = `<section><a href="${ad.url}">First shown: 1 October 2026</a><img src="https://cdn.example.com/selected.jpg"></section><section><a href="/advertiser/AR1/creative/CR456">First shown: yesterday</a><img src="https://cdn.example.com/other.jpg"></section>`;
+  assert.deepEqual(extractAdvertisementImageCandidates(library, ad.provenance.sourceUrl, ad).map((image) => image.url), ["https://cdn.example.com/selected.jpg"]);
+});
+
+test("Telegram normalizer emits only actual post photo and video poster, not channel avatar or video URL", async () => {
+  const url = "https://t.me/s/project_channel";
+  const html = `<a class="tgme_channel_info_header_photo"><img src="https://cdn.example.com/avatar.jpg"></a><div class="tgme_widget_message" data-post="project_channel/12"><a class="tgme_widget_message_date" href="https://t.me/project_channel/12"><time datetime="2026-10-15T10:00:00Z"></time></a><span class="tgme_widget_message_author_name">Канал проекта</span><div class="tgme_widget_message_text">ЖК PARK LINE</div><a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn.example.com/photo.jpg')"></a><video src="https://cdn.example.com/video.mp4" poster="https://cdn.example.com/poster.jpg"></video></div>`;
+  const http: HttpClient = { async request(requestUrl) { const result = fetched(html, requestUrl); return { access: result.access, document: result.document }; } };
+  const context = { http, permissions: { automatedCollection: true }, settings: { channels: ["project_channel"] } };
+  const discovery = await telegramPreviewAdapter.discover({ url }, context);
+  const normalized = await telegramPreviewAdapter.normalize(await telegramPreviewAdapter.fetch(discovery.records[0]!, context), context);
+  assert.deepEqual(normalized.imageCandidates?.map((image) => image.url), ["https://cdn.example.com/photo.jpg", "https://cdn.example.com/poster.jpg"]);
+  assert.ok(normalized.imageCandidates?.every((image) => image.provenance.sourceUrl === "https://t.me/project_channel/12"));
+  assert.equal(normalized.metadata.publicDisplayPermitted, false);
+});

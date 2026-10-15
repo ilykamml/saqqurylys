@@ -1,0 +1,216 @@
+import { createHash } from 'node:crypto';
+import { DelayedError, Worker } from 'bullmq';
+import Redis from 'ioredis';
+import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
+import { validatePublicUrl } from '../../../packages/connectors/src/http.js';
+import type { NormalizedSourceRecord, SourceImageCandidate, SourceTarget } from '../../../packages/connectors/src/types.js';
+import type { DurableJob } from '../../../packages/domain/src/index.js';
+import { mayUseMaterialInAi } from '../../../packages/db/src/ai-permissions.js';
+import type { IngestSourceResult } from '../../../packages/db/src/ingest.js';
+import { claimImageReview, completeImageReview, failImageReview, persistImageCandidateJob, readImageCollectionContext,
+  readImageJobOrigins, readImageReferenceAssets, saveCanonicalImage, setImageOriginStatus } from '../../../packages/db/src/image-repository.js';
+import { createJobInState, IMAGES_QUEUE, setJobState } from '../../../packages/db/src/queue.js';
+import { readJob } from '../../../packages/db/src/reads.js';
+import { emptyState } from '../../../packages/db/src/state.js';
+import { storage } from '../../../packages/db/src/storage.js';
+import { prepareImageForReview } from '../../../packages/images/src/index.js';
+import { reviewProjectImage } from '../../analysis/src/image-review.js';
+import type { ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
+import { createConnectorContext } from './context.js';
+
+const imageTypes = ['image/jpeg','image/png','image/webp'] as const;
+const maxImageBytes = 20 * 1024 * 1024;
+
+function collectionImageUrl(value: string): string {
+  const url = validatePublicUrl(value);
+  if ([...url.searchParams.keys()].some(name => /token|secret|password|cookie|session|auth|api.?key|credential/i.test(name))) {
+    throw new Error('Изображения с учётными данными в URL не загружаются');
+  }
+  return url.toString();
+}
+
+/** Only enqueue SQL work here: source collection never waits for image downloads or visual review. */
+export async function enqueueImageCandidates(input: { normalized: NormalizedSourceRecord; saved: IngestSourceResult; target?: SourceTarget }): Promise<number> {
+  const { normalized, saved, target } = input;
+  if (!normalized.imageCandidates?.length || normalized.identity?.status === 'unrelated') return 0;
+  if (getConfig().demoMode) throw new Error('Сбор изображений запрещён в DEMO_MODE');
+  const projectId = saved.projectId ?? target?.projectId;
+  if (!projectId) return 0;
+  const context = await readImageCollectionContext(projectId,normalized.sourceId,saved.sourceVersionId);
+  if (!context) return 0;
+  const identityStatus = normalized.identity?.status === 'matched' && normalized.identity.subject?.type === 'project' && normalized.identity.subject.id === projectId
+    || !normalized.identity && !!saved.projectId && normalized.kind === 'project' && !!normalized.project ? 'matched' : 'ambiguous';
+  const nativeProjectGallery = identityStatus === 'matched' && normalized.kind === 'project' && !!normalized.project;
+  const aiUsePermitted = mayUseMaterialInAi(context.source,normalized.metadata);
+  const publicDisplayPermitted = context.source.config.publicDisplay === true && normalized.metadata.publicDisplayPermitted !== false;
+  const groups = new Map<string,SourceImageCandidate[]>();
+  for (const candidate of normalized.imageCandidates) {
+    let url: string;
+    try { url = collectionImageUrl(candidate.url); }
+    catch { continue; } // Unsafe/non-HTTP candidates cannot become fetch tasks.
+    const group = groups.get(url) ?? [];
+    group.push({ ...candidate, url });
+    groups.set(url,group);
+  }
+  let count = 0;
+  const slot = new Date().toISOString().slice(0,10);
+  for (const [url,candidates] of groups) {
+    const key = `image-${createHash('sha256').update(JSON.stringify([saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,publicDisplayPermitted])).digest('hex')}`;
+    const job = createJobInState(emptyState('production'), { kind: 'fetch', key, subject: { type: 'project', id: projectId }, sourceId: normalized.sourceId,
+      regionId: context.project.cityId, inputVersionIds: [saved.sourceVersionId], payload: { operation: 'image', projectId, sourceVersionId: saved.sourceVersionId, imageUrl: url, collectionSlot: slot } });
+    if (await persistImageCandidateJob({ job, projectId, sourceVersionId: saved.sourceVersionId, sourceUrl: normalized.url, candidates,
+      identityStatus, nativeProjectGallery, aiUsePermitted, publicDisplayPermitted,
+      observedAt: normalized.fetchedAt })) count++;
+  }
+  return count;
+}
+
+export function isImageCollectionJob(job: DurableJob): boolean {
+  return job.kind === 'fetch' && job.payload.operation === 'image';
+}
+
+export async function collectImageJob(received: DurableJob, signal?: AbortSignal): Promise<unknown> {
+  if (!isImageCollectionJob(received)) throw new Error('Задание не относится к очереди изображений');
+  if (getConfig().demoMode) throw new Error('Сбор изображений запрещён в DEMO_MODE');
+  const job = await readJob(received.id);
+  if (!job || !isImageCollectionJob(job)) throw new Error('Сохранённое задание изображения не найдено');
+  if (job.status === 'completed') return job.result;
+  if (job.cancelRequested || job.status === 'cancelled') {
+    await setJobState(job.id,{ status: 'cancelled' });
+    return { status: 'cancelled' };
+  }
+  let review: { projectId: string; assetId: string; token: string } | undefined;
+  try {
+    signal?.throwIfAborted();
+    await setJobState(job.id,{ status: 'running', stage: 'image_download', progress: 5, error: null });
+    const origins = await readImageJobOrigins(job.id);
+    const origin = origins[0];
+    if (!origin || !job.sourceId || job.subject?.type !== 'project' || origin.projectId !== job.subject.id
+      || origins.some(item => item.projectId !== origin.projectId || item.sourceVersionId !== origin.sourceVersionId || item.imageUrl !== origin.imageUrl)) {
+      throw new Error('Происхождение изображения не соответствует сохранённому заданию');
+    }
+    const context = await readImageCollectionContext(origin.projectId,job.sourceId,origin.sourceVersionId);
+    if (!context) throw new Error('ЖК или версия источника изображения больше не доступны для сбора');
+    const connector = createConnectorContext(context.source,signal);
+    if (!connector.http) throw new Error('HTTP-клиент источника не настроен');
+    const imageUrl = collectionImageUrl(origin.imageUrl);
+    const url = new URL(imageUrl);
+    const sourceOrigin = context.source.baseUrl ? new URL(context.source.baseUrl).origin : null;
+    const privateHeaders: Record<string,string> = {};
+    // A source credential is scoped to its exact HTTPS origin, never to an image CDN or a redirect there.
+    if (url.protocol === 'https:' && url.origin === sourceOrigin) {
+      if (connector.credentials?.bearerToken) privateHeaders.authorization = `Bearer ${connector.credentials.bearerToken}`;
+      if (connector.credentials?.apiKey) privateHeaders['x-api-key'] = connector.credentials.apiKey;
+      if (connector.credentials?.cookie) privateHeaders.cookie = connector.credentials.cookie;
+    }
+    const authenticated = Object.keys(privateHeaders).length > 0;
+    const fetched = await connector.http.request(imageUrl,{ signal, headers: { accept: imageTypes.join(', ') }, acceptedMediaTypes: [...imageTypes],
+      limits: { maxBytes: maxImageBytes, timeoutMs: 45_000, maxRedirects: 3 },
+      ...(authenticated ? { allowedHosts: [url.hostname], authentication: { origin: url.origin, headers: privateHeaders } } : {}) });
+    signal?.throwIfAborted();
+    if (fetched.access.status !== 'available' || !fetched.document) throw new Error(`Изображение недоступно: ${fetched.access.message}`);
+    const bytes = fetched.document.body;
+    const mime = fetched.document.contentType;
+    const jpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const png = bytes.length >= 8 && Buffer.from(bytes.buffer,bytes.byteOffset,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+    const webp = bytes.length >= 12 && Buffer.from(bytes.buffer,bytes.byteOffset,4).toString('ascii') === 'RIFF'
+      && Buffer.from(bytes.buffer,bytes.byteOffset+8,4).toString('ascii') === 'WEBP';
+    if (!bytes.length || bytes.length > maxImageBytes || !(mime === 'image/jpeg' && jpeg || mime === 'image/png' && png || mime === 'image/webp' && webp)) {
+      throw new Error('MIME и сигнатура изображения не совпадают либо превышен лимит размера');
+    }
+    await setJobState(job.id,{ stage: 'image_deduplication', progress: 20 });
+    const canonical = await saveCanonicalImage({ bytes, mediaType: mime as typeof imageTypes[number], originIds: origins.map(item => item.id) },signal);
+    const permittedOrigins = origins.filter(item => item.aiUsePermitted);
+    if (!permittedOrigins.length || !mayUseMaterialInAi(context.source,context.metadata ?? {})) {
+      const message = 'Использование изображения в ИИ не разрешено настройками источника';
+      await setImageOriginStatus(job.id,'blocked',message);
+      const result = { status: 'needs_configuration', assetId: canonical.asset.id, duplicate: canonical.duplicate };
+      await setJobState(job.id,{ status: 'needs_configuration', stage: 'image_ai_permission', progress: 40, error: message, result });
+      return result;
+    }
+    await setJobState(job.id,{ stage: 'image_review', progress: 45 });
+    const referenceAssets = await readImageReferenceAssets(origin.projectId,canonical.asset.id);
+    const projectContext = { id: context.project.id, name: context.project.name, city: context.project.city, address: context.project.address,
+      developerNames: [...new Set([context.project.companyName,...context.project.participants.filter(item => item.role === 'developer' || item.role === 'authorized_company').map(item => item.legalEntityName)])].filter(name => name && name !== 'Компания не установлена') };
+    const reviewOrigin = permittedOrigins[0]!;
+    const caption = [...new Set(permittedOrigins.flatMap(item => item.caption ? [item.caption] : []))].sort().join('\n');
+    const alt = [...new Set(permittedOrigins.flatMap(item => item.alt ? [item.alt] : []))].sort().join('\n');
+    const originEvidence = { sourceId: reviewOrigin.sourceId, sourceUrl: reviewOrigin.sourceUrl, placement: reviewOrigin.placement,
+      identityStatus: reviewOrigin.identityStatus, nativeProjectGallery: reviewOrigin.nativeProjectGallery,
+      ...(caption ? { caption } : {}), ...(alt ? { alt } : {}) };
+    // A binary-verified CDN variant is not new identity evidence; captions and reference photos are.
+    const contextHash = createHash('sha256').update(JSON.stringify({ project: projectContext, origin: originEvidence, references: referenceAssets.map(asset => asset.sha256) })).digest('hex');
+    const claim = await claimImageReview(origin.projectId,canonical.asset.id,reviewOrigin.id,contextHash);
+    if (claim.status === 'busy') {
+      await setJobState(job.id,{ status: 'queued', stage: 'image_review_waiting', nextRunAt: claim.retryAt });
+      return { status: 'waiting', retryAt: claim.retryAt, assetId: canonical.asset.id };
+    }
+    let result: ImageReviewResult;
+    if (claim.status === 'cached') result = claim.result;
+    else {
+      review = { projectId: origin.projectId, assetId: canonical.asset.id, token: claim.token };
+      const original = canonical.duplicate ? await storage.get(canonical.asset.storageKey) : bytes;
+      const prepared = await prepareImageForReview(original,signal);
+      const references: { bytes: Uint8Array; mediaType: 'image/jpeg' }[] = [];
+      for (const reference of referenceAssets) {
+        const thumbnail = await prepareImageForReview(await storage.get(reference.storageKey),signal);
+        references.push({ bytes: thumbnail.bytes, mediaType: thumbnail.mediaType });
+      }
+      result = await reviewProjectImage({ image: { bytes: prepared.bytes, mediaType: prepared.mediaType },
+        project: projectContext, origin: { ...originEvidence,imageUrl: origin.imageUrl },
+        ...(references.length ? { references } : {}) },signal);
+      await completeImageReview(origin.projectId,canonical.asset.id,claim.token,result);
+      review = undefined;
+    }
+    await setImageOriginStatus(job.id,'reviewed');
+    const completed = { status: 'completed', assetId: canonical.asset.id, duplicate: canonical.duplicate, matchMethod: canonical.method,
+      accepted: result.verdict.relevance === 'project', category: result.verdict.category, beautyScore: result.verdict.beautyScore,
+      relevance: result.verdict.relevance, reviewCached: claim.status === 'cached', model: result.model, policyVersion: result.policyVersion };
+    await setJobState(job.id,{ status: 'completed', stage: 'image_complete', progress: 100, error: null, result: completed,
+      costUsd: claim.status === 'cached' ? 0 : result.usage.costUsd });
+    return completed;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Ошибка обработки изображения';
+    if (review) await failImageReview(review.projectId,review.assetId,review.token,message);
+    await setImageOriginStatus(job.id,'failed',message);
+    await setJobState(job.id,{ status: signal?.aborted ? 'cancelled' : 'failed', error: message });
+    throw error;
+  }
+}
+
+/** A dedicated worker owns slow image/model work; source worker concurrency is unaffected. */
+export function startImageWorker(): Worker {
+  if (getConfig().demoMode) throw new Error('Очередь изображений запрещена в DEMO_MODE');
+  const connection = new Redis(requireRedisUrl(),{ maxRetriesPerRequest: null });
+  const worker = new Worker(IMAGES_QUEUE,async (queued,token) => {
+    const stored = await readJob(String(queued.data.jobId));
+    if (!stored || !isImageCollectionJob(stored)) throw new Error('Задание очереди изображений не найдено');
+    if (new Date(stored.nextRunAt).getTime() > Date.now()) {
+      await queued.moveToDelayed(new Date(stored.nextRunAt).getTime(),token);
+      throw new DelayedError();
+    }
+    const controller = new AbortController();
+    const poll = setInterval(() => {
+      void readJob(stored.id).then(current => { if (current?.cancelRequested) controller.abort(new Error('Задание остановлено оператором')); })
+        .catch(error => controller.abort(error));
+    },3000);
+    try {
+      const result = await collectImageJob(stored,controller.signal);
+      const current = await readJob(stored.id);
+      if (current?.status === 'queued' && new Date(current.nextRunAt).getTime() > Date.now()) {
+        await queued.moveToDelayed(new Date(current.nextRunAt).getTime(),token);
+        throw new DelayedError();
+      }
+      return result;
+    } catch (error) {
+      if (!(error instanceof DelayedError)) {
+        await setJobState(stored.id,{ status: controller.signal.aborted ? 'cancelled' : queued.attemptsMade+1 < (queued.opts.attempts || 1) ? 'queued' : 'failed',
+          error: error instanceof Error ? error.message : 'Ошибка обработки изображения' });
+      }
+      throw error;
+    } finally { clearInterval(poll); }
+  },{ connection, concurrency: 1, lockDuration: 180_000 });
+  worker.on('error',error => console.error('Ошибка очереди изображений:',error.message));
+  worker.on('closed',() => { void connection.quit().catch(() => connection.disconnect()); });
+  return worker;
+}

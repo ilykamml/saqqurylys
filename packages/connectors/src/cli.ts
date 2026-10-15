@@ -54,7 +54,7 @@ export async function runConnectorCli(args = process.argv.slice(2)): Promise<voi
     return;
   }
   console.log(JSON.stringify({ access: result.access, coverage: result.coverage, nextCursor: result.nextCursor ?? null }, null, 2));
-  if (result.access.status !== "available") { process.exitCode = 2; return; }
+  if (result.access.status !== "available") process.exitCode = 2;
   for (const record of result.records.slice(0, input.limit ?? 2)) {
     const fetched = await adapter.fetch(record, context);
     if (fetched.access.status !== "available") { console.log(JSON.stringify({ externalId: record.externalId, access: fetched.access }, null, 2)); process.exitCode = 2; continue; }

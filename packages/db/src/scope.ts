@@ -2,8 +2,10 @@ import type pg from 'pg';
 import type { Company, DurableJob, Material, Project, Subject } from '../../domain/src/index.js';
 import type { AnalysisReport, LegalChunk } from '../../analysis-contracts/src/types.js';
 import { emptyState, type StoreState, type SourceRecordRow, type StoredAnalysisRun } from './state.js';
+import { loadCollectionSubject, loadSchedulerTargets } from './scheduler-targets.js';
 
 export interface StateScope {
+  collectionSubject?: Subject;
   subjects?: Subject[];
   projectIds?: string[];
   materialIds?: string[];
@@ -52,7 +54,8 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
     const rows=await client.query<{payload:SourceRecordRow}>("SELECT jsonb_build_object('id',r.id,'sourceId',r.source_id,'externalId',r.external_id,'url',r.normalized_url,'projectId',r.project_id,'materialId',r.material_id,'firstSeenAt',r.first_seen_at,'lastSeenAt',r.last_seen_at,'lastSuccessfulCheckAt',r.last_successful_check_at,'metadata',jsonb_build_object('regionId',p.city_id)) AS payload FROM source_records r JOIN sources s ON s.id=r.source_id LEFT JOIN projects p ON p.id=r.project_id WHERE r.dataset='production' AND r.source_id=ANY($1::text[]) AND NOT s.discovery_enabled AND r.normalized_url ~ '^https?://'",[sourceIds]);
     state.records=rows.rows.map(r=>r.payload);
   }
-  if(scope.schedulerAt)return state;
+  if(scope.schedulerAt){await loadSchedulerTargets(client,state,sourceIds);return state;}
+  if(scope.collectionSubject){await loadCollectionSubject(client,state,scope.collectionSubject);return state;}
   if(scope.jobIds?.length||scope.runId||scope.runKey){
     const runs=await client.query<{payload:StoredAnalysisRun}>('SELECT payload FROM analysis_runs WHERE id=$1 OR idempotency_key=$2 OR job_id=ANY($3::text[])',[scope.runId||null,scope.runKey||null,scope.jobIds||[]]);state.runs=runs.rows.map(r=>r.payload);
     const ids=[...new Set([...(scope.jobIds||[]),...state.runs.map(r=>r.jobId)])];
@@ -62,17 +65,42 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   }
   if(scope.signalIds?.length){state.signals=(await client.query('SELECT payload FROM signals WHERE id=ANY($1::text[])',[scope.signalIds])).rows.map(r=>r.payload);for(const signal of state.signals)projectIds.add(signal.projectId);}
   if(scope.identityIds?.length){state.identityQueue=(await client.query("SELECT payload FROM identity_candidates WHERE dataset='production' AND id=ANY($1::text[])",[scope.identityIds])).rows.map(r=>r.payload);for(const item of state.identityQueue){if(item.projectId)projectIds.add(item.projectId);if(item.candidateProjectId)projectIds.add(item.candidateProjectId);if(item.materialId)materialIds.add(item.materialId);}}
-  if(materialIds.size){const initial=await client.query<{payload:Material}>("SELECT payload FROM materials WHERE dataset='production' AND id=ANY($1::text[])",[[...materialIds]]);for(const {payload:material} of initial.rows)for(const link of material.links){if(link.subject.type==='project')projectIds.add(link.subject.id);if(link.subject.type==='company')companyIds.add(link.subject.id);}}
-  const rootCompanyIds=scope.expandSubjects?subjects.filter(s=>s.type==='company').map(s=>s.id):[];
-  if(rootCompanyIds.length){const projects=await client.query<{id:string}>("SELECT id FROM projects WHERE dataset='production' AND company_id=ANY($1::text[]) AND redirected_to IS NULL",[rootCompanyIds]);for(const project of projects.rows)projectIds.add(project.id);}
+  const downstreamCompanyIds=new Set(scope.record?scope.companyIds??[]:[]);
+  const referencedLegalIds=new Set<string>();
+  if(materialIds.size){
+    const initial=await client.query<{payload:Material}>("SELECT payload FROM materials WHERE dataset='production' AND id=ANY($1::text[])",[[...materialIds]]);
+    for(const {payload:material} of initial.rows)for(const link of material.links){
+      if(link.legalEntityId)referencedLegalIds.add(link.legalEntityId);
+      if(link.subject.type==='project')projectIds.add(link.subject.id);
+      if(link.subject.type==='company'){companyIds.add(link.subject.id);if(link.confirmed)downstreamCompanyIds.add(link.subject.id);}
+    }
+  }
+  const rootCompanyIds=scope.expandSubjects?subjects.filter(subject=>subject.type==='company').map(subject=>subject.id):[];
+  const relatedCompanyIds=[...new Set([...rootCompanyIds,...downstreamCompanyIds])];
+  if(relatedCompanyIds.length){
+    const projects=await client.query<{id:string}>("SELECT p.id FROM projects p WHERE p.dataset='production' AND p.redirected_to IS NULL AND (p.company_id=ANY($1::text[]) OR EXISTS(SELECT 1 FROM participations r JOIN brand_relations b ON b.legal_entity_id=r.legal_entity_id WHERE r.project_id=p.id AND r.confirmed AND b.confirmed AND b.company_id=ANY($1::text[])))",[relatedCompanyIds]);
+    for(const project of projects.rows)projectIds.add(project.id);
+  }
   if(scope.projectName){const duplicates=await client.query<{id:string}>("SELECT id FROM projects WHERE dataset='production' AND lower(name)=lower($1)",[scope.projectName]);for(const row of duplicates.rows)projectIds.add(row.id);}
-  if(projectIds.size){state.projects=(await client.query<{payload:Project}>(`SELECT payload FROM projects WHERE dataset='production' AND id=ANY($1::text[]) ORDER BY id${write?' FOR UPDATE':''}`,[[...projectIds]])).rows.map(r=>r.payload);for(const project of state.projects)if(project.companyId)companyIds.add(project.companyId);}
-  if(scope.bins?.length){const owners=await client.query<{company_id:string}>("SELECT DISTINCT b.company_id FROM brand_relations b JOIN legal_entities l ON l.id=b.legal_entity_id WHERE l.dataset='production' AND l.bin=ANY($1::text[])",[scope.bins]);for(const row of owners.rows)companyIds.add(row.company_id);}
+  if(projectIds.size){
+    state.projects=(await client.query<{payload:Project}>(`SELECT payload FROM projects WHERE dataset='production' AND id=ANY($1::text[]) ORDER BY id${write?' FOR UPDATE':''}`,[[...projectIds]])).rows.map(row=>row.payload);
+    for(const project of state.projects){
+      if(project.companyId)companyIds.add(project.companyId);
+      for(const participant of project.participants)if(participant.confirmed)referencedLegalIds.add(participant.legalEntityId);
+    }
+  }
+  if(referencedLegalIds.size){const owners=await client.query<{company_id:string}>('SELECT DISTINCT company_id FROM brand_relations WHERE confirmed AND legal_entity_id=ANY($1::text[])',[[...referencedLegalIds]]);for(const row of owners.rows)companyIds.add(row.company_id);}
+  if(scope.bins?.length){const owners=await client.query<{company_id:string}>("SELECT DISTINCT b.company_id FROM brand_relations b JOIN legal_entities l ON l.id=b.legal_entity_id WHERE l.dataset='production' AND b.confirmed AND l.bin=ANY($1::text[])",[scope.bins]);for(const row of owners.rows)companyIds.add(row.company_id);}
   if(companyIds.size){state.companies=(await client.query<{payload:Company}>(`SELECT payload FROM companies WHERE dataset='production' AND id=ANY($1::text[]) ORDER BY id${write?' FOR UPDATE':''}`,[[...companyIds]])).rows.map(r=>r.payload);}
   // A project or company analysis needs its own materials. A material publication only needs direct downstream descriptors.
   const rootProjectIds=scope.expandSubjects?subjects.filter(s=>s.type==='project').map(s=>s.id):[];
   const materialProjectIds=rootCompanyIds.length?[...projectIds]:rootProjectIds;
-  if(materialProjectIds.length||rootCompanyIds.length){const rows=await client.query<{id:string}>("SELECT DISTINCT material_id AS id FROM material_links WHERE (subject_type='project' AND subject_id=ANY($1::text[])) OR (subject_type='company' AND subject_id=ANY($2::text[]))",[materialProjectIds,rootCompanyIds]);for(const row of rows.rows)materialIds.add(row.id);}
+  const projectLegalIds=[...new Set(state.projects.filter(project=>materialProjectIds.includes(project.id)).flatMap(project=>project.participants.filter(participant=>participant.confirmed).map(participant=>participant.legalEntityId)))];
+  const whollyParticipatingCompanyIds=state.companies.filter(company=>company.relations.some(relation=>relation.confirmed)&&company.relations.every(relation=>!relation.confirmed||projectLegalIds.includes(relation.legalEntityId))).map(company=>company.id);
+  if(materialProjectIds.length||rootCompanyIds.length||projectLegalIds.length){
+    const rows=await client.query<{id:string}>("SELECT DISTINCT material_id AS id FROM material_links WHERE confirmed AND ((subject_type='project' AND subject_id=ANY($1::text[])) OR (subject_type='company' AND subject_id=ANY($2::text[])) OR (subject_type='company' AND (legal_entity_id=ANY($3::text[]) OR legal_entity_id IS NULL AND subject_id=ANY($4::text[]))))",[materialProjectIds,rootCompanyIds,projectLegalIds,whollyParticipatingCompanyIds]);
+    for(const row of rows.rows)materialIds.add(row.id);
+  }
   const linkedProjectIds=[...new Set([...(scope.projectIds?.length?[...projectIds]:[]),...(scope.identityIds?.length?state.identityQueue.flatMap(candidate=>candidate.projectId?[candidate.projectId]:[]):[])])];
   if(linkedProjectIds.length){const linked=await client.query<{id:string}>("SELECT DISTINCT material_id AS id FROM material_links WHERE subject_type='project' AND subject_id=ANY($1::text[])",[linkedProjectIds]);for(const row of linked.rows)materialIds.add(row.id);}
   if(materialIds.size){state.materials=(await client.query<{payload:Material}>(`SELECT payload FROM materials WHERE dataset='production' AND id=ANY($1::text[]) ORDER BY id${write?' FOR UPDATE':''}`,[[...materialIds]])).rows.map(r=>r.payload);}

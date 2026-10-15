@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createAdvertisingAdapter } from "./adapters/browser.js";
-import type { BrowserAdvertisement, BrowserCaptureResult, ConnectorContext, SourceAccess } from "./types.js";
+import { parseGoogleCreativePayload } from "./playwright.js";
+import type { BrowserAdvertisement, BrowserCaptureResult, ConnectorContext, HttpClient, HttpRequestOptions, SourceAccess, SourceTarget } from "./types.js";
 
 const capturedAt = "2026-10-15T09:00:00Z";
 
@@ -68,7 +69,10 @@ test("blocked access and unrecognized pages never become successful zero-ad coll
   for (const status of ["forbidden", "rate_limited", "needs_authentication", "needs_user_action", "needs_configuration"] as SourceAccess["status"][]) {
     const access: SourceAccess = { status, message: "Источник не предоставил выдачу", checkedAt: capturedAt };
     const result = await adapter.discover({ query: "Сынақ" }, permittedContext("meta-ads", { access }));
-    assert.deepEqual(result.access, access);
+    assert.equal(result.access.status, access.status);
+    assert.equal(result.access.message, access.message);
+    assert.equal(result.access.checkedAt, access.checkedAt);
+    assert.ok(result.access.action);
     assert.equal(result.records.length, 0);
   }
   const unknown = await adapter.discover({ query: "Сынақ" }, permittedContext("meta-ads", { records: [] }));
@@ -155,4 +159,197 @@ test("a changed unparsed source date is a new advertisement version, not an unch
     hashes.push(normalized.significantHash);
   }
   assert.notEqual(hashes[0], hashes[1]);
+});
+
+test("specific creative fetch acquires a KZ detail snapshot and queued fetch never navigates again", async () => {
+  const adapter = createAdvertisingAdapter("google-ads");
+  const target: SourceTarget = { projectId: "project-test", projectName: "Сынақ", city: "Астана" };
+  let calls = 0;
+  const context = permittedContext("google-ads");
+  const originalBrowser = context.browser!;
+  context.browser = { securityPolicy: "public-network-only", async capture(input) {
+    calls += 1;
+    assert.equal(new URL(input.url).searchParams.get("region"), "KZ");
+    assert.equal(new URL(input.url).pathname, "/advertiser/AR987654/creative/CR123456");
+    return originalBrowser.capture(input);
+  } };
+  const fetched = await adapter.fetch({ externalId: "CR123456", url: advertisement("google-ads").url, kind: "advertisement", data: { target } }, context);
+  assert.equal(fetched.access.status, "available");
+  assert.equal(calls, 1);
+  assert.deepEqual(fetched.record.data?.target, target);
+  const retained = await adapter.fetch(fetched.record, { permissions: { automatedCollection: true } });
+  assert.equal(retained.access.status, "available");
+  assert.equal(retained.document, fetched.document);
+  assert.equal(calls, 1);
+  const normalized = await adapter.normalize(retained, context);
+  assert.equal(normalized.identity?.status, "ambiguous");
+  assert.equal(normalized.identity?.subject, null);
+  assert.deepEqual(normalized.metadata.target, target);
+});
+
+test("Meta registered API uses the documented country query, dedicated bearer transport and sanitized snapshots", async () => {
+  const adapter = createAdvertisingAdapter("meta-ads");
+  const secret = "dedicated-test-token";
+  const target: SourceTarget = { projectId: "project-test", projectName: "Сынақ", city: "Астана" };
+  let requested: URL | undefined;
+  let options: HttpRequestOptions | undefined;
+  const http: HttpClient = { async request(value, requestOptions) {
+    requested = new URL(value);
+    options = requestOptions;
+    return { access: { status: "available", message: "API", checkedAt: capturedAt }, document: { url: value, requestedUrl: value, contentType: "application/json",
+      fetchedAt: capturedAt, status: 200, headers: { "set-cookie": secret }, body: new TextEncoder().encode(JSON.stringify({
+        data: [{ id: "123456", page_id: "987654", page_name: "Компания Сынақ", ad_creative_bodies: ["ЖК Сынақ"], ad_creative_link_titles: ["Условия покупки"],
+          ad_creative_link_captions: ["https://example.com/project"], ad_creation_time: "2026-10-01T09:00:00+0000", ad_delivery_start_time: "2026-10-02T10:00:00+0000",
+          ad_snapshot_url: `https://www.facebook.com/ads/archive/render_ad/?id=123456&access_token=${secret}` }],
+        paging: { cursors: { after: "safe-next-cursor" }, next: `https://graph.facebook.com/v26.0/ads_archive?access_token=${secret}` },
+      })) } };
+  } };
+  const context: ConnectorContext = { http, permissions: { automatedCollection: true }, credentials: { bearerToken: secret },
+    settings: { transport: "meta-library-api", adType: "HOUSING_ADS" } };
+  const discovered = await adapter.discover({ query: "Сынақ", target, limit: 2 }, context);
+  assert.equal(discovered.access.status, "available");
+  assert.equal(requested!.origin, "https://graph.facebook.com");
+  assert.equal(requested!.pathname, "/v26.0/ads_archive");
+  assert.equal(requested!.searchParams.get("ad_reached_countries"), '["KZ"]');
+  assert.equal(requested!.searchParams.get("ad_type"), "HOUSING_ADS");
+  assert.equal(requested!.searchParams.get("limit"), "2");
+  assert.equal(requested!.searchParams.has("access_token"), false);
+  assert.deepEqual(options!.authentication, { origin: "https://graph.facebook.com", headers: { authorization: `Bearer ${secret}` } });
+  assert.equal(JSON.stringify(discovered).includes(secret), false);
+  assert.equal(new TextDecoder().decode(discovered.records[0]!.document!.body).includes(secret), false);
+  const fetched = await adapter.fetch(discovered.records[0]!, context);
+  const normalized = await adapter.normalize(fetched, context);
+  assert.equal(normalized.text, "ЖК Сынақ\n\nУсловия покупки\n\nhttps://example.com/project");
+  assert.equal(normalized.metadata.identityVerification, "candidate");
+  assert.equal(normalized.identity?.status, "ambiguous");
+  assert.deepEqual(normalized.metadata.destinations, ["https://example.com/project"]);
+  assert.equal(normalized.dates.find((date) => date.kind === "advertiser_delivery_start_at")?.value, "2026-10-02T10:00:00.000Z");
+  assert.equal(normalized.dates.some((date) => date.kind === "first_shown_at"), false);
+  assert.equal(normalized.metadata.publicFactsPermitted, true);
+  assert.equal(normalized.metadata.aiUsePermitted, false);
+  assert.ok(discovered.coverage.limitations.some((limitation) => limitation.includes("только вне ЕС")));
+  assert.ok(discovered.nextCursor);
+  const next = await adapter.discover({ query: "Сынақ", cursor: discovered.nextCursor, limit: 2 }, context);
+  assert.equal(next.access.status, "available");
+  assert.equal(requested!.searchParams.get("after"), "safe-next-cursor");
+  assert.equal((await adapter.discover({ query: "Другой", cursor: discovered.nextCursor }, context)).access.status, "error");
+});
+
+test("Meta API onboarding and eligibility are explicit, not a claimed KZ commercial ads solution", async () => {
+  const adapter = createAdvertisingAdapter("meta-ads");
+  const context: ConnectorContext = { settings: { transport: "meta-library-api" }, permissions: { automatedCollection: true } };
+  const missing = await adapter.discover({ query: "Сынақ" }, context);
+  assert.equal(missing.access.status, "needs_authentication");
+  assert.match(missing.access.action!, /https:\/\/www\.facebook\.com\/ads\/library\/api\//);
+  assert.match(missing.access.action!, /credentialsEnv\.bearerToken/);
+  context.credentials = { bearerToken: "test-only" };
+  context.http = { async request(url) { return { access: { status: "available", message: "OK", checkedAt: capturedAt }, document: {
+    url, requestedUrl: url, contentType: "application/json", fetchedAt: capturedAt, status: 200, headers: {}, body: new TextEncoder().encode('{"data":[]}'),
+  } }; } };
+  const empty = await adapter.discover({ query: "Сынақ" }, context);
+  assert.equal(empty.access.status, "available");
+  assert.equal(empty.records.length, 0);
+  assert.match(empty.access.message, /отсутствие коммерческой рекламы KZ не установлено/);
+  assert.equal(empty.coverage.complete, false);
+  context.http = { async request(url) { return { access: { status: "available", message: "OK", checkedAt: capturedAt }, document: {
+    url, requestedUrl: url, contentType: "application/json", fetchedAt: capturedAt, status: 200, headers: {}, body: new TextEncoder().encode('{"error":{"code":190,"message":"private service detail"}}'),
+  } }; } };
+  const rejected = await adapter.discover({ query: "Сынақ" }, context);
+  assert.equal(rejected.access.status, "needs_authentication");
+  assert.equal(rejected.records.length, 0);
+  assert.equal(JSON.stringify(rejected).includes("private service detail"), false);
+});
+
+test("Google discovery acquires creative detail before queueing and preserves the captured source date", async () => {
+  const adapter = createAdvertisingAdapter("google-ads");
+  const target: SourceTarget = { projectId: "project-test", projectName: "Сынақ", city: "Астана" };
+  const context = permittedContext("google-ads");
+  let captures = 0;
+  context.browser = { securityPolicy: "public-network-only", async capture(input) {
+    captures += 1;
+    const ad = { ...advertisement("google-ads"), text: captures === 1 ? "Компания Сынақ" : "Компания Сынақ\nПоследний показ: 15 окт. 2026 г.",
+      firstShownAt: undefined, lastShownAt: captures === 1 ? undefined : "15 окт. 2026 г.",
+      provenance: { sourceUrl: input.url, locator: captures === 1 ? "html:creative-preview" : "html:creative-detail" } };
+    return { finalUrl: input.url, html: `<main>capture ${captures}</main>`, capturedAt, verifiedFilters: { country: "KZ" }, records: [ad],
+      access: { status: "available", message: "Captured", checkedAt: capturedAt } };
+  } };
+  const result = await adapter.discover({ domain: "example.com", target, limit: 1 }, context);
+  assert.equal(result.access.status, "available");
+  assert.equal(captures, 2);
+  assert.equal(new TextDecoder().decode(result.records[0]!.document!.body), "<main>capture 2</main>");
+  assert.deepEqual(result.records[0]!.data?.target, target);
+  const fetched = await adapter.fetch(result.records[0]!, context);
+  assert.equal(captures, 2);
+  const normalized = await adapter.normalize(fetched, context);
+  const lastShown = normalized.dates.find((date) => date.kind === "last_shown_at")!;
+  assert.equal(lastShown.value, "2026-10-15");
+  assert.equal(lastShown.precision, "day");
+  assert.equal(lastShown.provenance.sourceUrl, advertisement("google-ads").url);
+  assert.equal(normalized.metadata.lastShownAt, "15 окт. 2026 г.");
+  assert.equal(normalized.metadata.creativeTextStatus, "not_extracted");
+  assert.equal(normalized.extractionStatus, "partial");
+  assert.equal(normalized.identity?.subject, null);
+});
+
+test("Google metadata survives detail denial without claiming the media creative was extracted", async () => {
+  const adapter = createAdvertisingAdapter("google-ads");
+  const context = permittedContext("google-ads");
+  let captures = 0;
+  context.browser = { securityPolicy: "public-network-only", async capture(input) {
+    captures += 1;
+    return { finalUrl: input.url, html: "<main>Advertiser metadata</main>", capturedAt, verifiedFilters: { country: "KZ" },
+      records: [{ ...advertisement("google-ads"), firstShownAt: undefined, lastShownAt: undefined }],
+      access: captures === 1 ? { status: "available", message: "Listing", checkedAt: capturedAt } : { status: "forbidden", message: "HTTP 403", checkedAt: capturedAt } };
+  } };
+  const result = await adapter.discover({ domain: "example.com", limit: 1 }, context);
+  const normalized = await adapter.normalize(await adapter.fetch(result.records[0]!, context), context);
+  assert.equal(result.access.status, "available");
+  assert.equal(normalized.extractionStatus, "partial");
+  assert.equal(normalized.metadata.creativeTextStatus, "not_extracted");
+  assert.deepEqual(normalized.metadata.creativeDetailAccess, { status: "forbidden", message: "HTTP 403" });
+  assert.ok(normalized.warnings.some((warning) => warning.includes("Детальная карточка недоступна (forbidden)")));
+  assert.equal(captures, 2);
+});
+
+test("public Google safe-frame literals yield creative text and actual landing URLs without executing script", () => {
+  const payload = String.raw`1-0-45;1000;<!DOCTYPE html><script>
+    globalThis.__saqCreativeExecuted = true;
+    var adData = {destination_url:'https://example.com/project?utm_source\x3dgoogle\x26campaign\x3dtest',
+      google_template_data:{'adData':[{'headline':'ЖК \'Сынақ\'','description':'Цена: 500 000 ₸/м².','longHeadline':'Цена: 500 000 ₸/м².'}]}};
+  </script><footer><a href="https://policies.google.com/privacy">Privacy</a></footer>`;
+  const parsed = parseGoogleCreativePayload(payload);
+  assert.equal(parsed.text, "ЖК 'Сынақ'\nЦена: 500 000 ₸/м².");
+  assert.deepEqual(parsed.destinationUrls, ["https://example.com/project?utm_source=google&campaign=test"]);
+  assert.equal(Reflect.has(globalThis, "__saqCreativeExecuted"), false);
+  assert.deepEqual(parseGoogleCreativePayload("<script>var adData={headline:dynamic,destination_url:'http://127.0.0.1/private',visible_url:'example.com'};</script>"),
+    { text: "", destinationUrls: [] });
+  assert.throws(() => parseGoogleCreativePayload("<script>var adData={headline:'unterminated};</script>"), /Unterminated/);
+});
+
+test("creative payload and OCR remain candidate evidence and publish only selected numeric institutional facts", async () => {
+  for (const marker of ["/preview-payload", "/ocr:tesseract"]) {
+    const adapter = createAdvertisingAdapter("google-ads");
+    const ad = advertisement("google-ads");
+    ad.text = "Формат: Видео\nСамый красивый дом. Цена: 500 000 ₸/м². Первоначальный взнос: 30%. ИИН 000101300001. Телефон +7 777 111 22 33.";
+    ad.provenance.locator += marker;
+    const context = permittedContext("google-ads", { records: [ad] });
+    context.confirmedAdvertiserIds = [];
+    const discovered = await adapter.discover({ domain: "example.com", target: { projectId: "project-synaq", projectName: "Сынақ" } }, context);
+    const normalized = await adapter.normalize(await adapter.fetch(discovered.records[0]!, context), context);
+    assert.equal(normalized.extractionStatus, "ready");
+    assert.equal(normalized.metadata.creativeTextStatus, marker.includes("ocr") ? "ocr_frame_text" : "preview_payload_text");
+    assert.equal(normalized.metadata.videoTranscript, false);
+    assert.equal(normalized.metadata.identityVerification, "candidate");
+    assert.equal(normalized.metadata.publicFactsPermitted, true);
+    assert.equal(normalized.metadata.publicDisplayPermitted, false);
+    const projection = normalized.metadata.publicProjection;
+    assert.ok(projection && typeof projection === "object" && "kind" in projection && "text" in projection);
+    assert.equal(projection.kind, "facts");
+    const factualText = String(projection.text);
+    assert.doesNotMatch(factualText, /Самый красивый|000101300001|777 111|ИИН|Телефон/);
+    const factual = JSON.parse(factualText);
+    assert.deepEqual(factual.commercial.map((fact: { value: number }) => fact.value), [500000, 30]);
+    assert.equal(factual.country, "KZ");
+    assert.deepEqual(factual.destinations, ["https://example.com/project"]);
+  }
 });

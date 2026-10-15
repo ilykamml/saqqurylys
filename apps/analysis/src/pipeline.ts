@@ -34,6 +34,7 @@ export async function processAnalysisJob(input: AnalysisRequest, dependencies: {
     subject: { type: request.subject.type, id: request.subject.id }, scope: context.scope,
     versions: context.sourceVersions.map((version) => [version.id, version.contentHash, version.identityStatus, version.scope]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     extractions: context.evidence.map((fragment) => [fragment.id, fragment.extractionVersion]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    readings: context.readingContexts.map((reading) => [reading.materialVersionId, reading.sourceVersionId, reading.extractionVersion, reading.contentHash]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     legal: context.legalChunks.map((chunk) => [chunk.id, chunk.contentHash, chunk.validFrom, chunk.validTo]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     riskFacts: context.riskFacts,
     rulesVersion: request.rulesVersion, analysisVersion: request.analysisVersion, runnerVersion: dependencies.runner.version, model: dependencies.model,

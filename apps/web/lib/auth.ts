@@ -1,10 +1,11 @@
 import "server-only";
 import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
+import { cookies, headers } from "next/headers";
+import { notFound, redirect } from "next/navigation";
 import { getIronSession, type SessionOptions } from "iron-session";
 import type { Actor, Role } from "@saq/domain";
+import { isAdminHost, isAdminMutation, webOrigins } from "./host-policy";
 
 const scrypt = promisify(scryptCallback);
 interface StaffUser extends Actor { email: string; name: string; passwordHash: string }
@@ -41,13 +42,13 @@ export async function session() {
     password,
     cookieName: "saq_staff",
     ttl: 8 * 60 * 60,
-    cookieOptions: { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: 8 * 60 * 60 },
+    cookieOptions: { httpOnly: true, secure: webOrigins().admin.protocol === "https:", sameSite: "lax", path: "/", maxAge: 8 * 60 * 60 },
   };
   return getIronSession<StaffSession>(await cookies(), options);
 }
 
 export async function currentStaff(): Promise<StaffIdentity | null> {
-  if (!authConfigured()) return null;
+  if (!isAdminHost(await headers()) || !authConfigured()) return null;
   const stored = await session();
   if (!stored.userId || !stored.csrf || !stored.expiresAt || stored.expiresAt <= Date.now()) return null;
   // Recheck membership and role on every request, rather than trusting an old cookie.
@@ -56,27 +57,20 @@ export async function currentStaff(): Promise<StaffIdentity | null> {
 }
 
 export async function requireStaff(role?: Role): Promise<StaffIdentity> {
+  if (!isAdminHost(await headers())) notFound();
   const identity = await currentStaff();
-  if (!identity) redirect("/login");
-  if (role === "admin" && identity.role !== "admin") redirect("/admin?notice=forbidden");
+  if (!identity) redirect(new URL("/login", webOrigins().admin).href);
+  if (role === "admin" && identity.role !== "admin") redirect(new URL("/admin?notice=forbidden", webOrigins().admin).href);
   return identity;
 }
 
 export function requestOrigin(request: Request): string {
-  if (process.env.APP_ORIGIN) return new URL(process.env.APP_ORIGIN).origin;
-  const url = new URL(request.url);
-  // Next may normalize request.url to localhost; Host preserves the browser authority.
-  // Forwarded headers are deliberately not trusted. Proxies must set APP_ORIGIN.
-  const host = request.headers.get("host");
-  if (host) url.host = host;
-  return url.origin;
+  if (!isAdminHost(request.headers)) throw new Error("Staff access requires the admin host");
+  return webOrigins().admin.origin;
 }
 
 export function assertSameOrigin(request: Request): void {
-  const origin = request.headers.get("origin");
-  const expected = requestOrigin(request);
-  const fetchSite = request.headers.get("sec-fetch-site");
-  if (!origin || origin !== expected || (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none")) throw new Error("Cross-origin operation rejected");
+  if (!isAdminMutation(request.headers)) throw new Error("Cross-origin operation rejected");
 }
 
 export function assertCsrf(value: FormDataEntryValue | null, identity: StaffIdentity): void {

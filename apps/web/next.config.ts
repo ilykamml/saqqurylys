@@ -3,6 +3,8 @@ import type { NextConfig } from "next";
 const config: NextConfig = {
   poweredByHeader: false,
   reactStrictMode: true,
+  // Let the host boundary return 404 even for restricted paths with a trailing slash.
+  skipTrailingSlashRedirect: true,
   serverExternalPackages: ["pg", "bullmq", "ioredis", "pdfjs-dist"],
   webpack(webpackConfig) {
     // Shared Node packages use ESM .js specifiers for their TypeScript sources.

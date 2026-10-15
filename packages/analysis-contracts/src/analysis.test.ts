@@ -53,7 +53,7 @@ function reportFixture(): { report: AnalysisReport; context: AnalysisContext } {
     sourceVersions: [{ id: "v1", materialId: "m1", contentHash: "hash", fetchedAt: "2026-10-15T00:00:00Z", issuedAt: null, eventAt: "2026-10-01", publishedAt: null, mediaType: "text/plain", sourceUrl: "https://example.test/document", extractionStatus: "ready", identityStatus: "verified", subjects: [{ type: "project", id: "p1" }], scope, kind: "document" }],
     materials: [{ id: "m1", title: "Тестовый договор вымышленной компании", kind: "document", sourceVersionIds: ["v1"], projectIds: ["p1"], companyIds: [] }],
     evidence: [{ id: "e1", materialId: "m1", sourceVersionId: "v1", text: sourceText, page: 1, locator: "page=1", extractionVersion: "parser-1" }],
-    legalChunks: [], previousReport: null, materialReports: [], riskFacts: [], observationCutoffAt: "2026-10-15T00:00:00Z",
+    readingContexts: [], legalChunks: [], previousReport: null, materialReports: [], riskFacts: [], observationCutoffAt: "2026-10-15T00:00:00Z",
   };
   const finding = { id: "f1", type: "source_fact" as const, subject: context.subject, scope, event_at: "2026-10-01", title: "В договоре есть платная бронь", explanation: "Источник прямо указывает стоимость бронирования.", evidence: [citation], legal: [], legal_conclusion: false, extraction_confidence: "high" as const };
   const report: AnalysisReport = {
@@ -143,4 +143,91 @@ test("personal identifiers and contacts remain forbidden in public authored text
       assert.throws(() => validateReport(report, context), /public report exposes personal identifiers or contacts/);
     }
   }
+});
+
+test("private full-source reading cannot become public quotation, copied prose or unsupported findings", () => {
+  const { report, context } = reportFixture();
+  const privateParagraph = "Редакция получила подробное пояснение от представителя вымышленного подрядчика. Участник рассказал об истории обсуждения проекта, представленных письмах и позициях остальных участников. Эти сведения доступны для чтения и пересказа, но исходный абзац не разрешен для перепечатки.";
+  context.readingContexts = [{ materialId: "m1", materialVersionId: "m1-v1", sourceVersionId: "v1", extractionVersion: "article-parser-1", contentHash: "private-hash", sourceUrl: "https://example.test/document", title: "Полная публикация", authors: ["Искусственная редакция"], text: `${sourceText}\n\n${privateParagraph}` }];
+  assert.equal(validateReport(report, context).findings[0]?.id, "f1");
+  const privateCitation = structuredClone(report);
+  privateCitation.findings[0]!.evidence = [{ evidenceId: "private-reading-m1", sourceVersionId: "v1", quote: privateParagraph, start: 0, end: privateParagraph.length }];
+  assert.throws(() => validateReport(privateCitation, context), /unknown evidence fragment/);
+  const unsupported = structuredClone(report);
+  unsupported.findings[0]!.evidence = [];
+  assert.throws(() => validateReport(unsupported, context), /material assertion has no evidence/);
+  for (const field of ["finding", "summary", "gap"] as const) {
+    const copied = structuredClone(report);
+    if (field === "finding") copied.findings[0]!.explanation = privateParagraph;
+    else if (field === "summary") copied.summary[0]!.text = privateParagraph;
+    else copied.coverage.gaps.push(privateParagraph);
+    assert.throws(() => validateReport(copied, context), /reproduces non-public source reading text/);
+  }
+  const contacts = structuredClone(report);
+  contacts.findings[0]!.explanation = "Контакт из полного оригинала: person@example.test";
+  assert.throws(() => validateReport(contacts, context), /personal identifiers or contacts/);
+});
+
+test("an independently cited public source can authorize text also present in private article reading", () => {
+  const { report, context } = reportFixture();
+  const shared = "Независимая открытая публикация приводит подробное описание условий договора: порядок обращения, перечень необходимых документов, сроки рассмотрения запроса и обязанность сообщить заявителю о принятом решении.";
+  context.readingContexts = [{ materialId: "m1", materialVersionId: "m1-v1", sourceVersionId: "v1", extractionVersion: "article-parser-1", contentHash: "private-hash", sourceUrl: "https://example.test/article", title: "Закрытая статья", authors: [], text: `${sourceText}\n\n${shared}` }];
+  context.sourceVersions.push({ ...context.sourceVersions[0]!, id: "v2", materialId: "m2", sourceUrl: "https://example.test/independent-public-source" });
+  context.materials.push({ ...context.materials[0]!, id: "m2", sourceVersionIds: ["v2"] });
+  context.evidence.push({ id: "e2", materialId: "m2", sourceVersionId: "v2", extractionVersion: "public-parser-1", page: 1, locator: "page=1", text: shared });
+  report.source_versions.push("v2");
+  report.coverage.checked_source_version_ids.push("v2");
+  report.findings[0]!.explanation = shared;
+  report.findings[0]!.evidence.push({ evidenceId: "e2", sourceVersionId: "v2", quote: shared, start: 0, end: shared.length });
+  assert.equal(validateReport(report, context).findings[0]!.explanation, shared);
+  const fabricated = structuredClone(report);
+  fabricated.findings[0]!.evidence[1]!.quote = `${shared} Несуществующее продолжение.`;
+  assert.throws(() => validateReport(fabricated, context), /fabricated or mismatched evidence quote/);
+});
+
+test("a validated public legal quotation can overlap private reading without bypassing legal citation checks", () => {
+  const { report, context } = reportFixture();
+  const lawText = "Стороны обязаны определить порядок исполнения обязательств, сроки предоставления документов и способы направления уведомлений. Согласованные условия доводятся до сведения каждой стороны до подписания договора.";
+  context.readingContexts = [{ materialId: "m1", materialVersionId: "m1-v1", sourceVersionId: "v1", extractionVersion: "article-parser-1", contentHash: "private-hash", sourceUrl: "https://example.test/article", title: "Закрытая статья", authors: [], text: `${sourceText}\n\n${lawText}` }];
+  context.legalChunks.push({ id: "public-law", lawVersionId: "public-edition", actId: "test-act", title: "Искусственная открытая норма", article: "1", paragraph: "1", page: null, anchor: null, text: lawText, officialUrl: "https://adilet.zan.kz/rus/docs/test", validFrom: "2020-01-01", validTo: null, versionEstablished: true, textComplete: true, contentHash: "law-hash", topics: [] });
+  report.findings[0]!.explanation = lawText;
+  report.findings[0]!.legal = [{ chunkId: "public-law", lawVersionId: "public-edition", quote: lawText, start: 0, end: lawText.length, applicableAt: "2026-10-01" }];
+  report.findings[0]!.legal_conclusion = true;
+  assert.equal(validateReport(report, context).findings[0]!.explanation, lawText);
+  const fabricated = structuredClone(report);
+  fabricated.findings[0]!.legal[0]!.quote = `${lawText} Несуществующая норма.`;
+  assert.throws(() => validateReport(fabricated, context), /fabricated legal quote/);
+  context.legalChunks[0]!.validTo = "2020-12-31";
+  assert.throws(() => validateReport(report, context), /does not cover the event date/);
+});
+
+test("splitting private original across short entries or authored fields does not authorize reproduction", () => {
+  const privateParagraph = "Редакция получила подробное пояснение от представителя вымышленного подрядчика. Участник рассказал об истории обсуждения проекта, представленных письмах и позициях остальных участников. Эти сведения доступны для чтения и пересказа, но исходный абзац не разрешен для перепечатки.";
+  for (const split of ["gaps", "fields"] as const) {
+    const { report, context } = reportFixture();
+    context.readingContexts = [{ materialId: "m1", materialVersionId: "m1-v1", sourceVersionId: "v1", extractionVersion: "article-parser-1", contentHash: "private-hash", sourceUrl: "https://example.test/article", title: "Закрытая статья", authors: [], text: `${sourceText}\n\n${privateParagraph}` }];
+    // An uncited fragment may itself be private; its presence does not authorize a public reproduction.
+    context.evidence.push({ id: "uncited-private", materialId: "m1", sourceVersionId: "v1", extractionVersion: "private-parser-1", locator: "private:text", text: privateParagraph });
+    if (split === "gaps") {
+      report.coverage.gaps = [];
+      for (let start = 0; start < privateParagraph.length; start += 119) report.coverage.gaps.push(privateParagraph.slice(start, start + 119));
+      assert.ok(report.coverage.gaps.every(entry => entry.length <= 119));
+      assert.equal(report.coverage.gaps.join(""), privateParagraph);
+    } else {
+      report.findings[0]!.title = privateParagraph.slice(0, 100);
+      report.findings[0]!.explanation = privateParagraph.slice(100, 200);
+      assert.equal(report.findings[0]!.title.length, 100);
+      assert.equal(report.findings[0]!.explanation.length, 100);
+    }
+    assert.throws(() => validateReport(report, context), /reproduces non-public source reading text/);
+  }
+});
+
+test("isolated short shared wording is not substantive reproduction of private reading", () => {
+  const { report, context } = reportFixture();
+  const privateParagraph = "Редакция получила подробное пояснение от представителя вымышленного подрядчика. Участник рассказал об истории обсуждения проекта, представленных письмах и позициях остальных участников. Эти сведения доступны для чтения и пересказа, но исходный абзац не разрешен для перепечатки.";
+  context.readingContexts = [{ materialId: "m1", materialVersionId: "m1-v1", sourceVersionId: "v1", extractionVersion: "article-parser-1", contentHash: "private-hash", sourceUrl: "https://example.test/article", title: "Закрытая статья", authors: [], text: `${sourceText}\n\n${privateParagraph}` }];
+  report.findings[0]!.explanation = privateParagraph.slice(0, 50);
+  report.coverage.gaps = ["Самостоятельное изложение; исходный текст целиком не воспроизводится.", privateParagraph.slice(-45)];
+  assert.equal(validateReport(report, context).findings[0]!.explanation.length, 50);
 });

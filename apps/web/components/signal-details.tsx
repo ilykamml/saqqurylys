@@ -21,7 +21,7 @@ export function SignalDetails({ signal, version, materials, lang }: { signal: Si
     <h1>{t.signalTitle}: {signal.projectName}</h1>
     {signal.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}
     <Panel title={t.selectedVersion}>
-      <div className="badge-row"><Badge tone={version.risk.zone}>{version.risk.score} — {label(version.risk.zone, lang)}</Badge><Badge>{label(status, lang)}</Badge></div>
+      <div className="badge-row">{version.risk.score === 0 && version.risk.unknownCount >= 6 ? <Badge>{lang === "kz" ? "Мәлімет жеткіліксіз" : "Недостаточно данных"}</Badge> : <Badge tone={version.risk.zone}>{version.risk.score} — {label(version.risk.zone, lang)}</Badge>}<Badge>{label(status, lang)}</Badge></div>
       <Metadata rows={[
         { label: t.version, value: `${version.version} — ${version.id}` },
         { label: t.prepared, value: date(version.createdAt, lang) },

@@ -1,0 +1,35 @@
+.photo {
+  margin: 16px 0;
+  min-width: 0;
+}
+
+.image {
+  display: block;
+  width: 100%;
+  max-height: 320px;
+  aspect-ratio: 3 / 2;
+  object-fit: contain;
+  background: var(--surface, #f5f5f2);
+  border-radius: 4px;
+}
+
+.caption {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.caption small {
+  color: var(--muted, #6d716d);
+}
+
+.caption summary {
+  cursor: pointer;
+}
+
+.caption p {
+  margin: 6px 0;
+}

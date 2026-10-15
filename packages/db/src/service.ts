@@ -125,8 +125,10 @@ export async function getCatalog(filters: CatalogFilters = {}): Promise<CatalogR
     if (filters.basis && !project.basisKinds.includes(filters.basis as Project['basisKinds'][number])) return false;
     if (filters.factor && !project.risk?.factors.some(f => f.code === filters.factor && f.state === 'confirmed')) return false;
     if (filters.dataAvailability && project.dataAvailability !== filters.dataAvailability) return false;
+    if (filters.reportStatus && project.report.status !== filters.reportStatus) return false;
     return !search || [project.name,...project.formerNames,project.address,project.companyName,...project.participants.map(p => `${p.legalEntityName} ${p.bin}`)].join(' ').toLocaleLowerCase('ru').includes(search);
   });
+  visible.sort((a,b)=>{const byDate=a.updatedAt<b.updatedAt?-1:a.updatedAt>b.updatedAt?1:0;return (filters.sort==='updated_asc'?byDate:-byDate)||(a.id<b.id?-1:a.id>b.id?1:0);});
   return { items:visible.slice((page-1)*pageSize,page*pageSize).map(projectSummary),total:visible.length,page,pageSize,mode:state.dataset };
 }
 
@@ -436,7 +438,7 @@ export async function cancelJob(actor: Actor, value: string | {id?:string;jobId?
     audit(state,actor,'cancel_job',{type:'job',id:job.id},input.reason,before,job);
     return job;
   },{scope:{jobIds:[input.id||input.jobId||'']}});
-  if (!getConfig().demoMode) { const queued=await getQueue(result.kind==='analysis'?'analysis':'collector').getJob(result.id); if (queued && (await queued.getState())!=='active') await queued.remove(); }
+  if (!getConfig().demoMode) { const queued=await getQueue(result.kind==='analysis'?'analysis':result.payload.operation==='image'?'images':'collector').getJob(result.id); if (queued && (await queued.getState())!=='active') await queued.remove(); }
   return result;
 }
 export async function reviewSignal(actor: Actor, input: ReviewSignalInput): Promise<Signal> {

@@ -7,9 +7,11 @@ import { checkAnalysisReadiness, getAnalysisConfiguration } from "./config.js";
 import { redactSensitiveText } from "./privacy.js";
 import { storeSnapshot } from "./snapshot.js";
 
+export const EVE_RUNNER_VERSION = "eve-0.79.1-evidence-4";
+
 export class EveAnalysisRunner implements AnalysisRunner {
   readonly id = "eve";
-  readonly version = "eve-0.79.1-evidence-1";
+  readonly version = EVE_RUNNER_VERSION;
 
   async run(request: AnalysisRequest, prepared: PreparedAnalysis, options: Parameters<AnalysisRunner["run"]>[2]): Promise<AnalysisResult> {
     const config = await getAnalysisConfiguration();
@@ -54,6 +56,8 @@ export class EveAnalysisRunner implements AnalysisRunner {
           operation: "semantic_analysis_of_preparsed_data",
           subject: request.subject, scope: prepared.context.scope,
           sourceVersions: prepared.context.sourceVersions,
+          materials: prepared.context.materials,
+          privateReadingContexts: prepared.readingContexts.map(reading => ({ ...reading, publication: "not_permitted" })),
           facts: prepared.facts, excerpts, relevantLaw: prepared.relevantLaw,
           materialReports: prepared.context.materialReports.filter((report) => !previousSourceIds.size || !changedIds.size || report.source_versions.some((id) => changedIds.has(id))).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
           projectReports: (prepared.context.projectReports ?? []).filter((report) => !previousSourceIds.size || !changedIds.size || report.source_versions.some((id) => changedIds.has(id))).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),

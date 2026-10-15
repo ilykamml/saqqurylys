@@ -1,0 +1,221 @@
+import type { Provenance, SourceIdentityMatch, SourceRecord, SourceTarget } from "./types.js";
+
+interface Token { value: string; start: number; end: number }
+interface Span { start: number; end: number }
+
+const STRING_FIELDS = ["projectId", "companyId", "projectName", "city", "address"] as const;
+const LIST_FIELDS = ["projectAliases", "developerNames", "bins", "cadastralNumbers"] as const;
+const CITY_GROUPS = [
+  ["Усть-Каменогорск", "Усть-Каменогорске", "Усть-Каменогорска", "Өскемен", "Өскеменде", "Оскемен", "Оскемене", "Ускемен", "Oskemen", "Ust Kamenogorsk"],
+  ["Астана", "Астане", "Астаны", "Astana", "Нур-Султан", "Нур-Султане", "Нур-Султана", "Nur Sultan"],
+  ["Алматы", "Almaty", "Алма-Ата", "Алма-Ате", "Алма-Аты"],
+  ["Шымкент", "Шымкенте", "Шымкента", "Shymkent", "Чимкент", "Чимкенте"],
+  ["Караганда", "Караганде", "Караганды", "Қарағанды", "Karaganda"],
+  ["Актобе", "Ақтөбе", "Aktobe"], ["Атырау", "Atyrau"], ["Актау", "Ақтау", "Aktau"],
+  ["Павлодар", "Павлодаре", "Павлодара", "Pavlodar"], ["Семей", "Семее", "Семея", "Semey", "Семипалатинск", "Семипалатинске"],
+  ["Костанай", "Костанае", "Костаная", "Қостанай", "Kostanay"], ["Кокшетау", "Көкшетау", "Kokshetau"],
+  ["Петропавловск", "Петропавловске", "Петропавловска", "Петропавл", "Petropavlovsk"],
+  ["Тараз", "Таразе", "Тараза", "Taraz"], ["Талдыкорган", "Талдыкоргане", "Талдықорған", "Taldykorgan"],
+  ["Туркестан", "Туркестане", "Түркістан", "Turkistan"], ["Жезказган", "Жезказгане", "Жезқазған", "Zhezkazgan"],
+  ["Уральск", "Уральске", "Уральска", "Орал", "Oral", "Uralsk"], ["Кызылорда", "Кызылорде", "Қызылорда", "Kyzylorda"],
+];
+const ADDRESS_WORDS: Record<string, true> = Object.fromEntries(["пр", "просп", "проспект", "проспекте", "проспекта", "ул", "улица", "улице", "улицы", "д", "дом", "дома", "по", "адрес", "адресу", "даңғылы", "көшесі"].map((word) => [word, true]));
+
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseTarget(value: unknown): SourceTarget | undefined {
+  if (!object(value)) return undefined;
+  const target: SourceTarget = {};
+  for (const key of STRING_FIELDS) {
+    const field = value[key];
+    if (field === undefined) continue;
+    if (typeof field !== "string" || !field.trim() || field.length > 2_000) return undefined;
+    target[key] = field.trim();
+  }
+  for (const key of LIST_FIELDS) {
+    const field = value[key];
+    if (field === undefined) continue;
+    if (!Array.isArray(field) || field.length > 100 || !field.every((entry: unknown) => typeof entry === "string" && entry.trim().length > 0 && entry.length <= 2_000)) return undefined;
+    const entries: string[] = field.map((entry: string) => entry.trim());
+    if (key === "bins" && entries.some((entry) => !/^\d{12}$/.test(entry))) return undefined;
+    target[key] = [...new Set(entries)];
+  }
+  if (value.point !== undefined) {
+    if (!Array.isArray(value.point) || value.point.length !== 2 || !value.point.every(coordinate => typeof coordinate === "number" && Number.isFinite(coordinate))
+      || Math.abs(value.point[0]) > 180 || Math.abs(value.point[1]) > 90) return undefined;
+    target.point = [value.point[0], value.point[1]];
+  }
+  if (value.companies !== undefined) {
+    if (!Array.isArray(value.companies) || value.companies.length > 100) return undefined;
+    const companies: NonNullable<SourceTarget["companies"]> = [];
+    for (const entry of value.companies) {
+      if (!object(entry) || typeof entry.id !== "string" || !entry.id.trim() || entry.id.length > 2_000 ||
+        !Array.isArray(entry.names) || !entry.names.every((name: unknown) => typeof name === "string" && name.trim().length > 0 && name.length <= 2_000) ||
+        !Array.isArray(entry.bins) || !entry.bins.every((bin: unknown) => typeof bin === "string" && /^\d{12}$/.test(bin))) return undefined;
+      companies.push({ id: entry.id.trim(), names: entry.names.map((name: string) => name.trim()), bins: [...new Set<string>(entry.bins)] });
+    }
+    target.companies = companies;
+  }
+  return Object.keys(target).length ? target : undefined;
+}
+
+/** Targets are private query context, never source evidence. Invalid persisted shapes are not used. */
+export function sourceTargetFromRecord(record: SourceRecord): SourceTarget | undefined {
+  return parseTarget(record.data?.target);
+}
+
+function tokens(text: string): Token[] {
+  return [...text.matchAll(/[\p{L}]+|\p{N}+/gu)].map((match) => ({ value: match[0].normalize("NFKC").toLowerCase().replace(/ё/g, "е"), start: match.index, end: match.index + match[0].length }));
+}
+
+function phrases(haystack: Token[], value: string): Span[] {
+  const needle = tokens(value).map((token) => token.value);
+  if (!needle.length) return [];
+  const spans: Span[] = [];
+  for (let index = 0; index <= haystack.length - needle.length; index += 1) {
+    if (!needle.every((word, offset) => haystack[index + offset]!.value === word)) continue;
+    const first = haystack[index]!;
+    const last = haystack[index + needle.length - 1]!;
+    // Splitting letters and digits permits fused street/house notation, not partial entity names.
+    if (index > 0 && haystack[index - 1]!.end === first.start || index + needle.length < haystack.length && last.end === haystack[index + needle.length]!.start) continue;
+    spans.push({ start: first.start, end: last.end });
+  }
+  return spans;
+}
+
+export function cityAliases(city: string | undefined): string[] {
+  if (!city) return [];
+  const key = tokens(city).map((token) => token.value).join(" ");
+  return CITY_GROUPS.find((group) => group.some((alias) => tokens(alias).map((token) => token.value).join(" ") === key)) ?? [city];
+}
+
+function allSpans(haystack: Token[], names: string[]): Span[] {
+  return names.flatMap((name) => phrases(haystack, name));
+}
+
+function localSpan(text: string, span: Span): Span {
+  // Sentence/paragraph boundaries keep a second city's same-named project out of the match.
+  const start = Math.max(0, span.start - 400);
+  const end = Math.min(text.length, span.end + 400);
+  const window = text.slice(start, end);
+  const boundaries = [...window.matchAll(/\n\s*\n|[!?;]\s+|\.(?=\s+[А-ЯӘҒҚҢӨҰҮҺІA-Z])/gu)].filter((match) => {
+    if (match[0] !== ".") return true;
+    const preceding = /(\p{L}+)$/u.exec(window.slice(0, match.index))?.[1]?.toLowerCase();
+    return !preceding || preceding.length > 2 && !["просп", "им", "корп", "стр"].includes(preceding);
+  });
+  const before = boundaries.filter((match) => start + match.index < span.start).at(-1);
+  const after = boundaries.find((match) => start + match.index >= span.end);
+  return { start: before ? start + before.index + before[0].length : start, end: after ? start + after.index : end };
+}
+
+function inSpan(span: Span, scope: Span): boolean { return span.start >= scope.start && span.end <= scope.end; }
+
+interface AddressEvidence { exact: Span[]; conflicting: Span[] }
+function addressEvidence(text: string, haystack: Token[], address: string | undefined): AddressEvidence {
+  const empty: AddressEvidence = { exact: [], conflicting: [] };
+  if (!address) return empty;
+  const parts = tokens(address).filter((token) => !ADDRESS_WORDS[token.value] && !/^\p{L}$/u.test(token.value));
+  const house = parts.findIndex((token) => /^\d+$/.test(token.value));
+  if (house < 1) return empty;
+  const street = parts[house - 1]!.value;
+  const targetTail = address.slice(parts[house]!.start).normalize("NFKC").toLowerCase().replace(/[\s.,«»"']/g, "");
+  const targetHouse = /^\d+(?:[а-яa-z])?(?:\/\d+(?:[а-яa-z])?)?/u.exec(targetTail)?.[0];
+  if (!targetHouse) return empty;
+  for (let index = 0; index < haystack.length; index += 1) {
+    const start = haystack[index]!;
+    if (start.value !== street) continue;
+    let next = index + 1;
+    while (next < haystack.length && next < index + 5 && (ADDRESS_WORDS[haystack[next]!.value] || /^\p{L}$/u.test(haystack[next]!.value))) next += 1;
+    const number = haystack[next];
+    if (!number || !/^\d+$/.test(number.value) || number.start - start.end > 50 || /[\n;!?]/.test(text.slice(start.end, number.start))) continue;
+    const tail = text.slice(number.start, number.start + 24).normalize("NFKC").toLowerCase();
+    const actual = /^\d+(?:[а-яa-z])?(?:\s*\/\s*\d+(?:[а-яa-z])?)?/u.exec(tail)?.[0];
+    if (!actual) continue;
+    const span = { start: start.start, end: number.start + actual.length };
+    (actual.replace(/\s/g, "") === targetHouse ? empty.exact : empty.conflicting).push(span);
+  }
+  return empty;
+}
+
+/** Keep the distinctive name when an official card includes a residential descriptor. */
+export function projectSearchName(value: string): string {
+  return value.replace(/[«»"'“”„]/gu, " ").trim()
+    .replace(/^(?:МЖК|ЖК|жилой\s+комплекс|многоквартирный\s+жилой\s+комплекс)(?=\s|$)\s*/iu, "")
+    .replace(/\s+/gu, " ").trim();
+}
+
+/** Conservative row/article matching. Exact company identity is not evidence of a particular project. */
+export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: string): SourceIdentityMatch {
+  const target = parseTarget(input);
+  const evidence: Provenance[] = [];
+  const add = (span: Span) => {
+    const locator = `text:offset:${span.start}-${span.end}`;
+    if (!evidence.some((entry) => entry.locator === locator)) evidence.push({ sourceUrl, locator, quote: text.slice(span.start, span.end) });
+  };
+  const result = (status: SourceIdentityMatch["status"], reasons: string[], subject: SourceIdentityMatch["subject"] = null): SourceIdentityMatch => ({ status, subject, method: "programmatic", evidence, reasons });
+  if (!target) return result("ambiguous", ["Source target has no valid runtime shape."]);
+  const haystack = tokens(text);
+  const names = [...new Set([target.projectName, ...(target.projectAliases ?? [])]
+    .filter((name): name is string => Boolean(name)).flatMap((name) => [name, projectSearchName(name)]).filter(Boolean))];
+  const projectMentions = allSpans(haystack, names);
+  const cities = cityAliases(target.city);
+  const targetCities = allSpans(haystack, cities);
+  const otherCities = target.city ? CITY_GROUPS.filter((group) => !group.some((name) => cities.includes(name))).flatMap((group) => allSpans(haystack, group)) : [];
+  const addresses = addressEvidence(text, haystack, target.address);
+  const developerNames = [...(target.developerNames ?? []), ...(!target.projectId && !target.projectName ? (target.companies ?? []).flatMap((company) => company.names) : [])]
+    .map((name) => name.replace(/^\s*(?:ТОО|АО|ЖШС|LLP|LLC|JSC)(?=\s|[«"'])\s*/iu, ""));
+  const bins = [...new Set([...(target.bins ?? []), ...(target.companies ?? []).flatMap((company) => company.bins)])];
+  const binMentions = [...text.matchAll(/(?<!\d)\d{12}(?!\d)/g)];
+  const matchingBins = binMentions.filter((match) => bins.includes(match[0]));
+  const companyNames = allSpans(haystack, [...new Set([...developerNames, ...(target.companies ?? []).flatMap(company => company.names)]
+    .map(name => name.replace(/^\s*(?:ТОО|АО|ЖШС|LLP|LLC|JSC)(?=\s|[«"'])\s*/iu, "")))]);
+  let supported = false;
+  let conflicting = false;
+  for (const mention of [...projectMentions, ...addresses.exact]) {
+    const scope = localSpan(text, mention);
+    const local = text.slice(scope.start, scope.end);
+    const matchingCity = targetCities.some((span) => inSpan(span, scope));
+    const unnamedLocations = [...local.matchAll(/(?:^|[^\p{L}])(?:в|В|из|Из|городе|города|г\.)\s+([\p{Lu}][\p{L}]{2,}(?:-[\p{Lu}][\p{L}]+)*)/gu)]
+      .filter((match) => !["ТОО", "ЖК", "МЖК", "КЖК", "ВКО", "РК"].includes(match[1]!) && !cities.some((city) => phrases(tokens(match[1]!), city).length) && !names.some((name) => phrases(tokens(name), match[1]!).length));
+    const differentCity = otherCities.some((span) => inSpan(span, scope)) || Boolean(target.city && unnamedLocations.length);
+    const exactAddress = addresses.exact.some((span) => inSpan(span, scope));
+    const differentAddress = addresses.conflicting.some((span) => inSpan(span, scope));
+    const declaredDeveloper = /(?:застройщик(?:ом|а)?|девелопер(?:ом|а)?|developer)(?!\p{L})\s*(?::|[-—]|является|выступает)?\s*((?:(?:ТОО|АО|ЖШС|LLP|LLC)\s*)?[«"„][^»"“\n]+[»"“]|[^.;\n,]{3,100})/iu.exec(local);
+    // A name cut by the context window is incomplete evidence, not a different company.
+    if (declaredDeveloper && scope.end < text.length && declaredDeveloper.index + declaredDeveloper[0].length === local.length
+      && !/[»"“]$/u.test(declaredDeveloper[1]!) && !/[\n.;,]/u.test(text[scope.end]!)) {
+      add(scope); continue;
+    }
+    const differentDeveloper = Boolean(declaredDeveloper && developerNames.length && !developerNames.some((name) => phrases(tokens(declaredDeveloper[1]!), name).length));
+    const declaredBins = [...local.matchAll(/(?:БИН|BIN)\s*[:№-]?\s*(\d{12})(?!\d)/giu)];
+    const differentBin = Boolean(bins.length && declaredBins.length && !declaredBins.some((match) => bins.includes(match[1]!)));
+    const scopedCity = matchingCity || targetCities.length > 0 && otherCities.length === 0;
+    const specificProject = exactAddress && scopedCity || projectMentions.some((span) => inSpan(span, scope)) && (scopedCity || exactAddress);
+    if (differentAddress || differentDeveloper || differentBin || differentCity && !matchingCity) {
+      conflicting = true; add(scope); continue;
+    }
+    // Multiple local cities or an unscoped developer name cannot disambiguate a generic ЖК name.
+    if (specificProject && !differentCity && target.projectId) {
+      supported = true; add(scope);
+      if (!matchingCity && scopedCity) targetCities.forEach(add);
+    }
+    else add(mention);
+  }
+  if (supported && !conflicting) return result("matched", ["Project name or exact street/house is corroborated by source city/address context without conflicting local identity."], { type: "project", id: target.projectId! });
+  if (supported && conflicting) return result("ambiguous", ["The material contains competing same-name project contexts; no single project binding is safe."]);
+  if (matchingBins.length) {
+    matchingBins.forEach((match) => add({ start: match.index, end: match.index + match[0].length }));
+    const companyIds = [...new Set((target.companies ?? []).filter((company) => matchingBins.some((match) => company.bins.includes(match[0]))).map((company) => company.id))];
+    if (companyIds.length === 1) return result("matched", ["Exact 12-digit source BIN maps to the target's internal company ID, not its project."], { type: "company", id: companyIds[0]! });
+    if (companyIds.length > 1) return result("ambiguous", ["Several target companies occur in this material; no single company subject can represent it."]);
+    if (target.companyId && target.bins?.length === 1) return result("matched", ["Exact 12-digit target BIN identifies the company, not a project."], { type: "company", id: target.companyId });
+    return result("ambiguous", ["A target BIN occurs, but its internal company ID is not uniquely mapped; a project cannot be inferred from its developer alone."]);
+  }
+  companyNames.forEach(add);
+  if (conflicting) return result("unrelated", ["Same-name project has conflicting city, address, developer or BIN in its own source context."]);
+  if (projectMentions.length || addresses.exact.length || companyNames.length) return result("ambiguous", ["Name/address candidate lacks enough source-side identifiers to establish the target project or legal entity."]);
+  if (!names.length && !target.address && !bins.length && !developerNames.length) return result("ambiguous", ["Target contains no searchable identity identifiers."]);
+  return result("unrelated", ["No target project name, exact street/house, company name or BIN occurs in the supplied source text."]);
+}

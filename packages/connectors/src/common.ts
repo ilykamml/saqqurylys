@@ -2,6 +2,7 @@ import { DEFAULT_HTTP_LIMITS, defaultHttpClient } from "./http.js";
 import { canonicalUrl, contentHashes, normalizeText } from "./hash.js";
 import { decodeText, extractDocument, extractHtml } from "./extraction.js";
 import { extractStructuredFacts, parseSourceDate } from "./facts.js";
+import { extractHtmlImageCandidates } from "./image-candidates.js";
 import type { AdapterCapabilities, ConnectorContext, DiscoveryResult, FetchResult, MaterialKind, NormalizedSourceRecord, SourceAccess, SourceCoverage } from "./types.js";
 
 export function sourceAccess(status: SourceAccess["status"], message: string, extra: Partial<SourceAccess> = {}): SourceAccess {
@@ -32,7 +33,8 @@ export function parseJsonDocument(fetched: FetchResult): Record<string, unknown>
 export async function normalizeFetchedDocument(sourceId: string, fetched: FetchResult, kind: MaterialKind, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
   if (fetched.access.status !== "available" || !fetched.document) throw new Error(`Cannot normalize source access state ${fetched.access.status}`);
   const document = fetched.document;
-  const html = document.contentType.includes("html") ? extractHtml(decodeText(document.body), document.url) : undefined;
+  const htmlSource = document.contentType.includes("html") ? decodeText(document.body) : undefined;
+  const html = htmlSource !== undefined ? extractHtml(htmlSource, document.url) : undefined;
   const extraction = html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: document.filename,
     sourceUrl: document.url, signal: context?.signal });
   const facts = extractStructuredFacts({ text: extraction.text, sourceUrl: document.url, pages: extraction.pages });
@@ -51,6 +53,7 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     fetchedAt: document.fetchedAt, ...contentHashes(document.body, { text: extraction.text, dates: facts.dates, participants: facts.participants }, significant),
     parserVersion: extraction.parserVersion, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
     dates: facts.dates, participants: facts.participants, geometries: [],
+    imageCandidates: htmlSource !== undefined ? extractHtmlImageCandidates(htmlSource, document.url, { placement: kind === "project" ? "project_gallery" : kind === "advertisement" ? "advertisement" : kind === "news" ? "article" : "unknown" }) : [],
     provenance: [{ sourceUrl: document.url, locator: document.contentType.includes("html") ? "html:main" : "document" }],
     metadata: { contentType: document.contentType, filename: document.filename ?? null, finalUrl: document.url,
       language: extraction.language, needsOcrPages: extraction.needsOcrPages, ...(html ? { links: html.links, htmlMetadata: html.metadata } : {}) },

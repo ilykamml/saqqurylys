@@ -1,0 +1,292 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type pg from 'pg';
+import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult, type ImageReviewVerdict } from '../../../apps/analysis/src/image-review-contracts.js';
+import type { SourceImageCandidate } from '../../connectors/src/types.js';
+import { validatePublicUrl } from '../../connectors/src/http.js';
+import type { DurableJob, Project, Source } from '../../domain/src/index.js';
+import { computeImageFingerprint, findVisualMatches, verifyVisualDuplicate, type ImageFingerprint } from '../../images/src/index.js';
+import { getPool, transaction } from './client.js';
+import { storage } from './storage.js';
+
+export interface ImageAsset {
+  id: string;
+  sequence: string;
+  sha256: string;
+  storageKey: string;
+  mediaType: 'image/jpeg' | 'image/png' | 'image/webp';
+  byteLength: number;
+  width: number;
+  height: number;
+  fingerprint: ImageFingerprint;
+}
+interface AssetRow {
+  id: string; sequence: string; sha256: string; storage_key: string; media_type: ImageAsset['mediaType'];
+  byte_length: number; width: number; height: number; fingerprint: ImageFingerprint;
+}
+const assetColumns = 'id,sequence::text,sha256,storage_key,media_type,byte_length,width,height,fingerprint';
+const fingerprintPageSize = 32;
+const reviewLeaseMs = 5 * 60_000;
+type Queryable = pg.Pool | pg.PoolClient;
+function asset(row: AssetRow): ImageAsset {
+  return { id: row.id, sequence: row.sequence, sha256: row.sha256, storageKey: row.storage_key, mediaType: row.media_type,
+    byteLength: row.byte_length, width: row.width, height: row.height, fingerprint: row.fingerprint };
+}
+
+export async function readImageCollectionContext(projectId: string, sourceId: string, sourceVersionId: string): Promise<{ project: Project; source: Source; metadata: Record<string, unknown> } | null> {
+  const result = await getPool().query<{ project: Project; source: Source; metadata: Record<string, unknown> }>(
+    `SELECT p.payload AS project,s.payload AS source,v.payload->'metadata' AS metadata
+     FROM projects p JOIN source_versions v ON v.id=$3 JOIN sources s ON s.id=v.source_id
+     WHERE p.id=$1 AND p.dataset='production' AND p.redirected_to IS NULL
+       AND COALESCE(p.payload->>'synthetic','false') <> 'true' AND s.id=$2`, [projectId, sourceId, sourceVersionId]);
+  return result.rows[0] ?? null;
+}
+
+export interface ImageOrigin {
+  id: string;
+  projectId: string;
+  sourceId: string;
+  sourceVersionId: string;
+  sourceUrl: string;
+  imageUrl: string;
+  placement: SourceImageCandidate['placement'];
+  caption?: string;
+  alt?: string;
+  identityStatus: 'matched' | 'ambiguous';
+  nativeProjectGallery: boolean;
+  aiUsePermitted: boolean;
+  assetId: string | null;
+}
+
+/** Jobs and all of their distinct page locators are committed together, without loading accumulated state. */
+export async function persistImageCandidateJob(input: {
+  job: DurableJob; projectId: string; sourceVersionId: string; sourceUrl: string; candidates: SourceImageCandidate[];
+  identityStatus: ImageOrigin['identityStatus']; nativeProjectGallery: boolean; aiUsePermitted: boolean; publicDisplayPermitted: boolean; observedAt: string;
+}): Promise<boolean> {
+  return transaction(async client => {
+    const j = input.job;
+    const inserted = await client.query(`INSERT INTO jobs(id,dataset,kind,status,idempotency_key,subject_type,subject_id,source_id,region_id,input_version_ids,
+      attempts,max_attempts,progress,stage,error,created_at,started_at,finished_at,next_run_at,cancel_requested,dependencies,cost_usd,payload)
+      VALUES($1,'production',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT(idempotency_key) DO NOTHING`,
+    [j.id,j.kind,j.status,j.idempotencyKey,j.subject?.type,j.subject?.id,j.sourceId,j.regionId,j.inputVersionIds,j.attempts,j.maxAttempts,j.progress,
+      j.stage,j.error,j.createdAt,j.startedAt,j.finishedAt,j.nextRunAt,j.cancelRequested,j.dependencies,j.costUsd,JSON.stringify(j)]);
+    const previous = (await client.query<{ asset_id: string | null; observed_sha256: string | null; status: string }>(
+      'SELECT asset_id,observed_sha256,status FROM image_origins WHERE job_id=$1 ORDER BY id LIMIT 1', [j.id])).rows[0];
+    for (const candidate of input.candidates) {
+      const id = `image-origin-${createHash('sha256').update(JSON.stringify([j.id,candidate.url,candidate.provenance])).digest('hex')}`;
+      await client.query(`INSERT INTO image_origins(id,job_id,project_id,source_id,source_version_id,asset_id,source_url,image_url,provenance,placement,
+        caption,alt,author,declared_width,declared_height,identity_status,native_project_gallery,ai_use_permitted,public_display_permitted,observed_sha256,status,observed_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT(id) DO NOTHING`,
+      [id,j.id,input.projectId,j.sourceId,input.sourceVersionId,previous?.asset_id ?? null,candidate.provenance.sourceUrl || input.sourceUrl,candidate.url,
+        JSON.stringify(candidate.provenance),candidate.placement,candidate.caption ?? null,candidate.alt ?? null,candidate.author ?? null,candidate.width ?? null,
+        candidate.height ?? null,input.identityStatus,input.nativeProjectGallery && candidate.placement === 'project_gallery',input.aiUsePermitted,
+        input.publicDisplayPermitted,previous?.observed_sha256 ?? null,previous?.status ?? 'queued',input.observedAt]);
+    }
+    return inserted.rowCount === 1;
+  });
+}
+
+export async function readImageJobOrigins(jobId: string): Promise<ImageOrigin[]> {
+  const result = await getPool().query<{
+    id: string; project_id: string; source_id: string; source_version_id: string; source_url: string; image_url: string;
+    placement: ImageOrigin['placement']; caption: string | null; alt: string | null; identity_status: ImageOrigin['identityStatus'];
+    native_project_gallery: boolean; ai_use_permitted: boolean; asset_id: string | null;
+  }>(`SELECT id,project_id,source_id,source_version_id,source_url,image_url,placement,caption,alt,identity_status,native_project_gallery,ai_use_permitted,asset_id
+      FROM image_origins WHERE job_id=$1 ORDER BY native_project_gallery DESC,identity_status DESC,id`, [jobId]);
+  return result.rows.map(row => ({ id: row.id, projectId: row.project_id, sourceId: row.source_id, sourceVersionId: row.source_version_id,
+    sourceUrl: row.source_url, imageUrl: row.image_url, placement: row.placement, ...(row.caption ? { caption: row.caption } : {}),
+    ...(row.alt ? { alt: row.alt } : {}), identityStatus: row.identity_status, nativeProjectGallery: row.native_project_gallery,
+    aiUsePermitted: row.ai_use_permitted, assetId: row.asset_id }));
+}
+
+async function exactAsset(client: Queryable, sha256: string): Promise<ImageAsset | null> {
+  const result = await client.query<AssetRow>(`SELECT ${assetColumns.split(',').map(column => column === 'sequence::text' ? 'a.sequence::text' : `a.${column}`).join(',')}
+    FROM image_asset_hashes h JOIN image_assets a ON a.id=h.asset_id WHERE h.sha256=$1`, [sha256]);
+  return result.rows[0] ? asset(result.rows[0]) : null;
+}
+
+export interface CanonicalImageResult {
+  asset: ImageAsset;
+  duplicate: boolean;
+  method: string;
+  score: number;
+}
+
+/** Scan and geometric verification are outside the lock. Under the lock, a changed tail causes another optimistic scan. */
+export async function saveCanonicalImage(input: {
+  bytes: Uint8Array; mediaType: ImageAsset['mediaType']; originIds: string[];
+}, signal?: AbortSignal): Promise<CanonicalImageResult> {
+  if (!input.originIds.length) throw new Error('Изображение должно иметь сохранённое происхождение');
+  const hash = createHash('sha256').update(input.bytes).digest('hex');
+  let canonical = await exactAsset(getPool(), hash);
+  const fingerprint = canonical?.fingerprint ?? await computeImageFingerprint(input.bytes,signal);
+  if (!canonical && hash !== fingerprint.sha256) throw new Error('Отпечаток не соответствует исходному изображению');
+  let method = 'sha256';
+  let score = 1;
+  let scannedThrough = '0';
+  for (;;) {
+    signal?.throwIfAborted();
+    if (!canonical) {
+      const through = (await getPool().query<{ sequence: string }>("SELECT COALESCE(max(sequence),0)::text AS sequence FROM image_assets")).rows[0]!.sequence;
+      let cursor = scannedThrough;
+      while (BigInt(cursor) < BigInt(through)) {
+        signal?.throwIfAborted();
+        const page = await getPool().query<AssetRow>(`SELECT ${assetColumns} FROM image_assets
+          WHERE sequence>$1::bigint AND sequence<=$2::bigint ORDER BY sequence LIMIT $3`, [cursor,through,fingerprintPageSize]);
+        if (!page.rows.length) break;
+        const matches = await findVisualMatches(fingerprint, page.rows.map(row => ({ id: row.id, fingerprint: row.fingerprint })), signal);
+        for (const match of matches) {
+          const row = page.rows.find(item => item.id === match.id);
+          if (!row) throw new Error('Сравнение вернуло неизвестное изображение');
+          const original = await storage.get(row.storage_key);
+          const verified = await verifyVisualDuplicate(input.bytes, original, match, signal);
+          if (verified.duplicate) { canonical = asset(row); method = verified.method; score = verified.score; break; }
+        }
+        cursor = page.rows.at(-1)!.sequence;
+        if (canonical) break;
+      }
+      scannedThrough = through;
+    }
+    const decision = await transaction(async client => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('saq-canonical-image-assets'))");
+      signal?.throwIfAborted();
+      const exact = await exactAsset(client, hash);
+      if (exact) { canonical = exact; method = 'sha256'; score = 1; }
+      const currentSequence = (await client.query<{ sequence: string }>("SELECT COALESCE(max(sequence),0)::text AS sequence FROM image_assets")).rows[0]!.sequence;
+      if (!canonical && BigInt(currentSequence) > BigInt(scannedThrough)) return null;
+      const duplicate = canonical !== null;
+      if (!canonical) {
+        const stored = await storage.put(input.bytes, 'private');
+        if (stored.hash !== hash) throw new Error('Хранилище вернуло другой SHA-256');
+        const saved = await client.query<AssetRow>(`INSERT INTO image_assets(id,sha256,storage_key,media_type,byte_length,width,height,fingerprint)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${assetColumns}`,
+        [`image-${hash}`,hash,stored.key,input.mediaType,stored.byteLength,fingerprint.width,fingerprint.height,JSON.stringify(fingerprint)]);
+        canonical = asset(saved.rows[0]!);
+        method = 'original'; score = 1;
+      }
+      await client.query(`INSERT INTO image_asset_hashes(sha256,asset_id,match_method,match_score) VALUES($1,$2,$3,$4) ON CONFLICT(sha256) DO NOTHING`,
+        [hash,canonical.id,method,score]);
+      await client.query(`UPDATE image_origins SET asset_id=$2,observed_sha256=$3,status='stored',error=NULL,updated_at=now() WHERE id=ANY($1::text[])`,
+        [input.originIds,canonical.id,hash]);
+      return { asset: canonical, duplicate, method, score };
+    });
+    if (decision) return decision;
+  }
+}
+
+export async function setImageOriginStatus(jobId: string, status: 'reviewed' | 'failed' | 'blocked', error: string | null = null): Promise<void> {
+  await getPool().query('UPDATE image_origins SET status=$2,error=$3,updated_at=now() WHERE job_id=$1', [jobId,status,error]);
+}
+
+export type ImageReviewClaim = { status: 'cached'; result: ImageReviewResult }
+  | { status: 'busy'; retryAt: string } | { status: 'claimed'; token: string };
+export async function claimImageReview(projectId: string, assetId: string, originId: string, contextHash: string): Promise<ImageReviewClaim> {
+  if (!/^[a-f0-9]{64}$/.test(contextHash)) throw new Error('Некорректное проверочное значение контекста изображения');
+  return transaction(async client => {
+    const token = randomUUID();
+    const claim = await client.query(`INSERT INTO image_reviews(project_id,asset_id,model,policy_version,status,origin_id,claim_token,lease_until,context_hash)
+      VALUES($1,$2,$3,$4,'reviewing',$5,$6,now()+($7::integer * interval '1 millisecond'),$8)
+      ON CONFLICT(project_id,asset_id,model,policy_version) DO UPDATE SET status='reviewing',origin_id=EXCLUDED.origin_id,
+        claim_token=EXCLUDED.claim_token,lease_until=EXCLUDED.lease_until,context_hash=EXCLUDED.context_hash,error=NULL,updated_at=now()
+      WHERE image_reviews.status='failed' OR (image_reviews.status='reviewing' AND image_reviews.lease_until<=now())
+        OR (image_reviews.status='completed' AND image_reviews.relevance<>'project' AND image_reviews.context_hash IS DISTINCT FROM EXCLUDED.context_hash)
+      RETURNING claim_token`,
+    [projectId,assetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,originId,token,reviewLeaseMs,contextHash]);
+    if (claim.rowCount) return { status: 'claimed', token };
+    const row = (await client.query<{ status: string; result: ImageReviewResult | null; lease_until: Date }>(
+      'SELECT status,result,lease_until FROM image_reviews WHERE project_id=$1 AND asset_id=$2 AND model=$3 AND policy_version=$4',
+      [projectId,assetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION])).rows[0]!;
+    return row.status === 'completed' && row.result ? { status: 'cached', result: row.result }
+      : { status: 'busy', retryAt: row.lease_until.toISOString() };
+  });
+}
+export async function completeImageReview(projectId: string, assetId: string, token: string, result: ImageReviewResult): Promise<void> {
+  if (result.model !== IMAGE_REVIEW_MODEL || result.policyVersion !== IMAGE_REVIEW_POLICY_VERSION) throw new Error('Модель или политика оценки изображения изменилась');
+  const verdict = result.verdict;
+  const saved = await getPool().query(`UPDATE image_reviews SET status='completed',relevance=$6,category=$7,beauty_score=$8,confidence=$9,result=$10,
+    error=NULL,claim_token=NULL,lease_until=NULL,updated_at=now() WHERE project_id=$1 AND asset_id=$2 AND model=$3 AND policy_version=$4 AND claim_token=$5`,
+  [projectId,assetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,token,verdict.relevance,verdict.category,verdict.beautyScore,verdict.confidence,JSON.stringify(result)]);
+  if (saved.rowCount !== 1) throw new Error('Потеряна аренда оценки изображения');
+}
+export async function failImageReview(projectId: string, assetId: string, token: string, error: string): Promise<void> {
+  await getPool().query(`UPDATE image_reviews SET status='failed',error=$6,claim_token=NULL,lease_until=NULL,updated_at=now()
+    WHERE project_id=$1 AND asset_id=$2 AND model=$3 AND policy_version=$4 AND claim_token=$5`,
+  [projectId,assetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,token,error]);
+}
+
+export async function readImageReferenceAssets(projectId: string, exceptAssetId: string): Promise<ImageAsset[]> {
+  const result = await getPool().query<AssetRow>(`SELECT ${assetColumns.split(',').map(column => column === 'sequence::text' ? 'a.sequence::text' : `a.${column}`).join(',')}
+    FROM image_assets a JOIN image_reviews r ON r.asset_id=a.id
+    WHERE r.project_id=$1 AND a.id<>$2 AND r.model=$3 AND r.policy_version=$4 AND r.status='completed' AND r.relevance='project'
+      AND EXISTS(SELECT 1 FROM image_origins o JOIN sources s ON s.id=o.source_id
+        WHERE o.asset_id=a.id AND o.project_id=$1 AND o.native_project_gallery AND o.identity_status='matched' AND o.ai_use_permitted
+          AND COALESCE(s.payload->'config'->>'aiUse','true') <> 'false'
+          AND (s.adapter_id NOT IN ('telegram-web','google-ads','meta-ads') OR s.payload->'config'->>'aiUse'='true'))
+    ORDER BY r.beauty_score DESC,a.id LIMIT 2`, [projectId,exceptAssetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION]);
+  return result.rows.map(asset);
+}
+
+/** Public attribution never includes the CDN URL (which may expire), fragments or credentials. */
+function safeAttributionUrl(value: string): string | null {
+  try {
+    const url = validatePublicUrl(value);
+    if (/\/(?:bot\d+:|token\/|session\/)/i.test(url.pathname)) return null;
+    for (const name of [...url.searchParams.keys()]) {
+      if (/token|secret|password|cookie|session|auth|api.?key|signature|credential|expires|policy|^sig$|^key$/i.test(name)) url.searchParams.delete(name);
+    }
+    return url.toString();
+  } catch { return null; }
+}
+const publicImagePermissionSql = `p.payload->>'identityStatus'='confirmed'
+  AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)
+  AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
+  AND EXISTS(SELECT 1 FROM image_origins origin JOIN sources source ON source.id=origin.source_id
+    WHERE origin.project_id=p.id AND origin.asset_id=a.id AND origin.public_display_permitted
+      AND origin.observed_sha256=a.sha256 AND source.payload->'config'->>'publicDisplay'='true')`;
+
+export interface AcceptedProjectImage {
+  id: string;
+  width: number;
+  height: number;
+  category: ImageReviewVerdict['category'];
+  beautyScore: number;
+  confidence: number;
+  reviewedAt: string;
+  publication: 'public' | 'metadata_only';
+  imageUrl: string | null;
+  origins: { sourceId: string; sourceName: string; sourceUrl: string | null; rights: string; observedAt: string }[];
+}
+export async function listAcceptedProjectImages(projectId: string, options: { page?: number; pageSize?: number } = {}): Promise<{
+  items: AcceptedProjectImage[]; total: number; page: number; pageSize: number;
+}> {
+  const requestedPage = options.page ?? 1;
+  const requestedSize = options.pageSize ?? 24;
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const pageSize = Number.isFinite(requestedSize) ? Math.min(100,Math.max(1,Math.floor(requestedSize))) : 24;
+  const parameters = [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION];
+  const where = `r.project_id=$1 AND r.model=$2 AND r.policy_version=$3 AND r.status='completed' AND r.relevance='project'
+    AND p.dataset='production' AND p.redirected_to IS NULL AND COALESCE(p.payload->>'synthetic','false') <> 'true'`;
+  const total = (await getPool().query<{ total: number }>(`SELECT count(*)::integer AS total FROM image_reviews r JOIN projects p ON p.id=r.project_id WHERE ${where}`, parameters)).rows[0]!.total;
+  const selected = await getPool().query<{ id: string; width: number; height: number; category: ImageReviewVerdict['category']; beauty_score: number; confidence: number; result: ImageReviewResult; publishable: boolean }>(
+    `SELECT a.id,a.width,a.height,r.category,r.beauty_score,r.confidence,r.result,(${publicImagePermissionSql}) AS publishable FROM image_reviews r
+     JOIN projects p ON p.id=r.project_id JOIN image_assets a ON a.id=r.asset_id WHERE ${where}
+     ORDER BY r.beauty_score DESC,a.id ASC LIMIT $4 OFFSET $5`, [...parameters,pageSize,(page-1)*pageSize]);
+  const origins = selected.rows.length ? (await getPool().query<{ asset_id: string; source_id: string; name: string; source_url: string; rights: string; observed_at: Date }>(
+    `SELECT o.asset_id,o.source_id,s.name,o.source_url,s.rights,min(o.observed_at) AS observed_at FROM image_origins o JOIN sources s ON s.id=o.source_id
+     WHERE o.project_id=$1 AND o.asset_id=ANY($2::text[]) GROUP BY o.asset_id,o.source_id,s.name,o.source_url,s.rights ORDER BY o.asset_id,o.source_id,o.source_url`, [projectId,selected.rows.map(row => row.id)])).rows : [];
+  return { items: selected.rows.map(row => ({ id: row.id, width: row.width, height: row.height, category: row.category,
+    beautyScore: row.beauty_score, confidence: row.confidence, reviewedAt: row.result.reviewedAt, publication: row.publishable ? 'public' : 'metadata_only',
+    imageUrl: row.publishable ? `/api/images/${encodeURIComponent(projectId)}/${encodeURIComponent(row.id)}` : null,
+    origins: origins.filter(origin => origin.asset_id === row.id).map(origin => ({ sourceId: origin.source_id, sourceName: origin.name,
+      sourceUrl: safeAttributionUrl(origin.source_url), rights: origin.rights, observedAt: origin.observed_at.toISOString() })) })), total, page, pageSize };
+}
+
+/** A visual duplicate's permission cannot publish a different canonical crop or an unlicensed original. */
+export async function readPublicProjectImage(projectId: string, imageId: string): Promise<{ bytes: Uint8Array; mediaType: ImageAsset['mediaType'] } | null> {
+  const selected = await getPool().query<{ storage_key: string; media_type: ImageAsset['mediaType'] }>(
+    `SELECT a.storage_key,a.media_type FROM image_reviews r JOIN projects p ON p.id=r.project_id JOIN image_assets a ON a.id=r.asset_id
+     WHERE p.id=$1 AND a.id=$4 AND r.model=$2 AND r.policy_version=$3 AND r.status='completed' AND r.relevance='project'
+       AND p.dataset='production' AND p.redirected_to IS NULL AND COALESCE(p.payload->>'synthetic','false') <> 'true'
+       AND ${publicImagePermissionSql} LIMIT 1`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
+  const row = selected.rows[0];
+  return row ? { bytes: await storage.get(row.storage_key), mediaType: row.media_type } : null;
+}

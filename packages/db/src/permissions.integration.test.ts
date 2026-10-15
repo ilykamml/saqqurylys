@@ -7,7 +7,7 @@ import test from 'node:test';
 import pg from 'pg';
 import { requireDatabaseUrl } from '../../config/src/index.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
-import { createSources } from '../../domain/src/demo.js';
+import { createSources } from '../../domain/src/sources.js';
 
 function document(sourceId: string, externalId: string, text: string, metadata: Record<string, unknown>): NormalizedSourceRecord {
   const hash = createHash('sha256').update(text).digest('hex');

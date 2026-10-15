@@ -122,6 +122,26 @@ export function validateReport(value: unknown, context: AnalysisContext): Analys
     publicTexts.push(report.coverage.earliest_event_at);
   }
   if (publicTexts.some(text => hasSensitiveData(text, context.scope.companyBins))) issues.push("public report exposes personal identifiers or contacts");
+  // Only already-valid cited sources authorize reproduction; publication separately checks that evidence is public.
+  const citedEvidenceIds = new Set(report.findings.flatMap(finding => finding.evidence.filter(citation => !validateEvidenceCitation(citation, context.evidence)).map(citation => citation.evidenceId)));
+  const citedLegalIds = new Set(report.findings.flatMap(finding => finding.legal.filter(citation => !validateLegalCitation(citation, context.legalChunks)).map(citation => citation.chunkId)));
+  const allowed = [
+    ...context.evidence.filter(fragment => citedEvidenceIds.has(fragment.id)).map(fragment => fragment.text),
+    ...context.legalChunks.filter(chunk => citedLegalIds.has(chunk.id)).map(chunk => chunk.text),
+  ].map(text => text.replace(/\s+/gu, " "));
+  // Entries can split in the middle of a word or at whitespace; neither boundary grants reproduction rights.
+  const authoredTexts = [...publicTexts, publicTexts.join(" "), publicTexts.join("")].map(text => text.replace(/\s+/gu, " "));
+  for (const reading of context.readingContexts) {
+    const original = reading.text.replace(/\s+/gu, " ");
+    const copied = authoredTexts.some(authored => {
+      for (let start = 0; start + 120 <= authored.length; start += 60) {
+        const passage = authored.slice(start, start + 120);
+        if (original.includes(passage) && !allowed.some(quote => quote.includes(passage))) return true;
+      }
+      return false;
+    });
+    if (copied) issues.push("public report reproduces non-public source reading text");
+  }
   if (issues.length) throw new ReportValidationError(issues);
   return report;
 }

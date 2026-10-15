@@ -1,0 +1,386 @@
+import { createHash } from 'node:crypto';
+import { getConfig } from '../../../packages/config/src/index.js';
+import { getAdapter } from '../../../packages/connectors/src/index.js';
+import { matchSourceTarget, projectSearchName } from '../../../packages/connectors/src/entity-match.js';
+import type { ConnectorContext, NormalizedSourceRecord, SourceAccess, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
+import type { DurableJob, Source } from '../../../packages/domain/src/index.js';
+import { getPool } from '../../../packages/db/src/client.js';
+import { createJobInState, dispatchPendingJobs, enqueueAnalysisInState, setJobState } from '../../../packages/db/src/queue.js';
+import { readJob } from '../../../packages/db/src/reads.js';
+import { mutateState, readState } from '../../../packages/db/src/state.js';
+import { recordSourceAccess, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
+import { mayUseMaterialInAi } from '../../../packages/db/src/ai-permissions.js';
+import { sourceIdentityChecksSchema } from '../../../packages/db/src/source-links.js';
+import { isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchAnalysisSucceeded, researchDetail, researchProgress, researchReportOutcome } from '../../../packages/db/src/research-requests.js';
+import { createConnectorContext } from './context.js';
+import { companyTarget, discoveryDefaults, projectTarget, storedDiscoveryDocumentSchema, type StoredDiscoveryDocument } from './targets.js';
+import { storage } from '../../../packages/db/src/storage.js';
+
+export const RESEARCH_LIMITS = { sourceTimeoutMs: 35_000, requestTimeoutMs: 12_000, requestsPerSource: 12, recordsPerSource: 4, nativeRecords: 8 } as const;
+const fastAdapters: Record<string, true> = { 'homeportal-search': true, 'public-web-search': true, 'google-news': true, 'gdelt-news': true };
+export interface ResearchIngestOptions { requestId: string; sourceJobId: string; regionId: string; target: SourceTarget; nativeUnique?: boolean; nativeCityId?: string; nativeExpectedName?: string }
+export type ResearchIngest = (source: Source, context: ConnectorContext, record: SourceRecord, options: ResearchIngestOptions, recordSaved: (saved: IngestSourceResult) => Promise<void>) => Promise<{ access: SourceAccess; saved?: IngestSourceResult; attachments?: SourceRecord[]; target?: SourceTarget }>;
+
+interface QueuedResearchRecord { record: SourceRecord; discoveryDocument?: StoredDiscoveryDocument; nativeUnique?: boolean }
+type ResearchSerializeRecords = (records: SourceRecord[]) => Promise<QueuedResearchRecord[]>;
+interface ResearchSourceProgress {
+  materials: string[]; targets?: SourceTarget[]; targetIndex: number; cursor?: string; targetDone: boolean;
+  pendingRecords: QueuedResearchRecord[]; seenRecordIds: string[]; access?: SourceAccess;
+  nativeExactIds: string[]; nativeCandidate?: QueuedResearchRecord; nativeIncomplete: boolean; nativeConfirmationQueued: boolean;
+}
+const phasePattern = /(?:очеред[ьи]|этап)\s*(?:№\s*)?(\d+|[IVX]+)(?![\p{L}\p{N}])|(\d+)\s*[-–—]?\s*(?:я|ая|й|ый)?\s*(?:очеред[ьи]|этап)/iu;
+const romanPhases: Record<string, string> = { I: '1', II: '2', III: '3', IV: '4', V: '5', VI: '6', VII: '7', VIII: '8', IX: '9', X: '10' };
+
+/** Phase evidence is local to the target's own mentions, not to unrelated projects elsewhere in an article. */
+export function guardResearchPhase(normalized: Pick<NormalizedSourceRecord, 'identity' | 'text' | 'title' | 'url'>, target: SourceTarget): void {
+  if (normalized.identity?.status !== 'matched' || normalized.identity.subject?.type !== 'project') return;
+  const requested = phasePattern.exec(target.projectName ?? '');
+  const requestedNumber = requested ? (requested[1] ?? requested[2])!.toUpperCase() : undefined;
+  const expected = requestedNumber ? romanPhases[requestedNumber] ?? requestedNumber : undefined;
+  const nameScope: SourceTarget = { projectId: target.projectId, projectName: target.projectName, projectAliases: target.projectAliases, address: target.address };
+  const contexts: string[] = [];
+  for (const text of [normalized.title, normalized.text]) {
+    const checked = matchSourceTarget(text, target, normalized.url);
+    for (const evidence of checked.evidence) {
+      if (!evidence.quote || !matchSourceTarget(evidence.quote, nameScope, normalized.url).evidence.length) continue;
+      let context = evidence.quote;
+      const range = /^text:offset:(\d+)-(\d+)$/.exec(evidence.locator);
+      if (range) {
+        // A following "Очередь 2..." sentence still describes this mention; "ЖК Другой..." does not.
+        const following = text.slice(Number(range[2]), Number(range[2]) + 250);
+        const attached = /^[.!?;:—–,\s-]*(?:(?:\d+\s*[-–—]?\s*(?:я|ая|й|ый)?\s*(?:очеред[ьи]|этап))|(?:(?:очеред[ьи]|этап)\s*(?:№\s*)?(?:\d+|[IVX]+)))[^.!?\n]*/iu.exec(following);
+        if (attached && !/(?:ЖК|МЖК|жилой\s+комплекс)(?!\p{L})/iu.test(attached[0])) context += attached[0];
+      }
+      for (const section of context.split(/(?=(?<!\p{L})(?:ЖК|МЖК|жилой\s+комплекс)(?!\p{L}))/iu)) {
+        if (matchSourceTarget(section, nameScope, normalized.url).evidence.length) contexts.push(section);
+      }
+    }
+  }
+  if (contexts.some(context => {
+    const declared = phasePattern.exec(context);
+    if (!declared) return false;
+    const number = (declared[1] ?? declared[2])!.toUpperCase();
+    return (romanPhases[number] ?? number) !== expected;
+  })) normalized.identity = { ...normalized.identity, status: 'ambiguous', subject: null, reasons: [...normalized.identity.reasons, 'Источник относится к другой или отдельно названной очереди; совпадение общего названия не объединяет этапы.'] };
+}
+
+/** Native IDs and source-side city distinguish a discovered object from a same-name/phase candidate. */
+export async function prepareResearchNormalized(normalized: NormalizedSourceRecord, options: ResearchIngestOptions): Promise<SourceTarget> {
+  normalized.metadata.researchRequestId = options.requestId;
+  const native = ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId) && !!normalized.project;
+  const sourceCity = normalized.metadata.sourceCity;
+  const sourceCityId = sourceCity && typeof sourceCity === 'object' && 'id' in sourceCity ? String(sourceCity.id) : undefined;
+  const exactName = (name: string) => projectSearchName(name).normalize('NFKC').toLocaleLowerCase('ru').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  if (native && (!options.nativeUnique || !options.nativeCityId || sourceCityId !== options.nativeCityId || exactName(normalized.project!.name) !== exactName(options.nativeExpectedName ?? options.target.projectName ?? ''))) {
+    normalized.identity = { status: 'ambiguous', subject: null, method: 'programmatic', evidence: normalized.provenance.filter(item => item.quote && normalized.text.includes(item.quote)), reasons: ['Карточка сохранена как кандидат: единственный точный объект и его город не подтверждены источником.'] };
+    return options.target;
+  }
+  const root = await readJob(options.requestId);
+  if (!root || !isResearchRequest(root) || typeof root.payload.projectId !== 'string') throw new Error('Предмет исследования не найден');
+  const current = await readState({ collectionSubject: { type: 'project', id: root.payload.projectId } });
+  const currentProject = current.projects.find(project => project.id === root.payload.projectId && !project.redirectedTo);
+  if (!currentProject) throw new Error('Текущий предмет исследования не найден');
+  let target = projectTarget(currentProject, current.companies);
+  if (!native) {
+    const previous = normalized.identity;
+    if (options.target.companyId && !options.target.projectId) {
+      const company = current.companies.find(company => company.id === options.target.companyId && target.companies?.some(mapping => mapping.id === company.id));
+      if (company) target = companyTarget(company, current.regions.find(city => city.id === options.regionId));
+    }
+    const sameModelContext = previous?.method === 'model' && JSON.stringify(options.target) === JSON.stringify(target);
+    if (!previous || previous.status === 'matched' && !sameModelContext) normalized.identity = matchSourceTarget(normalized.text, target, normalized.url);
+    guardResearchPhase(normalized, target);
+    return target;
+  }
+  const previous = await getPool().query<{ project_id: string }>("SELECT DISTINCT r.project_id FROM source_records r JOIN projects p ON p.id=r.project_id WHERE r.dataset='production' AND r.source_id IN ('homeportal-search','homeportal-detail') AND r.external_id=$1 AND p.city_id=$2 AND p.redirected_to IS NULL", [normalized.externalId, options.regionId]);
+  if (previous.rows.length === 1 && previous.rows[0]!.project_id !== target.projectId) {
+    const canonicalId = previous.rows[0]!.project_id;
+    const canonical = await readState({ collectionSubject: { type: 'project', id: canonicalId } });
+    const project = canonical.projects.find(project => project.id === canonicalId);
+    if (project) {
+      target = projectTarget(project, canonical.companies);
+      await mutateState(state => {
+        const root = state.jobs.find(job => job.id === options.requestId)!;
+        const pending = state.projects.find(project => project.id === currentProject.id);
+        const actual = state.projects.find(project => project.id === canonicalId)!;
+        root.payload.projectId = canonicalId;
+        if (pending?.id.startsWith('project-research-')) {
+          pending.redirectedTo = canonicalId;
+          for (const material of state.materials) for (const link of material.links.filter(link => link.confirmed && link.subject.type === 'project' && link.subject.id === pending.id)) {
+            const version = material.versions.find(version => version.id === material.currentVersionId);
+            const checks = sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
+            const prior = checks.success && material.metadata.identityContentHash === version?.significantHash ? checks.data[`project:${pending.id}`] : undefined;
+            const texts = [...(prior?.evidence.flatMap(evidence => evidence.quote ? [evidence.quote] : []) ?? []), ...(version ? [version.text] : [])];
+            let match: NormalizedSourceRecord['identity'];
+            for (const text of texts) {
+              const scoped = { text, title: material.title, url: material.url ?? normalized.url, identity: matchSourceTarget(text, target, material.url ?? normalized.url) };
+              guardResearchPhase(scoped, target);
+              if (scoped.identity.status === 'matched' && scoped.identity.subject?.type === 'project' && scoped.identity.subject.id === canonicalId) { match = scoped.identity; break; }
+            }
+            if (match?.status === 'matched' && match.subject?.type === 'project' && match.subject.id === canonicalId) {
+              const existing = material.links.find(other => other.id !== link.id && other.subject.type === 'project' && other.subject.id === canonicalId && other.confirmed);
+              if (existing) material.links = material.links.filter(other => other.id !== link.id);
+              else { link.subject.id = canonicalId; link.basis = `auto:source-identity:programmatic ${match.reasons.join('; ')}`; }
+              if (!actual.materialIds.includes(material.id)) actual.materialIds.push(material.id);
+              if (checks.success) {
+                const updated = { ...checks.data };
+                delete updated[`project:${pending.id}`];
+                updated[`project:${canonicalId}`] = match;
+                material.metadata.identityChecks = updated;
+              }
+              for (const record of state.records.filter(record => record.materialId === material.id && record.projectId === pending.id)) record.projectId = canonicalId;
+              const source = state.sources.find(source => source.id === material.sourceId);
+              if (version && source && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata })) {
+                const analysis = enqueueAnalysisInState(state, { type: 'material', id: material.id }, [version.sourceVersionId], { immediate: true });
+                analysis.payload.critical = true; analysis.payload.researchRequestId = options.requestId;
+              }
+            } else {
+              link.confirmed = false;
+              for (const record of state.records.filter(record => record.materialId === material.id && record.projectId === pending.id)) record.projectId = null;
+            }
+          }
+        }
+      }, { scope: { jobIds: [options.requestId], projectIds: [currentProject.id, canonicalId] } });
+    }
+  }
+  normalized.identity = { status: 'matched', subject: { type: 'project', id: target.projectId! }, method: 'programmatic',
+    evidence: [{ sourceUrl: normalized.url, locator: 'json:$.data.basicData.name', quote: normalized.project!.name }],
+    reasons: [`Единственная точная карточка Homeportal ${normalized.externalId}; город источника ${sourceCityId}; этапы и похожие названия не объединены.`] };
+  normalized.metadata.researchNativeIdentityConfirmed = true;
+  return target;
+}
+
+export async function runResearchCoordinator(job: DurableJob): Promise<unknown> {
+  await setJobState(job.id, { status: 'running', stage: 'research-planning', error: null });
+  await mutateState(state => {
+    const root = state.jobs.find(candidate => candidate.id === job.id)!;
+    const progress = researchProgress(root);
+    if (!progress.planned) {
+      const request = root.payload.request as { cityId: string; website?: string };
+      const origins = new Set<string>();
+      const sources = state.sources.filter(source => {
+        if (!source.enabled || !source.discoveryEnabled || source.config.searchable === false) return false;
+        const origin = String(source.config.sharedOrigin ?? source.id);
+        if (origins.has(origin)) return false;
+        origins.add(origin);
+        return true;
+      })
+        .sort((a, b) => (a.adapterId === 'homeportal-search' ? 0 : a.adapterId === 'public-web-search' ? 1 : fastAdapters[a.adapterId] ? 2 : 3) - (b.adapterId === 'homeportal-search' ? 0 : b.adapterId === 'public-web-search' ? 1 : fastAdapters[b.adapterId] ? 2 : 3));
+      const native = sources.some(source => source.adapterId === 'homeportal-search');
+      const sourceJobIds: string[] = [];
+      for (const source of sources) {
+        const fast = fastAdapters[source.adapterId] === true;
+        const child = createJobInState(state, { kind: 'discovery', key: `research-source-${root.id}-${source.id}`, subject: root.subject, sourceId: source.id, regionId: request.cityId,
+          payload: { operation: 'research-source', researchRequestId: root.id, critical: true, ...(fast ? { fast: true } : {}) } });
+        sourceJobIds.push(child.id);
+        if (!fast && native) { child.status = 'waiting'; child.stage = 'waiting-native'; }
+      }
+      root.payload.sourceJobIds = sourceJobIds;
+      progress.planned = true; progress.expanded = !native;
+      progress.status = sources.length ? 'collecting' : 'failed';
+      if (!sources.length) { progress.finishedAt = new Date().toISOString(); root.error = 'Нет включенных источников автоматического исследования'; }
+    }
+    root.result = progress; root.status = progress.finishedAt ? 'failed' : 'waiting'; root.stage = 'research'; root.finishedAt = progress.finishedAt;
+  }, { scope: { jobIds: [job.id] } });
+  await dispatchPendingJobs();
+  return { researchRequestId: job.id, planned: true };
+}
+
+/** Each bounded pass checkpoints its own source cursor and records; first materials do not wait for pagination. */
+export async function runResearchSource(job: DurableJob, ingest: ResearchIngest, serialize: ResearchSerializeRecords, parentSignal?: AbortSignal): Promise<unknown> {
+  const requestId = String(job.payload.researchRequestId);
+  const snapshot = await loadResearchSnapshot(requestId);
+  if (!snapshot) throw new Error('Запрос исследования не найден');
+  if (snapshot.root.cancelRequested || snapshot.root.status === 'cancelled') { await setJobState(job.id, { status: 'cancelled' }); return { cancelled: true }; }
+  const source = snapshot.state.sources.find(source => source.id === job.sourceId);
+  const adapter = source && getAdapter(source.adapterId);
+  if (!source) throw new Error('Источник исследования не найден');
+  await setJobState(job.id, { status: 'running', stage: 'discovering', error: null });
+  const previous = (await readJob(job.id))?.result as Partial<ResearchSourceProgress> | null;
+  const progress: ResearchSourceProgress = { materials: [], targetIndex: 0, targetDone: false, pendingRecords: [], seenRecordIds: [],
+    nativeExactIds: [], nativeIncomplete: false, nativeConfirmationQueued: false, ...previous };
+  const access = (status: SourceAccess['status'], message: string): SourceAccess => ({ status, message, checkedAt: new Date().toISOString() });
+  const finish = async (outcome: SourceAccess) => {
+    progress.access = outcome;
+    const status = outcome.status === 'available' ? 'completed' : ['needs_configuration', 'needs_authentication'].includes(outcome.status) ? 'needs_configuration'
+      : ['permission_required', 'needs_user_action', 'forbidden'].includes(outcome.status) ? 'needs_user_action' : ['no_coverage', 'not_found', 'unsupported', 'unavailable', 'rate_limited'].includes(outcome.status) ? 'waiting' : 'failed';
+    await recordSourceAccess(source.id, outcome);
+    await setJobState(job.id, { status, stage: 'source-finished', progress: 100, error: outcome.status === 'available' ? null : outcome.message, result: progress });
+    await reconcileResearchRequest(requestId);
+    await dispatchPendingJobs();
+    return progress;
+  };
+  const continueLater = async () => {
+    await setJobState(job.id, { status: 'queued', stage: 'source-pagination', nextRunAt: new Date(Date.now() + source.schedule.minDelayMs).toISOString(), result: progress, error: null });
+    await reconcileResearchRequest(requestId);
+    await dispatchPendingJobs();
+    return progress;
+  };
+  const recordSaved = async (saved: IngestSourceResult) => {
+    if (!progress.materials.includes(saved.materialId)) progress.materials.push(saved.materialId);
+    await recordResearchMaterial(requestId, job.id, saved);
+    await dispatchPendingJobs();
+  };
+  if (!source.enabled || !source.discoveryEnabled) return finish(access('no_coverage', 'Источник выключен в настройках'));
+  if (!adapter || !adapter.capabilities.discovery) return finish(access('unsupported', 'Исполняемый адаптер поиска не зарегистрирован'));
+  if (source.config.automatedCollection !== true) return finish(access('permission_required', 'Автоматический сбор не разрешен настройками источника'));
+  if (!source.coverage.some(coverage => coverage.regionId === snapshot.request.cityId && coverage.supported)) return finish(access('no_coverage', 'Источник не настроен для выбранного города; другой город не подставлялся'));
+  const project = snapshot.project;
+  if (!project) return finish(access('error', 'Сохраненный предмет исследования не найден'));
+  const target = projectTarget(project, snapshot.state.companies);
+  const city = snapshot.state.regions.find(city => city.id === snapshot.request.cityId)!;
+  const coverage = source.coverage.find(coverage => coverage.regionId === city.id);
+  if (!progress.targets) {
+    const targets = source.config.collectionScope === 'company' ? (target.companies ?? []).flatMap(mapping => {
+      const company = snapshot.state.companies.find(company => company.id === mapping.id);
+      return company ? [companyTarget(company, city)] : [];
+    }) : [target];
+    if (!targets.length && source.config.targetRequirements !== 'either') return finish(access('needs_configuration', 'БИН связанного юридического лица не установлен источниками; посторонние компании не проверялись'));
+    if (!target.bins?.length && source.config.targetRequirements === 'bin') return finish(access('needs_configuration', 'Для источника нужен установленный источниками БИН участника проекта'));
+    if (source.config.targetRequirements === 'url' && !snapshot.request.website && typeof source.config.url !== 'string') return finish(access('needs_configuration', 'Источник требует конкретную ссылку на документ или карточку'));
+    // Freeze only the discovery query context. Ingestion re-reads the actual root identity after every fetch.
+    progress.targets = targets.length ? targets : [target];
+  }
+  const native = source.adapterId === 'homeportal-search';
+  const recordLimit = native ? RESEARCH_LIMITS.nativeRecords : RESEARCH_LIMITS.recordsPerSource;
+  const requestLimit = Math.min(source.schedule.maxRequestsPerRun, RESEARCH_LIMITS.requestsPerSource);
+  const startedAt = Date.now();
+  const deadline = new AbortController();
+  const signal = parentSignal ? AbortSignal.any([parentSignal, deadline.signal]) : deadline.signal;
+  const timer = setTimeout(() => deadline.abort(new DOMException('Источник не завершил ограниченный проход за 35 секунд', 'TimeoutError')), RESEARCH_LIMITS.sourceTimeoutMs);
+  timer.unref();
+  let requests = 0; let processed = 0; let budgetExhausted = false;
+  try {
+    const base = createConnectorContext(source, signal);
+    const context: ConnectorContext = { ...base, http: { async request(url, options = {}) {
+      signal.throwIfAborted();
+      if (++requests > requestLimit) { budgetExhausted = true; return { access: access('no_coverage', 'Достигнут лимит обращений этого прохода источника') }; }
+      return base.http!.request(url, { ...options, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
+        limits: { ...options.limits, timeoutMs: Math.min(options.limits?.timeoutMs ?? Infinity, RESEARCH_LIMITS.requestTimeoutMs), maxBytes: Math.min(options.limits?.maxBytes ?? Infinity, 15 * 1024 * 1024) } });
+    } }, ...(base.browser ? { browser: { securityPolicy: 'public-network-only' as const, capture: (input) => {
+      signal.throwIfAborted();
+      if (++requests > requestLimit) { budgetExhausted = true; throw new Error('Достигнут лимит браузерных обращений источника'); }
+      return base.browser!.capture({ ...input, signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal, timeoutMs: Math.min(input.timeoutMs, 20_000) });
+    } } } : {}) };
+    while (true) {
+      signal.throwIfAborted();
+      if ((await readJob(job.id))?.cancelRequested) throw new Error('Задание остановлено оператором');
+      if (!progress.pendingRecords.length && progress.targetDone) {
+        progress.targetIndex++; progress.cursor = undefined; progress.targetDone = false;
+      }
+      if (progress.targetIndex >= progress.targets.length) return await finish(progress.access ?? access('available', 'Поиск источника завершен; отсутствие находок не доказывает отсутствие фактов'));
+      if (processed >= recordLimit || budgetExhausted || requests >= requestLimit || Date.now() - startedAt >= RESEARCH_LIMITS.sourceTimeoutMs - RESEARCH_LIMITS.requestTimeoutMs) return await continueLater();
+      const selected = progress.targets[progress.targetIndex]!;
+      if (!progress.pendingRecords.length) {
+        const input = discoveryDefaults(source, { target: selected, region: { id: city.id, name: city.name, externalIds: { ...city.externalIds, ...coverage?.externalIds } }, externalIds: coverage?.externalIds,
+          limit: recordLimit, cursor: progress.cursor,
+          ...(!native && snapshot.request.website && ['developer-page', 'project-documents', 'public-web-search'].includes(source.adapterId) ? { url: snapshot.request.website } : {}) });
+        const discovered = await adapter.discover(input, context);
+        await recordSourceAccess(source.id, discovered.access);
+        if (budgetExhausted && !discovered.records.length) return await continueLater();
+        if (discovered.access.status !== 'available') { progress.access = discovered.access; if (native) progress.nativeIncomplete = true; }
+        if (discovered.nextCursor && discovered.nextCursor === progress.cursor) {
+          progress.access = access('error', 'Источник вернул тот же курсор следующей страницы; неполная история не выдается за полный поиск');
+          progress.nativeIncomplete = true; progress.targetDone = true;
+        } else { progress.targetDone = !discovered.nextCursor; progress.cursor = discovered.nextCursor; }
+        const records = await serialize(discovered.records);
+        if (native) {
+          const key = (name: string) => projectSearchName(name).normalize('NFKC').toLocaleLowerCase('ru').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+          for (const candidate of records.filter(item => item.record.title && key(item.record.title) === key(snapshot.request.name))) {
+            if (!progress.nativeExactIds.includes(candidate.record.externalId)) progress.nativeExactIds.push(candidate.record.externalId);
+            progress.nativeCandidate ??= candidate;
+          }
+          if (progress.nativeExactIds.length > 1) progress.nativeCandidate = undefined;
+          if (progress.targetDone && !progress.nativeIncomplete && progress.nativeExactIds.length === 1 && progress.nativeCandidate && !progress.nativeConfirmationQueued) {
+            const candidate = records.find(item => item.record.externalId === progress.nativeCandidate!.record.externalId);
+            if (candidate) candidate.nativeUnique = true;
+            else records.push({ ...progress.nativeCandidate, nativeUnique: true });
+            progress.nativeConfirmationQueued = true;
+          }
+        }
+        progress.pendingRecords = records.filter(item => item.nativeUnique || !progress.seenRecordIds.includes(item.record.externalId));
+        // Persist the whole page before fetching: a crash can replay a record, never lose a cursor or its native candidates.
+        await setJobState(job.id, { stage: 'fetching', result: progress });
+        continue;
+      }
+      const pending = progress.pendingRecords[0]!;
+      const document = pending.discoveryDocument ? storedDiscoveryDocumentSchema.parse(pending.discoveryDocument) : undefined;
+      const record: SourceRecord = { ...pending.record, ...(document ? { document: { ...document, body: await storage.get(document.storageKey) } } : {}) };
+      const fetched = await ingest(source, context, record, { requestId, sourceJobId: job.id, regionId: city.id, target: selected,
+        nativeUnique: pending.nativeUnique === true, nativeExpectedName: snapshot.request.name, nativeCityId: String(coverage?.externalIds?.cityId ?? city.externalIds?.['homeportal-search'] ?? '') }, recordSaved);
+      if (!fetched.saved && budgetExhausted) return await continueLater();
+      if (fetched.saved) {
+        if (native && fetched.attachments?.length) {
+          const unseen = fetched.attachments.filter(record => !progress.seenRecordIds.includes(record.externalId) && !progress.pendingRecords.some(item => item.record.externalId === record.externalId));
+          progress.pendingRecords.push(...await serialize(unseen));
+        }
+      } else progress.access = fetched.access;
+      progress.pendingRecords.shift();
+      if (!progress.seenRecordIds.includes(record.externalId)) progress.seenRecordIds.push(record.externalId);
+      processed++;
+      await setJobState(job.id, { stage: 'fetching', result: progress, progress: Math.min(90, processed * 10) });
+    }
+  } catch (error) {
+    if (parentSignal?.aborted || (await readJob(job.id))?.cancelRequested) { await setJobState(job.id, { status: 'cancelled', error: 'Задание остановлено оператором', result: progress }); await reconcileResearchRequest(requestId); return { cancelled: true }; }
+    if (budgetExhausted || deadline.signal.aborted && processed > 0 && (progress.pendingRecords.length > 0 || !progress.targetDone || progress.targetIndex + 1 < progress.targets.length)) return await continueLater();
+    if (deadline.signal.aborted && processed > 0 && !progress.pendingRecords.length && progress.targetDone) return await finish(progress.access ?? access('available', 'Материалы источника сохранены; автоматическое сопоставление ограничено временем прохода'));
+    return await finish(access(deadline.signal.aborted ? 'unavailable' : 'error', deadline.signal.aborted ? 'Источник не завершил ограниченный проход за 35 секунд; уже полученные материалы сохранены' : error instanceof Error ? error.message : 'Не удалось собрать источник'));
+  } finally { clearTimeout(timer); }
+}
+
+export async function reconcileResearchRequest(id: string): Promise<void> {
+  const snapshot = await loadResearchSnapshot(id);
+  if (!snapshot || snapshot.progress.finishedAt || !snapshot.progress.planned) return;
+  await mutateState(state => {
+    const root = state.jobs.find(job => job.id === id)!;
+    const progress = researchProgress(root);
+    const project = state.projects.find(project => project.id === root.payload.projectId);
+    const sourceJobs = state.jobs.filter(job => job.payload.researchRequestId === id && job.payload.operation === 'research-source');
+    const nativePending = sourceJobs.some(job => state.sources.find(source => source.id === job.sourceId)?.adapterId === 'homeportal-search' && ['queued', 'running'].includes(job.status));
+    const activeSources = sourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native');
+    const materialIds = new Set(progress.materialIds);
+    const materialVersions = new Map(state.materials.filter(material => materialIds.has(material.id)).map(material => [material.id, material.versions.find(version => version.id === material.currentVersionId)?.sourceVersionId] as const));
+    const materialAnalysis = state.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'material' && job.payload.researchRequestId === id && job.inputVersionIds.includes(materialVersions.get(job.subject.id) ?? ''));
+    const activeAnalysis = materialAnalysis.some(job => ['queued', 'running'].includes(job.status));
+    const activeAggregate = state.jobs.some(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === project?.id && job.payload.researchRequestId === id && ['queued', 'running'].includes(job.status));
+    if (root.cancelRequested || root.status === 'cancelled') {
+      for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.id !== id && ['queued', 'running', 'waiting'].includes(job.status))) { child.cancelRequested = true; if (child.status !== 'running') child.status = 'cancelled'; }
+      progress.status = 'cancelled'; progress.finishedAt = new Date().toISOString(); root.status = 'cancelled'; root.result = progress; return;
+    }
+    if (!nativePending && !progress.expanded) {
+      for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.stage === 'waiting-native')) { child.status = 'queued'; child.stage = null; child.nextRunAt = new Date().toISOString(); }
+      progress.expanded = true;
+    }
+    if (activeSources) progress.status = 'collecting';
+    else if (activeAnalysis || activeAggregate) progress.status = 'analysing';
+    else if (!progress.materialIds.length) { progress.status = 'failed'; root.error = 'Включенные источники не вернули ни одного сохраненного материала. Причины приведены для каждого источника.'; progress.finishedAt = new Date().toISOString(); root.status = 'failed'; }
+    else {
+      if (!progress.aggregateJobId) {
+        const projectId = String(root.payload.projectId);
+        const aggregate = createJobInState(state, { kind: 'analysis', key: `research-report-${id}-${createHash('sha256').update(progress.materialIds.slice().sort().join(':')).digest('hex')}`,
+          subject: { type: 'project', id: projectId }, inputVersionIds: [], payload: { critical: true, researchRequestId: id, rulesVersion: getConfig().analysisRulesVersion, analysisVersion: getConfig().analysisVersion } });
+        progress.aggregateJobId = aggregate.id; progress.status = 'analysing';
+      } else {
+        const current = { ...snapshot, state, root, progress, project, jobs: state.jobs.filter(job => job.payload.researchRequestId === id) };
+        const outcome = researchReportOutcome(current);
+        if (outcome.status === 'pending') progress.status = 'analysing';
+        else {
+          const detail = researchDetail(current);
+          const limited = outcome.status !== 'published' || sourceJobs.some(job => job.status !== 'completed') || detail.materials.some(material => material.association === 'candidate') || project?.identityStatus !== 'confirmed' || materialAnalysis.some(job => !researchAnalysisSucceeded(job, state.jobs));
+          progress.status = limited ? 'partial' : 'completed';
+          if (outcome.status === 'published') progress.reportId = outcome.reportId!;
+          root.error = outcome.error ?? null;
+          progress.finishedAt = new Date().toISOString(); root.status = 'completed';
+        }
+      }
+    }
+    root.result = progress; root.finishedAt = progress.finishedAt;
+  }, { scope: { jobIds: [id, ...snapshot.jobs.map(job => job.id), ...(snapshot.progress.aggregateJobId ? [snapshot.progress.aggregateJobId] : [])], materialIds: snapshot.progress.materialIds, projectIds: snapshot.project ? [snapshot.project.id] : [] } });
+}
+
+/** Resume coordinators after process restarts, including source failures and the later saved aggregate. */
+export async function reconcileResearchRequests(): Promise<void> {
+  if (getConfig().demoMode) return;
+  const rows = await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE dataset='production' AND payload->'payload'->>'operation'='research-request' AND payload->'result'->>'finishedAt' IS NULL AND status IN ('waiting','running','queued','cancelled') ORDER BY created_at LIMIT 50");
+  for (const row of rows.rows) await reconcileResearchRequest(row.id);
+}

@@ -8,7 +8,7 @@ import { contentHashes } from "./hash.js";
 import { extractGuaranteeRows } from "./adapters/khc.js";
 import { validateGeometry } from "./adapters/wfs.js";
 import { HomeportalAdapter } from "./adapters/homeportal.js";
-import { courtAdapter, createAdvertisingAdapter } from "./adapters/browser.js";
+import { createAdvertisingAdapter } from "./adapters/browser.js";
 import { telegramPreviewAdapter } from "./adapters/telegram.js";
 import type { ExtractedPage, HttpClient, TextFragment } from "./types.js";
 
@@ -114,7 +114,6 @@ test("source access failure is not a successful empty registry", async () => {
   const empty = await adapter.discover({ externalIds: { cityId: 73 } }, { http: emptyHttp });
   assert.equal(empty.access.status, "available");
   assert.equal(empty.records.length, 0);
-  assert.equal((await courtAdapter.discover()).access.status, "needs_user_action");
   assert.equal((await telegramPreviewAdapter.discover()).access.status, "permission_required");
   assert.equal((await createAdvertisingAdapter("meta-ads").discover()).access.status, "permission_required");
 });

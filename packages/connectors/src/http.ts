@@ -140,6 +140,21 @@ export class SafeHttpClient implements HttpClient {
         headers[key.toLowerCase()] = val;
       }
       if (options.json !== undefined) headers["content-type"] = "application/json";
+      const authentication = options.authentication;
+      const privateHeaders: Record<string, string> = {};
+      if (authentication) {
+        const origin = validatePublicUrl(authentication.origin, options.allowedHosts, limits.maxUrlLength);
+        if (origin.protocol !== "https:" || origin.origin !== url.origin || authentication.origin !== origin.origin || !options.allowedHosts?.length) {
+          throw new SourceHttpError("unsafe_authentication", "Source credentials require an explicitly allowed HTTPS origin");
+        }
+        for (const [name, value] of Object.entries(authentication.headers)) {
+          const key = name.toLowerCase();
+          if (!["authorization", "cookie", "x-api-key", "apikey", "x-portal-token"].includes(key) || !value || /[\r\n\u0000]/.test(value)) {
+            throw new SourceHttpError("unsafe_authentication", "Unsupported source authentication header");
+          }
+          privateHeaders[key] = value;
+        }
+      }
       for (let redirects = 0; ; redirects += 1) {
         signal.throwIfAborted();
         const host = url.hostname.replace(/^\[|\]$/g, "");
@@ -156,7 +171,8 @@ export class SafeHttpClient implements HttpClient {
             if (lookupOptions.all) callback(null, [{ address: pinned.address, family: pinned.family as 4 | 6 }]);
             else callback(null, pinned.address, pinned.family as 4 | 6);
           } } });
-          const response = await request(url, { method, body, headers, dispatcher: agent, signal,
+          const requestHeaders = authentication && url.origin === authentication.origin ? { ...headers, ...privateHeaders } : headers;
+          const response = await request(url, { method, body, headers: requestHeaders, dispatcher: agent, signal,
             headersTimeout: limits.timeoutMs, bodyTimeout: limits.timeoutMs });
           responseStatus = response.statusCode;
           const responseHeaders: Record<string, string> = {};
@@ -167,7 +183,7 @@ export class SafeHttpClient implements HttpClient {
             this.hosts.get(host)!.retryAt = Date.now() + retryAfterSeconds * 1_000;
           }
           if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-            response.body.destroy();
+            await response.body.dump({ limit: 1, signal });
             if (redirects >= limits.maxRedirects) throw new SourceHttpError("redirect_limit", "Source exceeded redirect limit");
             const location = responseHeaders.location;
             if (!location) throw new SourceHttpError("invalid_redirect", "Redirect has no Location header");
@@ -178,18 +194,18 @@ export class SafeHttpClient implements HttpClient {
             continue;
           }
           if (response.statusCode < 200 || response.statusCode >= 300) {
-            response.body.destroy();
+            await response.body.dump({ limit: 1, signal });
             const statuses: Record<number, SourceAccess["status"]> = { 401: "needs_authentication", 403: "forbidden", 404: "not_found", 410: "not_found", 429: "rate_limited", 503: "unavailable" };
             return { access: { status: statuses[response.statusCode] ?? "error", message: `Source returned HTTP ${response.statusCode}`, checkedAt,
               httpStatus: response.statusCode, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) } };
           }
           const contentType = (responseHeaders["content-type"] ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase();
           if (options.acceptedMediaTypes?.length && !options.acceptedMediaTypes.includes(contentType)) {
-            response.body.destroy();
+            await response.body.dump({ limit: 1, signal });
             throw new SourceHttpError("unsupported_media_type", `Unsupported source media type: ${contentType}`);
           }
           if (Number(responseHeaders["content-length"]) > limits.maxBytes) {
-            response.body.destroy();
+            await response.body.dump({ limit: 1, signal });
             throw new SourceHttpError("response_too_large", "Source response exceeds byte limit");
           }
           let compressedBytes = 0;
@@ -199,7 +215,7 @@ export class SafeHttpClient implements HttpClient {
           } });
           const encoding = (responseHeaders["content-encoding"] ?? "identity").toLowerCase();
           const decoder = encoding === "gzip" ? createGunzip() : encoding === "br" ? createBrotliDecompress() : encoding === "deflate" ? createInflate() : undefined;
-          if (encoding !== "identity" && !decoder) { response.body.destroy(); throw new SourceHttpError("unsupported_encoding", "Unsupported content encoding"); }
+          if (encoding !== "identity" && !decoder) { await response.body.dump({ limit: 1, signal }); throw new SourceHttpError("unsupported_encoding", "Unsupported content encoding"); }
           const metered = response.body.pipe(meter);
           response.body.on("error", (error) => meter.destroy(error));
           const stream: Readable = decoder ? metered.pipe(decoder) : metered;

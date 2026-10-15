@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AuditEntry, BrandRelation, Company, Coverage, DurableJob, Evidence, Finding, Geometry, IdentityCandidate, LegalBasis, LegalEntity, Material, MaterialKind, MaterialVersion, Participation, Project, ProjectPart, Region, ReportBody, ReportState, ReportVersion, RiskAssessment, RiskFactor, Signal, Source, SourceCoverage, SourceVersion, SourcedDate, Stage, TimelineEvent } from './index.js';
 import { FACTOR_WEIGHTS, riskZone } from './index.js';
+import { createSources } from './sources.js';
 
 export const DEMO_TIMESTAMP = '2026-10-15T06:00:00.000Z';
 export const UNKNOWN_DATE: SourcedDate = { value: null, precision: 'unknown', provenance: 'Дата в источнике не установлена' };
@@ -22,34 +23,6 @@ export function createRegions(): Region[] {
   return regions;
 }
 
-export function createSources(): Source[] {
-  const schedule = { intervalHours: 24, analysisHour: 1, timezone: 'Asia/Almaty', concurrency: 1, minDelayMs: 1200, maxRequestsPerRun: 100 };
-  const base = { enabled: false, discoveryEnabled: false, lastAttemptAt: null, lastSuccessAt: null, lastError: null, recordsCount: 0, versionsCount: 0, schedule, config: {} };
-  const official = 'Официальные открытые сведения. Условия повторного показа оригиналов проверяются отдельно.';
-  const definitions: [string, string, string | null, Source['transport'], Source['authorization'], Source['access'], string][] = [
-    ['homeportal-search', 'Homeportal: реестр объектов', 'https://homeportal.kz', 'api', 'none', 'not_checked', official],
-    ['homeportal-detail', 'Homeportal: карточки объектов', 'https://homeportal.kz', 'api', 'none', 'not_checked', official],
-    ['homeportal-flagged', 'Homeportal: объекты с замечаниями', 'https://homeportal.kz', 'api', 'none', 'not_checked', official],
-    ['khc-guarantee-register', 'КЖК: реестр гарантий', 'https://khc.kz', 'http', 'none', 'not_checked', official],
-    ['developer-page', 'Подтвержденные страницы застройщиков', null, 'http', 'none', 'not_checked', 'Требуется проверить права для конкретной страницы'],
-    ['official-page', 'Официальные публикации', null, 'http', 'none', 'not_checked', official],
-    ['document-import', 'Импорт сотрудником', null, 'import', 'none', 'available', 'Права и публичность указываются для каждого материала'],
-    ['egkn', 'ЕГКН: кварталы и элементы ПДП', 'https://map.gov4c.kz', 'api', 'none', 'not_checked', official],
-    ['telegram-web', 'Публичные превью Telegram', 'https://t.me', 'http', 'none', 'not_checked', 'Проверить лицензию контента и право использования для ИИ'],
-    ['meta-ads', 'Библиотека рекламы Meta', 'https://www.facebook.com', 'browser', 'human', 'needs_user_action', 'Нужна разрешенная браузерная сессия и проверка условий'],
-    ['google-ads', 'Центр прозрачности рекламы Google', 'https://adstransparency.google.com', 'browser', 'human', 'needs_user_action', 'Нужна разрешенная браузерная сессия и проверка условий'],
-    ['court', 'Официальные судебные акты', 'https://office.sud.kz', 'browser', 'human', 'needs_user_action', 'Поиск и получение акта требуют отдельной проверки доступа'],
-  ];
-  return definitions.map<Source>(([id, name, baseUrl, transport, authorization, access, rights]) => {
-    const coverage: SourceCoverage = {
-      regionId: 'oskemen',
-      supported: !['court', 'meta-ads', 'google-ads'].includes(id),
-      externalIds: id.startsWith('homeportal') ? { cityId: 73 } : id === 'egkn' ? { typeName: 'egkn:uk_05_085' } : {},
-      note: id === 'egkn' ? 'Проверены кварталы. Это не участки жилых комплексов.' : 'Охват источника не означает полноту рынка.',
-    };
-    return { ...base, id, name, adapterId: id, baseUrl, transport, authorization, access, accessReason: id === 'homeportal-flagged' ? 'Национальный реестр без проверенного фильтра города. Автоматический массовый обход выключен; доступен ограниченный ручной запуск.' : access === 'needs_user_action' ? rights : null, rights, enabled: ['homeportal-search', 'homeportal-detail', 'khc-guarantee-register', 'document-import', 'official-page', 'developer-page', 'egkn'].includes(id), discoveryEnabled: ['homeportal-search', 'homeportal-flagged', 'khc-guarantee-register', 'egkn'].includes(id), config: { globalDiscovery: ['homeportal-flagged', 'khc-guarantee-register'].includes(id) }, coverage: [coverage], schedule: { ...schedule } };
-  });
-}
 
 export function createDemoData(): DemoData {
   const regions = createRegions();

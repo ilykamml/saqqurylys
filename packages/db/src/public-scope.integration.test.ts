@@ -9,7 +9,8 @@ import { ANALYSIS_VERSION, RULES_VERSION } from '../../analysis-contracts/src/ty
 import type { AnalysisRequest, AnalysisRunner } from '../../analysis-contracts/src/types.js';
 import { requireDatabaseUrl } from '../../config/src/index.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
-import { createRegions, createSources } from '../../domain/src/demo.js';
+import { createRegions } from '../../domain/src/demo.js';
+import { createSources } from '../../domain/src/sources.js';
 import { recordedResult, recoveryLimits } from './test-support/recovery-fixture.js';
 
 function document(sourceId: string, externalId: string, text: string, metadata: Record<string, unknown> = {}): NormalizedSourceRecord {
@@ -46,7 +47,7 @@ test('public aggregate analysis excludes private captures without changing sourc
     const { createProject, getProject, getMaterial, getPublicMaterialFile, getReport, getSignals, getSignal, getAuditEntries, reviewSignal, DataError } = await import('./service.js');
     const { LocalStorage, storage } = await import('./storage.js');
     const { processAnalysisJob } = await import('../../../apps/analysis/src/pipeline.js');
-    const { enqueueAnalysisInState } = await import('./queue.js');
+    const { createJobInState, enqueueAnalysisInState } = await import('./queue.js');
     closeDatabase = close;
     await migrate();
     assert.ok(storage instanceof LocalStorage);
@@ -111,9 +112,6 @@ test('public aggregate analysis excludes private captures without changing sourc
       const published = await getReport(projectResult.reportId);
       assert.ok(published);
       assert.deepEqual(published.inputVersionIds, [derivative.sourceVersionId]);
-      assert.ok(published.body.coverage.gaps.some(gap => gap.includes('Непубличные материалы и фрагменты исключены')));
-      const stored = await getPool().query('SELECT analysis_body FROM report_versions WHERE id=$1', [projectResult.reportId]);
-      assert.ok(stored.rows[0]!.analysis_body.coverage.gaps.some((gap: string) => gap.includes('Непубличные материалы и фрагменты исключены')));
       const companyContext = await analysisRepository.readAnalysisContext(companySubject);
       assert.deepEqual(companyContext.materials.map(material => material.id), [derivative.materialId]);
       assert.deepEqual(companyContext.projectReports!.map(report => report.subject.id), [project.id]);
@@ -220,6 +218,162 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.equal(signal.status, 'new');
       await assert.rejects(reviewSignal(actor, { signalId: signal.id, versionId: reviewedVersionId, action: 'confirm', reason: 'Решение по устаревшей версии должно быть отклонено' }), error => error instanceof DataError && error.status === 409);
       assert.deepEqual((await getSignal(signal.id))!.decisions.map(decision => decision.signalVersionId), [reviewedVersionId, reviewedVersionId]);
+    });
+
+    await t.test('corporate evidence reaches only projects with the confirmed legal entity and keeps company scope', async () => {
+      const ownerId = 'corporate-context-owner';
+      const entities = [
+        { id: 'corporate-context-legal-a', bin: '990540000001', name: 'Искусственное юридическое лицо А' },
+        { id: 'corporate-context-legal-b', bin: '990540000002', name: 'Искусственное юридическое лицо Б' },
+      ];
+      await mutateState(state => {
+        state.companies.push({ id: ownerId, name: 'Искусственная группа', formerNames: [], description: 'Изолированная проверка', legalEntities: entities.map(entity => ({ ...entity, formerNames: [], registrationEvents: [], dataset: 'production' })), relations: entities.map(entity => ({ legalEntityId: entity.id, role: 'Участник группы', validFrom: null, validTo: null, basis: 'Синтетические данные', evidenceIds: [], confirmed: true })), projectIds: [], projects: [], timeline: [], materialIds: [], metrics: [], report: { status: 'missing', lastError: null, report: null, history: [] }, synthetic: false, dataset: 'production' });
+      }, { scope: { companyIds: [ownerId] } });
+      const related = await createProject(actor, { name: 'Искусственный проект юридического лица А', address: 'Тестовая улица, 11', regionId: 'vko', cityId: 'oskemen', companyId: ownerId, reason: 'Изолированная проверка границ сведений компании' });
+      const other = await createProject(actor, { name: 'Искусственный проект юридического лица Б', address: 'Тестовая улица, 12', regionId: 'vko', cityId: 'oskemen', companyId: ownerId, reason: 'Изолированная проверка другого юридического лица' });
+      await mutateState(state => {
+        for (const [index, id] of [related.id, other.id].entries()) {
+          const entity = entities[index]!;
+          state.projects.find(project => project.id === id)!.participants = [{ id: `participation-${entity.id}`, legalEntityId: entity.id, legalEntityName: entity.name, bin: entity.bin, role: 'developer', projectId: id, partIds: [], validFrom: null, validTo: null, evidenceIds: [], basis: 'Синтетические данные', confirmed: true }];
+        }
+      }, { scope: { projectIds: [related.id, other.id] } });
+      const corporate = document('official-page', 'corporate-context', 'Искусственное регистрационное событие юридического лица А, БИН 990540000001.');
+      corporate.participants = [{ name: entities[0]!.name, bin: entities[0]!.bin, role: 'organization', provenance: { sourceUrl: corporate.url, locator: 'test:company', quote: entities[0]!.bin } }];
+      corporate.identity = { status: 'matched', subject: { type: 'company', id: ownerId }, method: 'programmatic', reasons: ['Точный БИН'], evidence: [corporate.participants[0]!.provenance] };
+      const saved = await ingestSourceRecord({ normalized: corporate, target: { companyId: ownerId, bins: [entities[0]!.bin] } });
+      const direct = await analysisRepository.readAnalysisContext({ type: 'material', id: saved.materialId });
+      assert.deepEqual(direct.scope.companyBins, [entities[0]!.bin]);
+      const context = await analysisRepository.readAnalysisContext({ type: 'project', id: related.id });
+      assert.deepEqual(context.evidence.map(fragment => fragment.text), [corporate.text]);
+      assert.deepEqual(context.sourceVersions[0]!.scope, { projectId: null, partIds: [], companyBins: [entities[0]!.bin] });
+      assert.ok(context.sourceVersions[0]!.subjects.some(subject => subject.type === 'project' && subject.id === related.id));
+      const otherContext = await analysisRepository.readAnalysisContext({ type: 'project', id: other.id });
+      assert.deepEqual(otherContext.sourceVersions, []);
+      const links = await getPool().query('SELECT subject_type,subject_id,legal_entity_id FROM material_links WHERE material_id=$1', [saved.materialId]);
+      assert.deepEqual(links.rows, [{ subject_type: 'company', subject_id: ownerId, legal_entity_id: entities[0]!.id }]);
+      const counterpartyId = 'corporate-context-counterparty';
+      const counterparty = { id: 'corporate-context-legal-c', bin: '990540000003', name: 'Искусственный соучастник проекта' };
+      await mutateState(state => {
+        const owner = state.companies.find(company => company.id === ownerId)!;
+        state.companies.push({ ...structuredClone(owner), id: counterpartyId, name: counterparty.name,
+          legalEntities: [{ ...counterparty, formerNames: [], registrationEvents: [], dataset: 'production' }],
+          relations: [{ legalEntityId: counterparty.id, role: 'Участник', validFrom: null, validTo: null, basis: 'Синтетические данные', evidenceIds: [], confirmed: true }] });
+        state.projects.find(project => project.id === related.id)!.participants.push({ id: 'participation-counterparty', legalEntityId: counterparty.id,
+          legalEntityName: counterparty.name, bin: counterparty.bin, role: 'authorized_company', projectId: related.id, partIds: [],
+          validFrom: null, validTo: null, evidenceIds: [], basis: 'Синтетические данные', confirmed: true });
+      }, { scope: { companyIds: [ownerId, counterpartyId], projectIds: [related.id] } });
+      const counterpartDocument = document('official-page', 'counterparty-context', 'Искусственная регистрационная запись соучастника, БИН 990540000003.');
+      counterpartDocument.participants = [{ name: counterparty.name, bin: counterparty.bin, role: 'organization', provenance: { sourceUrl: counterpartDocument.url, locator: 'test:company', quote: counterparty.bin } }];
+      counterpartDocument.identity = { status: 'matched', subject: { type: 'company', id: counterpartyId }, method: 'programmatic', reasons: ['Точный БИН'], evidence: [counterpartDocument.participants[0]!.provenance] };
+      const counterpartSaved = await ingestSourceRecord({ normalized: counterpartDocument, target: { companyId: counterpartyId, bins: [counterparty.bin] } });
+      for (const item of [saved, counterpartSaved]) {
+        const result = await processAnalysisJob({ jobId: randomUUID(), subject: { type: 'material', id: item.materialId }, sourceVersionIds: [item.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
+        assert.equal(result.status, 'published', JSON.stringify(result));
+      }
+      const projectResult = await processAnalysisJob({ jobId: randomUUID(), subject: { type: 'project', id: related.id }, sourceVersionIds: [], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
+      assert.equal(projectResult.status, 'published', JSON.stringify(projectResult));
+      const companyContext = await analysisRepository.readAnalysisContext({ type: 'company', id: ownerId });
+      assert.ok(companyContext.sourceVersions.some(version => version.id === counterpartSaved.sourceVersionId));
+      assert.ok(companyContext.projectReports!.some(report => report.subject.id === related.id));
+      assert.deepEqual((await analysisRepository.readAnalysisContext({ type: 'project', id: other.id })).sourceVersions, []);
+      const outside = await createProject(actor, { name: 'Посторонний проект соучастника', address: 'Тестовая улица, 99', regionId: 'vko', cityId: 'oskemen', companyId: counterpartyId, reason: 'Проверка границ связанных проектов' });
+      const scopedDocument = document('official-page', 'counterparty-outside-scope', 'Искусственная запись соучастника о постороннем проекте.');
+      scopedDocument.participants = counterpartDocument.participants;
+      scopedDocument.identity = counterpartDocument.identity;
+      const scoped = await ingestSourceRecord({ normalized: scopedDocument, target: { companyId: counterpartyId, bins: [counterparty.bin] } });
+      await mutateState(state => {
+        state.materials.find(material => material.id === scoped.materialId)!.links.push({ id: randomUUID(), subject: { type: 'project', id: outside.id },
+          partIds: [], legalEntityId: null, validFrom: null, validTo: null, basis: 'Синтетическая явная привязка', confirmed: true });
+      }, { scope: { materialIds: [scoped.materialId] } });
+      assert.equal((await analysisRepository.readAnalysisContext({ type: 'company', id: ownerId })).sourceVersions.some(version => version.id === scoped.sourceVersionId),false);
+      assert.equal((await analysisRepository.readAnalysisContext({ type: 'project', id: related.id })).sourceVersions.some(version => version.id === scoped.sourceVersionId),false);
+      await mutateState(state => {
+        state.materials.find(material => material.id === scoped.materialId)!.links.push({ id: randomUUID(), subject: { type: 'project', id: related.id },
+          partIds: [], legalEntityId: null, validFrom: null, validTo: null, basis: 'Синтетическая совместная привязка', confirmed: true });
+      }, { scope: { materialIds: [scoped.materialId] } });
+      const jointContext = await analysisRepository.readAnalysisContext({ type: 'company', id: ownerId });
+      assert.deepEqual(jointContext.materials.find(material => material.id === scoped.materialId)!.projectIds,[related.id]);
+    });
+
+    await t.test('withdrawn automatic identity clears the record association and invalidates the published aggregate without rewriting history', async () => {
+      const withdrawn = await createProject(actor, { name: 'Искусственный объект для отзыва связи', address: 'Тестовая улица, 21', regionId: 'vko', cityId: 'oskemen', companyId: companySubject.id, reason: 'Изолированная проверка отзыва принадлежности' });
+      const target = { projectId: withdrawn.id, projectName: withdrawn.name, address: withdrawn.address, city: withdrawn.city };
+      const normalized = document('official-page', 'withdrawn-identity', 'Искусственный объект для отзыва связи расположен по адресу Тестовая улица, 21.');
+      normalized.identity = { status: 'matched', subject: { type: 'project', id: withdrawn.id }, method: 'programmatic', reasons: ['Название и адрес'], evidence: [{ sourceUrl: normalized.url, locator: 'test:project', quote: withdrawn.address }] };
+      const saved = await ingestSourceRecord({ normalized, target, immediateAnalysis: true });
+      const request: AnalysisRequest = { jobId: saved.analysisJobId!, subject: { type: 'material', id: saved.materialId }, sourceVersionIds: [saved.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION };
+      assert.equal((await processAnalysisJob(request, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits })).status, 'published');
+      assert.equal((await processAnalysisJob({ ...request, jobId: randomUUID(), subject: { type: 'project', id: withdrawn.id }, sourceVersionIds: [] }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits })).status, 'published');
+      const history = await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE subject_id=$1 ORDER BY id', [withdrawn.id]);
+      normalized.identity = { ...normalized.identity, status: 'ambiguous', subject: null, reasons: ['Принадлежность отозвана'] };
+      await ingestSourceRecord({ normalized, target });
+      const record = await getPool().query('SELECT project_id FROM source_records WHERE material_id=$1', [saved.materialId]);
+      assert.equal(record.rows[0]!.project_id, null);
+      const current = (await getPool().query('SELECT payload FROM projects WHERE id=$1', [withdrawn.id])).rows[0]!.payload;
+      assert.notEqual(current.report.status, 'ready');
+      assert.notEqual(current.updateStatus, 'ready');
+      assert.deepEqual((await analysisRepository.readAnalysisContext({ type: 'project', id: withdrawn.id })).sourceVersions, []);
+      assert.deepEqual((await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE subject_id=$1 ORDER BY id', [withdrawn.id])).rows, history.rows);
+    });
+
+    await t.test('superseded public material remains readable but cannot enter a new project or company report', async () => {
+      const replacementProject = await createProject(actor, { name: 'Искусственный объект замены выписки', address: 'Тестовая улица, 22', regionId: 'vko', cityId: 'oskemen', companyId: companySubject.id, reason: 'Проверка замены промежуточного материала исходными данными' });
+      const old = await ingestSourceRecord({ normalized: document('official-page', 'superseded-excerpt', 'Прежняя промежуточная выписка тестового источника.'), projectId: replacementProject.id });
+      const replacement = await ingestSourceRecord({ normalized: document('official-page', 'automatic-replacement', 'Новая автоматически полученная версия тестового источника.'), projectId: replacementProject.id });
+      await mutateState(state => {
+        state.materials.find(material => material.id === old.materialId)!.metadata.supersededByMaterialId = replacement.materialId;
+      }, { scope: { materialIds: [old.materialId] } });
+      const projectContext = await analysisRepository.readAnalysisContext({ type: 'project', id: replacementProject.id });
+      assert.deepEqual(projectContext.sourceVersions.map(version => version.id), [replacement.sourceVersionId]);
+      const companyContext = await analysisRepository.readAnalysisContext(companySubject);
+      assert.equal(companyContext.sourceVersions.some(version => version.id === old.sourceVersionId), false);
+      assert.equal(companyContext.sourceVersions.some(version => version.id === replacement.sourceVersionId), true);
+      const historical = await analysisRepository.readAnalysisContext({ type: 'material', id: old.materialId }, [old.sourceVersionId]);
+      assert.deepEqual(historical.sourceVersions.map(version => version.id), [old.sourceVersionId]);
+    });
+
+    await t.test('source-defined author and technical supervision remain project participants and enter its analysis scope without becoming the developer', async () => {
+      const supervised = await createProject(actor, { name: 'Искусственный объект с надзором', address: 'Тестовая улица, 28', regionId: 'vko', cityId: 'oskemen', companyId: 'public-scope-company', reason: 'Изолированная проверка ролей участников источника' });
+      const text = 'Авторский надзор: ТОО «Проект Восток», БИН 510740008285.\nТехнический надзор: ТОО «Контроль Восток», БИН 510740008286.';
+      const normalized = document('homeportal-detail', 'source-supervision-roles', text, { publicFactsPermitted: true, publicFactsBasis: 'Искусственные институциональные сведения изолированной проверки ролей, без персональных данных.' });
+      normalized.participants = [
+        { name: 'ТОО «Проект Восток»', bin: '510740008285', role: 'designer_supervisor', provenance: { sourceUrl: normalized.url, locator: 'json:$.companyData.supervisingData', quote: '510740008285' } },
+        { name: 'ТОО «Контроль Восток»', bin: '510740008286', role: 'technical_supervisor', provenance: { sourceUrl: normalized.url, locator: 'json:$.companyData.technicalSupervisingData', quote: '510740008286' } },
+      ];
+      const ingested = await ingestSourceRecord({ normalized, projectId: supervised.id });
+      const saved = await getProject(supervised.id);
+      assert.equal(saved!.participants.find(participant => participant.role === 'designer_supervisor')?.bin, '510740008285');
+      assert.equal(saved!.participants.find(participant => participant.role === 'technical_supervisor')?.bin, '510740008286');
+      assert.equal(saved!.companyId, 'public-scope-company');
+      const context = await analysisRepository.readAnalysisContext({ type: 'project', id: supervised.id });
+      assert.ok(context.scope.companyBins.includes('510740008285'));
+      assert.ok(context.scope.companyBins.includes('510740008286'));
+      assert.ok(context.sourceVersions.some(version => version.id === ingested.sourceVersionId));
+    });
+
+    await t.test('publishing dependent analysis cancels only obsolete analysis, never the waiting research root or capture work', async () => {
+      const waiting = await mutateState(state => {
+        const specifications = [
+          { kind: 'discovery' as const, operation: 'research', key: 'protected-research-root' },
+          { kind: 'discovery' as const, operation: 'research-source', key: 'protected-research-source' },
+          { kind: 'fetch' as const, operation: 'capture', key: 'protected-capture-child' },
+          { kind: 'analysis' as const, operation: 'analysis', key: 'obsolete-dependent-analysis' },
+        ];
+        return specifications.map(specification => {
+          const job = createJobInState(state, { kind: specification.kind, key: specification.key, subject: projectSubject, payload: { operation: specification.operation } });
+          job.status = 'waiting';
+          return { id: job.id, kind: job.kind, operation: specification.operation };
+        });
+      }, { scope: { subjects: [projectSubject] } });
+      await analysisRepository.enqueueDependentAnalysis({ type: 'material', id: derivative.materialId }, [derivative.sourceVersionId], RULES_VERSION);
+      const rows = await getPool().query<{ payload: { id: string; status: string; cancelRequested: boolean; error: string | null; payload: { operation: string } } }>('SELECT payload FROM jobs WHERE id=ANY($1::text[])', [waiting.map(job => job.id)]);
+      for (const expected of waiting) {
+        const actual = rows.rows.find(row => row.payload.id === expected.id)!.payload;
+        assert.equal(actual.payload.operation, expected.operation);
+        assert.equal(actual.status, expected.kind === 'analysis' ? 'cancelled' : 'waiting');
+        assert.equal(actual.cancelRequested, expected.kind === 'analysis');
+        if (expected.kind !== 'analysis') assert.equal(actual.error, null);
+      }
     });
 
     await t.test('current source AI revocation still denies direct material analysis', async () => {

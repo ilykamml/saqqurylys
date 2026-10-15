@@ -28,21 +28,21 @@ export async function loadMaterials(ids: string[], reportId?: string): Promise<M
   const combined = [...results.filter((item): item is Material => item !== null), ...reportMaterials];
   return combined.filter((item, index) => combined.findIndex(other => other.id === item.id) === index);
 }
-export function evidenceViews(materials: Material[], lang: Language): EvidenceView[] {
+export function evidenceViews(materials: Material[], lang: Language, reportId?: string): EvidenceView[] {
   return materials.flatMap(material => material.rights === "public" ? material.versions.flatMap(version => version.fragments.filter(fragment => fragment.public).map(fragment => ({
     id: fragment.id, quote: fragment.text, title: material.title, locator: `${fragment.page ? `${dictionary(lang).page} ${fragment.page}, ` : ""}${fragment.locator}`, version: `${dictionary(lang).version} ${version.version} — ${version.extractionVersion} — ${version.sourceVersionId}`,
-    href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id })}#fragment-${encodeURIComponent(fragment.id)}`,
+    href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, ...(reportId ? { report: reportId } : {}) })}#fragment-${encodeURIComponent(fragment.id)}`,
   }))) : []);
 }
 export function timelineViews(events: TimelineEvent[], lang: Language): TimelineView[] {
   const t = dictionary(lang);
   return events.map(event => ({ id: event.id, title: event.title, description: event.description, date: sourcedDate(event.eventDate, lang), provenance: event.eventDate.provenance, published: date(event.publishedAt, lang), observed: date(event.observedAt, lang), status: label(event.status, lang), scope: event.partIds.join(", "), outcome: events.find(other => other.resolvesEventId === event.id)?.id ?? null,
-    court: event.court ? `${event.court.caseNumber}. ${label(event.court.role, lang)}. ${event.court.instance}. ${event.court.subject}. ${t.outcome}: ${event.court.outcome ?? t.notEstablished}. ${t.state}: ${event.court.effective === null ? t.notEstablished : label(event.court.effective ? "effective" : "not_effective", lang)}` : null,
+    court: event.court ? [event.court.caseNumber, label(event.court.role, lang), event.court.instance, event.court.subject, `${t.outcome}: ${event.court.outcome ?? t.notEstablished}`, `${t.state}: ${event.court.effective === null ? t.notEstablished : label(event.court.effective ? "effective" : "not_effective", lang)}`].join("\n") : null,
     links: event.materialIds.map(id => ({ href: href(`/materials/${encodeURIComponent(id)}`, lang), label: `${t.material}: ${id}` })),
   }));
 }
 export function reportView(report: ReportVersion, materials: Material[], lang: Language): ReportView {
-  const evidence = evidenceViews(materials, lang);
+  const evidence = evidenceViews(materials, lang, report.id);
   return {
     summary: report.body.summary, strengths: report.body.strengths, concerns: report.body.concerns, unknowns: report.body.unknowns, contradictions: report.body.contradictions, changes: report.body.changes_since_previous,
     findings: report.body.findings.map(finding => ({ id: finding.id, kind: label(finding.kind, lang), text: finding.text, explanation: finding.explanation, scope: finding.partIds.length ? finding.partIds.join(", ") : `${finding.subject.type}: ${finding.subject.id}`, date: sourcedDate(finding.eventDate, lang), evidence: finding.evidenceIds.flatMap(id => evidence.filter(item => item.id === id)), laws: finding.lawReferences.map(law => {
@@ -99,7 +99,7 @@ export function materialContextViews(material: Material, versionId: string | und
       ],
     });
   }
-  if (["advertisement", "telegram", "news"].includes(material.kind)) {
+  if (["advertisement", "telegram"].includes(material.kind)) {
     const publication = metadata.publication && typeof metadata.publication === "object" && !Array.isArray(metadata.publication) ? metadata.publication as Record<string, unknown> : {};
     views.push({
       title: lang === "kz" ? "Жарияланым туралы мәліметтер" : "Сведения о публикации",

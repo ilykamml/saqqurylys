@@ -14,6 +14,18 @@ export type EvidenceFragment = {
   extractionVersion: string;
   bbox?: [number, number, number, number] | null;
 };
+/** Private source reading, never an evidence fragment or a publishable quotation. */
+export type SourceReadingContext = {
+  materialId: string;
+  materialVersionId: string;
+  sourceVersionId: string;
+  extractionVersion: string;
+  contentHash: string;
+  sourceUrl: string | null;
+  title: string;
+  authors: string[];
+  text: string;
+};
 export type EvidenceCitation = {
   evidenceId: string;
   sourceVersionId: string;
@@ -146,6 +158,7 @@ export type AnalysisContext = {
   sourceVersions: SourceVersionInput[];
   materials: MaterialInput[];
   evidence: EvidenceFragment[];
+  readingContexts: SourceReadingContext[];
   legalChunks: LegalChunk[];
   previousReport: AnalysisReport | null;
   materialReports: AnalysisReport[];
@@ -174,6 +187,7 @@ export type PreparedAnalysis = {
   context: AnalysisContext;
   facts: PreparedFact[];
   excerpts: EvidenceFragment[];
+  readingContexts: (SourceReadingContext & { truncated: boolean })[];
   relevantLaw: LegalChunk[];
   warnings: string[];
   extractionFallback: { allowed: boolean; reason: string | null };

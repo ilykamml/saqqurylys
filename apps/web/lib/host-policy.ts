@@ -1,0 +1,29 @@
+interface WebOrigins { public: URL; admin: URL }
+
+/** Browser origins are explicit; never derive redirect targets from proxy headers. */
+export function webOrigins(env: Readonly<Record<string, string | undefined>> = process.env): WebOrigins {
+  function origin(name: "APP_ORIGIN" | "ADMIN_ORIGIN"): URL {
+    const value = env[name];
+    if (!value) throw new Error(`${name} must be configured`);
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error(`${name} must be an HTTP(S) origin without a path`);
+    return url;
+  }
+  const origins = { public: origin("APP_ORIGIN"), admin: origin("ADMIN_ORIGIN") };
+  if (origins.public.hostname === origins.admin.hostname) throw new Error("APP_ORIGIN and ADMIN_ORIGIN must use separate hostnames");
+  return origins;
+}
+
+/** Nginx Proxy Manager must preserve Host. Forwarded hosts are not authority. */
+export function isAdminHost(headers: Pick<Headers, "get">, origins = webOrigins()): boolean {
+  return headers.get("host")?.toLowerCase() === origins.admin.host;
+}
+
+export function isAdminPath(pathname: string): boolean {
+  return ["/login", "/admin", "/api/auth", "/api/admin", "/demo", "/api/demo"].some(path => pathname === path || pathname.startsWith(`${path}/`));
+}
+
+export function isAdminMutation(headers: Pick<Headers, "get">, origins = webOrigins()): boolean {
+  const fetchSite = headers.get("sec-fetch-site");
+  return isAdminHost(headers, origins) && headers.get("origin") === origins.admin.origin && (!fetchSite || fetchSite === "same-origin" || fetchSite === "none");
+}

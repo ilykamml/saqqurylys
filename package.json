@@ -17,7 +17,7 @@
     "proxy:start": "tsx scripts/codex-proxy.ts start",
     "proxy:login": "tsx scripts/codex-proxy.ts login",
     "proxy:status": "tsx scripts/codex-proxy.ts status",
-    "test": "tsx --test packages/*/src/*.test.ts apps/analysis/src/*.test.ts",
+    "test": "tsx --test packages/*/src/*.test.ts apps/analysis/src/*.test.ts apps/collector/src/*.test.ts apps/web/lib/*.test.ts",
     "db:migrate": "tsx packages/db/src/migrate.ts",
     "db:seed": "tsx packages/db/src/seed.ts",
     "collector": "tsx apps/collector/src/index.ts",

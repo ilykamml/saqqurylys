@@ -2,20 +2,22 @@ import { createHash } from 'node:crypto';
 import { Queue } from 'bullmq';
 import Redis from 'ioredis';
 import { getConfig, requireRedisUrl } from '../../config/src/index.js';
+import { canonicalJson } from '../../connectors/src/hash.js';
 import type { DurableJob, JobKind, Subject } from '../../domain/src/index.js';
 import { mutateState, type StoreState } from './state.js';
 import { getPool, transaction } from './client.js';
 
 export const COLLECTOR_QUEUE = 'saq-collector';
 export const ANALYSIS_QUEUE = 'saq-analysis';
+export const IMAGES_QUEUE = 'images';
 let connection: Redis | undefined;
-const queues: Partial<Record<'collector' | 'analysis', Queue>> = {};
+const queues: Partial<Record<'collector' | 'analysis' | 'images', Queue>> = {};
 
-export function getQueue(kind: 'collector' | 'analysis'): Queue {
+export function getQueue(kind: 'collector' | 'analysis' | 'images'): Queue {
   connection ??= new Redis(requireRedisUrl(), { maxRetriesPerRequest: null, lazyConnect: true, retryStrategy: times => Math.min(times * 200, 3000) });
   const existing = queues[kind];
   if (existing) return existing;
-  const queue = new Queue(kind === 'analysis' ? ANALYSIS_QUEUE : COLLECTOR_QUEUE, { connection });
+  const queue = new Queue(kind === 'analysis' ? ANALYSIS_QUEUE : kind === 'images' ? IMAGES_QUEUE : COLLECTOR_QUEUE, { connection });
   queues[kind] = queue;
   return queue;
 }
@@ -40,7 +42,7 @@ export function enqueueAnalysisInState(state: StoreState, subject: Subject, inpu
   const extractions=state.materials.flatMap(m=>m.versions.filter(v=>versions.includes(v.sourceVersionId)).map(v=>[v.id,v.extractionVersion]));
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
   const bindings=subject.type==='material'?state.materials.find(m=>m.id===subject.id)?.links:project?{identity:project.identityStatus,companyId:project.companyId,parts:project.parts.map(p=>({id:p.id,name:p.name,stage:p.stage})),participants:project.participants}:state.companies.find(c=>c.id===subject.id)?.relations;
-  const key = createHash('sha256').update(JSON.stringify({ subject: { type: subject.type, id: subject.id }, versions, extractions, bindings, risk:state.riskFacts.filter(f=>f.subject.type===subject.type&&f.subject.id===subject.id), laws:state.lawChunks.map(c=>[c.id,c.contentHash]), rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion, model: process.env.ANALYSIS_MODEL || 'unconfigured' })).digest('hex');
+  const key = createHash('sha256').update(canonicalJson({ subject: { type: subject.type, id: subject.id }, versions, extractions, bindings, risk:state.riskFacts.filter(f=>f.subject.type===subject.type&&f.subject.id===subject.id), laws:state.lawChunks.map(c=>[c.id,c.contentHash]), rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion, model: process.env.ANALYSIS_MODEL || 'unconfigured' })).digest('hex');
   const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
   const schedule=material?state.sources.find(s=>s.id===material.sourceId)?.schedule:null;
   const nextRunAt = options?.immediate ? new Date().toISOString() : nextAnalysisWindow(schedule?.timezone||config.timezone,schedule?.analysisHour??config.analysisHour);
@@ -61,25 +63,50 @@ export function nextAnalysisWindow(timezone: string, hour: number, from = new Da
   throw new Error('Не удалось вычислить время ночной обработки');
 }
 
+const priorityReady = new Map<string, Promise<void>>();
+
+/** Existing FIFO work must not outrank interactive research just because BullMQ defaults to priority zero. */
+async function initializeQueuePriorities(): Promise<void> {
+  for (const kind of ['collector', 'analysis'] as const) {
+    if (!priorityReady.has(kind)) {
+      const queue = getQueue(kind);
+      const ready = (async () => {
+        const jobs = await queue.getJobs(['waiting', 'delayed', 'prioritized'], 0, -1);
+        for (const job of jobs) if (job.priority === 0) await job.changePriority({ priority: 100 });
+      })();
+      priorityReady.set(kind, ready);
+      ready.catch(() => priorityReady.delete(kind));
+    }
+    await priorityReady.get(kind);
+  }
+}
+
 export async function dispatchPendingJobs(): Promise<{ dispatched: number; waiting: number }> {
   if (getConfig().demoMode) return { dispatched: 0, waiting: 0 };
-  const pending=await getPool().query<{payload:DurableJob;blocked:boolean}>("SELECT j.payload,EXISTS(SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id WHERE dependency.status IS DISTINCT FROM 'completed') AS blocked FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running') AND NOT j.cancel_requested ORDER BY j.next_run_at LIMIT 1000");
+  await initializeQueuePriorities();
+  const pending=await getPool().query<{payload:DurableJob;blocked:boolean}>("SELECT j.payload,EXISTS(SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id WHERE dependency.status IS DISTINCT FROM 'completed') AS blocked FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running') AND NOT j.cancel_requested ORDER BY CASE WHEN j.payload->'payload'->>'critical'='true' THEN 0 ELSE 1 END,j.next_run_at LIMIT 1000");
   let dispatched = 0;
   let waiting = 0;
   for (const row of pending.rows) {
     const job=row.payload;
     if(row.blocked){waiting++;continue;}
-    const queue = getQueue(job.kind === 'analysis' ? 'analysis' : 'collector');
+    const queue = getQueue(job.kind === 'analysis' ? 'analysis' : job.payload.operation === 'image' ? 'images' : 'collector');
     const data = job.kind === 'analysis' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: job.payload.rulesVersion || getConfig().analysisRulesVersion, analysisVersion: job.payload.analysisVersion || getConfig().analysisVersion } : { jobId: job.id };
+    const priority = job.payload.critical === true ? job.payload.operation === 'research-source' ? job.sourceId === 'homeportal-search' || job.sourceId === 'public-web-search' ? 1 : job.payload.fast === true ? 2 : 5 : 1 : 100;
     const existing = await queue.getJob(job.id);
     if (!existing) {
-      await queue.add(job.kind, data, { jobId: job.id, delay: Math.max(0, new Date(job.nextRunAt).getTime() - Date.now()), attempts: job.maxAttempts, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 14 * 86400, count: 5000 }, removeOnFail: { age: 30 * 86400, count: 5000 } });
+      await queue.add(job.kind, data, { jobId: job.id, priority, delay: Math.max(0, new Date(job.nextRunAt).getTime() - Date.now()), attempts: job.maxAttempts, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 14 * 86400, count: 5000 }, removeOnFail: { age: 30 * 86400, count: 5000 } });
       dispatched++;
     } else {
       const status=await existing.getState();
+      if (['waiting', 'delayed', 'prioritized', 'failed', 'completed'].includes(status) && existing.priority !== priority) await existing.changePriority({ priority });
+      if (status === 'delayed') {
+        const remaining = Math.max(0, new Date(job.nextRunAt).getTime() - Date.now());
+        if (!remaining) await existing.promote();
+      }
       if(status==='failed'||status==='completed'){
         const delay=Math.max(0,new Date(job.nextRunAt).getTime()-Date.now());
-        if(delay){await existing.remove();await queue.add(job.kind,data,{jobId:job.id,delay,attempts:job.maxAttempts,backoff:{type:'exponential',delay:5000},removeOnComplete:{age:14*86400,count:5000},removeOnFail:{age:30*86400,count:5000}});}
+        if(delay){await existing.remove();await queue.add(job.kind,data,{jobId:job.id,priority,delay,attempts:job.maxAttempts,backoff:{type:'exponential',delay:5000},removeOnComplete:{age:14*86400,count:5000},removeOnFail:{age:30*86400,count:5000}});}
         else await existing.retry(status);
         dispatched++;
       }
@@ -109,7 +136,9 @@ export async function setJobState(id: string, update: Partial<Pick<DurableJob, '
 
 export async function closeQueues(): Promise<void> {
   await Promise.all(Object.values(queues).map(queue => queue.close()));
+  priorityReady.clear();
   delete queues.collector;
   delete queues.analysis;
+  delete queues.images;
   if (connection) { const current = connection; connection = undefined; await current.quit(); }
 }

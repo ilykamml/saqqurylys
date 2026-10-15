@@ -94,6 +94,7 @@ export interface HttpRequestOptions {
   json?: unknown;
   body?: string | Uint8Array;
   headers?: Record<string, string>;
+  authentication?: { origin: string; headers: Record<string, string> };
   allowedHosts?: string[];
   acceptedMediaTypes?: string[];
   limits?: HttpLimits;
@@ -121,8 +122,29 @@ export interface SourceRecord {
   data?: Record<string, unknown>;
   document?: FetchedDocument;
 }
+export interface SourceTarget {
+  point?: [number, number];
+  cadastralNumbers?: string[];
+  companies?: { id: string; names: string[]; bins: string[] }[];
+  projectId?: string;
+  companyId?: string;
+  projectName?: string;
+  projectAliases?: string[];
+  city?: string;
+  address?: string;
+  developerNames?: string[];
+  bins?: string[];
+}
+export interface SourceIdentityMatch {
+  status: "matched" | "ambiguous" | "unrelated";
+  subject: { type: "project" | "company"; id: string } | null;
+  method: "programmatic" | "model";
+  evidence: Provenance[];
+  reasons: string[];
+}
 export interface DiscoveryInput {
   region?: { id?: string; name?: string; externalIds?: Record<string, string | number> };
+  target?: SourceTarget;
   externalIds?: Record<string, string | number>;
   cursor?: string;
   limit?: number;
@@ -141,6 +163,7 @@ export interface SourceCoverage {
 }
 export interface DiscoveryResult {
   access: SourceAccess;
+  /** Individually acquired records remain usable when another requested target fails; access keeps that failure. */
   records: SourceRecord[];
   nextCursor?: string;
   coverage: SourceCoverage;
@@ -158,6 +181,16 @@ export interface NormalizedProject {
   externalRegionId?: string;
   externalCityId?: string;
   parts: { name: string; externalId?: string }[];
+}
+export interface SourceImageCandidate {
+  url: string;
+  placement: "project_gallery" | "article" | "advertisement" | "unknown";
+  provenance: Provenance;
+  caption?: string;
+  alt?: string;
+  author?: string;
+  width?: number;
+  height?: number;
 }
 export interface NormalizedSourceRecord {
   sourceId: string;
@@ -178,6 +211,8 @@ export interface NormalizedSourceRecord {
   geometries: SourceGeometry[];
   provenance: Provenance[];
   project?: NormalizedProject;
+  identity?: SourceIdentityMatch;
+  imageCandidates?: SourceImageCandidate[];
   metadata: Record<string, unknown>;
   warnings: string[];
 }
@@ -225,6 +260,8 @@ export interface ConnectorContext {
   browser?: BrowserBridge;
   confirmedAdvertiserIds?: string[];
   confirmedDomains?: string[];
+  settings?: Readonly<Record<string, unknown>>;
+  credentials?: { apiKey?: string; bearerToken?: string; cookie?: string };
 }
 export interface AdapterCapabilities {
   transports: ("http" | "json" | "pdf" | "html" | "wfs" | "browser" | "import")[];
