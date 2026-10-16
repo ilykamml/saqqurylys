@@ -269,7 +269,7 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
       }
       normalized.dates = normalized.dates.filter((date, index, all) => all.findIndex((candidate) => candidate.kind === date.kind && candidate.value === date.value) === index);
       const target = sourceTargetFromRecord(fetched.record);
-      if (target) normalized.identity = matchSourceTarget(`${normalized.title}\n${normalized.text}`, target, normalized.url);
+      if (target) normalized.identity = matchSourceTarget(normalized.text, target, normalized.url, "publication");
       const namedParticipants = target && htmlDocument ? extractNamedProjectParticipants({
         html: decodeText(fetched.document!.body), sourceUrl: normalized.url, target, identity: normalized.identity,
       }) : [];

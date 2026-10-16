@@ -32,6 +32,50 @@ function application(status = "Включен в РНУ", bin = BIN, personal = 
 }
 const applicationRecord = { externalId: "1-289157", url: "https://procurement.gov.kz/ru/registry/show_application/1/289157", kind: "official_notice" as const, data: { bin: BIN, target: TARGET } };
 
+const ENFORCEMENT_BIN = "150240031016";
+const ENFORCEMENT_TARGET: SourceTarget = { companyId: "alpha-bet-internal", bins: [ENFORCEMENT_BIN], companies: [
+  { id: "alpha-bet-internal", names: ["Alpha-bet"], bins: [ENFORCEMENT_BIN] },
+] };
+// Captured official corporate rows/detail from enforcement-public-access; private values are replaced with sentinels.
+const ENFORCEMENT_ROW = {
+  id: 14727551, typeData: 0, uid: "aa877b02-52b8-b44c-e053-0501a8c04f9c",
+  debtorFullName: 'Товарищество с ограниченной ответственностью "Alpha-bet" (Альфа-Бэт)', debtorIinBin: ENFORCEMENT_BIN,
+  ipStartDate: "16.07.2020 00:00:00", banStartDate: null, hasTravelBan: true, chsi: true,
+  ilOrgan_ru: "Частные судебные исполнители г. Алматы", ilOrgan_kk: "Частные судебные исполнители г. Алматы",
+  disaDepartmentName_ru: "Частные судебные исполнители г.Алматы", disaDepartmentName_kk: "Алматы қаласының жеке сот орындаушылары",
+  officerFullName: "private-executor-sentinel", officerPhone: "+77771112233",
+};
+const ENFORCEMENT_ROWS = [
+  ENFORCEMENT_ROW,
+  { ...ENFORCEMENT_ROW, id: 15974472, uid: "b3bec05c-bc51-22cc-e053-05cba8c0034c", debtorFullName: 'ТОО "Alpha-bet" (Альфа-Бэт)', ipStartDate: "10.11.2020 00:00:00",
+    ilOrgan_ru: "Специализированный межрайонный экономический суд города Алматы", ilOrgan_kk: "Специализированный межрайонный экономический суд города Алматы" },
+  { ...ENFORCEMENT_ROW, id: 16774050, uid: "b8671ae4-42b7-4e9e-e053-05cba8c09cb0", debtorFullName: 'ТОВАРИЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ "ALPHA-BET" (АЛЬФА-БЭТ)', ipStartDate: "08.01.2021 00:00:00", banStartDate: "06.10.2025",
+    ilOrgan_ru: "Специализированный межрайонный экономический суд г.Астаны", ilOrgan_kk: "Специализированный межрайонный экономический суд г.Астаны",
+    disaDepartmentName_ru: "Частные судебные исполнители г.Астана", disaDepartmentName_kk: "Астана қаласының жеке сот орындаушылары" },
+  { ...ENFORCEMENT_ROW, id: 17093857, uid: "b9d05461-f78c-7289-e053-05cba8c012a7", debtorFullName: 'ТОВАРИЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ "ALPHA-BET" (АЛЬФА-БЭТ)', ipStartDate: "26.01.2021 00:00:00", banStartDate: "06.10.2025",
+    ilOrgan_ru: "Специализированный межрайонный экономический суд г.Астаны", ilOrgan_kk: "Специализированный межрайонный экономический суд г.Астаны",
+    disaDepartmentName_ru: "Частные судебные исполнители г.Астана", disaDepartmentName_kk: "Астана қаласының жеке сот орындаушылары" },
+  { ...ENFORCEMENT_ROW, id: 18090188, uid: "c04dc668-fbb1-ad4f-e053-05cba8c0d34d", ipStartDate: "19.04.2021 00:00:00", banStartDate: "18.08.2022",
+    ilOrgan_ru: "Нотариальная палата по г.Алматы", ilOrgan_kk: "Нотариальная палата по г.Алматы" },
+];
+const ENFORCEMENT_DETAIL = {
+  primaryAccount: { iik: "private-account-sentinel", bik: "private-bank-sentinel" },
+  secondaryAccount: { iik: "private-secondary-account-sentinel" },
+  detailInfo: {
+    execProcNum: "1528/20-75-4724", ipStartDate: "16.07.2020", debtorFullName: ENFORCEMENT_ROW.debtorFullName, recoveryAmount: 379055.0, docDebtAmount: 379055.0,
+    status_ru: "На исполнении, 16.07.2020", status_kk: "Орындау үстінде, 16.07.2020", execDocNum: "б/н",
+    ilOrgan_ru: ENFORCEMENT_ROW.ilOrgan_ru, ilOrgan_kk: ENFORCEMENT_ROW.ilOrgan_kk,
+    disaDepartmentName_ru: ENFORCEMENT_ROW.disaDepartmentName_ru, disaDepartmentName_kk: ENFORCEMENT_ROW.disaDepartmentName_kk,
+    officerFullName: "private-executor-sentinel", officerPhone: "+77771112233", officerEmail: "private@example.kz",
+    officerAddress: "private-address-sentinel", recovererFullName: "private-claimant-sentinel", debtorIin: "000101300001",
+  },
+};
+function enforcementSummary(content: Record<string, unknown>[] = ENFORCEMENT_ROWS, total = 6, page = 0, searchId = "f2904f61-0b90-423e-9676-b9d44b98cdab") {
+  const totalPages = Math.ceil(total / 5);
+  return { content, pagination: { totalPages, totalElements: total, pageNumber: page, pageSize: 5, last: totalPages === 0 || page === totalPages - 1,
+    first: page === 0, empty: content.length === 0, searchId } };
+}
+
 test("RSP extracts only source-visible BIN digits, zero employee count and corporate category", async () => {
   const http: HttpClient = { async request(url) { assert.equal(new URL(url).searchParams.get("q"), BIN); return response(url, rspPage()); } };
   const discovery = await rspAdapter.discover({ target: TARGET, externalIds: { bin: BIN }, limit: 1 }, { http });
@@ -98,35 +142,250 @@ test("RNU explicit zero result differs from CAPTCHA, login and an unrecognized h
   }
 });
 
-test("enforcement uses the ordinary exact-BIN route without CAPTCHA bypass flags and verifies explicit emptiness", async () => {
+test("enforcement distinguishes Mercury's explicit scoped zero from denied access and malformed emptiness", async () => {
   let request: HttpRequestOptions | undefined;
   const http: HttpClient = { async request(url, options) {
     request = options;
-    assert.equal(new URL(url).pathname, "/rest/debtor/findErd");
-    assert.equal(new URL(url).searchParams.get("size"), "2");
-    assert.equal(new URL(url).searchParams.has("ignoreCaptcha"), false);
-    return response(url, { content: [], pagination: { totalElements: 0, totalPages: 0, empty: true } }, "application/json");
+    return response(url, enforcementSummary([], 0, 0, "699e5a71-6d23-4f79-93e5-b086817a36c5"), "application/json");
   } };
   const result = await enforcementAdapter.discover({ externalIds: { bin: BIN }, limit: 2 }, { http });
   assert.equal(result.access.status, "available");
   assert.equal(result.records.length, 0);
+  assert.equal(result.nextCursor, undefined);
+  assert.equal(result.coverage.complete, false);
   assert.deepEqual(request?.json, { bin: BIN, searchType: 1, action: "findErd" });
-  const captchaHttp: HttpClient = { async request() { return { access: { status: "error", message: "HTTP 405", httpStatus: 405, checkedAt: NOW } }; } };
-  assert.equal((await enforcementAdapter.discover({ externalIds: { bin: BIN } }, { http: captchaHttp })).access.status, "needs_user_action");
-  const brokenHttp: HttpClient = { async request(url) { return response(url, { content: [] }, "application/json"); } };
-  assert.equal((await enforcementAdapter.discover({ externalIds: { bin: BIN } }, { http: brokenHttp })).access.status, "error");
+  const denied: HttpClient = { async request() { return { access: { status: "error", message: "HTTP 405", httpStatus: 405, checkedAt: NOW } }; } };
+  assert.equal((await enforcementAdapter.discover({ externalIds: { bin: BIN } }, { http: denied })).access.status, "needs_user_action");
+  for (const body of [{ content: [] }, { content: [], pagination: { totalElements: 0 } },
+    { ...enforcementSummary([], 0), pagination: { ...enforcementSummary([], 0).pagination, empty: false } }]) {
+    const broken: HttpClient = { async request(url) { return response(url, body, "application/json"); } };
+    const invalid = await enforcementAdapter.discover({ externalIds: { bin: BIN } }, { http: broken });
+    assert.equal(invalid.access.status, "error");
+    assert.equal(invalid.records.length, 0);
+  }
 });
 
-test("enforcement rows without returned BIN remain candidates and never supply a synthetic participant BIN", async () => {
-  const row = { id: 18, typeData: 1, debtorFullName: 'ТОО "Mercury Construction"', ipStartDate: "01.10.2026", disaDepartmentName: "Департамент юстиции", ilOrgan: "Суд", officerPhone: "+77771112233", officerEmail: "private@example.kz", iin: "000101300001" };
-  const http: HttpClient = { async request(url) { return response(url, { content: [row], pagination: { totalElements: 1, totalPages: 1 } }, "application/json"); } };
+test("captured Alpha-bet summary and bound official detail retain company proof, dates, amount and private originals", async () => {
+  const summaryBody = `${JSON.stringify(enforcementSummary(), null, 2)}\n`;
+  const detailBody = `${JSON.stringify(ENFORCEMENT_DETAIL, null, 2)}\n`;
+  let detailRequests = 0;
+  const http: HttpClient = { async request(url) {
+    const parsed = new URL(url);
+    assert.equal(parsed.origin, "https://aisoip.adilet.gov.kz");
+    if (parsed.pathname === "/rest/debtor/findErd") return response(url, summaryBody, "application/json");
+    detailRequests += 1;
+    assert.equal(parsed.pathname, "/rest/debtor/findErd/detail");
+    assert.deepEqual(Object.fromEntries(parsed.searchParams), {
+      id: "14727551", typedata: "0", uuid: ENFORCEMENT_ROW.uid, searchid: "f2904f61-0b90-423e-9676-b9d44b98cdab",
+    });
+    return response(url, detailBody, "application/json");
+  } };
+  const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, target: ENFORCEMENT_TARGET, limit: 1 }, { http });
+  assert.equal(discovery.access.status, "available");
+  assert.ok(discovery.nextCursor, "one selected record is not the whole six-record register");
+  const fetched = await enforcementAdapter.fetch(discovery.records[0]!, { http });
+  assert.equal(fetched.access.status, "available");
+  assert.equal(detailRequests, 1);
+  const normalized = await enforcementAdapter.normalize(fetched);
+  const fields = Object.fromEntries((normalized.metadata.fields as { key: string; value: string }[]).map(({ key, value }) => [key, value]));
+  assert.equal(normalized.identity?.status, "matched");
+  assert.deepEqual(normalized.identity?.subject, { type: "company", id: "alpha-bet-internal" });
+  assert.equal(normalized.participants[0]!.bin, ENFORCEMENT_BIN);
+  assert.equal(normalized.participants[0]!.role, "debtor");
+  assert.equal(normalized.identity?.evidence[0]!.locator, "enforcement:summary:json:$.content[0].debtorIinBin");
+  assert.equal(normalized.dates[0]!.value, "2020-07-16");
+  assert.equal(normalized.dates[0]!.precision, "day");
+  assert.equal(normalized.dates[0]!.provenance.quote, "16.07.2020 00:00:00");
+  assert.equal(fields.proceeding_number, "1528/20-75-4724");
+  assert.equal(fields.amount, "379055");
+  assert.equal(normalized.metadata.amountCurrency, "KZT");
+  assert.equal(fields.authority, ENFORCEMENT_ROW.ilOrgan_ru);
+  assert.equal(fields.department, ENFORCEMENT_ROW.disaDepartmentName_ru);
+  assert.equal(normalized.metadata.status, "На исполнении, 16.07.2020");
+  assert.equal(normalized.provenance.find((item) => item.locator.endsWith(".recoveryAmount"))?.locator, "enforcement:detail:json:$.detailInfo.recoveryAmount");
+  assert.equal(normalized.url, "https://aisoip.adilet.gov.kz/debtors");
+  assert.ok(normalized.provenance.every((item) => item.sourceUrl === normalized.url));
+  assert.equal(normalized.metadata.rawPublicDisplay, false);
+  assert.deepEqual(normalized.metadata.pagination, { totalElements: 6, totalPages: 2, pageNumber: 0, pageSize: 5, last: false, returnedRows: 5 });
+  assert.equal(normalized.warnings.length, 0);
+  assert.doesNotMatch(JSON.stringify(normalized), /private-|7771112233|000101300001|primaryAccount|officerFullName|recovererFullName|f2904f61|aa877b02|rest\/debtor/);
+  const archive = JSON.parse(new TextDecoder().decode(fetched.document!.body));
+  assert.equal(archive.format, "aisoip-enforcement-responses-1");
+  assert.equal(Buffer.from(archive.summary.body, "base64").toString("utf8"), summaryBody);
+  assert.equal(Buffer.from(archive.detail.body, "base64").toString("utf8"), detailBody);
+  assert.equal(archive.summary.fetchedAt, NOW);
+  assert.equal(archive.detail.fetchedAt, NOW);
+  assert.equal(new URL(archive.detail.requestedUrl).searchParams.get("uuid"), ENFORCEMENT_ROW.uid);
+  assert.equal(archive.summary.headers["set-cookie"], undefined);
+  assert.equal(archive.detail.headers["set-cookie"], undefined);
+});
+
+test("enforcement rows without returned BIN remain candidates without synthetic BIN proof or guessed details", async () => {
+  const row = { ...ENFORCEMENT_ROW, debtorIinBin: undefined, debtorFullName: 'ТОО "Mercury Construction"', ipStartDate: "01.10.2026",
+    ilOrgan_ru: null, ilOrgan_kk: "Сот", disaDepartmentName_ru: null, disaDepartmentName_kk: "Әділет департаменті", debtorIin: "000101300001" };
+  const http: HttpClient = { async request(url) {
+    assert.equal(new URL(url).pathname, "/rest/debtor/findErd");
+    return response(url, enforcementSummary([row], 1), "application/json");
+  } };
   const discovery = await enforcementAdapter.discover({ externalIds: { bin: BIN }, target: TARGET, limit: 1 }, { http });
   const normalized = await enforcementAdapter.normalize(await enforcementAdapter.fetch(discovery.records[0]!, { http }));
   assert.equal(normalized.identity?.status, "ambiguous");
   assert.equal(normalized.participants[0]!.bin, null);
   assert.equal(normalized.metadata.bin, null);
   assert.equal(normalized.dates[0]!.value, "2026-10-01");
-  assert.doesNotMatch(JSON.stringify(normalized), /7771112233|private@example|000101300001/);
+  assert.equal(normalized.provenance.find((item) => item.locator.endsWith(".ilOrgan_kk"))?.quote, "Сот");
+  assert.equal(normalized.provenance.find((item) => item.locator.endsWith(".disaDepartmentName_kk"))?.quote, "Әділет департаменті");
+  assert.equal((normalized.metadata.detailAccess as HttpResult["access"]).status, "no_coverage");
+  assert.doesNotMatch(JSON.stringify(normalized), /private-|7771112233|000101300001/);
+});
+
+test("enforcement rejects returned corporate BIN mismatches, personal identifiers and mismatched detail identity", async () => {
+  for (const debtorIinBin of [BIN, "000101300001", "not-a-bin"]) {
+    const http: HttpClient = { async request(url) { return response(url, enforcementSummary([{ ...ENFORCEMENT_ROW, debtorIinBin }], 1), "application/json"); } };
+    const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, target: ENFORCEMENT_TARGET }, { http });
+    assert.equal(discovery.access.status, "error");
+    assert.equal(discovery.records.length, 0);
+  }
+  for (const identity of [{ debtorIinBin: BIN }, { debtorFullName: 'ТОО "Другая компания"' }]) {
+    const http: HttpClient = { async request(url) {
+      return response(url, new URL(url).pathname.endsWith("/detail") ? { ...ENFORCEMENT_DETAIL, detailInfo: { ...ENFORCEMENT_DETAIL.detailInfo, ...identity } } : enforcementSummary(), "application/json");
+    } };
+    const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, target: ENFORCEMENT_TARGET, limit: 1 }, { http });
+    const fetched = await enforcementAdapter.fetch(discovery.records[0]!, { http });
+    assert.equal(fetched.access.status, "error");
+    assert.equal(fetched.document, undefined);
+  }
+});
+
+test("a preserved enforcement detail cannot be rebound to another summary row or search session", async () => {
+  const http: HttpClient = { async request(url) {
+    return response(url, new URL(url).pathname.endsWith("/detail") ? ENFORCEMENT_DETAIL : enforcementSummary(), "application/json");
+  } };
+  const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, limit: 1 }, { http });
+  const fetched = await enforcementAdapter.fetch(discovery.records[0]!, { http });
+  for (const key of ["id", "typedata", "uuid", "searchid"]) {
+    const archive = JSON.parse(new TextDecoder().decode(fetched.document!.body));
+    const url = new URL(archive.detail.url);
+    url.searchParams.set(key, "different-returned-identifier");
+    archive.detail.url = url.toString();
+    await assert.rejects(enforcementAdapter.normalize({ ...fetched, document: { ...fetched.document!, body: new TextEncoder().encode(JSON.stringify(archive)) } }));
+  }
+});
+
+test("optional enforcement detail failure retains the ordinary summary original and never invents detail facts", async () => {
+  for (const scenario of ["not_found", "rate_limited", "captcha", "malformed", "budget"] as const) {
+    const http: HttpClient = { async request(url) {
+      if (!new URL(url).pathname.endsWith("/detail")) return response(url, enforcementSummary(ENFORCEMENT_ROWS.map((row) => ({
+        ...row, execProcNum: "not-a-detail-number", debtAmount: 999, status: "not-a-detail-status",
+      }))), "application/json");
+      if (scenario === "captcha") return response(url, '<form><div class="g-recaptcha"></div></form>');
+      if (scenario === "malformed") return response(url, {}, "application/json");
+      return { access: { status: scenario === "budget" ? "error" : scenario, message: scenario === "budget" ? "Source request budget exhausted" : scenario, checkedAt: NOW } };
+    } };
+    const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, target: ENFORCEMENT_TARGET, limit: 1 }, { http });
+    const fetched = await enforcementAdapter.fetch(discovery.records[0]!, { http });
+    assert.equal(fetched.access.status, "available", scenario);
+    assert.deepEqual(fetched.document!.body, discovery.records[0]!.document!.body);
+    const normalized = await enforcementAdapter.normalize(fetched);
+    const fields = normalized.metadata.fields as { key: string; value: string }[];
+    assert.equal(fields.some(({ key }) => ["proceeding_number", "amount", "status"].includes(key)), false, scenario);
+    assert.equal(normalized.metadata.status, null);
+    assert.equal(normalized.metadata.originalRepresentation, "official-summary-response");
+    assert.equal(normalized.metadata.detailOriginal, null);
+    assert.equal((normalized.metadata.detailAccess as HttpResult["access"]).status,
+      scenario === "captcha" ? "needs_user_action" : scenario === "malformed" || scenario === "budget" ? "error" : scenario);
+    assert.equal(normalized.dates[0]!.value, "2020-07-16");
+    assert.equal(normalized.participants[0]!.bin, ENFORCEMENT_BIN);
+    assert.ok(normalized.warnings.length);
+  }
+});
+
+test("missing returned detail handles do not trigger guessed lookups or accept garbage enforcement dates", async () => {
+  for (const date of ["31.02.2020 00:00:00", "16.07.2020 24:00:00", "16.07.2020 00:60:00", "16.07.2020 00:00:00 trailing"]) {
+    const http: HttpClient = { async request(url) {
+      assert.equal(new URL(url).pathname, "/rest/debtor/findErd");
+      return response(url, enforcementSummary([{ ...ENFORCEMENT_ROW, uid: undefined, ipStartDate: date }], 1), "application/json");
+    } };
+    const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, limit: 1 }, { http });
+    const normalized = await enforcementAdapter.normalize(await enforcementAdapter.fetch(discovery.records[0]!, { http }));
+    assert.equal(normalized.dates.length, 0, date);
+    assert.equal((normalized.metadata.fields as { key: string; value: string }[]).find(({ key }) => key === "ip_start_date")?.value, date);
+    assert.equal((normalized.metadata.detailAccess as HttpResult["access"]).status, "no_coverage");
+    assert.ok(normalized.warnings.length);
+  }
+});
+
+test("same enforcement summary with changed useful detail creates a different factual revision", async () => {
+  const normalized = [];
+  for (const update of [{}, { recoveryAmount: 379056 }, { execProcNum: "1528/20-75-4725" }, { status_ru: "Окончено" }]) {
+    const http: HttpClient = { async request(url) {
+      return response(url, new URL(url).pathname.endsWith("/detail") ? { ...ENFORCEMENT_DETAIL, detailInfo: { ...ENFORCEMENT_DETAIL.detailInfo, ...update } } : enforcementSummary(), "application/json");
+    } };
+    const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, limit: 1 }, { http });
+    normalized.push(await enforcementAdapter.normalize(await enforcementAdapter.fetch(discovery.records[0]!, { http })));
+  }
+  assert.equal(new Set(normalized.map(({ rawHash }) => rawHash)).size, 4);
+  assert.equal(new Set(normalized.map(({ significantHash }) => significantHash)).size, 4);
+});
+
+test("enforcement private values, fetch times and transient search sessions cannot alter factual hashes", async () => {
+  const normalized = [];
+  for (const revision of [1, 2]) {
+    const http: HttpClient = { async request(url) {
+      const result = response(url, new URL(url).pathname.endsWith("/detail") ? {
+        ...ENFORCEMENT_DETAIL, primaryAccount: { iik: `private-account-${revision}` },
+        detailInfo: { ...ENFORCEMENT_DETAIL.detailInfo, officerFullName: `private-officer-${revision}`, officerPhone: `private-phone-${revision}`, recovererFullName: `private-person-${revision}` },
+      } : enforcementSummary(ENFORCEMENT_ROWS, 6, 0, `returned-search-session-${revision}`), "application/json");
+      result.document!.fetchedAt = `2026-10-15T09:30:0${revision}Z`;
+      return result;
+    } };
+    const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, limit: 1 }, { http });
+    normalized.push(await enforcementAdapter.normalize(await enforcementAdapter.fetch(discovery.records[0]!, { http })));
+  }
+  assert.notEqual(normalized[0]!.rawHash, normalized[1]!.rawHash);
+  assert.equal(normalized[0]!.normalizedHash, normalized[1]!.normalizedHash);
+  assert.equal(normalized[0]!.significantHash, normalized[1]!.significantHash);
+});
+
+test("enforcement pagination continues within and beyond the captured first page without claiming completeness", async () => {
+  // The unavailable sixth captured row is represented only by a synthetic pagination fixture.
+  const sixth = { ...ENFORCEMENT_ROW, id: 90000000, uid: "pagination-fixture-row-6" };
+  const http: HttpClient = { async request(url) {
+    const page = Number(new URL(url).searchParams.get("page"));
+    return response(url, enforcementSummary(page === 0 ? ENFORCEMENT_ROWS : [sixth], 6, page), "application/json");
+  } };
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  for (let call = 0; call < 3; call += 1) {
+    const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, limit: 2, cursor }, { http });
+    assert.equal(discovery.access.status, "available");
+    assert.equal(discovery.records.length, 2);
+    assert.equal(discovery.coverage.complete, false);
+    ids.push(...discovery.records.map(({ externalId }) => externalId));
+    cursor = discovery.nextCursor;
+    assert.equal(Boolean(cursor), call < 2);
+  }
+  assert.equal(new Set(ids).size, 6);
+  assert.equal(ids[0], `${ENFORCEMENT_BIN}:0:14727551`);
+  assert.equal(ids[5], `${ENFORCEMENT_BIN}:0:90000000`);
+});
+
+test("enforcement rejects foreign detail responses and cancellation without a fallback lookup", async () => {
+  for (const scenario of ["foreign", "cancelled"] as const) {
+    let requests = 0;
+    const http: HttpClient = { async request(url) {
+      requests += 1;
+      if (new URL(url).pathname.endsWith("/detail")) return response(url.replace("aisoip.adilet.gov.kz", "example.com"), ENFORCEMENT_DETAIL, "application/json");
+      return response(url, enforcementSummary(), "application/json");
+    } };
+    const discovery = await enforcementAdapter.discover({ externalIds: { bin: ENFORCEMENT_BIN }, limit: 1 }, { http });
+    const controller = new AbortController();
+    if (scenario === "cancelled") controller.abort();
+    const fetched = await enforcementAdapter.fetch(discovery.records[0]!, { http, signal: controller.signal });
+    assert.equal(fetched.access.status, "error");
+    assert.equal(fetched.document, undefined);
+    assert.equal(requests, scenario === "cancelled" ? 1 : 2);
+  }
 });
 
 test("court live-form CAPTCHA and unavailable service never become successful empty court searches", async () => {

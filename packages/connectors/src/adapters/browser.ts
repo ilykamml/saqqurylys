@@ -293,7 +293,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         pages: [{ number: 1, text, fragments: text ? [{ text, start: 0, end: text.length, locator: advertisement.provenance.locator }] : [] }],
         extractionStatus: text && !metadataOnly ? "ready" : "partial", dates, participants: extractedFacts.participants, geometries: [], provenance: [advertisement.provenance],
         imageCandidates: apiAd ? [] : extractAdvertisementImageCandidates(decodeText(fetched.document.body), fetched.document.url, advertisement),
-        ...(target ? { identity: matchSourceTarget(`${text}\n${advertisement.advertiserName ?? ""}`, target, advertisement.url) } : {}),
+        ...(target ? { identity: matchSourceTarget(`${text}\n\n${advertisement.advertiserName ?? ""}`, target, advertisement.url, "publication") } : {}),
         metadata: { ...semantic, ...publicFacts, sourceUrl: fetched.document.url, adUrl: advertisement.url, format, identityVerification: identityConfirmed ? "confirmed_account" : "candidate", verifiedFilters: fetched.record.data?.verifiedFilters,
           target: target ?? null, transport: apiAd ? "meta-library-api" : "browser", destinationStatus: advertisement.destinationUrls.length ? "disclosed" : "not_disclosed",
           creativeTextStatus: metadataOnly ? "not_extracted" : ocrText ? "ocr_frame_text" : payloadText ? "preview_payload_text" : frameText ? "frame_dom_text" : "source_text",

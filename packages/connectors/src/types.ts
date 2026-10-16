@@ -40,6 +40,8 @@ export interface SourceGeometry {
   geometry: GeoJsonGeometry;
   crs: "EPSG:4326";
   originalCrs: string;
+  originalGeometry?: GeoJsonGeometry;
+  relation?: "confirmed" | "candidate";
   accuracy: "source_reported" | "official" | "inferred";
   validation: "valid" | "invalid";
   warnings: string[];
@@ -129,6 +131,7 @@ export interface SourceRecord {
 export interface SourceTarget {
   point?: [number, number];
   cadastralNumbers?: string[];
+  sourceUrls?: string[];
   companies?: { id: string; names: string[]; bins: string[] }[];
   projectId?: string;
   companyId?: string;

@@ -4,6 +4,7 @@ const definitions: [string, string, string, string | null, Source['transport'], 
   ['homeportal-search', 'Жилищный портал КЖК', 'homeportal-search', 'https://homeportal.kz', 'api', 'none'],
   ['homeportal-detail', 'Карточки Жилищного портала КЖК', 'homeportal-detail', 'https://homeportal.kz', 'api', 'none'],
   ['homeportal-flagged', 'Homeportal — объекты с замечаниями', 'homeportal-flagged', 'https://homeportal.kz', 'api', 'none'],
+  ['krisha-projects', 'Krisha.kz — каталог новостроек', 'krisha-projects', 'https://krisha.kz', 'http', 'none'],
   ['khc-guarantee-register', 'КЖК — реестр гарантий', 'khc-guarantee-register', 'https://khc.kz/ru/equity/uslugi/357/3260/', 'http', 'none'],
   ['ashyq-mio', 'Ashyq Data — разрешения МИО', 'ashyq-mio', 'https://ashyq.data.gov.kz/dataset/magda-ds-b80110e9-218a-42ba-b8c8-01fa5e4c82c8', 'api', 'none'],
   ['qazreestr', 'Казреестр — открытые сведения долевого строительства', 'qazreestr', 'https://qazreestr.kz', 'api', 'account'],
@@ -50,6 +51,7 @@ const browser = { ocr: true, resourceHosts: ['displayads-formats.googleuserconte
 const settings: Record<string, Record<string, unknown>> = {
   'homeportal-search': { collectionScope: 'region', targetRequirements: 'either', publicDisplay: true },
   'homeportal-detail': { searchable: false, publicDisplay: true },
+  'krisha-projects': { collectionScope: 'project', targetRequirements: 'project', publicDisplay: false, publicFacts: true },
   'khc-guarantee-register': { collectionScope: 'project' },
   'ashyq-mio': { sharedOrigin: 'kazreestr-mio-b80110e9' },
   qazreestr: { sharedOrigin: 'kazreestr-mio-b80110e9' },
@@ -82,7 +84,9 @@ const settings: Record<string, Record<string, unknown>> = {
 export function createSources(): Source[] {
   return definitions.map(([id, name, adapterId, baseUrl, transport, authorization]): Source => ({
     id, name, adapterId, baseUrl, transport, authorization, access: 'not_checked', accessReason: null,
-    rights: 'Исходные материалы хранятся отдельно от разрешённых к публикации фактов и цитат.',
+    rights: id === 'krisha-projects'
+      ? 'Открытый доступ без ключа не означает лицензию на сайт или фотографии. Оригиналы и изображения сохраняются отдельно; публикуются только ограниченные фактические сведения с указанием Krisha.kz. Рекламные заявления и отметка площадки о документах не являются самостоятельной юридической проверкой.'
+      : 'Исходные материалы хранятся отдельно от разрешённых к публикации фактов и цитат.',
     enabled: true, discoveryEnabled: !internal.has(id), lastAttemptAt: null, lastSuccessAt: null, lastError: null,
     schedule: { intervalHours: 24, analysisHour: 1, timezone: 'Asia/Almaty', concurrency: 1, minDelayMs: 1000, maxRequestsPerRun: 20 },
     config: { automatedCollection: !internal.has(id), aiUse: true, publicDisplay: false, publicFacts: true, searchable: !internal.has(id),

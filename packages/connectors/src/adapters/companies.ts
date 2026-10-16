@@ -2,7 +2,7 @@ import { load } from "cheerio";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, sourceAccess, sourceCoverage } from "../common.js";
 import { decodeText } from "../extraction.js";
 import { parseSourceDate } from "../facts.js";
-import { contentHashes, normalizeText } from "../hash.js";
+import { contentHashes, normalizeText, sha256 } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "../entity-match.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
@@ -209,77 +209,260 @@ export const procurementRnuAdapter: SourceAdapter = {
   },
 };
 
-const enforcementCoverage = coverage("Публичный реестр исполнительных производств АИС ОИП: точный поиск юридического лица по БИН (searchType=1), не поиск физических лиц.");
-function enforcementEntries(document: FetchedDocument, bin: string): { entries: CompanyEntry[]; total: number; searchId?: string } {
+const enforcementCoverage = coverage("Публичный реестр исполнительных производств АИС ОИП: точный поиск юридического лица по БИН (searchType=1), не поиск физических лиц. Выдача постраничная; продолжение ограниченной выборки передается nextCursor.");
+const ENFORCEMENT_PAGE_SIZE = 5;
+const ENFORCEMENT_CAPTURE_FORMAT = "aisoip-enforcement-responses-1";
+interface EnforcementEntry extends CompanyEntry {
+  rowId: string;
+  typeData?: string;
+  uid?: string;
+  provenance: Record<string, Provenance>;
+}
+interface EnforcementPosition { bin: number; page: number; offset: number }
+function enforcementDate(value: string) {
+  const date = /^(\d{2}\.\d{2}\.\d{4})(?: (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)?$/.exec(value);
+  return date ? parseSourceDate(date[1]!) : null;
+}
+function nonnegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function enforcementNumber(value: unknown): string | undefined {
+  const text = scalar(value);
+  return text && /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? text : undefined;
+}
+function enforcementDocument(document: FetchedDocument, path: string): FetchedDocument {
+  for (const value of [document.url, document.requestedUrl]) {
+    const url = validatePublicUrl(value, ["aisoip.adilet.gov.kz"], LIMITS.maxUrlLength);
+    if (url.origin !== ENFORCEMENT_ORIGIN || url.pathname !== path) throw new Error("Ответ АИС ОИП получен не с ожидаемого официального адреса.");
+  }
+  return { ...publicDocument(document), requestedUrl: document.requestedUrl };
+}
+function enforcementFacts(row: Record<string, unknown>, document: FetchedDocument, root: string, specs: [string, string, string[], string?][]) {
+  const fields: CompanyField[] = [];
+  const provenance: Record<string, Provenance> = {};
+  const response = new URL(document.url).pathname.endsWith("/detail") ? "detail" : "summary";
+  for (const [key, label, sourceKeys, dateKind] of specs) {
+    const sourceKey = sourceKeys.find((candidate) => scalar(row[candidate]));
+    if (!sourceKey) continue;
+    const value = scalar(row[sourceKey])!;
+    fields.push({ key, label, value, ...(dateKind ? { dateKind } : {}) });
+    provenance[key] = { sourceUrl: `${ENFORCEMENT_ORIGIN}/debtors`, locator: `enforcement:${response}:json:${root}.${sourceKey}`, quote: value };
+  }
+  return { fields, provenance };
+}
+function enforcementEntries(document: FetchedDocument, bin: string) {
+  enforcementDocument(document, "/rest/debtor/findErd");
   const response = object(jsonBody(document));
   const pagination = object(response?.pagination);
-  if (!response || !Array.isArray(response.content) || !pagination || typeof pagination.totalElements !== "number" || pagination.totalElements < response.content.length) throw new Error("АИС ОИП не вернула подтвержденную структуру реестра и количество записей.");
-  const entries = response.content.map((value): CompanyEntry => {
+  const total = pagination?.totalElements;
+  const page = pagination?.pageNumber;
+  const pageSize = pagination?.pageSize;
+  const totalPages = pagination?.totalPages;
+  if (!response || !Array.isArray(response.content) || !pagination || !nonnegativeInteger(total) || !nonnegativeInteger(page) ||
+    !nonnegativeInteger(pageSize) || pageSize < 1 || pageSize > ENFORCEMENT_PAGE_SIZE || !nonnegativeInteger(totalPages) ||
+    totalPages !== Math.ceil(total / pageSize) || pagination.first !== (page === 0) || pagination.empty !== (response.content.length === 0) ||
+    (total === 0 ? page !== 0 || pagination.last !== true : page >= totalPages || pagination.last !== (page === totalPages - 1)) ||
+    response.content.length !== Math.min(pageSize, Math.max(0, total - page * pageSize))) {
+    throw new Error("АИС ОИП не вернула подтвержденную структуру страницы реестра и количество записей.");
+  }
+  const entries = response.content.map((value, index): EnforcementEntry => {
     const row = object(value);
     if (!row) throw new Error("Некорректная запись реестра АИС ОИП.");
-    const id = scalar(row.id);
+    const id = enforcementNumber(row.id);
+    const typeData = enforcementNumber(row.typeData);
     const name = scalar(row.debtorFullName);
-    const returnedBin = scalar(row.bin ?? row.debtorBin);
-    if (!id || !name) throw new Error("АИС ОИП не вернула идентификатор и наименование должника.");
+    const returnedBin = scalar(row.debtorIinBin);
+    if (!id || id === "0" || !name) throw new Error("АИС ОИП не вернула идентификатор и наименование должника.");
     if (returnedBin && returnedBin !== bin) throw new Error("БИН должника АИС ОИП не совпадает с запросом.");
-    const fields = [
-      ...field("ip_start_date", "Дата возбуждения исполнительного производства", row.ipStartDate, "enforcement_started_at"),
-      ...field("proceeding_number", "Номер исполнительного производства", row.execProcNum),
-      ...field("authority", "Орган, выдавший исполнительный документ", row.ilOrgan),
-      ...field("department", "Орган исполнительного производства", row.disaDepartmentName),
-      ...field("status", "Ход производства", row.status),
-      ...field("amount", "Сумма взыскания", row.debtAmount),
-    ];
-    return { externalId: `${bin}:${scalar(row.typeData) ?? "erd"}:${id}`, bin, binConfirmed: returnedBin === bin, name, role: "debtor", fields, ...(scalar(row.status) ? { status: scalar(row.status)! } : {}) };
+    const root = `$.content[${index}]`;
+    const facts = enforcementFacts(row, document, root, [
+      ["ip_start_date", "Дата возбуждения исполнительного производства", ["ipStartDate"], "enforcement_started_at"],
+      ["authority", "Орган, выдавший исполнительный документ", ["ilOrgan_ru", "ilOrgan_kk"]],
+      ["department", "Орган исполнительного производства", ["disaDepartmentName_ru", "disaDepartmentName_kk"]],
+    ]);
+    return { externalId: `${bin}:${typeData ?? "erd"}:${id}`, bin, binConfirmed: returnedBin === bin, name, role: "debtor",
+      rowId: id, typeData, uid: scalar(row.uid), fields: facts.fields, provenance: {
+        ...facts.provenance,
+        ...(returnedBin ? { bin: { sourceUrl: `${ENFORCEMENT_ORIGIN}/debtors`, locator: `enforcement:summary:json:${root}.debtorIinBin`, quote: returnedBin } } : {}),
+        name: { sourceUrl: `${ENFORCEMENT_ORIGIN}/debtors`, locator: `enforcement:summary:json:${root}.debtorFullName`, quote: name },
+      } };
   });
-  return { entries, total: pagination.totalElements, ...(typeof pagination.searchId === "string" ? { searchId: pagination.searchId } : {}) };
+  return { entries, total, page, pageSize, totalPages, last: pagination.last === true, searchId: scalar(pagination.searchId) };
 }
-async function queryEnforcement(bin: string, limit: number, context?: ConnectorContext): Promise<HttpResult> {
-  const url = new URL("/rest/debtor/findErd", ENFORCEMENT_ORIGIN);
-  url.search = new URLSearchParams({ page: "0", size: String(limit) }).toString();
-  const result = await (context?.http ?? defaultHttpClient).request(url.toString(), { method: "POST", json: { bin, searchType: 1, action: "findErd" }, allowedHosts: ["aisoip.adilet.gov.kz"], signal: context?.signal, limits: LIMITS });
-  if (result.access.httpStatus === 405) return { access: sourceAccess("needs_user_action", "АИС ОИП требует CAPTCHA для этого запроса; результат проверки БИН не получен.", { httpStatus: 405, action: `${ENFORCEMENT_ORIGIN}/debtors` }) };
+function enforcementPosition(raw: string | undefined, bins: string[]): EnforcementPosition {
+  if (!raw) return { bin: 0, page: 0, offset: 0 };
+  if (raw.length > 300 || !/^[A-Za-z0-9_-]+$/.test(raw)) throw new Error("Некорректный курсор АИС ОИП.");
+  const position = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<EnforcementPosition> & { version?: number; bins?: string };
+  if (!position || position.version !== 1 || position.bins !== bins.join(",") || !nonnegativeInteger(position.bin) || position.bin >= bins.length ||
+    !nonnegativeInteger(position.page) || !nonnegativeInteger(position.offset) || position.offset >= ENFORCEMENT_PAGE_SIZE) throw new Error("Курсор АИС ОИП не соответствует запросу БИН.");
+  return { bin: position.bin, page: position.page, offset: position.offset };
+}
+function enforcementCursor(position: EnforcementPosition, bins: string[]): string {
+  return Buffer.from(JSON.stringify({ ...position, version: 1, bins: bins.join(",") })).toString("base64url");
+}
+function enforcementResponse(result: HttpResult, path: string): HttpResult {
+  if (result.access.httpStatus === 405) return { ...result, access: sourceAccess("needs_user_action", "АИС ОИП отклонила запрос HTTP 405; данные этого запроса не получены. Проверьте доступ вручную, обход не выполняется.", { httpStatus: 405, action: `${ENFORCEMENT_ORIGIN}/debtors` }) };
   if (!result.document || result.access.status !== "available") return result;
-  const gated = htmlAccess(result.document);
-  return gated ? { access: gated } : { access: result.access, document: publicDocument(result.document) };
+  const document = enforcementDocument(result.document, path);
+  return { access: htmlAccess(document) ?? result.access, document };
+}
+async function queryEnforcement(bin: string, page: number, context?: ConnectorContext): Promise<HttpResult> {
+  context?.signal?.throwIfAborted();
+  const url = new URL("/rest/debtor/findErd", ENFORCEMENT_ORIGIN);
+  url.search = new URLSearchParams({ page: String(page), size: String(ENFORCEMENT_PAGE_SIZE) }).toString();
+  return enforcementResponse(await (context?.http ?? defaultHttpClient).request(url.toString(), { method: "POST", json: { bin, searchType: 1, action: "findErd" },
+    headers: { origin: ENFORCEMENT_ORIGIN, referer: `${ENFORCEMENT_ORIGIN}/debtors` }, allowedHosts: ["aisoip.adilet.gov.kz"], signal: context?.signal, limits: LIMITS }), url.pathname);
+}
+function enforcementBundle(summary: FetchedDocument, detailAccess: HttpResult["access"], detail: FetchedDocument): FetchedDocument {
+  // This is an explicitly labelled archive of exact response bytes, not an invented official document.
+  return { ...summary, contentType: "application/json", fetchedAt: detail.fetchedAt, headers: { "content-type": "application/json" },
+    filename: "aisoip-enforcement-responses.json", body: new TextEncoder().encode(JSON.stringify({
+      format: ENFORCEMENT_CAPTURE_FORMAT, summary: { ...summary, body: Buffer.from(summary.body).toString("base64") },
+      detail: { ...detail, body: Buffer.from(detail.body).toString("base64") }, detailAccess,
+    })) };
+}
+function enforcementCapture(document: FetchedDocument, payload: unknown) {
+  const capture = object(jsonBody(document));
+  if (capture?.format !== ENFORCEMENT_CAPTURE_FORMAT) return { summary: enforcementDocument(document, "/rest/debtor/findErd"), detail: undefined,
+    detailAccess: object(payload)?.detailAccess as HttpResult["access"] | undefined ?? sourceAccess("no_coverage", "Сохранена только сводка; детальная карточка не получена.") };
+  const original = (value: unknown, path: string): FetchedDocument => {
+    const saved = object(value);
+    const savedHeaders = object(saved?.headers);
+    if (!saved || typeof saved.body !== "string" || typeof saved.url !== "string" || typeof saved.requestedUrl !== "string" ||
+      typeof saved.contentType !== "string" || typeof saved.fetchedAt !== "string" || typeof saved.status !== "number" || !savedHeaders) throw new Error("Некорректный архив ответа АИС ОИП.");
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(savedHeaders)) {
+      if (typeof value !== "string") throw new Error("Некорректные заголовки исходного ответа АИС ОИП.");
+      headers[name] = value;
+    }
+    return enforcementDocument({ url: saved.url, requestedUrl: saved.requestedUrl, contentType: saved.contentType,
+      fetchedAt: saved.fetchedAt, status: saved.status, headers, body: Buffer.from(saved.body, "base64"),
+      ...(typeof saved.filename === "string" ? { filename: saved.filename } : {}) }, path);
+  };
+  const detailAccess = capture.detailAccess as HttpResult["access"] | undefined;
+  if (!detailAccess || typeof detailAccess.status !== "string" || typeof detailAccess.message !== "string") throw new Error("Отсутствует состояние доступа к деталям АИС ОИП.");
+  return { summary: original(capture.summary, "/rest/debtor/findErd"),
+    detail: original(capture.detail, "/rest/debtor/findErd/detail"), detailAccess };
+}
+function enforcementDetail(entry: EnforcementEntry, document: FetchedDocument): boolean {
+  const info = object(object(jsonBody(document))?.detailInfo);
+  if (!info || !scalar(info.debtorFullName)) return false;
+  const returnedBin = scalar(info.debtorIinBin);
+  const returnedName = scalar(info.debtorFullName);
+  if ((returnedBin && returnedBin !== entry.bin) || (returnedName && returnedName.toLowerCase() !== entry.name.toLowerCase())) throw new Error("Детальная карточка АИС ОИП не совпадает с выбранным должником.");
+  const facts = enforcementFacts(info, document, "$.detailInfo", [
+    ["proceeding_number", "Номер исполнительного производства", ["execProcNum"]],
+    ["status", "Ход производства", ["status_ru", "status_kk"]],
+    ["amount", "Сумма взыскания, KZT", ["recoveryAmount"]],
+    ["ip_start_date", "Дата возбуждения исполнительного производства", ["ipStartDate"], "enforcement_started_at"],
+    ["authority", "Орган, выдавший исполнительный документ", ["ilOrgan_ru", "ilOrgan_kk"]],
+    ["department", "Орган исполнительного производства", ["disaDepartmentName_ru", "disaDepartmentName_kk"]],
+  ]);
+  for (const item of facts.fields) {
+    if (item.key === "amount" && (typeof info.recoveryAmount !== "number" || !Number.isFinite(info.recoveryAmount) || info.recoveryAmount < 0)) continue;
+    const index = entry.fields.findIndex((existing) => existing.key === item.key);
+    if (item.key === "ip_start_date" && index !== -1) continue;
+    if (index === -1) entry.fields.push(item); else entry.fields[index] = item;
+    entry.provenance[item.key] = facts.provenance[item.key]!;
+    if (item.key === "status") entry.status = item.value;
+  }
+  return true;
 }
 export const enforcementAdapter: SourceAdapter = {
   id: "enforcement", name: "АИС ОИП, реестр должников — юридические лица",
   capabilities: adapterCapabilities({ transports: ["http", "json"], discovery: true, access: "public", coverage: enforcementCoverage.description,
-    rights: { status: "official_documents", note: "Публичный реестр Министерства юстиции. ИИН, персональные контакты и банковские реквизиты не проецируются." }, limits: LIMITS, limitations: [...enforcementCoverage.limitations, "Сервис может потребовать reCAPTCHA; она не обходится и не решается автоматически."] }),
+    rights: { status: "official_documents", note: "Публичный реестр Министерства юстиции. ИИН, персональные контакты и банковские реквизиты не проецируются." }, limits: LIMITS, limitations: [...enforcementCoverage.limitations, "Сервис может потребовать reCAPTCHA; она не обходится и не решается автоматически. Детальная карточка запрашивается не более одного раза на выбранную строку; ее недоступность не отменяет прочитанную сводку."] }),
   async discover(input = {}, context): Promise<DiscoveryResult> {
     let bins: string[];
-    try { bins = requestedBins(input); } catch (error) { return failedDiscovery(sourceAccess("needs_configuration", error instanceof Error ? error.message : "Нужен БИН."), enforcementCoverage); }
+    let position: EnforcementPosition;
+    try { bins = requestedBins(input); position = enforcementPosition(input.cursor, bins); }
+    catch (error) { return failedDiscovery(sourceAccess("needs_configuration", error instanceof Error ? error.message : "Нужен БИН."), enforcementCoverage); }
     const records: SourceRecord[] = [];
-    for (const bin of bins) {
-      const result = await queryEnforcement(bin, limitOf(input) - records.length, context);
-      if (result.access.status !== "available" || !result.document) return { ...failedDiscovery(result.access, enforcementCoverage), records };
-      try {
+    try {
+      for (let requests = 0; requests < 5 && position.bin < bins.length && records.length < limitOf(input); requests += 1) {
+        const bin = bins[position.bin]!;
+        const result = await queryEnforcement(bin, position.page, context);
+        if (result.access.status !== "available" || !result.document) return { ...failedDiscovery(result.access, enforcementCoverage), records, nextCursor: enforcementCursor(position, bins) };
         const parsed = enforcementEntries(result.document, bin);
-        for (const entry of parsed.entries.slice(0, limitOf(input) - records.length)) records.push(recordFor(entry, `${ENFORCEMENT_ORIGIN}/debtors`, result.document, input.target));
-      } catch (error) { return { ...failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "АИС ОИП вернула неподдерживаемый ответ."), enforcementCoverage), records }; }
-      if (records.length >= limitOf(input)) break;
-    }
-    return { access: sourceAccess("available", records.length ? "Реестр АИС ОИП по точному БИН прочитан." : "Реестр АИС ОИП явно вернул 0 записей для указанных БИН."), records, coverage: enforcementCoverage };
+        if (parsed.page !== position.page || parsed.pageSize !== ENFORCEMENT_PAGE_SIZE || position.offset > parsed.entries.length) throw new Error("Страница АИС ОИП изменилась или не соответствует курсору; начните поиск заново.");
+        const selected = parsed.entries.slice(position.offset, position.offset + limitOf(input) - records.length);
+        for (const entry of selected) records.push({ ...recordFor(entry, `${ENFORCEMENT_ORIGIN}/debtors`, result.document, input.target),
+          data: { bin, ...(input.target ? { target: input.target } : {}), enforcementPage: parsed.page } });
+        const offset = position.offset + selected.length;
+        position = offset < parsed.entries.length ? { ...position, offset } : !parsed.last ? { ...position, page: position.page + 1, offset: 0 } : { bin: position.bin + 1, page: 0, offset: 0 };
+      }
+      return { access: sourceAccess("available", records.length ? "Получена ограниченная страница реестра АИС ОИП по точному БИН; полнота реестра не устанавливается." : "Реестр АИС ОИП явно вернул 0 записей по указанным БИН в этом запросе; это не подтверждает отсутствие иных долгов."),
+        records, ...(position.bin < bins.length ? { nextCursor: enforcementCursor(position, bins) } : {}), coverage: enforcementCoverage };
+    } catch (error) { return { ...failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "АИС ОИП вернула неподдерживаемый ответ."), enforcementCoverage), records, nextCursor: enforcementCursor(position, bins) }; }
   },
   async fetch(record, context): Promise<FetchResult> {
     try {
+      context?.signal?.throwIfAborted();
       const bin = recordBin(record);
-      const result = record.document ? { access: sourceAccess("available", "Ответ реестра АИС ОИП сохранен при поиске.", { checkedAt: record.document.fetchedAt }), document: record.document } : await queryEnforcement(bin, 5, context);
+      const page = record.data?.enforcementPage;
+      const result = record.document ? { access: sourceAccess("available", "Ответ реестра АИС ОИП сохранен при поиске.", { checkedAt: record.document.fetchedAt }), document: enforcementDocument(record.document, "/rest/debtor/findErd") } : await queryEnforcement(bin, nonnegativeInteger(page) ? page : 0, context);
       if (!result.document || result.access.status !== "available") return { access: result.access, record };
-      if (!enforcementEntries(result.document, bin).entries.some((entry) => entry.externalId === record.externalId)) return { access: sourceAccess("not_found", "Выбранное исполнительное производство отсутствует в прочитанной странице реестра."), record };
-      return { ...result, record };
+      const parsed = enforcementEntries(result.document, bin);
+      const entry = parsed.entries.find((candidate) => candidate.externalId === record.externalId);
+      if (!entry) return { access: sourceAccess("not_found", "Выбранное исполнительное производство отсутствует в прочитанной странице реестра."), record };
+      let detailAccess = sourceAccess("no_coverage", "Сводка прочитана; источник не вернул все id/typeData/uid/searchId для запроса детальной карточки.");
+      let detail: FetchedDocument | undefined;
+      if (entry.binConfirmed && entry.typeData !== undefined && entry.uid && parsed.searchId) {
+        context?.signal?.throwIfAborted();
+        const url = new URL("/rest/debtor/findErd/detail", ENFORCEMENT_ORIGIN);
+        url.search = new URLSearchParams({ id: entry.rowId, typedata: entry.typeData, uuid: entry.uid, searchid: parsed.searchId }).toString();
+        const response = enforcementResponse(await (context?.http ?? defaultHttpClient).request(url.toString(), {
+          headers: { origin: ENFORCEMENT_ORIGIN, referer: `${ENFORCEMENT_ORIGIN}/debtors` }, allowedHosts: ["aisoip.adilet.gov.kz"], signal: context?.signal, limits: LIMITS,
+        }), url.pathname);
+        context?.signal?.throwIfAborted();
+        detailAccess = response.access;
+        detail = response.document;
+        if (detail && detailAccess.status === "available") {
+          if (detail.url !== url.toString() || detail.requestedUrl !== url.toString()) throw new Error("АИС ОИП вернула детальную карточку по другим идентификаторам.");
+          let detailInfo: Record<string, unknown> | undefined;
+          try { detailInfo = object(object(jsonBody(detail))?.detailInfo); } catch { /* An invalid optional response cannot replace the summary original. */ }
+          if (!detailInfo || !scalar(detailInfo.debtorFullName)) detailAccess = sourceAccess("error", "Ответ детальной карточки АИС ОИП не содержит ожидаемую структуру detailInfo.", { checkedAt: detail.fetchedAt });
+          else enforcementDetail(entry, detail);
+        } else if (detailAccess.status === "available") detailAccess = sourceAccess("error", "Ответ детальной карточки АИС ОИП не получен.");
+      } else if (!entry.binConfirmed) detailAccess = sourceAccess("no_coverage", "БИН отсутствует в строке ответа; детальная карточка неподтвержденного юридического лица не запрашивается.");
+      return { access: sourceAccess("available", detailAccess.status === "available" ? "Сводка и детальная карточка АИС ОИП прочитаны." : `Сводка АИС ОИП прочитана; детальная карточка: ${detailAccess.status}.`, { checkedAt: result.document.fetchedAt }),
+        record, document: detail && detailAccess.status === "available" ? enforcementBundle(result.document, detailAccess, detail) : result.document, payload: { detailAccess } };
     } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Не удалось прочитать АИС ОИП."), record }; }
   },
   async normalize(fetched) {
     if (!fetched.document) throw new Error("Ответ АИС ОИП недоступен.");
-    const entry = enforcementEntries(fetched.document, recordBin(fetched.record)).entries.find((entry) => entry.externalId === fetched.record.externalId);
+    const capture = enforcementCapture(fetched.document, fetched.payload);
+    const parsed = enforcementEntries(capture.summary, recordBin(fetched.record));
+    const entry = parsed.entries.find((candidate) => candidate.externalId === fetched.record.externalId);
     if (!entry) throw new Error("Выбранная запись АИС ОИП отсутствует в ответе.");
+    if (capture.detail && capture.detailAccess.status === "available") {
+      if (!entry.binConfirmed || entry.typeData === undefined || !entry.uid || !parsed.searchId) throw new Error("Сводка АИС ОИП не подтверждает идентификаторы детальной карточки.");
+      const expected = { id: entry.rowId, typedata: entry.typeData, uuid: entry.uid, searchid: parsed.searchId };
+      for (const value of [capture.detail.url, capture.detail.requestedUrl]) {
+        const url = new URL(value);
+        if (Object.entries(expected).some(([key, identifier]) => url.searchParams.get(key) !== identifier)) throw new Error("Детальная карточка АИС ОИП не соответствует идентификаторам строки сводки.");
+      }
+      if (!enforcementDetail(entry, capture.detail)) throw new Error("Детальная карточка АИС ОИП не содержит detailInfo.");
+    }
     const normalized = normalizeCompany("enforcement", fetched, entry, "https://aisoip.adilet.gov.kz/debtors — публичный реестр Министерства юстиции, точный поиск юридического лица по БИН; персональные сведения не проецируются.");
+    normalized.parserVersion = "enforcement-register-2";
+    normalized.provenance = [...(entry.provenance.bin ? [entry.provenance.bin] : []), entry.provenance.name!, ...entry.fields.map((item) => entry.provenance[item.key]!)];
+    normalized.participants[0]!.provenance = entry.provenance.bin ?? entry.provenance.name!;
+    normalized.dates = entry.fields.flatMap((item): SourceDate[] => {
+      const date = item.dateKind ? enforcementDate(item.value) : null;
+      return date ? [{ ...date, kind: item.dateKind!, provenance: entry.provenance[item.key]! }] : [];
+    });
+    normalized.warnings = entry.fields.filter((item) => item.dateKind && !enforcementDate(item.value)).map((item) => `Дата ${item.label} сохранена дословно, но не распознана.`);
+    if (capture.detailAccess.status !== "available") normalized.warnings.push(`Детальная карточка АИС ОИП: ${capture.detailAccess.status}; номер, сумма и ход производства из недоступной карточки не устанавливаются.`);
+    normalized.metadata = { ...normalized.metadata, rawPublicDisplay: false, originalRepresentation: capture.detail ? ENFORCEMENT_CAPTURE_FORMAT : "official-summary-response",
+      summaryOriginal: { fetchedAt: capture.summary.fetchedAt, rawHash: sha256(capture.summary.body) },
+      detailOriginal: capture.detail ? { fetchedAt: capture.detail.fetchedAt, rawHash: sha256(capture.detail.body) } : null,
+      detailAccess: capture.detailAccess, ...(entry.fields.some((item) => item.key === "amount") ? { amountCurrency: "KZT" } : {}),
+      pagination: { totalElements: parsed.total, totalPages: parsed.totalPages, pageNumber: parsed.page, pageSize: parsed.pageSize, last: parsed.last, returnedRows: parsed.entries.length } };
     // A query filter is not a returned identifier and must not trigger participant-BIN resolution.
     if (!entry.binConfirmed) {
-      normalized.identity = { status: "ambiguous", subject: null, method: "programmatic", evidence: [{ sourceUrl: fetched.document.url, locator: "request:json:bin", quote: entry.bin }], reasons: ["БИН применен как фильтр searchType=1, но отсутствует в строке ответа; совпадение имени не используется для подтверждения личности."] };
-    }
+      normalized.identity = { status: "ambiguous", subject: null, method: "programmatic", evidence: [{ sourceUrl: `${ENFORCEMENT_ORIGIN}/debtors`, locator: "request:json:bin", quote: entry.bin }], reasons: ["БИН применен как фильтр searchType=1, но отсутствует в строке ответа; совпадение имени не используется для подтверждения личности."] };
+    } else if (normalized.identity) normalized.identity.evidence = [entry.provenance.bin!];
     return normalized;
   },
 };

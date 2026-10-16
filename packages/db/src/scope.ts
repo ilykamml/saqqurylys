@@ -61,7 +61,7 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   if(scope.schedulerAt){await loadSchedulerTargets(client,state,sourceIds);return state;}
   if(scope.collectionSubject){await loadCollectionSubject(client,state,scope.collectionSubject);return state;}
   if(scope.jobIds?.length||scope.runId||scope.runKey){
-    const runs=await client.query<{payload:StoredAnalysisRun}>('SELECT payload FROM analysis_runs WHERE id=$1 OR idempotency_key=$2 OR job_id=ANY($3::text[])',[scope.runId||null,scope.runKey||null,scope.jobIds||[]]);state.runs=runs.rows.map(r=>r.payload);
+    const runs=await client.query<{payload:StoredAnalysisRun}>("SELECT payload FROM analysis_runs WHERE id=$1 OR idempotency_key=$2 OR stages->>'__contextIdempotencyKey'=$2 OR job_id=ANY($3::text[])",[scope.runId||null,scope.runKey||null,scope.jobIds||[]]);state.runs=runs.rows.map(r=>r.payload);
     const ids=[...new Set([...(scope.jobIds||[]),...state.runs.map(r=>r.jobId)])];
     state.jobs=(await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs WHERE id=ANY($1::text[])${write?' FOR UPDATE':''}`,[ids])).rows.map(r=>r.payload);
     for(const job of state.jobs){if(job.subject?.type==='project')projectIds.add(job.subject.id);if(job.subject?.type==='material')materialIds.add(job.subject.id);if(job.subject?.type==='company')companyIds.add(job.subject.id);const projectId=job.payload.projectId;const materialId=job.payload.materialId;if(typeof projectId==='string')projectIds.add(projectId);if(typeof materialId==='string')materialIds.add(materialId);}

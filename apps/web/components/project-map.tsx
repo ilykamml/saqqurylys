@@ -11,7 +11,7 @@ import { dictionary, href, label, type Language } from "../lib/i18n";
 import { DEFAULT_MAP_STYLE, documentaryMapStyle, emptyMapStyle } from "../lib/map-style";
 import { CompareToggle } from "./comparison-selection";
 import { Icon, ProjectCover, Score } from "./document-ui";
-import { moveIn } from "./motion";
+import { animateMotion, moveIn } from "./motion";
 
 const geometryColors: Record<MapGeometryView["kind"], string> = { project_point: "#8b2539", land_parcel: "#9b7752", building_footprint: "#8b2539", cadastral_quarter: "#a49576", planning_element: "#71877b", inferred_construction_zone: "#b18b69" };
 export interface ProjectMapItem extends MapItemView { address?: string; company?: string; companyId?: string | null; point?: [number, number] | null; image?: string | null; score?: number | null; zone?: string | null; unknownCount?: number; stage?: string }
@@ -34,7 +34,7 @@ function coordinates(value: unknown, add: (coordinate: [number, number]) => void
 export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborhood, neighborhoodCategory, selectedPlaceId, onPlaceSelect }: { items: ProjectMapItem[]; lang: Language; styleUrl?: string; catalogue?: boolean; neighborhood?: ProjectNeighborhood | null; neighborhoodCategory?: NeighborhoodCategory; selectedPlaceId?: string | null; onPlaceSelect?: (id: string) => void }) {
   const container = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
-  const markerRefs = useRef<{ id: string; marker: Marker }[]>([]);
+  const markerRefs = useRef<{ id: string; marker: Marker; body: HTMLSpanElement; animation: Animation | undefined }[]>([]);
   const placeMarkerRefs = useRef<{ id: string; category: NeighborhoodCategory; marker: Marker }[]>([]);
   const panel = useRef<HTMLElement>(null);
   const selectRef = useRef<(id: string) => void>(() => {});
@@ -54,6 +54,9 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
     const controller = new AbortController();
     let disposed = false;
     let map: MapLibreMap | undefined;
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const stopMotion = () => { if (media.matches) map?.stop(); };
+    media.addEventListener("change", stopMotion);
     const element = container.current;
     setReady(false); setUnavailable(false); setTilesFailed(false);
     const features: FeatureCollection = { type: "FeatureCollection", features: items.flatMap(item => item.geometries.map(geometry => ({ type: "Feature" as const, id: geometry.id, properties: { projectId: item.id, name: item.name, kind: geometry.kind, accuracy: geometry.accuracy, source: geometry.sourceId, relation: geometry.relation, color: geometryColors[geometry.kind] }, geometry: geometry.geojson as GeoJsonGeometry }))) };
@@ -132,7 +135,11 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
           marker.addEventListener("click", () => selectRef.current(item.id));
           // Both marker sizes end at the SVG tail tip, the geographic anchor.
           const instance = new maplibre.Marker({ element: marker, anchor: "bottom" }).setLngLat(point).addTo(map);
-          markerRefs.current.push({ id: item.id, marker: instance });
+          markerRefs.current.push({ id: item.id, marker: instance, body, animation: animateMotion(body, [
+            { transform: "scale(.72, .8)" },
+            { transform: "scale(1.04, .98)", offset: .7 },
+            { transform: "scale(1)" },
+          ], { duration: 420, easing: "cubic-bezier(.22,.75,.2,1)" }) });
         }
         if (!bounds.isEmpty()) map.fitBounds(bounds, { padding: 80, maxZoom: 14, duration: 0 });
         for (const layer of ["project-area", "project-border-confirmed", "project-border-candidate"]) {
@@ -147,7 +154,17 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
       // A failed remote style never removes the locally persisted geometry.
       map.once("error", () => { if (!map || disposed || geometryLoaded) return; map.once("style.load", addGeometry); map.setStyle(emptyMapStyle); });
     })().catch(() => { if (!disposed) setUnavailable(true); });
-    return () => { disposed = true; controller.abort(); markerRefs.current.forEach(item => item.marker.remove()); markerRefs.current = []; placeMarkerRefs.current.forEach(item => item.marker.remove()); placeMarkerRefs.current = []; map?.remove(); mapRef.current = null; };
+    return () => {
+      disposed = true;
+      controller.abort();
+      media.removeEventListener("change", stopMotion);
+      markerRefs.current.forEach(item => { item.animation?.cancel(); item.marker.remove(); });
+      markerRefs.current = [];
+      placeMarkerRefs.current.forEach(item => item.marker.remove());
+      placeMarkerRefs.current = [];
+      map?.remove();
+      mapRef.current = null;
+    };
   }, [items, lang, styleUrl, catalogue, neighborhood]);
 
   useEffect(() => {
@@ -155,20 +172,39 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
     if (!map || !ready) return;
     for (const marker of markerRefs.current) {
       const active = marker.id === selectedId;
-      marker.marker.getElement().dataset.selected = String(active);
-      marker.marker.getElement().setAttribute("aria-pressed", String(active));
+      const element = marker.marker.getElement();
+      const wasActive = element.dataset.selected === "true";
+      const from = active && !wasActive ? marker.body.getBoundingClientRect() : null;
+      if (wasActive !== active) marker.animation?.cancel();
+      element.dataset.selected = String(active);
+      element.setAttribute("aria-pressed", String(active));
+      if (wasActive !== active) {
+        // Let MapLibre recalculate its bottom anchor after the existing size switch.
+        marker.marker.setLngLat(marker.marker.getLngLat());
+        if (from) {
+          const to = marker.body.getBoundingClientRect();
+          if (to.width && to.height) {
+            marker.animation = animateMotion(marker.body, [
+              { transform: `translate(${from.left + from.width / 2 - to.left - to.width / 2}px, ${from.bottom - to.bottom}px) scale(${from.width / to.width}, ${from.height / to.height})` },
+              { transform: "scale(1.04, .98)", offset: .72 },
+              { transform: "scale(1)" },
+            ], { duration: 460, easing: "cubic-bezier(.22,.75,.2,1)" });
+          }
+        }
+      }
     }
     if (map.getLayer("project-selected")) map.setFilter("project-selected", ["all", ["==", ["get", "projectId"], selectedId ?? ""], ["!=", ["geometry-type"], "Point"], ["==", ["get", "relation"], "confirmed"], ["!=", ["get", "kind"], "inferred_construction_zone"]]);
     if (map.getLayer("project-border-candidate")) map.setPaintProperty("project-border-candidate", "line-width", ["case", ["==", ["get", "projectId"], selectedId ?? ""], 3, 2]);
     if (!selected) return;
-    moveIn(panel.current, "right");
+    const animation = moveIn(panel.current, "right");
     const points: [number, number][] = [];
     for (const geometry of selected.geometries) coordinates(geometry.geojson.coordinates, point => points.push(point));
     if (selected.point) points.push(selected.point);
-    if (!points.length) return;
+    if (!points.length) return () => animation?.cancel();
     let west = points[0]![0], east = west, south = points[0]![1], north = south;
     for (const [longitude, latitude] of points) { west = Math.min(west, longitude); east = Math.max(east, longitude); south = Math.min(south, latitude); north = Math.max(north, latitude); }
     map.fitBounds([[west, south], [east, north]], { padding: 90, maxZoom: 15, duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 650, essential: false });
+    return () => animation?.cancel();
   }, [selectedId, selected, ready]);
 
   useEffect(() => {

@@ -1,25 +1,25 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { getConfig } from '../../../packages/config/src/index.js';
-import { documentByteLimit, getAdapter } from '../../../packages/connectors/src/index.js';
-import { matchSourceTarget, projectSearchName } from '../../../packages/connectors/src/entity-match.js';
+import { documentByteLimit, getAdapter, normalizeText } from '../../../packages/connectors/src/index.js';
+import { cityAliases, matchSourceTarget, projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { legalNameKey, selectNamedRegistration } from '../../../packages/connectors/src/legal-identity.js';
 import type { ConnectorContext, NormalizedSourceRecord, SourceAccess, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import type { DurableJob, Source } from '../../../packages/domain/src/index.js';
 import { getPool } from '../../../packages/db/src/client.js';
-import { createJobInState, dispatchPendingJobs, enqueueAnalysisInState, setJobState } from '../../../packages/db/src/queue.js';
+import { createJobInState, dispatchPendingJobs, setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
 import { mutateState, readState } from '../../../packages/db/src/state.js';
 import { ingestSourceRecord, recordSourceAccess, resolveNamedResearchCompany, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { pendingNamedCompanies, type NamedCaptureReference, type NamedCompanyProgress } from '../../../packages/db/src/named-company-resolution.js';
-import { mayUseMaterialInAi } from '../../../packages/db/src/ai-permissions.js';
 import { sourceIdentityChecksSchema } from '../../../packages/db/src/source-links.js';
-import { isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchAnalysisSucceeded, researchDetail, researchProgress, researchReportOutcome } from '../../../packages/db/src/research-requests.js';
+import { ensureResearchMaterialAnalysesInState, isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchAnalysisLeaf, researchAnalysisSucceeded, researchDetail, researchProgress, researchReportOutcome } from '../../../packages/db/src/research-requests.js';
 import { createConnectorContext } from './context.js';
 import { companyTarget, discoveryDefaults, projectTarget, storedDiscoveryDocumentSchema, type StoredDiscoveryDocument } from './targets.js';
 import { storage } from '../../../packages/db/src/storage.js';
 
 export const RESEARCH_LIMITS = { sourceTimeoutMs: 35_000, requestTimeoutMs: 12_000, requestsPerSource: 12, recordsPerSource: 4, nativeRecords: 8 } as const;
-const fastAdapters: Record<string, true> = { 'homeportal-search': true, 'public-web-search': true, 'google-news': true, 'gdelt-news': true };
+const fastAdapters: Record<string, true> = { 'krisha-projects': true, 'homeportal-search': true, 'public-web-search': true, 'google-news': true, 'gdelt-news': true };
 export interface ResearchIngestOptions { requestId: string; sourceJobId: string; regionId: string; target: SourceTarget; nativeUnique?: boolean; nativeCityId?: string; nativeExpectedName?: string }
 export type ResearchIngest = (source: Source, context: ConnectorContext, record: SourceRecord, options: ResearchIngestOptions, recordSaved: (saved: IngestSourceResult) => Promise<void>) => Promise<{ access: SourceAccess; saved?: IngestSourceResult; attachments?: SourceRecord[]; target?: SourceTarget }>;
 
@@ -66,6 +66,19 @@ export function guardResearchPhase(normalized: Pick<NormalizedSourceRecord, 'ide
   })) normalized.identity = { ...normalized.identity, status: 'ambiguous', subject: null, reasons: [...normalized.identity.reasons, 'Источник относится к другой или отдельно названной очереди; совпадение общего названия не объединяет этапы.'] };
 }
 
+function krishaNativeMatchesTarget(metadata: Record<string, unknown>, externalId: string, name: string, target: SourceTarget): boolean {
+  const reported = metadata.sourceReported;
+  if (metadata.nativeIdentityVerified !== true || !reported || typeof reported !== 'object' || Array.isArray(reported)
+    || !('id' in reported) || String(reported.id) !== externalId
+    || !('name' in reported) || typeof reported.name !== 'string' || normalizeText(reported.name) !== normalizeText(name)
+    || !('region' in reported) || typeof reported.region !== 'string') return false;
+  const nameKey = (value: string) => projectSearchName(normalizeText(value)).normalize('NFKC').toLowerCase().replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]/gu, '');
+  const names = [target.projectName ?? '', ...(target.projectAliases ?? [])];
+  const city = normalizeText(target.city ?? '').replace(/^(?:город\s+|г\.\s*)/iu, '');
+  const region = normalizeText(reported.region).replace(/^(?:город\s+|г\.\s*)/iu, '');
+  return !!region && names.some(candidate => nameKey(name) === nameKey(candidate)) && cityAliases(city).some(alias => nameKey(alias) === nameKey(region));
+}
+
 /** Native IDs and source-side city distinguish a discovered object from a same-name/phase candidate. */
 export async function prepareResearchNormalized(normalized: NormalizedSourceRecord, options: ResearchIngestOptions): Promise<SourceTarget> {
   normalized.metadata.researchRequestId = options.requestId;
@@ -77,30 +90,48 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
     normalized.identity = { status: 'ambiguous', subject: null, method: 'programmatic', evidence: normalized.provenance.filter(item => item.quote && normalized.text.includes(item.quote)), reasons: ['Карточка сохранена как кандидат: единственный точный объект и его город не подтверждены источником.'] };
     return options.target;
   }
+  const krisha = normalized.sourceId === 'krisha-projects';
+  if (krisha) {
+    const identity = normalized.identity;
+    if (!normalized.project || !krishaNativeMatchesTarget(normalized.metadata, normalized.externalId, normalized.project.name, options.target)
+      || identity?.status !== 'matched' || identity.method !== 'programmatic'
+      || identity.subject?.type !== 'project' || identity.subject.id !== options.target.projectId) {
+      normalized.identity = { status: identity?.status === 'unrelated' ? 'unrelated' : 'ambiguous', subject: null, method: 'programmatic',
+        evidence: identity?.evidence ?? [], reasons: [...(identity?.reasons ?? []), 'Нативная карточка Krisha не подтверждена каталогом, именем и городом источника; текст объявления не заменяет эту проверку.'] };
+      return options.target;
+    }
+  }
   const root = await readJob(options.requestId);
   if (!root || !isResearchRequest(root) || typeof root.payload.projectId !== 'string') throw new Error('Предмет исследования не найден');
   const current = await readState({ collectionSubject: { type: 'project', id: root.payload.projectId } });
   const currentProject = current.projects.find(project => project.id === root.payload.projectId && !project.redirectedTo);
   if (!currentProject) throw new Error('Текущий предмет исследования не найден');
-  let target = projectTarget(currentProject, current.companies);
-  if (!native) {
+  const withNativeName = (value: SourceTarget): SourceTarget => krisha
+    && ![value.projectName, ...(value.projectAliases ?? [])].some(name => name && exactName(name) === exactName(normalized.project!.name))
+    ? { ...value, projectAliases: [...(value.projectAliases ?? []), normalized.project!.name] } : value;
+  let target = withNativeName(projectTarget(currentProject, current.companies));
+  if (!native && !krisha) {
     const previous = normalized.identity;
     if (options.target.companyId && !options.target.projectId) {
       const company = current.companies.find(company => company.id === options.target.companyId && target.companies?.some(mapping => mapping.id === company.id));
       if (company) target = companyTarget(company, current.regions.find(city => city.id === options.regionId));
     }
-    const sameModelContext = previous?.method === 'model' && JSON.stringify(options.target) === JSON.stringify(target);
-    if (!previous || previous.status === 'matched' && !sameModelContext) normalized.identity = matchSourceTarget(normalized.text, target, normalized.url);
+    const sameTargetContext = isDeepStrictEqual(options.target, target);
+    const currentParcelProof = previous?.status === 'matched' && previous.method === 'programmatic'
+      && previous.subject?.type === 'project' && previous.subject.id === target.projectId
+      && normalized.geometries.some(geometry => geometry.kind === 'land_parcel' && geometry.validation === 'valid' && geometry.relation === 'confirmed');
+    if (!previous || previous.status === 'matched' && !sameTargetContext && !currentParcelProof) normalized.identity = matchSourceTarget(normalized.text, target, normalized.url, 'publication');
     guardResearchPhase(normalized, target);
     return target;
   }
-  const previous = await getPool().query<{ project_id: string }>("SELECT DISTINCT r.project_id FROM source_records r JOIN projects p ON p.id=r.project_id WHERE r.dataset='production' AND r.source_id IN ('homeportal-search','homeportal-detail') AND r.external_id=$1 AND p.city_id=$2 AND p.redirected_to IS NULL", [normalized.externalId, options.regionId]);
+  const nativeSources = krisha ? ['krisha-projects'] : ['homeportal-search', 'homeportal-detail'];
+  const previous = await getPool().query<{ project_id: string }>("SELECT DISTINCT r.project_id FROM source_records r JOIN projects p ON p.id=r.project_id WHERE r.dataset='production' AND r.source_id=ANY($3::text[]) AND r.external_id=$1 AND p.city_id=$2 AND p.redirected_to IS NULL", [normalized.externalId, options.regionId, nativeSources]);
   if (previous.rows.length === 1 && previous.rows[0]!.project_id !== target.projectId) {
     const canonicalId = previous.rows[0]!.project_id;
     const canonical = await readState({ collectionSubject: { type: 'project', id: canonicalId } });
     const project = canonical.projects.find(project => project.id === canonicalId);
     if (project) {
-      target = projectTarget(project, canonical.companies);
+      target = withNativeName(projectTarget(project, canonical.companies));
       await mutateState(state => {
         const root = state.jobs.find(job => job.id === options.requestId)!;
         const pending = state.projects.find(project => project.id === currentProject.id);
@@ -112,10 +143,19 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
             const version = material.versions.find(version => version.id === material.currentVersionId);
             const checks = sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
             const prior = checks.success && material.metadata.identityContentHash === version?.significantHash ? checks.data[`project:${pending.id}`] : undefined;
-            const texts = [...(prior?.evidence.flatMap(evidence => evidence.quote ? [evidence.quote] : []) ?? []), ...(version ? [version.text] : [])];
             let match: NormalizedSourceRecord['identity'];
-            for (const text of texts) {
-              const scoped = { text, title: material.title, url: material.url ?? normalized.url, identity: matchSourceTarget(text, target, material.url ?? normalized.url) };
+            if (material.sourceId === 'krisha-projects') {
+              const record = state.records.find(record => record.sourceId === material.sourceId && record.materialId === material.id && record.projectId === pending.id);
+              if (record && version && prior?.status === 'matched' && prior.method === 'programmatic'
+                && prior.subject?.type === 'project' && prior.subject.id === pending.id
+                && krishaNativeMatchesTarget(material.metadata, record.externalId, version.title, target)) {
+                const scoped = { text: version.text, title: version.title, url: material.url ?? normalized.url,
+                  identity: { ...prior, subject: { type: 'project' as const, id: canonicalId } } };
+                guardResearchPhase(scoped, target);
+                match = scoped.identity;
+              }
+            } else for (const text of [...(prior?.evidence.flatMap(evidence => evidence.quote ? [evidence.quote] : []) ?? []), ...(version ? [version.text] : [])]) {
+              const scoped = { text, title: material.title, url: material.url ?? normalized.url, identity: matchSourceTarget(text, target, material.url ?? normalized.url, 'publication') };
               guardResearchPhase(scoped, target);
               if (scoped.identity.status === 'matched' && scoped.identity.subject?.type === 'project' && scoped.identity.subject.id === canonicalId) { match = scoped.identity; break; }
             }
@@ -131,11 +171,20 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
                 material.metadata.identityChecks = updated;
               }
               for (const record of state.records.filter(record => record.materialId === material.id && record.projectId === pending.id)) record.projectId = canonicalId;
-              const source = state.sources.find(source => source.id === material.sourceId);
-              if (version && source && version.fragments.some(fragment => fragment.public) && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata })) {
-                const analysis = enqueueAnalysisInState(state, { type: 'material', id: material.id }, [version.sourceVersionId], { immediate: true });
-                analysis.payload.critical = true; analysis.payload.researchRequestId = options.requestId;
+              if (material.sourceId === 'krisha-projects' && version) {
+                const geometries = pending.geometries.filter(geometry => geometry.sourceId === material.sourceId
+                  && material.versions.some(capture => capture.sourceVersionId === geometry.sourceVersionId));
+                for (const geometry of geometries) if (!actual.geometries.some(existing => existing.id === geometry.id)) actual.geometries.push(geometry);
+                const currentPoint = geometries.findLast(geometry => geometry.kind === 'project_point' && geometry.sourceVersionId === version.sourceVersionId);
+                if (!actual.point && currentPoint) actual.point = currentPoint.geojson.coordinates as [number, number];
+                if (pending.point && geometries.some(geometry => geometry.kind === 'project_point' && isDeepStrictEqual(geometry.geojson.coordinates, pending.point))) pending.point = null;
+                const moved = new Set(geometries.map(geometry => geometry.id));
+                pending.geometries = pending.geometries.filter(geometry => !moved.has(geometry.id));
+                const reported = material.metadata.sourceReported;
+                if (!actual.address.trim() && reported && typeof reported === 'object' && 'address' in reported && typeof reported.address === 'string') actual.address = normalizeText(reported.address);
+                if (material.url && !actual.sourceUrls.includes(material.url)) actual.sourceUrls.push(material.url);
               }
+              ensureResearchMaterialAnalysesInState(state, root, [material.id]);
             } else {
               link.confirmed = false;
               for (const record of state.records.filter(record => record.materialId === material.id && record.projectId === pending.id)) record.projectId = null;
@@ -145,10 +194,15 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
       }, { scope: { jobIds: [options.requestId], projectIds: [currentProject.id, canonicalId] } });
     }
   }
-  normalized.identity = { status: 'matched', subject: { type: 'project', id: target.projectId! }, method: 'programmatic',
-    evidence: [{ sourceUrl: normalized.url, locator: 'json:$.data.basicData.name', quote: normalized.project!.name }],
-    reasons: [`Единственная точная карточка Homeportal ${normalized.externalId}; город источника ${sourceCityId}; этапы и похожие названия не объединены.`] };
-  normalized.metadata.researchNativeIdentityConfirmed = true;
+  if (krisha) {
+    // The caller reparses actual bytes if the canonical scope changed; never relabel a native verdict from text alone.
+    guardResearchPhase(normalized, target);
+  } else {
+    normalized.identity = { status: 'matched', subject: { type: 'project', id: target.projectId! }, method: 'programmatic',
+      evidence: [{ sourceUrl: normalized.url, locator: 'json:$.data.basicData.name', quote: normalized.project!.name }],
+      reasons: [`Единственная точная карточка Homeportal ${normalized.externalId}; город источника ${sourceCityId}; этапы и похожие названия не объединены.`] };
+    normalized.metadata.researchNativeIdentityConfirmed = true;
+  }
   return target;
 }
 
@@ -167,7 +221,7 @@ export async function runResearchCoordinator(job: DurableJob): Promise<unknown> 
         origins.add(origin);
         return true;
       })
-        .sort((a, b) => (a.adapterId === 'homeportal-search' ? 0 : a.adapterId === 'public-web-search' ? 1 : fastAdapters[a.adapterId] ? 2 : 3) - (b.adapterId === 'homeportal-search' ? 0 : b.adapterId === 'public-web-search' ? 1 : fastAdapters[b.adapterId] ? 2 : 3));
+        .sort((a, b) => (a.adapterId === 'krisha-projects' ? -1 : a.adapterId === 'homeportal-search' ? 0 : a.adapterId === 'public-web-search' ? 1 : fastAdapters[a.adapterId] ? 2 : 3) - (b.adapterId === 'krisha-projects' ? -1 : b.adapterId === 'homeportal-search' ? 0 : b.adapterId === 'public-web-search' ? 1 : fastAdapters[b.adapterId] ? 2 : 3));
       const native = sources.some(source => source.adapterId === 'homeportal-search');
       const sourceJobIds: string[] = [];
       for (const source of sources) {
@@ -228,7 +282,8 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   if (!source.enabled || !source.discoveryEnabled) return finish(access('no_coverage', 'Источник выключен в настройках'));
   if (!adapter || !adapter.capabilities.discovery) return finish(access('unsupported', 'Исполняемый адаптер поиска не зарегистрирован'));
   if (source.config.automatedCollection !== true) return finish(access('permission_required', 'Автоматический сбор не разрешен настройками источника'));
-  if (!source.coverage.some(coverage => coverage.regionId === snapshot.request.cityId && coverage.supported)) return finish(access('no_coverage', 'Источник не настроен для выбранного города; другой город не подставлялся'));
+  const cityCoverage = source.coverage.find(coverage => coverage.regionId === snapshot.request.cityId);
+  if (cityCoverage?.supported !== true && !(source.adapterId === 'krisha-projects' && !cityCoverage)) return finish(access('no_coverage', 'Источник не настроен для выбранного города; другой город не подставлялся'));
   const project = snapshot.project;
   if (!project) return finish(access('error', 'Сохраненный предмет исследования не найден'));
   const target = projectTarget(project, snapshot.state.companies);
@@ -408,6 +463,7 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
   await mutateState(state => {
     const root = state.jobs.find(job => job.id === id)!;
     const progress = researchProgress(root);
+    if (progress.finishedAt) return;
     const project = state.projects.find(project => project.id === root.payload.projectId);
     const sourceJobs = state.jobs.filter(job => job.payload.researchRequestId === id && job.payload.operation === 'research-source');
     if (project && !root.cancelRequested && root.status !== 'cancelled') {
@@ -442,44 +498,65 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
     }
     const nativePending = sourceJobs.some(job => state.sources.find(source => source.id === job.sourceId)?.adapterId === 'homeportal-search' && ['queued', 'running'].includes(job.status));
     const activeSources = sourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native');
-    const materialIds = new Set(progress.materialIds);
-    const materialVersions = new Map(state.materials.filter(material => materialIds.has(material.id)).map(material => [material.id, material.versions.find(version => version.id === material.currentVersionId)?.sourceVersionId] as const));
-    const materialAnalysis = state.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'material' && job.payload.researchRequestId === id && job.inputVersionIds.includes(materialVersions.get(job.subject.id) ?? ''));
-    const activeAnalysis = materialAnalysis.some(job => ['queued', 'running'].includes(job.status));
-    const activeAggregate = state.jobs.some(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === project?.id && job.payload.researchRequestId === id && ['queued', 'running'].includes(job.status));
     if (root.cancelRequested || root.status === 'cancelled') {
       for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.id !== id && ['queued', 'running', 'waiting'].includes(job.status))) { child.cancelRequested = true; if (child.status !== 'running') child.status = 'cancelled'; }
       progress.status = 'cancelled'; progress.finishedAt = new Date().toISOString(); root.status = 'cancelled'; root.result = progress; return;
     }
+    const current = { ...snapshot, state, root, progress, project, jobs: state.jobs.filter(job => job.payload.researchRequestId === id) };
+    const priorOutcome = researchReportOutcome(current);
+    const ensureCurrent = !progress.aggregateJobId || priorOutcome.status !== 'failed' || priorOutcome.error?.startsWith('dependency_missing:');
+    const materialAnalysis = ensureCurrent ? ensureResearchMaterialAnalysesInState(state, root) : [];
+    if (ensureCurrent) root.payload.researchMaterialSelectionFingerprint = createHash('sha256').update(JSON.stringify({
+      project: project && { id: project.id, name: project.name, city: project.city, identity: project.identityStatus, companyId: project.companyId,
+        partIds: project.parts.map(part => part.id).sort(), participants: project.participants.filter(participant => participant.confirmed).map(participant => participant.legalEntityId).sort() },
+      materials: materialAnalysis.map(job => [job.subject!.id, job.payload.researchMaterialInputFingerprint, job.id]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    })).digest('hex');
+    const activeAnalysis = materialAnalysis.some(job => ['queued', 'running'].includes(job.status));
+    const failedMaterial = materialAnalysis.find(job => !['queued', 'running'].includes(job.status) && !researchAnalysisSucceeded(job, state.jobs));
+    const activeAggregate = state.jobs.some(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === project?.id && job.payload.researchRequestId === id && ['queued', 'running'].includes(job.status));
     if (!nativePending && !progress.expanded) {
       for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.stage === 'waiting-native')) { child.status = 'queued'; child.stage = null; child.nextRunAt = new Date().toISOString(); }
       progress.expanded = true;
     }
     if (activeSources) progress.status = 'collecting';
-    else if (activeAnalysis || activeAggregate) progress.status = 'analysing';
+    else if (activeAnalysis) progress.status = 'analysing';
+    else if (failedMaterial) {
+      progress.status = 'partial'; progress.finishedAt = new Date().toISOString(); root.status = 'completed';
+      root.error = failedMaterial.error || `Анализ текущего материала ${failedMaterial.subject!.id} не опубликован (${failedMaterial.status}).`;
+    }
+    else if (activeAggregate) progress.status = 'analysing';
     else if (!progress.materialIds.length) { progress.status = 'failed'; root.error = 'Включенные источники не вернули ни одного сохраненного материала. Причины приведены для каждого источника.'; progress.finishedAt = new Date().toISOString(); root.status = 'failed'; }
     else {
-      if (!progress.aggregateJobId) {
+      const previousAggregate = progress.aggregateJobId ? researchAnalysisLeaf(state.jobs, progress.aggregateJobId) : undefined;
+      if (!progress.aggregateJobId || previousAggregate && researchAnalysisSucceeded(previousAggregate, state.jobs)
+        && previousAggregate.payload.researchMaterialSelectionFingerprint !== root.payload.researchMaterialSelectionFingerprint) {
         const projectId = String(root.payload.projectId);
-        const aggregate = createJobInState(state, { kind: 'analysis', key: `research-report-${id}-${createHash('sha256').update(progress.materialIds.slice().sort().join(':')).digest('hex')}`,
-          subject: { type: 'project', id: projectId }, inputVersionIds: [], payload: { critical: true, researchRequestId: id, rulesVersion: getConfig().analysisRulesVersion, analysisVersion: getConfig().analysisVersion } });
+        const aggregate = createJobInState(state, { kind: 'analysis', key: `research-report-${id}-${root.payload.researchMaterialSelectionFingerprint}-${previousAggregate?.id ?? 'initial'}`,
+          subject: { type: 'project', id: projectId }, inputVersionIds: [], dependencies: materialAnalysis.map(job => job.id), payload: { critical: true, researchRequestId: id,
+            researchMaterialSelectionFingerprint: root.payload.researchMaterialSelectionFingerprint, rulesVersion: getConfig().analysisRulesVersion, analysisVersion: getConfig().analysisVersion } });
         progress.aggregateJobId = aggregate.id; progress.status = 'analysing';
       } else {
-        const current = { ...snapshot, state, root, progress, project, jobs: state.jobs.filter(job => job.payload.researchRequestId === id) };
-        const outcome = researchReportOutcome(current);
-        if (outcome.status === 'pending') progress.status = 'analysing';
-        else {
-          const detail = researchDetail(current);
-          const limited = outcome.status !== 'published' || sourceJobs.some(job => job.status !== 'completed') || detail.materials.some(material => material.association === 'candidate') || project?.identityStatus !== 'confirmed' || materialAnalysis.some(job => !researchAnalysisSucceeded(job, state.jobs));
-          progress.status = limited ? 'partial' : 'completed';
-          if (outcome.status === 'published') progress.reportId = outcome.reportId!;
-          root.error = outcome.error ?? null;
-          progress.finishedAt = new Date().toISOString(); root.status = 'completed';
+        const aggregate = researchAnalysisLeaf(state.jobs, progress.aggregateJobId);
+        if (aggregate?.status === 'waiting' && !aggregate.cancelRequested && aggregate.error?.startsWith('dependency_missing:')) {
+          aggregate.status = 'queued'; aggregate.stage = null; aggregate.error = null; aggregate.finishedAt = null;
+          aggregate.dependencies = materialAnalysis.map(job => job.id); aggregate.nextRunAt = new Date().toISOString();
+          progress.status = 'analysing';
+        } else {
+          const outcome = researchReportOutcome(current);
+          if (outcome.status === 'pending') progress.status = 'analysing';
+          else {
+            const detail = researchDetail(current);
+            const limited = outcome.status !== 'published' || sourceJobs.some(job => job.status !== 'completed') || detail.materials.some(material => material.association === 'candidate') || project?.identityStatus !== 'confirmed' || materialAnalysis.some(job => !researchAnalysisSucceeded(job, state.jobs));
+            progress.status = limited ? 'partial' : 'completed';
+            if (outcome.status === 'published') progress.reportId = outcome.reportId!;
+            root.error = outcome.error ?? null;
+            progress.finishedAt = new Date().toISOString(); root.status = 'completed';
+          }
         }
       }
     }
     root.result = progress; root.finishedAt = progress.finishedAt;
-  }, { scope: { jobIds: [id, ...snapshot.jobs.map(job => job.id), ...(snapshot.progress.aggregateJobId ? [snapshot.progress.aggregateJobId] : [])], materialIds: snapshot.progress.materialIds, projectIds: snapshot.project ? [snapshot.project.id] : [] } });
+  }, { scope: { jobIds: [id, ...snapshot.jobs.map(job => job.id), ...(snapshot.progress.aggregateJobId ? [snapshot.progress.aggregateJobId] : [])], materialIds: snapshot.state.materials.map(material => material.id), projectIds: snapshot.project ? [snapshot.project.id] : [], subjects: snapshot.project ? [{ type: 'project', id: snapshot.project.id }] : [], expandSubjects: true } });
 }
 
 /** Resume coordinators after process restarts, including source failures and the later saved aggregate. */

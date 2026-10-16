@@ -140,9 +140,15 @@ tbody tr:last-child > * { border-bottom: 0; }
 .detail-nav { display: flex; gap: 32px; border-bottom: 1px solid var(--line); padding: 0 0 18px; margin: 40px 0 28px; font-size: 14px; }
 .detail-nav a { color: var(--muted); }
 .detail-nav a[aria-current="page"] { color: var(--primary); font-weight: 500; }
-.project-tab-list { overflow-x: auto; }
-.project-tab-list [role="tab"] { flex-shrink: 0; min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.project-tab-list { position: relative; overflow-x: auto; }
+.project-tab-list [role="tab"] { position: relative; display: grid; flex-shrink: 0; min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
 .project-tab-list [role="tab"][aria-selected="true"] { color: var(--primary); font-weight: 500; }
+/* Reserve active-weight label width so indicator travel never nudges the other tabs. */
+.project-tab-list [role="tab"]::before { content: attr(data-label); grid-area: 1 / 1; font-weight: 500; visibility: hidden; }
+.project-tab-list [role="tab"] > span { grid-area: 1 / 1; }
+.project-tab-list:not([data-indicator-ready]) [role="tab"][aria-selected="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -18px; height: 2px; background: var(--primary); }
+.project-tab-indicator { position: absolute; bottom: 0; left: 0; width: 0; height: 2px; background: var(--primary); transform-origin: 0 50%; pointer-events: none; }
+.project-tab-panels { overflow-anchor: none; }
 .project-tab-list [role="tab"]:focus-visible, .project-tab-panel:focus-visible { outline: 2px solid var(--primary); outline-offset: 5px; }
 .project-tab-panel { min-width: 0; }
 .project-tab-panel[hidden] { display: none; }
@@ -173,6 +179,8 @@ tbody tr:last-child > * { border-bottom: 0; }
 .city-picker { position: relative; }
 .city-picker summary { display: flex; align-items: center; gap: 7px; width: fit-content; color: #8b2539; font-size: 14px; font-weight: 400; line-height: 17px; white-space: nowrap; cursor: pointer; list-style: none; }
 .city-picker summary svg { flex-shrink: 0; }
+.city-picker summary > svg { transform-box: fill-box; transform-origin: 50% 50%; }
+.city-options { transform-origin: 0 0; }
 .city-picker summary::-webkit-details-marker { display: none; }
 .city-picker[open] .city-options { position: absolute; top: 32px; left: 0; z-index: 5; width: 260px; padding: 16px; background: #fff; box-shadow: 0 8px 36px #3e20241a; border: 1px solid var(--line); }
 .city-options a { display: block; padding: 8px; }
@@ -424,6 +432,7 @@ tbody tr:last-child > * { border-bottom: 0; }
 .map-marker { --marker-outline: #fff; display: block; width: 76px; height: 79px; background: transparent; border: 0; padding: 0; min-height: 0; color: var(--primary); z-index: 2; }
 .map-marker:hover { background: transparent; }
 .map-marker-body { position: absolute; left: 4px; top: 4px; display: flex; width: 68px; height: 68px; align-items: center; justify-content: center; background: #fff; outline: 4px solid var(--marker-outline); outline-offset: -2px; border-radius: 10px; box-shadow: 0 2px 8px #20232125; overflow: hidden; }
+.map-marker-body { transform-origin: 50% 100%; }
 .map-marker-body img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .map-marker[data-selected="true"] { --marker-outline: var(--primary); width: 112px; height: 116px; z-index: 3; }
 .map-marker[data-selected="true"] .map-marker-body { left: 6px; top: 6px; width: 100px; height: 100px; outline-width: 5px; outline-offset: -2.5px; }
@@ -542,7 +551,7 @@ code, pre { font-family: var(--mono-font); }
 ::view-transition-old(.project-morph), ::view-transition-new(.project-morph) { height: 100%; object-fit: cover; }
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-delay: 0ms !important; transition-duration: 0ms !important; }
+  *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition-duration: 0ms !important; }
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation-duration: 0ms !important; }
 }
 @media (min-width: 1680px) { .content-shell:has(.map-page) { width: calc(100% - 80px); } }

@@ -123,7 +123,7 @@ function onePagePdf(text: string): Uint8Array {
 
 test("hearings target search follows extensionless PDF links, preserves versions, and proves a second project independently", async () => {
   const river: SourceTarget = { projectId: "river-project", projectName: "RIVER PARK", city: "Oskemen" };
-  const pdf = onePagePdf("RIVER PARK Oskemen. Published 15.10.2026");
+  const pdf = onePagePdf("Residential complex RIVER PARK Oskemen. Published 15.10.2026");
   const calls: { url: string; options?: HttpRequestOptions }[] = [];
   const http: HttpClient = { async request(url, options) {
     calls.push({ url, options });
@@ -457,4 +457,20 @@ test("official hearing facts exclude meeting venues and unknown-rights personal 
     record: { externalId: pdfUrl, url: pdfUrl, data: { target } } });
   assert.equal(pdf.metadata.publicProjection, undefined);
   assert.equal(pdf.metadata.publicFactsPermitted, undefined);
+});
+
+test("narrative hearing attachments distinguish a namesake hotel from an independently described residential project", async () => {
+  const scope: SourceTarget = { projectId: "cedar", projectName: "Cedar Crest", city: "Оскемен" };
+  const url = "https://ecoportal.kz/Public/PubHearings/LoadFile/cedar-report";
+  const hotel = "В селе Кедровое строят эко-отель «Cedar Crest». Авиарейс свяжет курорт с Оскеменом.";
+  for (const residential of [false, true]) {
+    const html = `<title>Оскемен — новости региона</title><main><p>${hotel}</p>
+      ${residential ? '<p>В Оскемене строится ЖК «Cedar Crest» на 180 квартир.</p>' : ""}</main>`;
+    const fetched = { ...response(url, html), record: { externalId: url, url, kind: "document" as const, data: { target: scope } } };
+    const normalized = await source("hearings").normalize(fetched);
+    assert.equal(normalized.identity?.status, residential ? "matched" : "unrelated");
+    assert.deepEqual(normalized.identity?.subject, residential ? { type: "project", id: scope.projectId } : null);
+    assert.match(normalized.text, /эко-отель «Cedar Crest»/u);
+    assert.equal(new TextDecoder().decode(fetched.document.body), html, "Identity never rewrites the original attachment bytes");
+  }
 });

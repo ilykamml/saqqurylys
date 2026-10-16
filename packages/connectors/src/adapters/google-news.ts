@@ -9,7 +9,7 @@ import { extractHtmlImageCandidates } from "../image-candidates.js";
 import { publicAttributedQuotation } from "../quotations.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, DocumentExtraction, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceIdentityMatch, SourceRecord, SourceTarget } from "../types.js";
 
-const VERSION = "programmatic-news-1";
+const VERSION = "programmatic-news-2";
 const SIGNUP = "https://serpapi.com/users/sign_up";
 const RSS_TERMS = "Google News RSS permits personal, non-commercial feed-reader use only; other uses require an appropriate grant. Publisher rights are separate.";
 const ARTICLE_TYPES = ["text/html", "application/xhtml+xml", "text/plain"];
@@ -368,8 +368,8 @@ function extractArticle(document: FetchedDocument): ArticleExtraction {
       needsOcrPages: [], language: detectLanguage(body.text), parserVersion: VERSION, warnings: [] };
     return { extraction, title, authors: [...authors], publishedRaw, publishedLocator, canonical, provenance: [{ sourceUrl, locator: body.locator, quote: body.text }] };
   }
-  $("script, style, nav, header, footer, aside, form, [hidden], [aria-hidden='true'], .related, .related-news, .recommendations, .share, .share-buttons, .social-share, .comments, .subscribe, .subscription, .cookie-banner").remove();
-  const selectors = ["[itemprop='articleBody']", ".article__body", ".article-body", ".article-text", ".article-content", ".news-text", ".news-content", ".newscont .text", ".entry-content", ".post-content", ".content_text", "article", "main"];
+  $("script, style, nav, header, footer, aside, form, [hidden], [aria-hidden='true'], .related, .related-news, .recommendations, .share, .share-buttons, .social-share, .socials, .comments, .comments_box, .subscribe, .subscription, .cookie-banner").remove();
+  const selectors = ["[itemprop='articleBody']", ".article__body", ".article-body", ".article-text", ".article-content", ".article_content", ".news-text", ".news-content", ".newscont .text", ".entry-content", ".post-content", ".content_text", "article", "main"];
   let best: { extraction: DocumentExtraction; locator: string } | undefined;
   for (const selector of selectors) {
     for (const [index, node] of $(selector).toArray().entries()) {
@@ -423,8 +423,8 @@ async function normalizeNews(sourceId: string, fetched: FetchResult): Promise<No
   let identity: SourceIdentityMatch | undefined;
   let companyIdentity: SourceIdentityMatch | undefined;
   if (target) {
-    identity = matchSourceTarget(value, target, hasArticle ? document.url : item.indexUrl);
-    if (target.companyId || target.companies?.length) companyIdentity = matchSourceTarget(value, { companyId: target.companyId, companies: target.companies, developerNames: target.developerNames, bins: target.bins }, hasArticle ? document.url : item.indexUrl);
+    identity = matchSourceTarget(value, target, hasArticle ? document.url : item.indexUrl, "publication");
+    if (target.companyId || target.companies?.length) companyIdentity = matchSourceTarget(value, { companyId: target.companyId, companies: target.companies, developerNames: target.developerNames, bins: target.bins }, hasArticle ? document.url : item.indexUrl, "publication");
     if (!hasArticle) {
       for (const match of [identity, companyIdentity]) {
         if (match?.status !== "matched") continue;
@@ -451,8 +451,9 @@ async function normalizeNews(sourceId: string, fetched: FetchResult): Promise<No
   const contentFingerprint = hasArticle ? sha256(normalizeText(value).replace(/\s+/g, " ")) : null;
   const storyTitle = item.publisher && item.title.endsWith(` - ${item.publisher}`) ? item.title.slice(0, -item.publisher.length - 3) : item.title;
   const publicProjection = hasArticle && target && identity?.status === "matched" && article!.authors.length
-    ? publicAttributedQuotation({ text: value, target, sourceUrl: document.url, title, authors: article!.authors }) : undefined;
-  const publication = publicProjection ?? retained?.metadata.publicProjection;
+    ? publicAttributedQuotation({ text: value, target, sourceUrl: document.url, title, authors: article!.authors,
+      evidence: identity.subject?.type === "project" ? identity.evidence : undefined }) : undefined;
+  const publication = publicProjection ?? (!target ? retained?.metadata.publicProjection : undefined);
   return { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(url), title, kind: "news", fetchedAt: document.fetchedAt,
     ...contentHashes(document.body, { text: value, title, dates, publisher: item.publisher, url }, { text: value, title, publisher: item.publisher, url }),
     parserVersion: VERSION, text: value, pages, extractionStatus: hasArticle ? article!.extraction.status : "partial", dates, participants: facts.participants,

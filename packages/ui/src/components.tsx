@@ -5,8 +5,8 @@ export interface EvidenceView {
   id: string; quote: string; href: string; title: string; locator: string; version: string;
 }
 export interface TimelineView {
-  id: string; title: string; description: string; date: string; provenance: string; published: string; observed: string;
-  status: string; scope: string; outcome: string | null; court: string | null; links: { href: string; label: string }[];
+  id: string; title: string; description: string; date: string; published: string; observed: string;
+  scope: string; outcome: string | null; court: string | null; links: { href: string; label: string }[];
 }
 export interface FindingView {
   id: string; kind: string; text: string; explanation: string; scope: string; date: string;
@@ -36,7 +36,7 @@ export function EvidenceList({ items, title }: { items: EvidenceView[]; title: s
   return <div className="evidence-list" aria-label={title}>{items.map(item => <figure className="evidence" key={item.id}><blockquote>{item.quote}</blockquote><figcaption><a href={item.href}>{item.title}</a><span>{item.locator}</span><small>{item.version}</small></figcaption></figure>)}</div>;
 }
 export function Timeline({ items, labels, idPrefix = "event" }: { items: TimelineView[]; labels: Record<string, string>; idPrefix?: string }) {
-  return items.length ? <ol className="timeline">{items.map(item => <li key={item.id} id={`${idPrefix}-${item.id}`}><p className="eyebrow">{item.date} — {item.status}</p><h3>{item.title}</h3>{item.description && item.description.trim() !== item.title.trim() && <p>{item.description}</p>}{item.scope && <p><strong>{labels.scope}:</strong> {item.scope}</p>}{item.provenance && <small>{item.provenance}</small>}{item.court && <p className="notice">{item.court}</p>}{item.outcome && <p><strong>{labels.outcome}:</strong> <a href={`#${idPrefix}-${item.outcome}`}>{item.outcome}</a></p>}<dl className="inline-meta"><div><dt>{labels.publicationDate}</dt><dd>{item.published}</dd></div><div><dt>{labels.fetchedDate}</dt><dd>{item.observed}</dd></div></dl>{item.links.length > 0 && <ul className="link-list">{item.links.map(link => <li key={link.href}><a href={link.href}>{link.label}</a></li>)}</ul>}</li>)}</ol> : <p>{labels.noHistory}</p>;
+  return items.length ? <ol className="timeline">{items.map(item => <li key={item.id} id={`${idPrefix}-${item.id}`}>{item.date && <p className="eyebrow">{item.date}</p>}<h3>{item.title}</h3>{item.description && item.description.trim() !== item.title.trim() && <p>{item.description}</p>}{item.scope && <p><strong>{labels.scope}:</strong> {item.scope}</p>}{item.court && <p className="notice">{item.court}</p>}{item.outcome && <p><strong>{labels.outcome}:</strong> <a href={`#${idPrefix}-${item.outcome}`}>{item.outcome}</a></p>}{(item.published || item.observed) && <dl className="inline-meta">{item.published && <div><dt>{labels.publicationDate}</dt><dd>{item.published}</dd></div>}{item.observed && <div><dt>{labels.fetchedDate}</dt><dd>{item.observed}</dd></div>}</dl>}{item.links.length > 0 && <ul className="link-list">{item.links.map(link => <li key={link.href}><a href={link.href}>{link.label}</a></li>)}</ul>}</li>)}</ol> : <p>{labels.noHistory}</p>;
 }
 export function ReportSections({ report, labels }: { report: ReportView; labels: Record<string, string> }) {
   const groups = [
@@ -50,7 +50,7 @@ export function ReportSections({ report, labels }: { report: ReportView; labels:
     <Panel title={labels.summary}><p className="report-summary">{report.summary}</p></Panel>
     <div className="summary-grid">{groups.map(group => <Panel key={group.title} title={group.title} className={`summary-${group.tone}`}>{group.values.length ? <ul>{group.values.map((text, index) => <li key={index}>{text}</li>)}</ul> : <p>{labels.noEntries}</p>}</Panel>)}</div>
     <Panel title={labels.details}>{report.findings.length ? report.findings.map(finding => <article className="finding" id={`finding-${finding.id}`} key={finding.id}><Badge>{finding.kind}</Badge><h3>{finding.text}</h3><p>{finding.explanation}</p><Metadata rows={[{ label: labels.scope, value: finding.scope }, { label: labels.eventDate, value: finding.date }]} /><EvidenceList items={finding.evidence} title={labels.evidence} />{finding.laws.map((law, index) => <aside className="law" key={index}><strong>{labels.applicableLaw}: </strong>{law.href ? <a href={law.href}>{law.label}</a> : law.label}<blockquote>{law.quote}</blockquote></aside>)}</article>) : <p>{labels.noEntries}</p>}</Panel>
-    <Panel title={labels.timeline}><p>{labels.fullArchive}</p><Timeline items={report.timeline} labels={labels} idPrefix="report-event" /></Panel>
+    <Panel title={labels.timeline}><Timeline items={report.timeline} labels={labels} idPrefix="report-event" /></Panel>
     <Panel title={labels.coverage}><Metadata rows={[{ label: labels.period, value: report.coverage.period }, { label: labels.lastCheck, value: report.coverage.checkedAt }, { label: labels.eventDate, value: report.coverage.earliest }]} /><ul>{report.coverage.sources.map(source => <li key={source}>{source}</li>)}</ul><ul>{report.coverage.gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul></Panel>
   </>;
 }

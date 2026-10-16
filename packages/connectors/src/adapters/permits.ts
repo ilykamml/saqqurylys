@@ -274,7 +274,7 @@ export const elicenseAdapter: SourceAdapter = {
   async normalize(fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
     const normalized = await normalizeFetchedDocument(this.id, fetched, "document", context);
     const target = sourceTargetFromRecord(fetched.record);
-    if (target) normalized.identity = matchSourceTarget(normalized.text, target, fetched.document!.url);
+    if (target) normalized.identity = matchSourceTarget(normalized.text, target, fetched.document!.url, "publication");
     normalized.metadata = { ...normalized.metadata, rawPublicDisplay: false };
     return normalized;
   },

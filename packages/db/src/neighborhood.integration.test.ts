@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import pg from 'pg';
 import { requireDatabaseUrl } from '../../config/src/index.js';
-import type { NeighborhoodCapture, NeighborhoodPlace } from '../../connectors/src/adapters/neighborhood.js';
+import { neighborhoodAdapter, type NeighborhoodCapture, type NeighborhoodPlace } from '../../connectors/src/adapters/neighborhood.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import { createRegions } from '../../domain/src/demo.js';
 import { createSources } from '../../domain/src/sources.js';
@@ -54,10 +54,11 @@ test('saved neighborhood respects current versions, publication permission, geog
     // Test initialization boundary: storage captures STORAGE_DIR on import, so static imports would bind production storage.
     const { migrate } = await import('./migrate.js');
     const { getPool, closeDatabase: close } = await import('./client.js');
-    const { mutateState } = await import('./state.js');
+    const { mutateState, readState } = await import('./state.js');
     const { ingestSourceRecord } = await import('./ingest.js');
     const { createProject } = await import('./service.js');
     const { readProjectNeighborhood } = await import('./neighborhood.js');
+    const { mayAnalyzeMaterialVersion } = await import('./analysis-repository.js');
     const { GET } = await import('../../../apps/web/app/api/projects/[projectId]/neighborhood/route.js');
     closeDatabase = close;
     await migrate();
@@ -167,6 +168,37 @@ test('saved neighborhood respects current versions, publication permission, geog
       assert.equal((await GET(request, context)).status, 404);
       await mutateState(state => { const saved = state.projects.find(candidate => candidate.id === project.id)!; saved.synthetic = false; saved.point = [82.7, 49.9]; }, { scope: { projectIds: [project.id] } });
       assert.equal((await readProjectNeighborhood(project.id))!.groups[0]!.status, 'not_collected', 'A moved source point must not reuse a differently scoped capture');
+    });
+
+    await t.test('ordinary empty capture withdraws evidence and returning institutions restore analysis without overriding source denial', async () => {
+      await mutateState(state => {
+        state.projects.find(candidate => candidate.id === project.id)!.point = center;
+        state.sources.find(source => source.id === 'neighborhood-data')!.config.aiUse = true;
+      }, { forceDatabase: true });
+      const normalize = async (places: NeighborhoodPlace[], observedAt: string) => {
+        const capture = document(project.id, observedAt, places, observedAt).metadata.neighborhood as NeighborhoodCapture;
+        for (const dataset of capture.datasets) dataset.queryUrls = [];
+        const record = { externalId: `${project.id}:school`, url: place.sourceUrl, title: 'Школы: окружение ЖК', kind: 'official_notice' as const,
+          document: { url: place.sourceUrl, requestedUrl: place.sourceUrl, contentType: 'application/json', fetchedAt: observedAt, status: 200, headers: {},
+            body: new TextEncoder().encode(JSON.stringify(capture)) },
+          data: { target, neighborhoodCapture: capture } };
+        return neighborhoodAdapter.normalize(await neighborhoodAdapter.fetch(record));
+      };
+      const admitted = async () => {
+        const state = await readState({ materialIds: [saved.materialId], sourceIds: ['neighborhood-data'] });
+        const material = state.materials.find(candidate => candidate.id === saved.materialId)!;
+        return mayAnalyzeMaterialVersion(state, material, material.versions.find(version => version.id === material.currentVersionId)!);
+      };
+      const historyBefore = (await getPool().query('SELECT count(*)::integer AS count FROM material_versions WHERE material_id=$1', [saved.materialId])).rows[0]!.count;
+      await ingestSourceRecord({ normalized: await normalize([], '2026-10-20T12:00:00.000Z'), target });
+      assert.equal(await admitted(), false);
+      assert.equal((await readProjectNeighborhood(project.id))!.groups[0]!.status, 'not_collected');
+      await ingestSourceRecord({ normalized: await normalize([place], '2026-10-21T12:00:00.000Z'), target });
+      assert.equal(await admitted(), true);
+      assert.equal((await readProjectNeighborhood(project.id))!.groups[0]!.places[0]!.distanceMeters, 267);
+      assert.equal((await getPool().query('SELECT count(*)::integer AS count FROM material_versions WHERE material_id=$1', [saved.materialId])).rows[0]!.count, historyBefore + 2);
+      await mutateState(state => { state.sources.find(source => source.id === 'neighborhood-data')!.config.aiUse = false; }, { forceDatabase: true });
+      assert.equal(await admitted(), false);
     });
   } finally {
     await closeDatabase?.();

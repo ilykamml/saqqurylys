@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -10,9 +10,9 @@ import { Worker } from 'bullmq';
 import Redis from 'ioredis';
 import pg from 'pg';
 import { z } from 'zod';
-import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
-import type { DurableJob, Project } from '../../../packages/domain/src/index.js';
-import type { DiscoveryInput, DiscoveryResult, FetchResult, SourceRecord } from '../../../packages/connectors/src/types.js';
+import { getConfig, requireDatabaseUrl } from '../../../packages/config/src/index.js';
+import type { DurableJob, Project, Source } from '../../../packages/domain/src/index.js';
+import type { DiscoveryInput, DiscoveryResult, FetchResult, NormalizedSourceRecord, SourceRecord } from '../../../packages/connectors/src/types.js';
 import { createDemoData, createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import type { ResearchProgress } from '../../../packages/db/src/research-requests.js';
@@ -23,6 +23,8 @@ import { searchPreview } from './search-preview.js';
 import type { PreviewEvent } from './search-preview.js';
 import { namedCompanyClaims } from '../../../packages/db/src/named-company-resolution.js';
 import { projectTarget } from './targets.js';
+import type { AnalysisRunner } from '../../../packages/analysis-contracts/src/types.js';
+import { recordedResult, recoveryLimits } from '../../../packages/db/src/test-support/recovery-fixture.js';
 
 const execute = promisify(execFile);
 
@@ -50,10 +52,11 @@ test('admin research without a preexisting project persists first native materia
     const { migrate } = await import('../../../packages/db/src/migrate.js');
     const { getPool, closeDatabase: closeDb } = await import('../../../packages/db/src/client.js');
     const { mutateState, readState } = await import('../../../packages/db/src/state.js');
+    const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
     const { closeQueues: closeQueueConnections, createJobInState, dispatchPendingJobs, getQueue } = await import('../../../packages/db/src/queue.js');
     const { createResearchRequest, readResearchRequest } = await import('../../../packages/db/src/research-requests.js');
     const { getAdapter } = await import('../../../packages/connectors/src/index.js');
-    const { runCollectionJob, enqueueCollection, scheduleDueJobs } = await import('./worker.js');
+    const { collectOnce, runCollectionJob, enqueueCollection, scheduleDueJobs } = await import('./worker.js');
     closeDatabase = closeDb; closeQueues = closeQueueConnections;
     await migrate();
     connection = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: null });
@@ -147,6 +150,186 @@ test('admin research without a preexisting project persists first native materia
       const roots = await getPool().query<{ payload: Project }>("SELECT payload FROM projects WHERE id<>$1", [partial!.projectId]);
       assert.ok(roots.rows.some(row => row.payload.redirectedTo === partial!.projectId));
       payload.data.basicData.name = renamed;
+    });
+
+    await t.test('migration 007 installs keyless Krisha discovery in existing databases and preserves explicit source/coverage restrictions', async () => {
+      const sql = await readFile(new URL('../../../packages/db/migrations/007_krisha_projects.sql', import.meta.url), 'utf8');
+      await getPool().query(sql);
+      try {
+        const installed = (await getPool().query<{ payload: Source }>("SELECT payload FROM sources WHERE id='krisha-projects'")).rows[0]!.payload;
+        assert.equal(installed.adapterId, 'krisha-projects');
+        assert.equal(installed.enabled, true);
+        assert.equal(installed.discoveryEnabled, true);
+        assert.equal(installed.authorization, 'none');
+        assert.equal(installed.config.automatedCollection, true);
+        assert.equal(installed.config.publicDisplay, false);
+        assert.equal(installed.config.publicFacts, true);
+        assert.equal(installed.config.credentialsEnv, undefined);
+        const cities = (await getPool().query<{ id: string }>("SELECT id FROM regions WHERE kind='city' ORDER BY id")).rows.map(row => row.id);
+        assert.deepEqual(installed.coverage.map(coverage => coverage.regionId).sort(), cities);
+        await mutateState(state => {
+          const source = state.sources.find(source => source.id === installed.id)!;
+          source.enabled = false;
+          source.coverage.find(coverage => coverage.regionId === 'almaty')!.supported = false;
+        }, { scope: { sourceIds: [installed.id] } });
+        await getPool().query(sql);
+        const preserved = (await readState({ sourceIds: [installed.id] })).sources.find(source => source.id === installed.id)!;
+        assert.equal(preserved.enabled, false);
+        assert.equal(preserved.coverage.find(coverage => coverage.regionId === 'almaty')!.supported, false);
+        assert.equal((await getPool().query("SELECT id FROM sources WHERE id='krisha-projects'")).rowCount, 1);
+        assert.equal((await getPool().query("SELECT supported FROM source_region_coverage WHERE source_id='krisha-projects' AND region_id='almaty'")).rows[0]!.supported, false);
+      } finally {
+        await mutateState(state => { state.sources.find(source => source.id === 'krisha-projects')!.enabled = false; }, { scope: { sourceIds: ['krisha-projects'] } });
+      }
+    });
+
+    await t.test('ordinary name and city research discovers Krisha before Homeportal, fills empty location and queues native images without replacing official facts', async st => {
+      const sourceId = 'krisha-projects';
+      const cityId = 'krisha-integration-city';
+      const nativeName = 'Нативный Неподготовленный Берег 905811';
+      const cardUrl = 'https://krisha.kz/complex/show/karaganda/catalogue-card-a9x/';
+      const photoUrl = 'https://krisha-photos.kcdn.online/complex/test/native-original.jpeg';
+      const layoutUrl = 'https://krisha-photos.kcdn.online/complex/test/native-layout.jpeg';
+      const complex = { id: 905811, name: nativeName, region: 'Караганда', address: 'Караганда, ул. Каталожная, 17',
+        map: { lat: 49.802, lon: 73.111, zoom: 17 }, stateText: 'Сдан в эксплуатацию', priceSquareFrom: 421000,
+        photos: [{ src: photoUrl, w: 1600, h: 1000 }, { src: photoUrl, w: 1600, h: 1000 }],
+        layoutsPhotos: [{ src: layoutUrl, w: 1200, h: 900 }], layouts: [{ rooms: 2, square: 70, price: 29470000 }] };
+      const firstHtml = `<html><head><link rel="canonical" href="${cardUrl}"></head><body>
+        <script>window.data = ${JSON.stringify({ complex })};</script>
+        <h1>${complex.name}</h1><div class="complex-docs"><h2 class="complex-docs__title">Есть документы на ЖК</h2>
+        <div class="complex-docs__text">ЖК уже сдан в эксплуатацию — заявление площадки, не самостоятельная правовая проверка.</div>
+        <div class="complex-docs__list-item">Разрешение МИО: KZ00PDD00090581 от 01.10.2026</div></div></body></html>`;
+      const { agent } = mockPublicHttp(st);
+      let catalogueName = nativeName;
+      const origin = agent.get('https://krisha.kz');
+      origin.intercept({ path: /^\/region\/ajaxAutocomplete\?/ }).reply(200, JSON.stringify([
+        { id: 721, alias: 'karaganda', name: 'Караганда', type: 'city', hasComplexes: true },
+      ]), { headers: { 'content-type': 'application/json' } }).persist();
+      origin.intercept({ path: /^\/complex\/ajaxGetComplexesList\?/ }).reply(200, () => JSON.stringify([
+        { key: 4511, value: catalogueName, id: complex.id },
+      ]), { headers: { 'content-type': 'application/json' } }).persist();
+      origin.intercept({ path: /^\/complex\/search\/?\?/ }).reply(200, () => `<html><script>window.data = ${JSON.stringify({ search: { ids: [complex.id] } })};</script>
+        <div class="complex-cards--search"><div class="complex-card" data-complex-id="${complex.id}" data-name="${catalogueName}" data-complex-region="${complex.region}">
+        <a class="complex-card__main-block" data-complex-id="${complex.id}" href="${cardUrl}">${catalogueName}</a></div></div></html>`,
+      { headers: { 'content-type': 'text/html' } }).persist();
+      origin.intercept({ path: new URL(cardUrl).pathname }).reply(200, firstHtml, { headers: { 'content-type': 'text/html' } }).times(2);
+      await mutateState(state => {
+        const source = state.sources.find(source => source.id === sourceId)!;
+        source.enabled = true; source.discoveryEnabled = true; source.schedule.minDelayMs = 0;
+        // This city is added after migration: native city resolution needs neither a preconfigured ID nor a curated city entry.
+        state.regions.push({ ...createRegions().find(region => region.id === 'oskemen')!, id: cityId, parentId: 'kz', name: 'Караганда', nameKk: 'Қарағанды', externalIds: {} });
+      }, { scope: { sourceIds: [sourceId] } });
+      try {
+        const beganAt = Date.now();
+        const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: nativeName, cityId });
+        await runCollectionJob(request.id);
+        const children = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rows.map(row => row.payload);
+        const nativeJob = children.find(job => job.sourceId === sourceId)!;
+        assert.equal(nativeJob.status, 'queued'); assert.equal(nativeJob.payload.fast, true);
+        assert.equal(children.find(job => job.sourceId === 'homeportal-search')!.status, 'queued', 'Krisha starts while Homeportal is still pending');
+        const root = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [request.id])).rows[0]!.payload;
+        const sourceJobIds = z.array(z.string()).parse(root.payload.sourceJobIds);
+        assert.equal(sourceJobIds[0], nativeJob.id);
+        await runCollectionJob(nativeJob.id);
+        const detail = (await readResearchRequest(request.id))!;
+        assert.equal(detail.materialCount, 1); assert.equal(detail.materials[0]!.association, 'confirmed');
+        assert.ok(detail.firstResultAt); assert.ok(Date.parse(detail.firstResultAt!) - beganAt < 60_000);
+        let projectId = detail.projectId!;
+        const project = (await readState({ collectionSubject: { type: 'project', id: projectId } })).projects.find(project => project.id === projectId)!;
+        assert.equal(project.identityStatus, 'confirmed'); assert.equal(project.address, complex.address);
+        assert.deepEqual(project.point, [complex.map.lon, complex.map.lat]);
+        assert.equal(project.stage, 'unknown', 'The aggregator status is not an official commissioning finding');
+        assert.deepEqual(project.bases, [], 'A source document badge cannot install a current legal basis');
+        assert.ok(project.geometries.some(geometry => geometry.sourceId === sourceId && geometry.accuracy === 'approximate'));
+        const material = (await readState({ materialIds: [detail.materials[0]!.id] })).materials.find(material => material.id === detail.materials[0]!.id)!;
+        assert.equal(material.kind, 'advertisement', 'A commercial native catalogue card is not an official notice');
+        const reported = z.object({ id: z.number(), address: z.string(), map: z.unknown(), documents: z.object({ title: z.string() }) }).parse(material.metadata.sourceReported);
+        assert.equal(reported.id, complex.id); assert.equal(reported.address, complex.address);
+        assert.deepEqual(reported.map, complex.map);
+        assert.match(reported.documents.title, /Есть документы/);
+        const version = material.versions.find(version => version.id === material.currentVersionId)!;
+        assert.ok(version.storageKey);
+        assert.equal(new TextDecoder().decode(await storage.get(version.storageKey!)), firstHtml, 'The actual native HTML is retained privately');
+        assert.equal((await getPool().query('SELECT public_storage_key FROM source_versions WHERE id=$1', [version.sourceVersionId])).rows[0]!.public_storage_key, null);
+        const origins = (await getPool().query<{ image_url: string; native_project_gallery: boolean; ai_use_permitted: boolean; public_display_permitted: boolean }>(
+          'SELECT image_url,native_project_gallery,ai_use_permitted,public_display_permitted FROM image_origins WHERE project_id=$1 AND source_version_id=$2', [projectId, version.sourceVersionId])).rows;
+        assert.ok(origins.length > 0);
+        assert.ok(origins.every(origin => origin.image_url === photoUrl && origin.native_project_gallery && origin.ai_use_permitted && !origin.public_display_permitted));
+        assert.equal((await getPool().query("SELECT id FROM jobs WHERE source_id=$1 AND subject_id=$2 AND payload->'payload'->>'operation'='image'", [sourceId, projectId])).rowCount, 1, 'Duplicate gallery URLs use the existing image collection job');
+        const repeated = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: nativeName, cityId });
+        await runCollectionJob(repeated.id);
+        const repeatJob = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2", [sourceId, repeated.id])).rows[0]!.payload;
+        await runCollectionJob(repeatJob.id);
+        assert.equal((await readResearchRequest(repeated.id))!.projectId, projectId, 'The observed native ID reuses the existing real object');
+        assert.equal((await getPool().query('SELECT id FROM source_records WHERE source_id=$1 AND external_id=$2', [sourceId, String(complex.id)])).rowCount, 1);
+        const officialAddress = 'Официальный установленный адрес, 42';
+        const officialPoint: [number, number] = [73.2, 49.9];
+        const canonicalId = `krisha-canonical-${randomUUID()}`;
+        const pendingProjectId = projectId;
+        await mutateState(state => {
+          state.projects.push({ ...structuredClone(project), id: canonicalId, address: officialAddress, point: officialPoint, stage: 'design',
+            materialIds: [], geometries: [], timeline: [], sourceUrls: [] });
+          state.sources.find(source => source.id === 'homeportal-search')!.coverage.push({ regionId: cityId, supported: true, externalIds: { cityId: 301 }, note: 'Изолированная проверка канонического объекта Homeportal' });
+        }, { scope: { sourceIds: ['homeportal-search'] } });
+        const homeportalRecord: SourceRecord = { externalId: '905812', url: 'https://homeportal.kz/ru/projects/905812', title: nativeName, kind: 'project' };
+        const homeportalCard = JSON.stringify({ success: true, data: { basicData: { name: nativeName, address: officialAddress, city: { id: 301, name: complex.region } } } });
+        const homeportalFetch: FetchResult = { access: { status: 'available', message: 'Captured canonical Homeportal object', checkedAt: new Date().toISOString() }, record: homeportalRecord,
+          document: { body: new TextEncoder().encode(homeportalCard), url: 'https://api.homeportal.kz/api/v1/objects-detail/905812', requestedUrl: homeportalRecord.url,
+            contentType: 'application/json', fetchedAt: new Date().toISOString(), status: 200, headers: {} } };
+        await ingestSourceRecord({ normalized: await native.normalize(homeportalFetch), document: homeportalFetch.document, regionId: cityId, projectId: canonicalId });
+        st.mock.method(native, 'discover', async (): Promise<DiscoveryResult> => ({ access: homeportalFetch.access, records: [homeportalRecord], coverage: { complete: false, description: 'Captured canonical source object', limitations: [] } }));
+        st.mock.method(native, 'fetch', async (record: SourceRecord): Promise<FetchResult> => ({ ...homeportalFetch, record }));
+        await runCollectionJob(children.find(job => job.sourceId === 'homeportal-search')!.id);
+        const redirected = (await readResearchRequest(request.id))!;
+        assert.equal(redirected.projectId, canonicalId);
+        assert.equal(redirected.materials.find(candidate => candidate.id === material.id)!.association, 'confirmed', 'Native proof survives the canonical official-address disagreement');
+        const redirectedState = await readState({ projectIds: [pendingProjectId, canonicalId] });
+        assert.equal(redirectedState.projects.find(project => project.id === pendingProjectId)!.redirectedTo, canonicalId);
+        assert.equal(redirectedState.projects.find(project => project.id === pendingProjectId)!.geometries.filter(geometry => geometry.sourceId === sourceId).length, 0);
+        const canonical = redirectedState.projects.find(project => project.id === canonicalId)!;
+        assert.ok(canonical.geometries.some(geometry => geometry.sourceId === sourceId && geometry.sourceVersionId === version.sourceVersionId));
+        assert.equal(canonical.address, officialAddress); assert.deepEqual(canonical.point, officialPoint);
+        assert.equal((await getPool().query('SELECT project_id FROM geometries WHERE source_version_id=$1', [version.sourceVersionId])).rows[0]!.project_id, canonicalId);
+        assert.equal((await getPool().query('SELECT project_id FROM source_records WHERE source_id=$1 AND external_id=$2', [sourceId, String(complex.id)])).rows[0]!.project_id, canonicalId);
+        projectId = canonicalId;
+        const revised = { ...complex, address: 'Караганда, рекламный адрес площадки, 99', map: { ...complex.map, lat: 49.812, lon: 73.121 } };
+        origin.intercept({ path: new URL(cardUrl).pathname }).reply(200, firstHtml.replace(JSON.stringify({ complex }), JSON.stringify({ complex: revised })), { headers: { 'content-type': 'text/html' } });
+        await collectOnce({ sourceId, projectId, regionId: cityId, limit: 1 });
+        const preserved = (await readState({ collectionSubject: { type: 'project', id: projectId } })).projects.find(project => project.id === projectId)!;
+        assert.equal(preserved.address, officialAddress); assert.deepEqual(preserved.point, officialPoint); assert.equal(preserved.stage, 'design');
+        assert.ok(preserved.geometries.some(geometry => geometry.sourceId === sourceId && JSON.stringify(geometry.geojson.coordinates) === JSON.stringify([revised.map.lon, revised.map.lat])));
+        catalogueName = `${nativeName} Park`;
+        origin.intercept({ path: new URL(cardUrl).pathname }).reply(200, firstHtml.replaceAll(nativeName,catalogueName),{ headers: { 'content-type': 'text/html' } });
+        const renamedRequest = await createResearchRequest({ id: 'integration-admin',role: 'admin' },{ name: catalogueName,cityId });
+        await runCollectionJob(renamedRequest.id);
+        const renamedJob = (await getPool().query<{ id: string }>(
+          "SELECT id FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2",[sourceId,renamedRequest.id])).rows[0]!;
+        await runCollectionJob(renamedJob.id);
+        const renamedDetail = (await readResearchRequest(renamedRequest.id))!;
+        assert.equal(renamedDetail.projectId,canonicalId);
+        assert.equal(renamedDetail.materials.find(candidate => candidate.id === material.id)?.title,catalogueName);
+        assert.equal(renamedDetail.materials.find(candidate => candidate.id === material.id)?.association,'confirmed');
+        const renamedState = await readState({ collectionSubject: { type: 'project',id: canonicalId } });
+        assert.equal(renamedState.projects.find(project => project.id === canonicalId)!.name,nativeName);
+        assert.equal(renamedState.projects.find(project => project.id === canonicalId)!.address,officialAddress);
+        await mutateState(state => {
+          state.sources.find(source => source.id === sourceId)!.coverage.push({ regionId: cityId, supported: false, externalIds: {}, note: 'Явный запрет изолированной проверки' });
+        }, { scope: { sourceIds: [sourceId] } });
+        const denied = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: 'Иной Неподготовленный Берег', cityId });
+        await runCollectionJob(denied.id);
+        const deniedJob = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2", [sourceId, denied.id])).rows[0]!.payload;
+        await runCollectionJob(deniedJob.id);
+        const blocked = (await readResearchRequest(denied.id))!;
+        assert.equal(blocked.sources.find(source => source.id === sourceId)!.count, 0);
+        const blockedJob = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [deniedJob.id])).rows[0]!.payload;
+        assert.equal(z.object({ access: z.object({ status: z.string() }) }).parse(blockedJob.result).access.status, 'no_coverage');
+      } finally {
+        await mutateState(state => {
+          state.sources.find(source => source.id === sourceId)!.enabled = false;
+          const city = state.regions.find(region => region.id === cityId)!;
+          city.discoveryEnabled = false; city.schedulesEnabled = false; city.publicEnabled = false;
+        }, { scope: { sourceIds: [sourceId] } });
+      }
     });
 
     await t.test('admin history resumes every bounded page instead of permanently dropping results after the first four', async st => {
@@ -808,6 +991,109 @@ test('admin research without a preexisting project persists first native materia
       assert.equal(detail?.status, 'partial'); assert.ok(detail?.finishedAt);
       assert.equal(detail?.reportUrl, null); assert.match(detail?.error ?? '', /provider failure/);
       assert.equal(detail?.materialCount, 2);
+    });
+
+    await t.test('a new ordinary request automatically analyses the current stored extraction after an old failure before publishing its own aggregate', async st => {
+      // Storage-dependent imports must follow the disposable database/storage initialization above.
+      const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
+      const { analysisRepository } = await import('../../../packages/db/src/analysis-repository.js');
+      const { processAnalysisJob } = await import('../../analysis/src/pipeline.js');
+      const { getReport } = await import('../../../packages/db/src/service.js');
+      const projectId = partial!.projectId!;
+      const configured = createSources().find(source => source.id === 'official-page')!;
+      configured.enabled = false; configured.discoveryEnabled = false;
+      configured.config = { ...configured.config, publicDisplay: true, aiUse: true };
+      await mutateState(state => { state.sources.push(configured); }, { scope: {} });
+      const originalText = 'Первая программно извлеченная публичная запись из сохраненного оригинала.';
+      const revisedText = 'Текущее программное извлечение того же сохраненного оригинала.';
+      const original = new TextEncoder().encode(`${originalText}\n${revisedText}`);
+      const hash = createHash('sha256').update(original).digest('hex');
+      const normalized: NormalizedSourceRecord = {
+        sourceId: configured.id, externalId: 'research-current-extraction', url: 'https://example.org/research-current-extraction', title: 'Сохраненный публичный источник',
+        kind: 'document', fetchedAt: new Date().toISOString(), rawHash: hash, significantHash: hash, normalizedHash: hash, parserVersion: 'research-current-parser-1',
+        text: originalText, pages: [{ number: 1, text: originalText, fragments: [{ text: originalText, start: 0, end: originalText.length, locator: 'page:1' }] }],
+        extractionStatus: 'ready', dates: [], participants: [], geometries: [], provenance: [], metadata: { aiUsePermitted: true, publicDisplayPermitted: true }, warnings: [],
+      };
+      const document = { body: original, url: normalized.url!, requestedUrl: normalized.url!, contentType: 'text/plain', fetchedAt: normalized.fetchedAt, status: 200, headers: {} };
+      const first = await ingestSourceRecord({ normalized, document, projectId, immediateAnalysis: true });
+      const runner: AnalysisRunner = { id: 'recorded-research-current', version: 'recorded-research-current-1',
+        async run(_request, prepared) { return recordedResult(prepared, 'research-current-recorded-session'); } };
+      const analyze = async (job: DurableJob, selectedRunner = runner) => processAnalysisJob({
+        jobId: job.id, subject: job.subject!, sourceVersionIds: job.inputVersionIds, rulesVersion: getConfig().analysisRulesVersion, analysisVersion: getConfig().analysisVersion,
+      }, { repository: analysisRepository, runner: selectedRunner, model: 'gpt-6-luna', limits: recoveryLimits });
+      const firstJob = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [first.analysisJobId])).rows[0]!.payload;
+      const firstResult = await analyze(firstJob);
+      assert.equal(firstResult.status, 'published', JSON.stringify(firstResult));
+      const firstArchive = (await getPool().query('SELECT payload,analysis_body FROM report_versions WHERE subject_type=$1 AND subject_id=$2', ['material', first.materialId])).rows;
+      const revised = await ingestSourceRecord({ normalized: { ...normalized, parserVersion: 'research-current-parser-2', text: revisedText,
+        pages: [{ number: 1, text: revisedText, fragments: [{ text: revisedText, start: 0, end: revisedText.length, locator: 'page:1' }] }] }, document, projectId, immediateAnalysis: true });
+      assert.equal(revised.sourceVersionId, first.sourceVersionId);
+      const failedJob = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [revised.analysisJobId])).rows[0]!.payload;
+      const invalidRunner: AnalysisRunner = { ...runner,
+        async run(_request, prepared) {
+          const result = recordedResult(prepared, 'research-current-invalid-session');
+          result.narrative.findings[0]!.evidence[0]!.evidenceId = 'nonexistent-recorded-fragment';
+          return result;
+        } };
+      assert.equal((await analyze(failedJob, invalidRunner)).status, 'failed');
+      const before = await readState({ materialIds: [first.materialId] });
+      const stored = before.materials.find(material => material.id === first.materialId)!;
+      const current = stored.versions.find(version => version.id === stored.currentVersionId)!;
+      assert.equal(stored.versions.length, 2);
+      assert.equal(current.text, revisedText);
+      assert.equal((await analysisRepository.readAnalysisContext({ type: 'project', id: projectId })).materialReports.some(report => report.subject.id === stored.id), false);
+
+      const excluded: string[] = [];
+      for (const permission of ['denied', 'private'] as const) {
+        const saved = await ingestSourceRecord({ normalized: { ...normalized, externalId: `research-current-${permission}`, url: `https://example.org/research-current-${permission}`,
+          metadata: { aiUsePermitted: permission !== 'denied', publicDisplayPermitted: permission !== 'private' } }, projectId, immediateAnalysis: true });
+        assert.equal(saved.analysisJobId, null); excluded.push(saved.materialId);
+      }
+      const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: payload.data.basicData.name, cityId: 'oskemen' });
+      await runCollectionJob(request.id);
+      const children = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rows.map(row => row.payload);
+      await runCollectionJob(children.find(job => job.sourceId === 'homeportal-search')!.id);
+      for (const child of children.filter(job => job.sourceId !== 'homeportal-search')) {
+        const source = (await readState({ sourceIds: [child.sourceId!] })).sources.find(source => source.id === child.sourceId)!;
+        const adapter = getAdapter(source.adapterId)!;
+        st.mock.method(adapter, 'discover', async (): Promise<DiscoveryResult> => ({
+          access: { status: 'available', message: 'Captured empty secondary source', checkedAt: new Date().toISOString() }, records: [],
+          coverage: { complete: false, description: 'Captured empty secondary source', limitations: [] },
+        }));
+        await runCollectionJob(child.id);
+      }
+      assert.equal((await readResearchRequest(request.id))?.projectId, projectId, 'The ordinary request reuses the source-confirmed native object');
+      const replay = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='analysis' AND subject_type='material' AND subject_id=$1 AND payload->'payload'->>'researchRequestId'=$2", [stored.id, request.id])).rows.map(row => row.payload);
+      assert.equal(replay.length, 1); assert.notEqual(replay[0]!.id, failedJob.id); assert.equal(replay[0]!.status, 'queued');
+      assert.deepEqual(replay[0]!.inputVersionIds, [current.sourceVersionId]);
+      await reconcileResearchRequest(request.id);
+      assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND subject_type='material' AND subject_id=$1 AND payload->'payload'->>'researchRequestId'=$2", [stored.id, request.id])).rowCount, 1);
+      assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND subject_id=ANY($1::text[])", [excluded])).rowCount, 0);
+      const context = await analysisRepository.readAnalysisContext({ type: 'project', id: projectId });
+      assert.equal(context.materials.some(material => excluded.includes(material.id)), false);
+      const pendingRoot = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [request.id])).rows[0]!.payload;
+      assert.equal(pendingRoot.result && typeof pendingRoot.result === 'object' && 'aggregateJobId' in pendingRoot.result, false, 'No final request aggregate precedes its current leaves');
+      const leaves = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='analysis' AND subject_type='material' AND status='queued' AND payload->'payload'->>'researchRequestId'=$1", [request.id])).rows.map(row => row.payload);
+      for (const leaf of leaves) assert.ok(['published', 'already_published'].includes((await analyze(leaf)).status));
+      await reconcileResearchRequest(request.id);
+      // Process only automatically created aggregates; no test-side per-material or aggregate enqueue.
+      for (let pass = 0; pass < 4 && !(await readResearchRequest(request.id))!.finishedAt; pass++) {
+        const aggregates = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='analysis' AND subject_type='project' AND subject_id=$1 AND status='queued' AND payload->'payload'->>'researchRequestId'=$2", [projectId, request.id])).rows.map(row => row.payload);
+        for (const aggregate of aggregates) assert.ok(['published', 'already_published'].includes((await analyze(aggregate)).status));
+        await reconcileResearchRequest(request.id);
+      }
+      const detail = (await readResearchRequest(request.id))!;
+      assert.ok(detail.finishedAt); assert.ok(detail.reportUrl); assert.equal(detail.error, undefined);
+      const report = await getReport(decodeURIComponent(detail.reportUrl!.split('/').at(-1)!));
+      assert.ok(report?.inputVersionIds.includes(current.sourceVersionId));
+      const after = await readState({ materialIds: [stored.id] });
+      assert.deepEqual(after.materials.find(material => material.id === stored.id)!.versions, stored.versions);
+      assert.equal(after.materials.find(material => material.id === stored.id)!.report.report?.version, 2, 'The current extraction publishes after, not over, the immutable first report');
+      assert.deepEqual((await getPool().query('SELECT payload,analysis_body FROM report_versions WHERE subject_type=$1 AND subject_id=$2 ORDER BY version LIMIT 1', ['material', stored.id])).rows, firstArchive);
+      assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1', [failedJob.id])).rows[0]!.status, 'failed', 'Historical failed work is not rewritten');
+      const finishedRoot = (await getPool().query('SELECT payload FROM jobs WHERE id=$1', [request.id])).rows;
+      await reconcileResearchRequest(request.id);
+      assert.deepEqual((await getPool().query('SELECT payload FROM jobs WHERE id=$1', [request.id])).rows, finishedRoot);
     });
 
     await t.test('targeted discovery resumes unfinished source+target cursor on the next scheduled bounded run', async () => {

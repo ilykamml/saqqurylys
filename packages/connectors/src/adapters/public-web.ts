@@ -326,7 +326,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         for (const provider of PUBLIC_WEB_SEARCH_PROVIDERS) {
           if (disabled.has(provider)) continue;
           const result = await searchIndex(provider, query, context);
-          const hits = result.hits.filter(hit => !domain || new URL(hit.url).hostname === domain).map(hit => ({ hit, match: target ? matchSourceTarget(`${hit.reference.title}\n${hit.reference.description}`, target, hit.reference.indexUrl) : undefined }));
+          const hits = result.hits.filter(hit => !domain || new URL(hit.url).hostname === domain).map(hit => ({ hit, match: target ? matchSourceTarget(`${hit.reference.title}\n\n${hit.reference.description}`, target, hit.reference.indexUrl, "publication") : undefined }));
           const candidates = hits.filter(({ match }) => !match || match.status !== "unrelated");
           attempts.push({ provider, indexUrl: result.indexUrl, query, access: result.access, candidates: candidates.length });
           if (result.access.status !== "available") disabled.add(provider); // Never retry a CAPTCHA/rate limit within this discovery.
@@ -446,8 +446,8 @@ function phase(text: string): string | undefined {
   return (after?.[1] ?? before?.[1])?.toUpperCase();
 }
 function documentIdentity(value: string, target: SourceTarget, url: string, sourceTitle = ""): SourceIdentityMatch {
-  const identity = matchSourceTarget(value, target, url);
-  if (identity.status !== "matched" || identity.subject?.type !== "project") return identity;
+  const identity = matchSourceTarget(value, target, url, "publication");
+  if (identity.status === "unrelated" || identity.status === "matched" && identity.subject?.type !== "project") return identity;
   const relation = String.raw`(?:near(?:by)?|next\s+to|close\s+to|beside|opposite|возле|около|вблизи|напротив|рядом\s+с|недалеко\s+от|поблизости\s+от)`;
   let qualifiedTitle = false;
   let qualifiedMention = false;
@@ -466,13 +466,13 @@ function documentIdentity(value: string, target: SourceTarget, url: string, sour
   }
   // A nearby landmark is a reference, not the listing's own project. Ignore qualified mentions
   // when looking for an independent subject statement; a nearby address alone cannot upgrade one.
-  const direct = qualifiedMention && !qualifiedTitle ? matchSourceTarget(directText, { ...target, address: undefined }, url) : undefined;
+  const direct = qualifiedMention && !qualifiedTitle ? matchSourceTarget(directText, { ...target, address: undefined }, url, "publication") : undefined;
   if (qualifiedTitle || qualifiedMention && (direct?.status !== "matched" || direct.subject?.type !== "project")) {
     return { ...identity, status: "ambiguous", subject: null,
       evidence: qualifiedTitle ? [...identity.evidence, { sourceUrl: url, locator: "document:title", quote: sourceTitle }] : identity.evidence,
       reasons: [...identity.reasons, "Source qualifies the target as a nearby landmark/reference, not as the subject of this project material."] };
   }
-  const exactAddress = target.address ? matchSourceTarget(value, { ...target, projectName: undefined, projectAliases: [] }, url) : undefined;
+  const exactAddress = target.address ? matchSourceTarget(value, { ...target, projectName: undefined, projectAliases: [] }, url, "publication") : undefined;
   const expectedPhase = phase(target.projectName ?? "");
   if (exactAddress && (exactAddress.status !== "matched" || exactAddress.subject?.type !== "project") || expectedPhase && phase(value) !== expectedPhase) {
     return { ...identity, status: "ambiguous", subject: null, reasons: [...identity.reasons,
@@ -606,7 +606,8 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     const fields: unknown = object(projection) && typeof projection.text === "string" ? JSON.parse(projection.text) : null;
     // A modification timestamp alone must not hide an otherwise useful authored project article.
     if (!object(fields) || ![fields.participants, fields.commercial, fields.projectFacts].some(values => Array.isArray(values) && values.length)) {
-      const quotation = publicAttributedQuotation({ text: normalized.text, target, sourceUrl: document.url, title: normalized.title, authors });
+      const quotation = publicAttributedQuotation({ text: normalized.text, target, sourceUrl: document.url, title: normalized.title, authors,
+        evidence: normalized.identity.subject?.type === "project" ? normalized.identity.evidence : undefined });
       if (quotation) publication = { publicFactsPermitted: false, rawPublicDisplay: false, publicProjection: quotation };
     }
   }

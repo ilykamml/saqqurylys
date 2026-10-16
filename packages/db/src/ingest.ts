@@ -286,7 +286,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
     const publicCopy=publication?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public'):null;
     if(!material){
-      material={id:`material-${createHash('sha256').update(previousMaterial?`${recordId}:public`:recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:previousMaterial?.id??null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};
+      material={id:`material-${createHash('sha256').update(previousMaterial?`${recordId}:public`:recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:previousMaterial?.id??null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};
       state.materials.push(material);
     }
     material.metadata={...material.metadata,...normalized.metadata,warnings:normalized.warnings,...(publication?{publicationBasis:publication.basis,publicTextOnly:publication.textOnly}:{}),...(previousMaterial?{originalMaterialId:previousMaterial.id}:{})};
@@ -334,7 +334,20 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     }
     if(existingExtraction){material.currentVersionId=existingExtraction.id;material.title=existingExtraction.title;}
     if(project){
-      if(normalized.project){if(project.name!==normalized.project.name){project.formerNames=[...new Set([...project.formerNames,project.name])];project.name=normalized.project.name;}if(normalized.project.address)project.address=normalized.project.address;if(normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;}
+      const reported = normalized.metadata.sourceReported;
+      if (normalized.project && ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId)
+        && reported && typeof reported === 'object' && 'cadastralNumber' in reported) {
+        const cadastral = typeof reported.cadastralNumber === 'string' ? reported.cadastralNumber.replace(/[-:\s]/g, '') : '';
+        project.cadastralNumbers = /^\d{12}$/.test(cadastral)
+          ? [`${cadastral.slice(0, 2)}-${cadastral.slice(2, 5)}-${cadastral.slice(5, 8)}-${cadastral.slice(8)}`] : [];
+      }
+      if(normalized.project){
+        const aggregator=normalized.sourceId==='krisha-projects';
+        if(!aggregator&&project.name!==normalized.project.name){project.formerNames=[...new Set([...project.formerNames,project.name])];project.name=normalized.project.name;}
+        if(normalized.project.address&&(!aggregator||!project.address.trim()))project.address=normalized.project.address;
+        // The aggregator's construction status remains a sourced statement, not an official project stage.
+        if(!aggregator&&normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;
+      }
       if(!project.materialIds.includes(material.id))project.materialIds.push(material.id);
       const scopedParticipants=scopedNamedParticipants(normalized,project.id);
       // Generic and DOM parsers may report the same mentioned BIN with different locators.
@@ -360,9 +373,14 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       }
       for(const geo of normalized.geometries.filter(g=>g.validation==='valid')){
         const id=`geometry-${createHash('sha256').update(`${sourceVersionId}:${JSON.stringify(geo.geometry)}:${geo.kind}`).digest('hex').slice(0,40)}`;
-        if(project.geometries.some(g=>g.id===id))continue;
-        const geometry:Geometry={id,kind:geo.kind,geojson:{type:geo.geometry.type,coordinates:geo.geometry.coordinates},sourceCrs:geo.originalCrs,sourceId:source.id,sourceVersionId,accuracy:geo.accuracy==='official'?'official':'approximate',method:geo.provenance.locator,original:geo.geometry,relation:geo.kind==='project_point'?'confirmed':'candidate'};
-        project.geometries.push(geometry);if(geometry.kind==='project_point')project.point=geometry.geojson.coordinates as [number,number];
+        const previousGeometry=project.geometries.find(g=>g.id===id);
+        if(previousGeometry){
+          if(geo.originalGeometry){previousGeometry.original=geo.originalGeometry;previousGeometry.sourceCrs=geo.originalCrs;}
+          if(geo.relation!==undefined)previousGeometry.relation=geo.relation;
+          continue;
+        }
+        const geometry:Geometry={id,kind:geo.kind,geojson:{type:geo.geometry.type,coordinates:geo.geometry.coordinates},sourceCrs:geo.originalCrs,sourceId:source.id,sourceVersionId,accuracy:geo.accuracy==='official'?'official':'approximate',method:geo.provenance.locator,original:geo.originalGeometry??geo.geometry,relation:geo.kind==='project_point'?'confirmed':geo.relation??'candidate'};
+        project.geometries.push(geometry);if(geometry.kind==='project_point'&&(normalized.sourceId!=='krisha-projects'||!project.point))project.point=geometry.geojson.coordinates as [number,number];
       }
       for(const date of normalized.dates.filter(d=>['planned_completion','commissioning_act_date'].includes(d.kind))){
         const prior=project.deadlines.filter(d=>d.kind!=='actual').at(-1);

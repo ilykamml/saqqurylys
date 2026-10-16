@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { NormalizedSourceRecord } from '../../../packages/connectors/src/types.js';
 import { matchSourceTarget } from '../../../packages/connectors/src/entity-match.js';
+import { getAdapter, krishaProjectsAdapter } from '../../../packages/connectors/src/index.js';
 import { createDemoData } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import { createJobInState } from '../../../packages/db/src/queue.js';
 import { emptyState } from '../../../packages/db/src/state.js';
-import { researchDetail, researchReportOutcome, researchRequestSchema, type ResearchProgress, type PersistedResearchInput } from '../../../packages/db/src/research-requests.js';
+import { ensureResearchMaterialAnalysesInState, researchDetail, researchReportOutcome, researchRequestSchema, type ResearchProgress, type PersistedResearchInput } from '../../../packages/db/src/research-requests.js';
 import { projectTarget } from './targets.js';
 import { guardResearchPhase, prepareResearchNormalized } from './research-requests.js';
 
@@ -21,6 +22,23 @@ test('arbitrary unprepared names need neither an existing project nor a BIN; unk
   assert.equal(Object.hasOwn(target, 'address'), false);
   assert.deepEqual(target.bins, []);
   assert.deepEqual(target.companies, []);
+});
+
+test('the keyless Krisha catalogue is an ordinary project source with limited factual publication, not a whole-site licence', () => {
+  const source = createSources().find(source => source.id === 'krisha-projects')!;
+  assert.ok(source);
+  assert.equal(source.adapterId, 'krisha-projects');
+  assert.equal(getAdapter(source.adapterId), krishaProjectsAdapter);
+  assert.equal(source.enabled, true);
+  assert.equal(source.discoveryEnabled, true);
+  assert.equal(source.authorization, 'none');
+  assert.equal(source.config.automatedCollection, true);
+  assert.equal(source.config.searchable, true);
+  assert.equal(source.config.targetRequirements, 'project');
+  assert.equal(source.config.publicFacts, true);
+  assert.equal(source.config.publicDisplay, false);
+  assert.equal(source.config.credentialsEnv, undefined);
+  assert.match(source.rights, /не означает лицензию/);
 });
 
 test('same-name other construction phases and unconfirmed native city/object selection remain candidates', async () => {
@@ -52,6 +70,33 @@ test('same-name other construction phases and unconfirmed native city/object sel
     assert.equal(native.identity?.status, 'ambiguous');
     assert.equal(native.identity?.subject, null);
     assert.equal('researchNativeIdentityConfirmed' in native.metadata, false);
+  }
+});
+
+test('Krisha native identity cannot be manufactured from matching advertising text or an unverified native candidate', async () => {
+  const target = { projectId: 'krisha-pending-project', projectName: 'Новый Горизонт', city: 'Оскемен' };
+  const text = 'ЖК Новый Горизонт в Оскемене. Рекламное описание и отметка «Есть документы на ЖК» не подтверждают конкретный объект каталога.';
+  const normalized: NormalizedSourceRecord = { sourceId: 'krisha-projects', externalId: '905811', url: 'https://krisha.kz/complex/show/ust-kamenogorsk/native-catalogue-result/',
+    title: target.projectName, kind: 'project', fetchedAt: new Date().toISOString(), rawHash: 'a'.repeat(64), significantHash: 'b'.repeat(64), normalizedHash: 'c'.repeat(64),
+    parserVersion: 'test', text, pages: [], extractionStatus: 'ready', dates: [], participants: [], geometries: [], provenance: [], warnings: [],
+    project: { name: target.projectName, address: null, stage: 'construction', parts: [], externalCityId: '224' },
+    metadata: { nativeIdentityVerified: true, sourceReported: { id: 905811, name: target.projectName, region: 'Усть-Каменогорск' } },
+    identity: matchSourceTarget(text, target, 'https://krisha.kz/complex/show/ust-kamenogorsk/native-catalogue-result/') };
+  assert.equal(normalized.identity?.status, 'matched', 'Generic advertising text can match words but cannot substitute for the native protocol');
+  for (const variant of [
+    { name: 'native discovery missing', apply(record: NormalizedSourceRecord) { delete record.metadata.nativeIdentityVerified; } },
+    { name: 'other native city', apply(record: NormalizedSourceRecord) { record.metadata.sourceReported = { id: 905811, name: target.projectName, region: 'Алматы' }; } },
+    { name: 'other native ID', apply(record: NormalizedSourceRecord) { record.metadata.sourceReported = { id: 905812, name: target.projectName, region: 'Усть-Каменогорск' }; } },
+    { name: 'another queue', apply(record: NormalizedSourceRecord) { record.project!.name += ' очередь 2'; } },
+    { name: 'model verdict', apply(record: NormalizedSourceRecord) { record.identity!.method = 'model'; } },
+    { name: 'ambiguous catalog entry', apply(record: NormalizedSourceRecord) { record.identity = { ...record.identity!, status: 'ambiguous', subject: null }; } },
+  ]) {
+    const candidate = structuredClone(normalized);
+    variant.apply(candidate);
+    await prepareResearchNormalized(candidate, { requestId: 'unused-request', sourceJobId: 'unused-source', regionId: 'oskemen', target });
+    assert.equal(candidate.identity?.status, 'ambiguous', variant.name);
+    assert.equal(candidate.identity?.subject, null, variant.name);
+    assert.equal(candidate.metadata.researchNativeIdentityConfirmed, undefined, variant.name);
   }
 });
 
@@ -113,6 +158,21 @@ test('a superseded aggregate and failed replacement cannot advertise an overlapp
     assert.deepEqual(researchReportOutcome(snapshot), { status: 'failed', reportId: null, error: replacement.error });
     assert.equal(researchDetail(snapshot).reportUrl, null, 'neither one shared native version nor a later publication timestamp proves this request succeeded');
   }
+  aggregate.status = 'cancelled'; aggregate.cancelRequested = true; aggregate.error = 'analysis_validation_or_processing_failed: Задание остановлено оператором';
+  replacement.status = 'queued';
+  assert.deepEqual(researchReportOutcome(snapshot), { status: 'pending', reportId: null }, 'Automatic cancellation supersession follows the replacement');
+  replacement.status = 'completed'; replacement.result = { status: 'published', reportId: report.id };
+  assert.deepEqual(researchReportOutcome(snapshot), { status: 'published', reportId: report.id });
+  root.payload.researchMaterialSelectionFingerprint = 'new-current-extraction-and-labels';
+  replacement.payload.researchMaterialSelectionFingerprint = 'previous-selection';
+  assert.deepEqual(researchReportOutcome(snapshot), { status: 'pending', reportId: null }, 'A previously published aggregate cannot settle a newly selected material attempt');
+  assert.equal(researchDetail(snapshot).reportUrl, null);
+  replacement.payload.researchMaterialSelectionFingerprint = root.payload.researchMaterialSelectionFingerprint;
+  assert.deepEqual(researchReportOutcome(snapshot), { status: 'published', reportId: report.id });
+  replacement.status = 'cancelled'; replacement.cancelRequested = true;
+  assert.equal(researchReportOutcome(snapshot).status, 'failed', 'A stopped replacement is not permission to resume another job');
+  delete root.payload.researchMaterialSelectionFingerprint;
+  aggregate.status = 'completed'; aggregate.cancelRequested = false; aggregate.error = null;
   aggregate.result = { status: 'already_published', reportId: report.id };
   progress.materialIds = [existing.id]; state.materials = [existing];
   report.publishedAt = '2025-01-01T00:00:00.000Z';
@@ -172,4 +232,92 @@ test('research detail reports saved candidates and actual source failures withou
     assert.equal(detail.materials[0]?.excerpt, 'Разрешенный факт из источника');
     assert.equal(JSON.stringify(detail).includes('Непубличный текст'), false);
   } finally { if (original === undefined) delete process.env.SAQ_RESEARCH_TEST_SECRET; else process.env.SAQ_RESEARCH_TEST_SECRET = original; }
+});
+
+test('current material attempts follow extraction selection and shared labels, share active work and never retry one failed request indefinitely', () => {
+  const data = createDemoData();
+  const state = emptyState('production');
+  const source = createSources().find(source => source.id === 'official-page')!;
+  source.config = { ...source.config, aiUse: true };
+  state.sources.push(source);
+  const project = structuredClone(data.projects[0]!);
+  project.companyId = null; project.participants = []; project.identityStatus = 'confirmed';
+  state.projects.push(project);
+  const material = structuredClone(data.materials[0]!);
+  material.sourceId = source.id; material.rights = 'public'; material.metadata = {};
+  material.links = [{ id: 'current-project-link', subject: { type: 'project', id: project.id }, confirmed: true, partIds: [], legalEntityId: null, basis: 'Stored source identity', validFrom: null, validTo: null }];
+  const version = material.versions.find(version => version.id === material.currentVersionId)!;
+  version.extractionStatus = 'ready'; version.metadata = {}; version.text = 'Stored public source.';
+  version.fragments = [{ id: 'current-public-fragment', materialId: material.id, sourceVersionId: version.sourceVersionId, extractionVersion: version.extractionVersion, page: 1, locator: 'page:1', text: version.text, public: true }];
+  material.versions = [version];
+  state.materials.push(material);
+  const root = createJobInState(state, { kind: 'discovery', key: 'current-selection-request', subject: { type: 'project', id: project.id }, payload: { operation: 'research-request', projectId: project.id } });
+  const [first] = ensureResearchMaterialAnalysesInState(state, root);
+  assert.ok(first); assert.equal(first.status, 'queued');
+  assert.equal(ensureResearchMaterialAnalysesInState(state, root)[0]?.id, first.id);
+  const shared = createJobInState(state, { kind: 'discovery', key: 'shared-current-selection-request', subject: root.subject, payload: { operation: 'research-request', projectId: project.id } });
+  assert.equal(ensureResearchMaterialAnalysesInState(state, shared)[0]?.id, first.id, 'Concurrent requests share the same current attempt');
+  first.status = 'failed'; first.error = 'Captured invalid narrative'; first.result = { status: 'failed' };
+  assert.equal(ensureResearchMaterialAnalysesInState(state, root)[0]?.id, first.id);
+  assert.equal(ensureResearchMaterialAnalysesInState(state, shared)[0]?.id, first.id);
+  const next = createJobInState(state, { kind: 'discovery', key: 'new-current-selection-request', subject: root.subject, payload: { operation: 'research-request', projectId: project.id } });
+  const [replacement] = ensureResearchMaterialAnalysesInState(state, next);
+  assert.ok(replacement); assert.notEqual(replacement.id, first.id); assert.equal(first.status, 'failed');
+  assert.equal(ensureResearchMaterialAnalysesInState(state, next)[0]?.id, replacement.id);
+  assert.equal(replacement.payload.researchMaterialAttemptKey, replacement.id, 'A fresh durable attempt carries its own run namespace');
+  const legacyStopped = createJobInState(state, { kind: 'analysis', key: 'legacy-cancelled-extraction', subject: { type: 'material', id: material.id }, inputVersionIds: [version.sourceVersionId] });
+  legacyStopped.status = 'cancelled'; legacyStopped.cancelRequested = true;
+  const legacyBefore = structuredClone(legacyStopped);
+
+  const revised = { ...structuredClone(version), id: `${material.id}-revised-extraction`, extractionVersion: 'revised-parser', version: version.version + 1 };
+  revised.fragments = version.fragments.map(fragment => ({ ...fragment, id: 'revised-fragment', extractionVersion: revised.extractionVersion }));
+  material.versions.push(revised); material.currentVersionId = revised.id;
+  const [reselected] = ensureResearchMaterialAnalysesInState(state, next);
+  assert.ok(reselected); assert.notEqual(reselected.id, replacement.id);
+  assert.deepEqual(reselected.inputVersionIds, replacement.inputVersionIds, 'Semantic source IDs alone cannot identify an extraction');
+  assert.deepEqual(legacyStopped, legacyBefore, 'A legacy cancellation stays cancelled but cannot cancel a later immutable extraction with the same semantic ID');
+  project.name = 'Corrected shared-source project label';
+  const [renamed] = ensureResearchMaterialAnalysesInState(state, next);
+  assert.ok(renamed); assert.notEqual(renamed.id, reselected.id);
+  const other = { ...structuredClone(project), id: 'other-shared-project', name: 'Another confirmed project' };
+  state.projects.push(other);
+  material.links.push({ ...material.links[0]!, id: 'shared-project-link', subject: { type: 'project', id: other.id } });
+  const [expanded] = ensureResearchMaterialAnalysesInState(state, next);
+  assert.ok(expanded); assert.notEqual(expanded.id, renamed.id);
+  assert.deepEqual(legacyStopped, legacyBefore, 'New shared-source bindings do not reactivate or inherit the legacy cancellation');
+  expanded.status = 'cancelled'; expanded.cancelRequested = true;
+  const later = createJobInState(state, { kind: 'discovery', key: 'after-explicit-current-cancellation', subject: root.subject, payload: { operation: 'research-request', projectId: project.id } });
+  const count = state.jobs.length;
+  assert.equal(ensureResearchMaterialAnalysesInState(state, later)[0]?.id, expanded.id);
+  assert.equal(state.jobs.length, count, 'A new request does not silently reverse an explicit material cancellation');
+  assert.equal(expanded.status, 'cancelled');
+});
+
+test('automatic current attempts exclude denied/private captures and do not change finished or cancelled requests', () => {
+  const data = createDemoData();
+  const state = emptyState('production');
+  const source = createSources().find(source => source.id === 'official-page')!;
+  source.config = { ...source.config, aiUse: true };
+  state.sources.push(source);
+  const project = structuredClone(data.projects[0]!);
+  state.projects.push(project);
+  for (const [id, denied] of [['denied-current-material', true], ['private-current-material', false]] as const) {
+    const material = structuredClone(data.materials[0]!);
+    material.id = id; material.sourceId = source.id; material.rights = denied ? 'public' : 'metadata_only'; material.metadata = { aiUsePermitted: !denied };
+    material.links = [{ id: `${id}-link`, subject: { type: 'project', id: project.id }, confirmed: true, partIds: [], legalEntityId: null, basis: 'Stored source identity', validFrom: null, validTo: null }];
+    const version = material.versions.find(version => version.id === material.currentVersionId)!;
+    version.extractionStatus = 'ready'; version.metadata = {};
+    version.fragments = [{ id: `${id}-fragment`, materialId: id, sourceVersionId: version.sourceVersionId, extractionVersion: version.extractionVersion, page: 1, locator: 'page:1', text: 'Not admitted to automatic analysis.', public: denied }];
+    state.materials.push(material);
+  }
+  const root = createJobInState(state, { kind: 'discovery', key: 'rights-current-request', subject: { type: 'project', id: project.id }, payload: { operation: 'research-request', projectId: project.id } });
+  assert.deepEqual(ensureResearchMaterialAnalysesInState(state, root), []);
+  state.materials[0]!.metadata.aiUsePermitted = true;
+  root.result = { status: 'partial', firstResultAt: root.createdAt, finishedAt: root.createdAt, planned: true, expanded: true, materialIds: [state.materials[0]!.id] } satisfies ResearchProgress;
+  const before = structuredClone(root);
+  assert.deepEqual(ensureResearchMaterialAnalysesInState(state, root), []);
+  assert.deepEqual(root, before);
+  root.result = null; root.cancelRequested = true;
+  assert.deepEqual(ensureResearchMaterialAnalysesInState(state, root), []);
+  assert.equal(state.jobs.filter(job => job.kind === 'analysis').length, 0);
 });

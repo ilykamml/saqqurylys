@@ -129,7 +129,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       return result;
     }
     await setJobState(job.id,{ stage: 'image_review', progress: 45 });
-    const referenceAssets = await readImageReferenceAssets(origin.projectId,canonical.asset.id);
+    const referenceAssets = await readImageReferenceAssets(context.project.id,canonical.asset.id);
     const projectContext = { id: context.project.id, name: context.project.name, city: context.project.city, address: context.project.address,
       developerNames: [...new Set([context.project.companyName,...context.project.participants.filter(item => item.role === 'developer' || item.role === 'authorized_company').map(item => item.legalEntityName)])].filter(name => name && name !== 'Компания не установлена') };
     const reviewOrigin = permittedOrigins[0]!;

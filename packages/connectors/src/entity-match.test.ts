@@ -128,3 +128,60 @@ test("a confirmed supervisor is not accepted as the project's declared developer
   assert.equal(namedCompany.status, "ambiguous");
   assert.equal(namedCompany.subject, null);
 });
+
+test("publication identity distinguishes the named residential object from publisher geography and namesakes", () => {
+  const publicationTarget: SourceTarget = { projectId: "cedar", projectName: "CEDAR CREST", city: "Оскемен" };
+  const tourism = "Усть-Каменогорск — городские новости.\n\nИз нового аэропорта планируются рейсы в Усть-Каменогорск.\n\nСтроительство ресторана на территории эко-отеля «Cedar Crest» в селе Кедровое.";
+  const unrelated = matchSourceTarget(tourism, publicationTarget, sourceUrl, "publication");
+  assert.equal(unrelated.status, "unrelated");
+  assert.equal(unrelated.subject, null);
+  assert.ok(unrelated.evidence.some(entry => entry.quote?.includes("эко-отеля")));
+  for (const body of [
+    "Усть-Каменогорск — городские новости.\n\nЖК CEDAR CREST объявил о начале продаж.",
+    "В Усть-Каменогорске прошёл брифинг.\n\nCEDAR CREST объявил о начале строительства.",
+  ]) {
+    const candidate = matchSourceTarget(body, publicationTarget, sourceUrl, "publication");
+    assert.equal(candidate.status, "ambiguous");
+    assert.equal(candidate.subject, null);
+    assert.ok(candidate.evidence.some(entry => entry.quote?.includes("CEDAR CREST")));
+  }
+  const relevant = matchSourceTarget(`${tourism}\n\nВ Усть-Каменогорске проверили ЖК «CEDAR CREST».\n\nВ Алматы строят ЖК «Другой».`, publicationTarget, sourceUrl, "publication");
+  assert.equal(relevant.status, "matched", "A namesake hotel does not reject an independent actual residential mention");
+  assert.deepEqual(relevant.subject, { type: "project", id: "cedar" });
+  assert.ok(relevant.evidence.every(entry => !entry.quote?.includes("эко-отеля")), "Matched project evidence excludes the distinct hotel's scope");
+});
+
+test("publication context preserves exact-address project and exact-BIN company scopes", () => {
+  const address = matchSourceTarget("В Усть-Каменогорске выдано разрешение по адресу пр. И. Есенберлина, 56.", target, sourceUrl, "publication");
+  assert.deepEqual(address.subject, { type: "project", id: target.projectId });
+  const company = matchSourceTarget("В Усть-Каменогорске ТОО «PARK LINE» обсуждает гостиницу. ТОО «Elit Stroy group», БИН 190740008285.", target, sourceUrl, "publication");
+  assert.deepEqual(company.subject, { type: "company", id: "elit-company" });
+});
+
+test("an ordinary project name with its own local city needs no repeated residential label", () => {
+  for (const body of ["PARK LINE в Оскемене.", "PARK LINE in Oskemen. Permit issued.", "В Усть-Каменогорске PARK LINE объявил о начале строительства."]) {
+    const match = matchSourceTarget(body, target, sourceUrl, "publication");
+    assert.equal(match.status, "matched");
+    assert.deepEqual(match.subject, { type: "project", id: target.projectId });
+  }
+});
+
+test("an explicit housing heading scopes only its consecutive housing-company rows", () => {
+  const row = 'ТОО «Mercury Construction» по ЖК «PARK LINE»;';
+  const heading = "Долевое строительство в Оскемене";
+  const body = `${heading}\n\n-ТОО «Neighbor» по ЖК «Другой»;\n\n– ${row}`;
+  const match = matchSourceTarget(body, target, sourceUrl, "publication");
+  assert.equal(match.status, "matched");
+  assert.ok(match.evidence.some(item => item.quote === heading));
+  assert.ok(match.evidence.some(item => item.quote?.includes(row.slice(0, -1))));
+  assert.ok(match.evidence.every(item => !item.quote?.includes("Neighbor")));
+  for (const interrupted of [
+    `Оскемен\n\n${row}`,
+    `${heading}\n\nДругие города\n\n${row}`,
+    `${heading}\n\nАлматы\n\n${row}`,
+    `${heading}\n\nТОО «Mercury Construction» по ЖК «PARK LINE» в селе Кедровое;`,
+  ]) {
+    assert.notEqual(matchSourceTarget(interrupted, target, sourceUrl, "publication").status, "matched");
+  }
+  assert.equal(matchSourceTarget(`Жилищное строительство в Алматы\n\n${row}`, target, sourceUrl, "publication").status, "unrelated");
+});

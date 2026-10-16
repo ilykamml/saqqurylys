@@ -38,7 +38,7 @@ export function evidenceViews(materials: Material[], lang: Language, reportId?: 
 }
 export function timelineViews(events: TimelineEvent[], lang: Language): TimelineView[] {
   const t = dictionary(lang);
-  return events.map(event => ({ id: event.id, title: event.title, description: event.description, date: sourcedDate(event.eventDate, lang), provenance: event.eventDate.provenance, published: date(event.publishedAt, lang), observed: date(event.observedAt, lang), status: label(event.status, lang), scope: event.partIds.join(", "), outcome: events.find(other => other.resolvesEventId === event.id)?.id ?? null,
+  return events.map(event => ({ id: event.id, title: event.title, description: event.description, date: event.eventDate.value ? sourcedDate(event.eventDate, lang, false) : "", published: event.publishedAt ? date(event.publishedAt, lang) : "", observed: event.observedAt ? date(event.observedAt, lang) : "", scope: event.partIds.join(", "), outcome: events.find(other => other.resolvesEventId === event.id)?.id ?? null,
     court: event.court ? [event.court.caseNumber, label(event.court.role, lang), event.court.instance, event.court.subject, `${t.outcome}: ${event.court.outcome ?? t.notEstablished}`, `${t.state}: ${event.court.effective === null ? t.notEstablished : label(event.court.effective ? "effective" : "not_effective", lang)}`].join("\n") : null,
     links: event.materialIds.map(id => ({ href: href(`/materials/${encodeURIComponent(id)}`, lang), label: `${t.material}: ${id}` })),
   }));
@@ -83,7 +83,7 @@ export async function reportView(report: ReportVersion, materials: Material[], l
   return {
     summary: report.body.summary, strengths: report.body.strengths, concerns: report.body.concerns, unknowns: unknowns.map(statement => statement.text), contradictions: report.body.contradictions, changes: report.body.changes_since_previous,
     findings, unknownGroups,
-    timeline: timelineViews(report.body.timeline, lang).map((event, index) => ({ ...event, date: sourcedDate(report.body.timeline[index]!.eventDate, lang, false), provenance: "", scope: report.body.timeline[index]!.partIds.map(id => snapshot?.parts.find(part => part.id === id)?.name ?? dictionary(lang).notEstablished).join(", "), links: event.links.map((link, materialIndex) => ({ ...link, label: materials.find(material => material.id === report.body.timeline[index]!.materialIds[materialIndex])?.title ?? dictionary(lang).material })) })),
+    timeline: timelineViews(report.body.timeline, lang).map((event, index) => ({ ...event, scope: report.body.timeline[index]!.partIds.map(id => snapshot?.parts.find(part => part.id === id)?.name ?? dictionary(lang).notEstablished).join(", "), links: event.links.map((link, materialIndex) => ({ ...link, label: materials.find(material => material.id === report.body.timeline[index]!.materialIds[materialIndex])?.title ?? dictionary(lang).material })) })),
     coverage: { period: report.body.coverage.period, checkedAt: date(report.body.coverage.checkedAt, lang), earliest: date(report.body.coverage.earliestEventAt, lang), sources: report.body.coverage.checkedSources, gaps: report.body.coverage.gaps },
   };
 }

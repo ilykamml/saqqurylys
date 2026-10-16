@@ -4,7 +4,7 @@ import { getConfig } from '../../config/src/index.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
 import type { Actor, Company, DurableJob, Material, Project, Source } from '../../domain/src/index.js';
 import { getPool, transaction } from './client.js';
-import { mayUseMaterialInAi } from './ai-permissions.js';
+import { mayAnalyzeMaterialVersion, relevantMaterials } from './analysis-repository.js';
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
 import { mutateState, type StoreState } from './state.js';
 import { loadScopedState } from './scope.js';
@@ -94,7 +94,7 @@ export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot
       return [...(Array.isArray(result?.materials) ? result.materials.filter((value): value is string => typeof value === 'string') : []), ...(typeof result?.materialId === 'string' ? [result.materialId] : [])];
     })])];
     const projectId = typeof root.payload.projectId === 'string' ? root.payload.projectId : undefined;
-    const state = await loadScopedState(client, { jobIds: [id, ...jobs.map(job => job.id)], projectIds: projectId ? [projectId] : [], materialIds });
+    const state = await loadScopedState(client, { jobIds: [id, ...jobs.map(job => job.id)], projectIds: projectId ? [projectId] : [], subjects: projectId ? [{ type: 'project', id: projectId }] : [], expandSubjects: true, materialIds });
     const project = state.projects.find(candidate => candidate.id === projectId);
     const lineageJobs = [...new Map([...jobs, ...state.jobs.filter(job => job.id !== id && job.payload.researchRequestId === id)].map(job => [job.id, job])).values()];
     const reportJobs = state.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === projectId && job.payload.researchRequestId === id);
@@ -114,13 +114,15 @@ export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot
 }
 
 const researchAnalysisResultSchema = z.object({ status: z.string().optional(), reportId: z.string().optional(), message: z.string().optional() }).passthrough();
-/** A superseded pipeline return is not a publication; only its exact replacement can settle the request. */
-function researchAnalysisLeaf(jobs: DurableJob[], id: string): DurableJob | undefined {
+/** Follow publication supersession, including automatically replaced waiting aggregates, never an operator stop. */
+export function researchAnalysisLeaf(jobs: DurableJob[], id: string): DurableJob | undefined {
   const seen = new Set<string>();
   let job = jobs.find(job => job.id === id);
-  while (job?.status === 'completed') {
+  while (job) {
     const result = researchAnalysisResultSchema.safeParse(job.result);
-    if (!result.success || result.data.status !== 'superseded') break;
+    const superseded = job.status === 'completed' && result.success && result.data.status === 'superseded'
+      || job.status === 'cancelled' && typeof job.payload.supersededByJobId === 'string';
+    if (!superseded) break;
     if (seen.has(job.id) || typeof job.payload.supersededByJobId !== 'string') return undefined;
     seen.add(job.id);
     job = jobs.find(candidate => candidate.id === job!.payload.supersededByJobId);
@@ -142,6 +144,9 @@ export function researchReportOutcome(snapshot: ResearchSnapshot): ResearchRepor
   const result = parsed.success ? parsed.data : undefined;
   const reportId = result?.reportId;
   const report = [snapshot.project?.report.report, ...snapshot.state.reportArchive].find(report => report && report.id === reportId && report.subject.type === 'project' && report.subject.id === snapshot.project?.id);
+  const selection = snapshot.root.payload.researchMaterialSelectionFingerprint;
+  if (job && researchAnalysisSucceeded(job, snapshot.state.jobs) && typeof selection === 'string'
+    && job.payload.researchMaterialSelectionFingerprint !== selection) return { status: 'pending', reportId: null };
   if (job && researchAnalysisSucceeded(job, snapshot.state.jobs) && report) return { status: 'published', reportId: report.id };
   return { status: 'failed', reportId: null, error: job?.error || result?.message || 'Материалы сохранены, но новая версия проектного отчета не опубликована. Состояние анализа доступно в журнале заданий.' };
 }
@@ -202,6 +207,8 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
   let reportId = progress.reportId ?? (final.status === 'published' ? final.reportId : null);
   if (!reportId && !progress.finishedAt) {
     const publishedIds = new Set(snapshot.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === project?.id && job.payload.researchRequestId === root.id && job.status === 'completed').flatMap(job => {
+      if (typeof root.payload.researchMaterialSelectionFingerprint === 'string'
+        && job.payload.researchMaterialSelectionFingerprint !== root.payload.researchMaterialSelectionFingerprint) return [];
       const parsed = researchAnalysisResultSchema.safeParse(job.result);
       const result = parsed.success ? parsed.data : undefined;
       return ['published', 'already_published'].includes(result?.status ?? '') && result?.reportId ? [result.reportId] : [];
@@ -232,6 +239,65 @@ export async function listResearchRequests(): Promise<ResearchRequestSummary[]> 
   return summaries;
 }
 
+/** One current attempt per request/selection, shared while running; a new request may replace an old failure. */
+export function ensureResearchMaterialAnalysesInState(state: StoreState, root: DurableJob, materialIds?: string[]): DurableJob[] {
+  if (root.cancelRequested || root.status === 'cancelled' || researchProgress(root).finishedAt || typeof root.payload.projectId !== 'string') return [];
+  const selectedIds = materialIds ? new Set(materialIds) : null;
+  const analyses: DurableJob[] = [];
+  for (const material of relevantMaterials(state, { type: 'project', id: root.payload.projectId })) {
+    if (selectedIds && !selectedIds.has(material.id)) continue;
+    const version = material.versions.find(version => version.id === material.currentVersionId);
+    if (!version || !mayAnalyzeMaterialVersion(state, material, version) || !version.text.trim() || !['ready', 'partial'].includes(version.extractionStatus)) continue;
+    const projectIds = new Set(material.links.filter(link => link.confirmed && link.subject.type === 'project').map(link => link.subject.id));
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      version: [version.id, version.extractionVersion],
+      links: material.links.filter(link => link.confirmed).map(link => ({ subject: link.subject, partIds: link.partIds, legalEntityId: link.legalEntityId })),
+      projects: state.projects.filter(project => projectIds.has(project.id)).map(project => ({
+        id: project.id, name: project.name, city: project.city, identity: project.identityStatus, redirectedTo: project.redirectedTo,
+        companyId: project.companyId, participants: project.participants.filter(participant => participant.confirmed).map(participant => participant.legalEntityId).sort(),
+      })).sort((a, b) => a.id.localeCompare(b.id)),
+      companies: state.companies.filter(company => material.links.some(link => link.confirmed && link.subject.type === 'company' && link.subject.id === company.id)
+        || state.projects.some(project => projectIds.has(project.id) && (project.companyId === company.id || project.participants.some(participant => participant.confirmed && company.relations.some(relation => relation.confirmed && relation.legalEntityId === participant.legalEntityId)))))
+        .map(company => ({ id: company.id, relations: company.relations.filter(relation => relation.confirmed).map(relation => relation.legalEntityId).sort(),
+          entities: company.legalEntities.map(entity => [entity.id, entity.bin]).sort((a, b) => a[0]!.localeCompare(b[0]!)) })).sort((a, b) => a.id.localeCompare(b.id)),
+    })).digest('hex');
+    const candidates = state.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'material' && job.subject.id === material.id
+      && job.inputVersionIds.length === 1 && job.inputVersionIds[0] === version.sourceVersionId);
+    const sameSelection = (job: DurableJob) => job.payload.researchMaterialInputFingerprint === fingerprint;
+    // Only an exact recorded selection is cancellation evidence; a legacy semantic ID is not.
+    const stopped = candidates.find(job => (job.cancelRequested || job.status === 'cancelled') && !job.payload.supersededByJobId && sameSelection(job));
+    if (stopped) { analyses.push(stopped); continue; }
+    let analysis = candidates.find(job => sameSelection(job) && (job.payload.researchRequestId === root.id
+      || Array.isArray(job.payload.researchRequestIds) && job.payload.researchRequestIds.includes(root.id)));
+    if (analysis) analysis = researchAnalysisLeaf(state.jobs, analysis.id) ?? analysis;
+    if (!analysis) analysis = candidates.find(job => !job.cancelRequested && ['queued', 'running'].includes(job.status)
+      && (sameSelection(job) || !job.payload.researchMaterialInputFingerprint));
+    if (!analysis) analysis = candidates.find(job => {
+      const leaf = researchAnalysisLeaf(state.jobs, job.id);
+      const result = researchAnalysisResultSchema.safeParse(leaf?.result);
+      return sameSelection(job) && researchAnalysisSucceeded(job, state.jobs) && result.success && result.data.reportId === material.report.report?.id;
+    });
+    const result = researchAnalysisResultSchema.safeParse(analysis?.result);
+    if (!analysis || analysis.status === 'completed' && researchAnalysisSucceeded(analysis, state.jobs)
+      && (!result.success || result.data.reportId !== material.report.report?.id)) {
+      analysis = enqueueAnalysisInState(state, { type: 'material', id: material.id }, [version.sourceVersionId],
+        { immediate: true, inputFingerprint: `${root.id}:${fingerprint}` });
+      analysis.payload.researchMaterialAttemptKey = analysis.id;
+    }
+    analysis.payload.critical = true; analysis.payload.researchMaterialInputFingerprint = fingerprint;
+    analysis.payload.researchRequestIds = [...new Set([
+      ...(Array.isArray(analysis.payload.researchRequestIds) ? analysis.payload.researchRequestIds.filter((id): id is string => typeof id === 'string') : []),
+      ...(typeof analysis.payload.researchRequestId === 'string' ? [analysis.payload.researchRequestId] : []), root.id,
+    ])];
+    analysis.payload.researchRequestId = root.id;
+    if (!analysis.cancelRequested && ['queued', 'waiting'].includes(analysis.status)) {
+      analysis.status = 'queued'; analysis.nextRunAt = new Date().toISOString(); analysis.error = null;
+    }
+    analyses.push(analysis);
+  }
+  return analyses;
+}
+
 /** Record each real ingestion before the next source/record is attempted, not at the end of a sweep. */
 export async function recordResearchMaterial(requestId: string, sourceJobId: string, saved: IngestSourceResult): Promise<void> {
   await mutateState(state => {
@@ -239,13 +305,13 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
     const material = state.materials.find(material => material.id === saved.materialId);
     if (!root || !child || !material) throw new Error('Происхождение материала исследования не найдено');
     const progress = researchProgress(root); const now = new Date().toISOString();
+    if (progress.finishedAt || root.cancelRequested || root.status === 'cancelled') return;
     progress.materialIds = [...new Set([...progress.materialIds, saved.materialId])]; progress.firstResultAt ??= now;
     if (!progress.finishedAt) progress.status = 'collecting'; root.result = progress;
     const previous = child.result as { materials?: string[] } | null;
     child.result = { ...(previous ?? {}), materials: [...new Set([...(previous?.materials ?? []), saved.materialId])] };
     material.metadata.researchRequestId = requestId;
     material.metadata.researchRequestIds = [...new Set([...(Array.isArray(material.metadata.researchRequestIds) ? material.metadata.researchRequestIds.filter((id): id is string => typeof id === 'string') : []), requestId])];
-    const source = state.sources.find(source => source.id === material.sourceId);
     const version = material.versions.find(version => version.id === material.currentVersionId);
     const project = saved.projectId ? state.projects.find(project => project.id === saved.projectId) : undefined;
     if (project && version && material.metadata.identityContentHash === version.significantHash) {
@@ -266,11 +332,6 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
         project.parts.push({ id: `${project.id}-part-${createHash('sha256').update(part.name).digest('hex').slice(0, 16)}`, name: part.name, stage: project.stage, deadlines: [], bases: [], geometries: [] });
       }
     }
-    const currentProject = state.projects.find(project => project.id === root.payload.projectId);
-    if (source && version && materialSupportsResearchProject(material, currentProject, state.companies) && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata }) && version.fragments.some(fragment => fragment.public) && version.text.trim() && ['ready', 'partial'].includes(version.extractionStatus)) {
-      const analysis = enqueueAnalysisInState(state, { type: 'material', id: material.id }, [version.sourceVersionId], { immediate: true });
-      analysis.payload.critical = true; analysis.payload.researchRequestId = requestId;
-      if (analysis.status === 'queued' || analysis.status === 'waiting') { analysis.status = 'queued'; analysis.nextRunAt = now; analysis.error = null; }
-    }
+    ensureResearchMaterialAnalysesInState(state, root, [material.id]);
   }, { scope: { jobIds: [requestId, sourceJobId], materialIds: [saved.materialId], projectIds: saved.projectId ? [saved.projectId] : [] } });
 }

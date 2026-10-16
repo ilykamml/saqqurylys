@@ -11,6 +11,7 @@ export { createPageAdapter, documentImportAdapter, importDocument } from "./adap
 export type { ImportDocumentInput, PageAdapterOptions } from "./adapters/page.js";
 export { HomeportalAdapter } from "./adapters/homeportal.js";
 export { extractGuaranteeRows, khcGuaranteeAdapter } from "./adapters/khc.js";
+export { krishaProjectsAdapter } from "./adapters/krisha-projects.js";
 export type { GuaranteeExtraction, GuaranteeRow } from "./adapters/khc.js";
 export { createWfsAdapter, validateGeometry } from "./adapters/wfs.js";
 export type { WfsAdapterOptions, WfsFeatureType, WfsLayer } from "./adapters/wfs.js";

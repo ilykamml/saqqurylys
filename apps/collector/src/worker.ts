@@ -126,10 +126,15 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     research.target=options.target;
   };
   const persist=async(alreadySaved=false)=>{
-    const save=()=>{
-      // New unrelated pages stay unadmitted. An existing retained capture may still
-      // need its legacy index-only current revision repaired, without becoming a query result.
-      if(!alreadySaved&&options.target&&normalized.identity?.status==='unrelated'&&!normalized.metadata.retainedPublisherCapture)return;
+    const save=async()=>{
+      // New unrelated pages stay unadmitted; existing keyed captures must still
+      // withdraw obsolete automatic identity through the normal ingestion path.
+      if(!alreadySaved&&options.target&&normalized.identity?.status==='unrelated'&&!normalized.metadata.retainedPublisherCapture){
+        const existing=await readState({record:{sourceId:source.id,externalId:normalized.externalId,recordId:options.recordId,materialId:options.materialId}});
+        const stored=existing.records.find(item=>item.sourceId===source.id&&(options.recordId?item.id===options.recordId:item.externalId===normalized.externalId));
+        if(!stored?.materialId||!existing.materials.some(item=>item.id===stored.materialId&&item.versions.length>0))return;
+        options.recordId=stored.id;options.materialId=stored.materialId;
+      }
       return ingestSourceRecord({normalized,document:fetched.document,regionId:options.regionId,target:options.target,
         projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
         materialId:options.materialId,recordId:options.recordId,immediateAnalysis:options.immediateAnalysis,observation,
@@ -145,8 +150,9 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   };
   if(options.target){
     const sourceText=`${normalized.title}\n${normalized.text}`;
-    normalized.identity??=matchSourceTarget(normalized.text,options.target,normalized.url);
-    if(!options.research&&normalized.kind!=='geometry'&&normalized.identity.status==='ambiguous'&&normalized.identity.method==='programmatic'&&source.config.aiUse===true&&normalized.metadata.aiUsePermitted!==false&&normalized.text.trim().length>=80&&normalized.identity.evidence.some(evidence=>!!evidence.quote?.trim()&&sourceText.includes(evidence.quote))){
+    normalized.identity??=matchSourceTarget(normalized.text,options.target,normalized.url,
+      normalized.kind==='geometry'||normalized.metadata.identityFields||normalized.metadata.registryFields?'record':'publication');
+    if(!options.research&&normalized.sourceId!=='krisha-projects'&&normalized.kind!=='geometry'&&normalized.identity.status==='ambiguous'&&normalized.identity.method==='programmatic'&&source.config.aiUse===true&&normalized.metadata.aiUsePermitted!==false&&normalized.text.trim().length>=80&&normalized.identity.evidence.some(evidence=>!!evidence.quote?.trim()&&sourceText.includes(evidence.quote))){
       try { normalized.identity=await resolveSourceIdentity(normalized,options.target,context.signal); }
       catch(error) {
         context.signal?.throwIfAborted();
@@ -167,7 +173,7 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   let saved=firstSaved;
   await options.researchSaved?.(saved);
   await enqueueImageCandidates({normalized,saved,target:options.target});
-  const nativeCard=['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&!!normalized.project;
+  const nativeCard=normalized.sourceId==='krisha-projects'||['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&!!normalized.project;
   if(options.research&&!nativeCard&&normalized.kind!=='geometry'&&normalized.identity?.status==='ambiguous'&&source.config.aiUse===true&&normalized.metadata.aiUsePermitted!==false&&normalized.metadata.articleTextAvailable!==false&&normalized.text.trim().length>=80&&normalized.identity.evidence.some(evidence=>!!evidence.quote?.trim()&&`${normalized.title}\n${normalized.text}`.includes(evidence.quote))){
     let decision:SourceIdentityMatch|undefined;
     try{decision=await resolveSourceIdentity(normalized,options.target!,context.signal);}
@@ -188,7 +194,8 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
         const commercial=fields&&typeof fields==='object'&&'commercial' in fields?fields.commercial:undefined;
         const projectFacts=fields&&typeof fields==='object'&&'projectFacts' in fields?fields.projectFacts:undefined;
         if(kind!=='quotation'&&!(Array.isArray(participants)&&participants.length)&&!(Array.isArray(commercial)&&commercial.length)&&!(Array.isArray(projectFacts)&&projectFacts.length)){
-          const quotation=publicAttributedQuotation({text:normalized.text,target:options.target!,sourceUrl:fetched.document.url,title:normalized.title,authors});
+          const quotation=publicAttributedQuotation({text:normalized.text,target:options.target!,sourceUrl:normalized.url,title:normalized.title,authors,
+            evidence:normalized.identity.subject?.type==='project'?normalized.identity.evidence:undefined});
           if(quotation){normalized.metadata.publicProjection=quotation;normalized.metadata.publicFactsPermitted=false;normalized.metadata.rawPublicDisplay=false;}
         }
       }

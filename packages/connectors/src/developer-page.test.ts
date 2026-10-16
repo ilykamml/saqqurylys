@@ -23,7 +23,7 @@ test("developer discovery follows bounded same-domain news/project/PDF links and
   let calls = 0;
   const http = pageHttp({
     "https://example.com/": `<title>Компания</title><main>Наши проекты <a href="/project/synaq">Сынақ</a><a href="/news/update">29.09.2026 Строительная площадка</a><a href="/contract.pdf">Договор</a><a href="https://other.example.com/document.pdf">Не разрешен</a><a href="/login">Войти</a></main>`,
-    "https://example.com/news/update": "<title>Сынақ</title><article><h1>ЖК Сынақ</h1><p>Строительство в Астане. Условия рассрочки: 30%.</p></article>",
+    "https://example.com/news/update": "<title>Сынақ</title><article><h1>ЖК Сынақ в Астане</h1><p>Строительство в Астане. Условия рассрочки: 30%.</p></article>",
   }, () => { calls += 1; });
   const context: ConnectorContext = { http };
   const discovered = await adapter.discover({ target, limit: 4 }, context);
@@ -170,7 +170,7 @@ test("generic project pages expose a target-row known-BIN mention without promot
   const name = "ТОО «Cronus Stroy»";
   const normalized = await normalizeTargetedPage(`<title>Сообщение</title>
     <header>Застройщик ТОО «Publisher Builder», БИН 200140019001.</header>
-    <main><p>Оскемен</p><p>${name}, БИН 190740008285, по ЖК «Viva Park»;</p></main>`, scope);
+    <main><p>Оскемен</p><p>${name}, БИН 190740008285, по ЖК «Viva Park» в Оскемене;</p></main>`, scope);
   assert.equal(normalized.identity?.status, "matched");
   assert.deepEqual(normalized.identity?.subject, { type: "project", id: scope.projectId });
   assert.deepEqual(normalized.participants.map(({ name, bin, role }) => ({ name, bin, role })),
@@ -201,8 +201,8 @@ test("generic project matches never expose a company or BIN from a neighboring p
 test("generic HTML project list rows preserve only the target's own BIN and never inherit neighboring roles", async () => {
   const scope: SourceTarget = { projectId: "project-viva", projectName: "Viva Park", city: "Оскемен" };
   for (const row of [
-    "ТОО Cronus Stroy по ЖК «Viva Park»;",
-    "ТОО Cronus Stroy, БИН 200140019001, по ЖК «Viva Park»;",
+    "ТОО Cronus Stroy по ЖК «Viva Park» в Оскемене;",
+    "ТОО Cronus Stroy, БИН 200140019001, по ЖК «Viva Park» в Оскемене;",
   ]) {
     const normalized = await normalizeTargetedPage(`<title>Сообщение</title><main><p>Оскемен</p>
       <p>Застройщик ТОО «Neighbor Builder», БИН 190740008285, по ЖК «Other Park»;<br>${row}</p>
@@ -308,4 +308,17 @@ test("Drive viewer HTML is never a configured developer PDF or a reason to open 
     assert.equal(fetched.access.status, "needs_user_action"); assert.equal(fetched.document, undefined);
     await assert.rejects(adapter.normalize(fetched, context), /Cannot normalize source access state/);
   }
+});
+
+test("generic pages reject a namesake hotel despite browser-title geography and retain genuine local residential mentions", async () => {
+  const scope: SourceTarget = { projectId: "cedar", projectName: "CEDAR CREST", city: "Оскемен" };
+  const tourism = '<p>Из аэропорта планируются рейсы в Усть-Каменогорск.</p><p>При эко-отеле «Cedar Crest» в селе Кедровое строят ресторан.</p>';
+  const unrelated = await normalizeTargetedPage(`<title>Усть-Каменогорск — CEDAR CREST</title><main>${tourism}</main>`, scope);
+  assert.equal(unrelated.identity?.status, "unrelated");
+  assert.equal(unrelated.identity?.subject, null);
+  const relevant = await normalizeTargetedPage(`<title>Городские проекты</title><main>${tourism}<p>В Усть-Каменогорске проверяют ЖК «CEDAR CREST».</p></main>`, scope);
+  assert.deepEqual(relevant.identity?.subject, { type: "project", id: scope.projectId });
+  const ambiguous = await normalizeTargetedPage('<title>Портал Оскемена</title><main><p>Оскемен</p><p>ЖК CEDAR CREST начал строительство.</p></main>', scope);
+  assert.equal(ambiguous.identity?.status, "ambiguous", "A standalone city elsewhere cannot locate the object");
+  assert.equal(ambiguous.identity?.subject, null);
 });

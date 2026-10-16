@@ -4,10 +4,10 @@ import { z } from "zod";
 import { narrativeSchema } from "../../../packages/analysis-contracts/src/index.js";
 import type { AnalysisRequest, AnalysisResult, AnalysisRunner, AnalysisUsage, PreparedAnalysis, ReportNarrative } from "../../../packages/analysis-contracts/src/index.js";
 import { checkAnalysisReadiness, getAnalysisConfiguration } from "./config.js";
-import { redactSensitiveText } from "./privacy.js";
+import { publicEvidenceLines, redactSensitiveText } from "./privacy.js";
 import { storeSnapshot } from "./snapshot.js";
 
-export const EVE_RUNNER_VERSION = "eve-0.79.1-evidence-10";
+export const EVE_RUNNER_VERSION = "eve-0.79.1-evidence-14";
 
 export class EveAnalysisRunner implements AnalysisRunner {
   readonly id = "eve";
@@ -39,21 +39,18 @@ export class EveAnalysisRunner implements AnalysisRunner {
       const terminal = events.some((event) => ["turn.completed", "turn.failed", "turn.cancelled", "session.failed"].includes(event.type));
       if (!terminal) {
         const previousSourceIds = new Set(prepared.context.previousReport?.source_versions ?? []);
-        const changedIds = new Set(request.sourceVersionIds.filter((id) => !previousSourceIds.has(id)));
-        const comparePrevious = previousSourceIds.size > 0 && (previousSourceIds.size !== request.sourceVersionIds.length || changedIds.size > 0);
+        const comparePrevious = previousSourceIds.size > 0 && (previousSourceIds.size !== request.sourceVersionIds.length
+          || request.sourceVersionIds.some(id => !previousSourceIds.has(id)));
         const excerpts = prepared.excerpts.map((fragment) => {
           const original = prepared.context.evidence.find((item) => item.id === fragment.id);
           const source = prepared.context.sourceVersions.find((item) => item.id === fragment.sourceVersionId);
           return {
             evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId,
             page: fragment.page, locator: fragment.locator, scope: source?.scope,
-            lines: [...fragment.text.matchAll(/[^\r\n]+/g)].map((match) => {
-              const start = match.index;
-              const end = start + match[0].length;
-              return original?.text.slice(start, end) === match[0]
-                ? { citation: { evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote: match[0], start, end } }
-                : { redactedText: match[0], citation: null };
-            }),
+            // Citation IDs are shared by the excerpt; keep each exact quote and UTF-16 range once.
+            lines: original ? publicEvidenceLines(original, fragment.text, prepared.context.scope.companyBins).map(line => line.citation
+              ? { citation: { quote: line.citation.quote, start: line.citation.start, end: line.citation.end } }
+              : line) : [{ redactedText: fragment.text, citation: null }],
           };
         });
         const envelope = {
@@ -63,11 +60,16 @@ export class EveAnalysisRunner implements AnalysisRunner {
           sourceVersions: prepared.context.sourceVersions,
           materials: prepared.context.materials,
           privateReadingContexts: prepared.readingContexts.map(reading => ({ ...reading, publication: "not_permitted" })),
-          facts: prepared.facts, excerpts, relevantLaw: prepared.relevantLaw,
+          facts: prepared.facts.filter(fact => redactSensitiveText(fact.evidence.quote, prepared.context.scope.companyBins) === fact.evidence.quote), excerpts, relevantLaw: prepared.relevantLaw,
           // Dependency reports help aggregate analysis; a material's own old report is not another source.
-          materialReports: request.subject.type === "material" ? [] : prepared.context.materialReports.filter((report) => !previousSourceIds.size || !changedIds.size || report.source_versions.some((id) => changedIds.has(id))).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
-          projectReports: request.subject.type !== "company" ? [] : (prepared.context.projectReports ?? []).filter((report) => !previousSourceIds.size || !changedIds.size || report.source_versions.some((id) => changedIds.has(id))).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
-          previousReport: comparePrevious && prepared.context.previousReport ? { summary: prepared.context.previousReport.summary, findings: prepared.context.previousReport.findings, generated_at: prepared.context.previousReport.generated_at } : null,
+          materialReports: request.subject.type === "material" ? [] : prepared.context.materialReports.map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
+          projectReports: request.subject.type !== "company" ? [] : (prepared.context.projectReports ?? []).map((report) => ({ subject: report.subject, summary: report.summary, findings: report.findings, generated_at: report.generated_at })),
+          // Comparison retains every finding, but old quotations cannot become fresh evidence.
+          previousReport: comparePrevious && prepared.context.previousReport ? {
+            summary: prepared.context.previousReport.summary,
+            findings: prepared.context.previousReport.findings.map(({ evidence: _evidence, legal: _legal, ...finding }) => finding),
+            generated_at: prepared.context.previousReport.generated_at,
+          } : null,
           observationCutoffAt: prepared.context.observationCutoffAt,
           warnings: prepared.warnings,
           extractionFallback: prepared.extractionFallback,
@@ -81,7 +83,7 @@ export class EveAnalysisRunner implements AnalysisRunner {
             evidence: z.array(narrativeSchema.shape.findings.element.shape.evidence.element.extend({
               evidenceId: z.enum([...new Set(citableEvidence.map(fragment => fragment.id))] as [string, ...string[]]),
               sourceVersionId: z.enum([...new Set(citableEvidence.map(fragment => fragment.sourceVersionId))] as [string, ...string[]]),
-            })).max(40),
+            })).min(1).max(40),
           })).min(1).max(150),
           timeline: z.array(narrativeSchema.shape.timeline.element.extend({ event_at: eventDateSchema })).max(200),
         });

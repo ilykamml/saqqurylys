@@ -152,9 +152,9 @@ function officialAttachments(links: { url: string; text: string; locator: string
 }
 
 function identityFor(text: string, target: SourceTarget, url: string): SourceIdentityMatch {
-  const identity = matchSourceTarget(text, target, url);
+  const identity = matchSourceTarget(text, target, url, "publication");
   if (identity.status === "matched" && identity.subject?.type === "project" && target.address) {
-    const addressMatch = matchSourceTarget(text, { projectId: target.projectId, city: target.city, address: target.address }, url);
+    const addressMatch = matchSourceTarget(text, { projectId: target.projectId, city: target.city, address: target.address }, url, "publication");
     if (addressMatch.status !== "matched") return { ...identity, status: "ambiguous", subject: null,
       reasons: [...identity.reasons, "Публикация не подтверждает точный адрес дома; название ЖК и город не определяют очередь или строительное пятно."] };
   }
@@ -196,7 +196,7 @@ export const govPublicationsAdapter: SourceAdapter = {
           const row = publication(payload[index], project);
           const url = `${ORIGIN}/memleket/entities/${row.project}/press/news/details/${row.id}?lang=ru`;
           const extracted = row.body === undefined ? undefined : extractHtml(row.body, url);
-          if (matchSourceTarget(`${row.title}\n${extracted?.text ?? ""}`, target, url).status === "unrelated") continue;
+          if (matchSourceTarget(`${row.title}\n\n${extracted?.text ?? ""}`, target, url, "publication").status === "unrelated") continue;
           const document = row.body === undefined ? undefined : capturePublication(row, result.document, row.body);
           const article: SourceRecord = { externalId: row.id, url, title: row.title, kind: "official_notice", document,
             data: { target, publication: { id: row.id, project: row.project, projectSlugs: row.projectSlugs, slug: row.slug ?? null, createdDate: row.createdDate ?? null,
@@ -296,7 +296,7 @@ export const govPublicationsAdapter: SourceAdapter = {
     const documents = officialAttachments(htmlSource === undefined ? [] : extractHtml(htmlSource, fetched.document!.url).links, maxAttachments)
       .map(link => ({ ...link, provenance: { sourceUrl: fetched.record.url, locator: link.locator, quote: link.text } }));
     const target = sourceTargetFromRecord(fetched.record);
-    if (target) normalized.identity = identityFor(`${normalized.title}\n${normalized.text}`, target, normalized.url);
+    if (target) normalized.identity = identityFor(isAttachment ? normalized.text : `${normalized.title}\n\n${normalized.text}`, target, normalized.url);
     const projectMatched = normalized.identity?.status === "matched" && normalized.identity.subject?.type === "project";
     const namedParticipants = target && htmlSource !== undefined ? extractNamedProjectParticipants({
       html: htmlSource, sourceUrl: normalized.url, target, identity: normalized.identity,
@@ -323,7 +323,7 @@ export const govPublicationsAdapter: SourceAdapter = {
         ...(typeof attachment.quote === "string" ? { quote: attachment.quote } : {}) });
     }
     normalized.imageCandidates = normalized.imageCandidates?.map(image => ({ ...image, placement: "article" }));
-    normalized.parserVersion += "/gov-publications-2";
+    normalized.parserVersion += "/gov-publications-3";
     normalized.metadata = { ...normalized.metadata, publication: publication ?? null, attachment: attachment ?? null, documents, target: target ?? null, namedParticipants,
       aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: false, rawPublicDisplay: false, publicFactsPermitted: false };
     const sourceMetadata = normalized.metadata.htmlMetadata as Record<string, unknown> | undefined;

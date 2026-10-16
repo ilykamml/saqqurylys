@@ -113,13 +113,13 @@ function documentRequest(source: DocumentSource, context?: ConnectorContext): Ht
     ...(cookie ? { authentication: { origin: new URL(source.root).origin, headers: { cookie } } } : {}) };
 }
 
-function attachIdentity(normalized: NormalizedSourceRecord, record: SourceRecord, content?: { text: string; evidence: Provenance[] }): void {
+function attachIdentity(normalized: NormalizedSourceRecord, record: SourceRecord, content?: { text: string; evidence: Provenance[] }, context: "record" | "publication" = "publication"): void {
   const target = sourceTargetFromRecord(record);
   if (!target) return;
   const text = content?.text ?? normalized.text;
   normalized.identity = content && !text ? { status: "ambiguous", subject: null, method: "programmatic", evidence: [],
     reasons: ["Карточка слушаний не содержит распознанных полей проекта/инициатора; адрес места собрания не используется для идентификации объекта."] } :
-    matchSourceTarget(text, target, normalized.url);
+    matchSourceTarget(text, target, normalized.url, content ? "record" : context);
   if (content && normalized.identity.evidence.length) normalized.identity.evidence = content.evidence;
   // An exact identifier supplied for this target may link a document, but not confer ownership.
   const cadastralNumber = record.data?.cadastralNumber;
@@ -287,7 +287,7 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
               const documentUrl = validatePublicUrl(new URL(link.attr("href")!, result.document!.url).href, source.hosts);
               const heading = link.closest(".timeline-item").find("h6, h5, h4").first().text().replace(/\s+/g, " ").trim();
               const summary = `${heading}\n${link.closest(".timeline-item").find("p.lead").text()}`;
-              if (input.target && matchSourceTarget(summary, input.target, documentUrl.href).status === "unrelated") return;
+              if (input.target && matchSourceTarget(summary, input.target, documentUrl.href, "publication").status === "unrelated") return;
               candidates.push({ externalId: canonicalUrl(documentUrl.href), url: documentUrl.href, title: heading || undefined, kind: "official_notice",
                 data: { target: input.target ?? null, discoveredOn: url.href, discoveryLocator: `html:query:${index}:a:${linkIndex}`, query,
                   cadastralNumber: input.externalIds?.cadastralNumber ?? context?.settings?.cadastralNumber ?? null } });
@@ -462,7 +462,7 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
         if (noticeFacts.initiator && noticeProject) noticeFacts.project = noticeProject;
         publishInstitutionalFacts(normalized, source, fetched.document, noticeFacts, "html:p");
       }
-      attachIdentity(normalized, fetched.record, identityContent);
+      attachIdentity(normalized, fetched.record, identityContent, source.id === "gosexpertiza" && fetched.document.contentType.includes("json") ? "record" : "publication");
       return normalized;
     },
   };

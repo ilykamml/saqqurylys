@@ -13,6 +13,7 @@ import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
 import { createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import { queuedRecordSchema, sourceTargetSchema, storedDiscoveryDocumentSchema } from './targets.js';
+import { contentHashes } from '../../../packages/connectors/src/hash.js';
 
 const execute = promisify(execFile);
 
@@ -436,6 +437,87 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.equal(candidateMaterial.links.some(link => link.confirmed), false);
       assert.equal(candidateState.jobs.some(job => job.kind === 'analysis' && job.subject?.id === candidateMaterial.id), false);
       assert.equal((await getMaterial(candidateMaterial.id))!.versions[0]!.text, '', 'An initially inaccessible article remains an honest index candidate, not public publisher text');
+    });
+    await t.test('normal rediscovery withdraws an existing hotel misbinding without admitting unrelated spam or rewriting capture history', async sub => {
+      const first = (await readState({ projectIds: [projectId] })).projects.find(project => project.id === projectId)!;
+      const hotelProject = await createProject({ id: 'identity-regression', role: 'admin' }, {
+        name: 'CEDAR CREST', address: 'ул. Кедровая, 17', regionId: first.regionId, cityId: first.cityId,
+      });
+      const otherProject = await createProject({ id: 'identity-regression', role: 'admin' }, {
+        name: 'Коллектор Сосновый Квартал', address: 'ул. Сосновая, 23', regionId: first.regionId, cityId: first.cityId,
+      });
+      const hotelTarget: SourceTarget = { projectId: hotelProject.id, projectName: hotelProject.name, city: hotelProject.city, address: hotelProject.address };
+      const otherTarget: SourceTarget = { projectId: otherProject.id, projectName: otherProject.name, city: otherProject.city, address: otherProject.address };
+      const articleUrl = 'https://example.org/news/namesake-tourism';
+      const hotel = 'Строительство ресторана на территории эко-отеля «Cedar Crest» в селе Кедровое.';
+      const residential = `В Оскемене проверили ЖК «${otherProject.name}» по адресу ${otherProject.address}.`;
+      const text = `В области развивают туристические маршруты.\n\nИз нового аэропорта планируются рейсы в Усть-Каменогорск.\n\n${hotel}\n\n${residential}`;
+      const html = `<title>Усть-Каменогорск — туристические проекты</title><main><div class="article_content">${text.split('\n\n').map(paragraph => `<p>${paragraph}</p>`).join('')}</div><section class="socials">Читайте новости Усть-Каменогорска</section><div class="comments_box"><p>Мнение читателя об отелях.</p></div></main>`;
+      let guid = 'namesake-tourism';
+      sub.mock.method(SafeHttpClient.prototype, 'request', async (url: string): Promise<HttpResult> => ({
+        access: { status: 'available', message: 'Captured identity regression', checkedAt: '2026-10-15T12:00:00Z', httpStatus: 200 },
+        document: { url, requestedUrl: url, contentType: new URL(url).hostname === 'news.google.com' ? 'application/xml' : 'text/html',
+          body: Buffer.from(new URL(url).hostname === 'news.google.com'
+            ? `<rss><channel><item><title>Усть-Каменогорск — CEDAR CREST</title><link>${articleUrl}</link><guid>${guid}</guid><description>Кандидат поискового индекса.</description><source url="https://example.org">Городское издание</source></item></channel></rss>`
+            : html), fetchedAt: '2026-10-15T12:00:00Z', status: 200, headers: {} },
+      }));
+      const source = (await readState({ sourceIds: ['google-news'] })).sources.find(item => item.id === 'google-news')!;
+      const context = createConnectorContext(source);
+      const news = getAdapter('google-news')!;
+      const discovery = await news.discover({ target: hotelTarget, limit: 1 }, context);
+      const fetched = await news.fetch(discovery.records[0]!, context);
+      const current = await news.normalize(fetched, context);
+      assert.equal(current.identity?.status, 'unrelated');
+      const other = await news.normalize({ ...fetched, record: { ...fetched.record, data: { ...fetched.record.data, target: otherTarget } } }, context);
+      assert.equal(other.identity?.status, 'matched');
+      // Simulate the actual legacy failure: full text was seen, but the model bound an eco-hotel to a ЖК.
+      const legacyText = `${text}\n\nЧитайте новости Усть-Каменогорска\n\nМнение читателя об отелях.`;
+      const legacy = { ...current, text: legacyText, parserVersion: 'programmatic-news-1',
+        ...contentHashes(fetched.document!.body, { text: legacyText }, { text: legacyText }),
+        identity: { status: 'matched' as const, subject: { type: 'project' as const, id: hotelProject.id }, method: 'model' as const,
+          evidence: [{ sourceUrl: articleUrl, locator: 'identity:p1', quote: hotel }], reasons: ['Одноимённый объект ошибочно принят за ЖК.'] } };
+      const saved = await ingestSourceRecord({ normalized: legacy, document: fetched.document, target: hotelTarget, immediateAnalysis: false });
+      await ingestSourceRecord({ normalized: { ...legacy, identity: other.identity }, document: fetched.document, target: otherTarget, materialId: saved.materialId, immediateAnalysis: false });
+      const independentUrl = 'https://example.org/projects/cedar-independent';
+      const independentDocument = { ...fetched.document!, url: independentUrl, requestedUrl: independentUrl,
+        body: Buffer.from(`<main><p>ЖК «CEDAR CREST» в Оскемене по адресу ${hotelProject.address}.</p></main>`) };
+      const independent = await pageAdapter.normalize({ access: { status: 'available', message: 'Independent developer source', checkedAt: fetched.document!.fetchedAt },
+        record: { externalId: independentUrl, url: independentUrl, kind: 'news', data: { target: hotelTarget } }, document: independentDocument });
+      const independentSaved = await ingestSourceRecord({ normalized: independent, document: independentDocument, target: hotelTarget, immediateAnalysis: false });
+      const manualId = `manual-${suffix}`;
+      await mutateState(state => {
+        state.materials.find(item => item.id === saved.materialId)!.links.push({ id: manualId, subject: { type: 'project', id: first.id }, partIds: [], legalEntityId: null,
+          basis: 'Ручная аналитическая связь, не принадлежащая источниковому сопоставлению', confirmed: true, validFrom: null, validTo: null });
+        state.projects.find(item => item.id === first.id)!.materialIds.push(saved.materialId);
+      }, { scope: { materialIds: [saved.materialId], projectIds: [first.id] } });
+      const before = await readState({ materialIds: [saved.materialId] });
+      const oldVersions = structuredClone(before.materials.find(item => item.id === saved.materialId)!.versions);
+      const oldSource = (await getPool().query('SELECT payload FROM source_versions WHERE id=$1', [saved.sourceVersionId])).rows;
+      const original = await storage.get(before.sourceVersions.find(item => item.id === saved.sourceVersionId)!.storageKey!);
+      // collectOnce supplies neither materialId nor recordId: rediscovery must find its owned saved capture by source key.
+      const refreshed = await collectOnce({ sourceId: 'google-news', target: hotelTarget, limit: 1, immediateAnalysis: false });
+      assert.deepEqual(refreshed.materials, [], 'The corrected unrelated record is not an admitted query result');
+      const after = await readState({ materialIds: [saved.materialId], projectIds: [hotelProject.id, otherProject.id, first.id] });
+      const material = after.materials.find(item => item.id === saved.materialId)!;
+      assert.equal(material.links.some(link => link.confirmed && link.subject.id === hotelProject.id), false);
+      assert.equal(material.links.some(link => link.confirmed && link.subject.id === otherProject.id), false, 'Old same-source checks must be re-evaluated after the semantic parser correction');
+      assert.ok(material.links.some(link => link.id === manualId && link.confirmed));
+      assert.equal(after.projects.find(item => item.id === hotelProject.id)!.materialIds.includes(saved.materialId), false);
+      assert.ok(after.projects.find(item => item.id === hotelProject.id)!.materialIds.includes(independentSaved.materialId), 'Independent-source claims are not withdrawn');
+      for (const id of first.materialIds) assert.ok(after.projects.find(item => item.id === first.id)!.materialIds.includes(id));
+      for (const version of oldVersions) assert.deepEqual(material.versions.find(item => item.id === version.id), version);
+      assert.deepEqual((await getPool().query('SELECT payload FROM source_versions WHERE id=$1', [saved.sourceVersionId])).rows, oldSource);
+      assert.deepEqual(await storage.get(before.sourceVersions.find(item => item.id === saved.sourceVersionId)!.storageKey!), original);
+      assert.equal(Buffer.from(original).toString('utf8'), html);
+      assert.ok((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND subject_type='project' AND subject_id=$1", [hotelProject.id])).rowCount);
+      const rechecked = await collectOnce({ sourceId: 'google-news', target: otherTarget, limit: 1, immediateAnalysis: false });
+      assert.deepEqual(rechecked.materials, [saved.materialId], 'The other project must re-establish its genuine residential evidence from current source text');
+      assert.ok((await getProject(otherProject.id))!.materialIds.includes(saved.materialId));
+      guid = 'new-unrelated-namesake-tourism';
+      const newCandidate = await collectOnce({ sourceId: 'google-news', target: hotelTarget, limit: 1, immediateAnalysis: false });
+      assert.deepEqual(newCandidate.materials, []);
+      assert.equal((await getPool().query("SELECT id FROM source_records WHERE source_id='google-news' AND external_id<>$1 AND normalized_url=$2", [current.externalId, articleUrl])).rowCount, 0,
+        'No new material is admitted solely to store an unrelated verdict');
     });
     await t.test('unchanged public-web bytes retain both verified target links and a real changed document withdraws the old decision', async sub => {
       const first = (await readState({ projectIds: [projectId] })).projects.find(project => project.id === projectId)!;

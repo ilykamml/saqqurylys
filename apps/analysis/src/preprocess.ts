@@ -64,12 +64,16 @@ const CONDITION_PATTERNS: Readonly<Record<Exclude<PreparedFact["kind"], "bin" | 
 export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits, extractionFallback: PreparedAnalysis["extractionFallback"] = { allowed: false, reason: null }): PreparedAnalysis {
   if (context.materials.length > limits.maxMaterials) throw new Error(`Analysis material limit exceeded (${limits.maxMaterials})`);
   if (extractionFallback.allowed && (!extractionFallback.reason || extractionFallback.reason.trim().length < 20)) throw new Error("AI extraction fallback requires an explicit, material-specific explanation");
+  const materialInput = context.subject.type === "material";
   const facts: PreparedFact[] = [];
   const warnings: string[] = [];
   const validSourceIds = new Set(context.sourceVersions.filter((version) => version.identityStatus === "verified").map((version) => version.id));
   const previousSourceIds = new Set(context.previousReport?.source_versions ?? []);
   const changedSourceIds = new Set(context.sourceVersions.filter((version) => !previousSourceIds.has(version.id)).map((version) => version.id));
-  const preparationEvidence = context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId) && (!changedSourceIds.size || changedSourceIds.has(fragment.sourceVersionId)));
+  // Aggregates reuse validated dependency findings; literal terms are only needed here for legal retrieval.
+  const preparationEvidence = materialInput || context.legalChunks.length
+    ? context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId) && (!changedSourceIds.size || changedSourceIds.has(fragment.sourceVersionId)))
+    : [];
   for (const fragment of preparationEvidence) {
     const parsed = extractStructuredFacts({ text: fragment.text, pages: [{ number: fragment.page ?? 1, text: fragment.text, fragments: [] }] });
     const cite = (quote: string): EvidenceCitation | null => {
@@ -96,8 +100,8 @@ export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits
   }
   const excerpts: EvidenceFragment[] = [];
   let characters = 0;
-  const relevantIds = new Set(facts.map((fact) => fact.evidence.evidenceId));
-  const ordered = [...preparationEvidence].sort((left, right) => Number(relevantIds.has(right.id)) - Number(relevantIds.has(left.id)) || left.id.localeCompare(right.id));
+  const relevantIds = new Set(materialInput ? facts.map((fact) => fact.evidence.evidenceId) : []);
+  const ordered = materialInput ? [...preparationEvidence].sort((left, right) => Number(relevantIds.has(right.id)) - Number(relevantIds.has(left.id)) || left.id.localeCompare(right.id)) : [];
   for (const fragment of ordered) {
     if (!validSourceIds.has(fragment.sourceVersionId)) continue;
     const remaining = limits.maxMaterialCharacters - characters;
@@ -105,10 +109,10 @@ export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits
     const text = redactSensitiveText(fragment.text.slice(0, Math.min(remaining, 10_000)), context.scope.companyBins);
     excerpts.push({ ...fragment, text }); characters += text.length;
   }
-  if (excerpts.reduce((sum, fragment) => sum + fragment.text.length, 0) < context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId)).reduce((sum, fragment) => sum + fragment.text.length, 0)) warnings.push("В первоначальный контекст включены выбранные фрагменты. Остальные страницы доступны только через ограниченный инструмент чтения; полнота не предполагается.");
+  if (materialInput && excerpts.reduce((sum, fragment) => sum + fragment.text.length, 0) < context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId)).reduce((sum, fragment) => sum + fragment.text.length, 0)) warnings.push("В первоначальный контекст включены выбранные фрагменты. Остальные страницы доступны только через ограниченный инструмент чтения; полнота не предполагается.");
   const readingContexts: PreparedAnalysis["readingContexts"] = [];
-  // Aggregate inputs already include material reports; originals remain available through read_material.
-  for (const reading of context.subject.type === "material" ? context.readingContexts : []) {
+  // Aggregate findings already carry citations. Public evidence and full originals stay in context for read_material.
+  for (const reading of materialInput ? context.readingContexts : []) {
     if (!validSourceIds.has(reading.sourceVersionId) || (changedSourceIds.size && !changedSourceIds.has(reading.sourceVersionId))) continue;
     const remaining = Math.max(0, limits.maxMaterialCharacters - characters);
     const text = redactSensitiveText(reading.text.slice(0, remaining), context.scope.companyBins);
@@ -130,7 +134,7 @@ export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits
   if (!context.legalChunks.length) warnings.push("Официальный правовой корпус еще не загружен. Законность нельзя оценивать по памяти модели.");
   const boundedFacts: PreparedFact[] = [];
   let factCharacters = 0;
-  for (const fact of facts) {
+  for (const fact of materialInput ? facts : []) {
     const size = fact.value.length + fact.evidence.quote.length;
     if (factCharacters + size > 10_000 || boundedFacts.length >= 100) break;
     boundedFacts.push(fact); factCharacters += size;

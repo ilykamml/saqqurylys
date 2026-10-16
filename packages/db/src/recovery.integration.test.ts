@@ -218,6 +218,84 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
       assert.equal(await reportCount(input.materialId), 1);
     });
 
+    await t.test('a replacement job owns its run after the previous owner was cancelled, and exact published results remain reusable', async t => {
+      const replacements: string[] = [];
+      t.after(async () => {
+        for (const id of replacements) if (['queued', 'running', 'waiting'].includes((await readJob(id))?.status ?? ''))
+          await cancelJob(actor, id, 'Очистка незавершённого изолированного повтора');
+      });
+      const input = await ingest('replaced-cancelled-owner');
+      const runner = replayRunner();
+      const originalRun = runner.run;
+      runner.run = async function (...args) {
+        const result = await originalRun.apply(this, args);
+        if (this.invocations === 1) await cancelJob(actor, input.request.jobId, 'Остановка прежней задачи');
+        return result;
+      };
+      const stopped = await processRequest(input.request, runner);
+      assert.equal(stopped.status, 'failed');
+      assert.equal((await readJob(input.request.jobId))!.status, 'cancelled');
+      const previousRun = await runFor(input.request.jobId);
+      const replacement = await mutateState(state => createJobInState(state, {
+        kind: 'analysis', key: `replacement-${input.request.jobId}`, subject: input.request.subject,
+        inputVersionIds: input.request.sourceVersionIds, payload: { rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION },
+      }), { forceDatabase: true });
+      replacements.push(replacement.id);
+      const request = { ...input.request, jobId: replacement.id };
+      const published = await processRequest(request, runner);
+      assert.equal(published.status, 'published');
+      assert.notEqual(published.runId, stopped.runId);
+      assert.equal((await runFor(replacement.id)).jobId, replacement.id);
+      assert.deepEqual(await runFor(input.request.jobId), previousRun);
+      assert.equal((await readJob(input.request.jobId))!.status, 'cancelled');
+      const cachedJob = await mutateState(state => createJobInState(state, {
+        kind: 'analysis', key: `cached-${replacement.id}`, subject: request.subject,
+        inputVersionIds: request.sourceVersionIds, payload: { rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION },
+      }), { forceDatabase: true });
+      replacements.push(cachedJob.id);
+      const cached = await processRequest({ ...request, jobId: cachedJob.id }, runner);
+      assert.equal(cached.status, 'already_published');
+      assert.equal(cached.runId, published.runId);
+      assert.equal(runner.invocations, 2);
+      assert.equal(await reportCount(input.materialId), 1);
+    });
+
+    await t.test('another job with the same active input waits and then reuses its published result without invoking the model', async t => {
+      const input = await ingest('same-context-active-owner');
+      const started = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const runner = replayRunner();
+      const originalRun = runner.run;
+      runner.run = async function (...args) {
+        started.resolve();
+        await finish.promise;
+        return originalRun.apply(this, args);
+      };
+      const first = processRequest(input.request, runner);
+      t.after(async () => { finish.resolve(); await first; });
+      let unexpectedInvocations = 0;
+      const otherRunner: AnalysisRunner = { id: runner.id, version: runner.version, async run() {
+        unexpectedInvocations++;
+        throw new Error('An identical active or published input must not invoke the model twice');
+      } };
+      let otherRequest: AnalysisRequest;
+      try {
+        await Promise.race([started.promise, first.then(() => { throw new Error('The first job never reached the model'); })]);
+        const other = await mutateState(state => createJobInState(state, {
+          kind: 'analysis', key: `concurrent-${input.request.jobId}`, subject: input.request.subject,
+          inputVersionIds: input.request.sourceVersionIds, payload: { rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION },
+        }), { forceDatabase: true });
+        otherRequest = { ...input.request, jobId: other.id };
+        assert.equal((await processRequest(otherRequest, otherRunner)).status, 'busy');
+        assert.equal(unexpectedInvocations, 0);
+      } finally { finish.resolve(); }
+      assert.equal((await first).status, 'published');
+      assert.equal((await processRequest(otherRequest!, otherRunner)).status, 'already_published');
+      assert.equal(unexpectedInvocations, 0);
+      assert.equal(runner.invocations, 1);
+      assert.equal(await reportCount(input.materialId), 1);
+    });
+
     await t.test('cancellation blocks checkpoint writes and publication until an explicit retry', async () => {
       const input = await ingest('cancelled-analysis');
       let invocations = 0;

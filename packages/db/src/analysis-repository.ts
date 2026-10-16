@@ -25,7 +25,7 @@ function companyLinkSupportsProject(state: StoreState, project: Project, link: M
   return relations.length > 0 && relations.every(relation => project.participants.some(participant => participant.confirmed && participant.legalEntityId === relation.legalEntityId));
 }
 
-function relevantMaterials(state: StoreState, subject: Subject): Material[] {
+export function relevantMaterials(state: StoreState, subject: Subject): Material[] {
   if(subject.type==='material') return state.materials.filter(m=>m.id===subject.id);
   const company=subject.type==='company'?state.companies.find(company=>company.id===subject.id):undefined;
   const project=subject.type==='project'?state.projects.find(project=>project.id===subject.id):undefined;
@@ -36,6 +36,14 @@ function relevantMaterials(state: StoreState, subject: Subject): Material[] {
     if(explicitProjects.length&&!explicitProjects.some(link=>projects.includes(link.subject.id)))return false;
     return material.links.some(link=>link.confirmed&&((link.subject.type===subject.type&&link.subject.id===subject.id)||(link.subject.type==='project'&&projects.includes(link.subject.id))||!!project&&companyLinkSupportsProject(state,project,link)||!!company&&state.projects.some(related=>projects.includes(related.id)&&companyLinkSupportsProject(state,related,link))));
   });
+}
+
+/** Aggregate admission and automatic leaf scheduling must use the same capture-specific rights. */
+export function mayAnalyzeMaterialVersion(state: StoreState, material: Material, version: Material['versions'][number]): boolean {
+  const source = state.sources.find(source => source.id === material.sourceId);
+  return material.rights === 'public' && version.fragments.some(fragment => fragment.public) && !!source
+    && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata })
+    && (!version.metadata?.analysisInput || source.config.aiUse === true);
 }
 
 async function contextFromState(state: StoreState,subject:Subject,requested?:string[]):Promise<AnalysisContext> {
@@ -55,7 +63,7 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
   });
   if(requestedIds){const actual=new Set(versions.map(({v})=>v.sourceVersionId));for(const id of requestedIds)if(!actual.has(id))throw new Error(`Версия ${id} не относится к субъекту или не найдена`);}
   // Aggregate dependencies and evidence share the selected capture's publication rights.
-  const selected=subject.type==='material'?versions:versions.filter(({m,v})=>m.rights==='public'&&v.fragments.some(fragment=>fragment.public));
+  const selected=subject.type==='material'?versions:versions.filter(({m,v})=>mayAnalyzeMaterialVersion(state,m,v));
   const materials=subject.type==='material'?linkedMaterials:linkedMaterials.filter(m=>selected.some(item=>item.m.id===m.id));
   for(const {m,v} of selected){
     const source=state.sources.find(item=>item.id===m.sourceId);
@@ -155,13 +163,19 @@ function publicReport(body:AnalysisReport,state:StoreState):ReportBody {
 export const analysisRepository:AnalysisRepository={
   async readAnalysisContext(subject,sourceVersionIds){return contextFromState(await readState({subjects:[subject],expandSubjects:true,legalFor:subject}),subject,sourceVersionIds);},
   async claimAnalysisJob(input){
+    // Runs belong to durable jobs; exact-context published or active work remains shareable.
     return mutateState<AnalysisJobClaim>(async state=>{
       const now=new Date().toISOString();
       let job=state.jobs.find(j=>j.id===input.jobId);
       if(!job)job=createJobInState(state,{kind:'analysis',key:`external-analysis-${input.jobId}`,subject:input.subject,inputVersionIds:input.sourceVersionIds,payload:{rulesVersion:input.rulesVersion,analysisVersion:input.analysisVersion}});
       if(job.cancelRequested)throw new Error('Задание остановлено оператором');
       const entity=input.subject.type==='project'?state.projects.find(p=>p.id===input.subject.id):input.subject.type==='company'?state.companies.find(c=>c.id===input.subject.id):state.materials.find(m=>m.id===input.subject.id);
-      const existing=state.runs.find(run=>run.idempotencyKey===input.idempotencyKey);
+      const runKey=createHash('sha256').update(JSON.stringify({context:input.idempotencyKey,
+        ...(typeof job.payload.researchMaterialAttemptKey==='string'?{attempt:job.payload.researchMaterialAttemptKey}:{jobId:job.id})})).digest('hex');
+      const sameContext=(run:StoredAnalysisRun)=>(run.idempotencyKey===input.idempotencyKey||run.stages.__contextIdempotencyKey===input.idempotencyKey)
+        &&run.runnerVersion===input.runnerVersion&&run.model===input.model&&JSON.stringify(run.inputVersionIds)===JSON.stringify(input.sourceVersionIds);
+      const published=state.runs.find(run=>run.status==='published'&&sameContext(run));
+      const existing=published||state.runs.find(run=>run.idempotencyKey===runKey||run.jobId===job.id&&sameContext(run));
       if(existing?.status==='published'&&existing.reportId){
         const current=await contextFromState(state,input.subject);
         if(entity&&existing.stages.__inputFingerprint===fingerprint(current)){
@@ -190,10 +204,11 @@ export const analysisRepository:AnalysisRepository={
         enqueueDependentsInState(state,input.subject,input.rulesVersion,job.payload);
         return {jobId:job.id,runId:existing.id,status:'already_published',stages:existing.stages,reportId:existing.reportId};
       }
-      if(existing?.status==='running'&&existing.jobId!==job.id&&existing.leaseUntil&&new Date(existing.leaseUntil).getTime()>Date.now())return {jobId:job.id,runId:existing.id,status:'busy',stages:existing.stages};
-      const run:StoredAnalysisRun=existing||{id:randomUUID(),jobId:job.id,idempotencyKey:input.idempotencyKey,subject:input.subject,inputVersionIds:input.sourceVersionIds,rulesVersion:input.rulesVersion,runnerVersion:input.runnerVersion,model:input.model,status:'running',stages:{},reportId:null,leaseUntil:null,error:null,startedAt:now,finishedAt:null};
+      const active=state.runs.find(run=>run.status==='running'&&run.jobId!==job.id&&sameContext(run)&&run.leaseUntil&&new Date(run.leaseUntil).getTime()>Date.now());
+      if(active)return {jobId:job.id,runId:active.id,status:'busy',stages:active.stages};
+      const run:StoredAnalysisRun=existing||{id:randomUUID(),jobId:job.id,idempotencyKey:runKey,subject:input.subject,inputVersionIds:input.sourceVersionIds,rulesVersion:input.rulesVersion,runnerVersion:input.runnerVersion,model:input.model,status:'running',stages:{},reportId:null,leaseUntil:null,error:null,startedAt:now,finishedAt:null};
       run.status='running';run.leaseUntil=new Date(Date.now()+30*60_000).toISOString();run.finishedAt=null;run.error=null;
-      if(!existing){run.stages.__inputFingerprint=fingerprint(await contextFromState(state,input.subject,input.sourceVersionIds));state.runs.push(run);}
+      if(!existing){run.stages.__inputFingerprint=fingerprint(await contextFromState(state,input.subject,input.sourceVersionIds));if(runKey!==input.idempotencyKey)run.stages.__contextIdempotencyKey=input.idempotencyKey;state.runs.push(run);}
       if(entity){entity.report.status='updating';if('updateStatus'in entity)entity.updateStatus='updating';}
       return {jobId:job.id,runId:run.id,status:'claimed',stages:run.stages};
     },{scope:{subjects:[input.subject],expandSubjects:true,legalFor:input.subject,jobIds:[input.jobId],runKey:input.idempotencyKey}});

@@ -27,6 +27,7 @@ test("code prepares literal contract terms, BIN and dates without model extracti
   assert.equal(context.riskFacts.length, 0);
   assert.throws(() => prepareAnalysis(context, limits, { allowed: true, reason: "попробовать" }), /material-specific explanation/);
 });
+
 test("redaction preserves offsets and only allows confirmed corporate BIN", () => {
   const original = "БИН 000000000001, ИИН 990101123456, телефон +7 777 123 45 67, почта person@example.test";
   const redacted = redactSensitiveText(original, ["000000000001"]);

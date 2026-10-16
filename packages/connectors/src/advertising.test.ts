@@ -353,3 +353,19 @@ test("creative payload and OCR remain candidate evidence and publish only select
     assert.deepEqual(factual.destinations, ["https://example.com/project"]);
   }
 });
+
+test("creative text distinguishes a namesake hotel and advertiser city from an actual residential mention", async () => {
+  const adapter = createAdvertisingAdapter("google-ads");
+  const target: SourceTarget = { projectId: "cedar", projectName: "Cedar Crest", city: "Оскемен" };
+  for (const residential of [false, true]) {
+    const ad = { ...advertisement("google-ads"), advertiserName: "Новости Оскемена",
+      text: `Эко-отель «Cedar Crest» строится в селе Кедровое. Авиарейс из Оскемена.
+        ${residential ? "В Оскемене строится ЖК «Cedar Crest» на 180 квартир." : ""}` };
+    const context = permittedContext("google-ads", { records: [ad] });
+    const discovered = await adapter.discover({ domain: "example.com", target }, context);
+    const normalized = await adapter.normalize(await adapter.fetch(discovered.records[0]!, context), context);
+    assert.equal(normalized.identity?.status, residential ? "matched" : "unrelated");
+    assert.deepEqual(normalized.identity?.subject, residential ? { type: "project", id: target.projectId } : null);
+    assert.match(normalized.text, /Эко-отель «Cedar Crest»/u);
+  }
+});

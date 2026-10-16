@@ -144,6 +144,47 @@ test("search title/city/query cannot override a publisher's conflicting same-nam
   assert.equal(normalized.text, "ЖК PARK LINE находится в Алматы. Застройщик: ТОО «Other Construction».");
 });
 
+test("a namesake eco-hotel with portal city chrome is not residential evidence, but an actual local ЖК mention is", async () => {
+  const sourceTarget: SourceTarget = { projectId: "cedar", projectName: "CEDAR CREST", city: "Оскемен" };
+  const tourism = "В районе развивают туристические маршруты и гостиницы.\n\nИз нового аэропорта планируются рейсы в Усть-Каменогорск.\n\nСтроительство ресторана на территории эко-отеля «Cedar Crest» в селе Кедровое.";
+  for (const residential of [false, true]) {
+    const body = `${tourism}${residential ? "\n\nВ Усть-Каменогорске проверили ЖК «CEDAR CREST»." : ""}`;
+    const html = `<html><head><title>Усть-Каменогорск — гостиничные проекты</title><meta property="og:site_name" content="Портал Усть-Каменогорска"></head><body><header>Новости Усть-Каменогорска</header><main>
+      <h1>В области развивают туризм</h1><div class="article_content">${body.split("\n\n").map(paragraph => `<p>${paragraph}</p>`).join("")}
+      <section class="socials">Хотите читать новости Усть-Каменогорска? Подпишитесь.</section></div>
+      <div class="comments_box"><p>В Оскемене ЖК CEDAR CREST лучше всех.</p></div></main></body></html>`;
+    const http: HttpClient = { async request(url) {
+      return new URL(url).hostname === "news.google.com"
+        ? response(rss([{ link: publisher, title: "Усть-Каменогорск — CEDAR CREST", description: "Индексный кандидат с совпавшим брендом." }]), url, "application/xml")
+        : response(html, url);
+    } };
+    const context = { http, settings };
+    const discovered = await googleNewsAdapter.discover({ target: sourceTarget }, context);
+    const fetched = await googleNewsAdapter.fetch(discovered.records[0]!, context);
+    const normalized = await googleNewsAdapter.normalize(fetched, context);
+    assert.equal(normalized.metadata.articleTextAvailable, true);
+    assert.equal(normalized.text, body);
+    assert.equal(normalized.identity?.status, residential ? "matched" : "unrelated");
+    assert.deepEqual(normalized.identity?.subject, residential ? { type: "project", id: "cedar" } : null);
+    assert.equal(new TextDecoder().decode(fetched.document!.body), html, "Normalization must not alter the original source capture");
+    assert.ok(normalized.provenance.every(entry => entry.locator.startsWith("html:.article_content:") && body.includes(entry.quote!)));
+    if (!residential) assert.equal((await resolveSourceIdentity(normalized, sourceTarget)).status, "unrelated", "Explicit mismatch needs no model");
+  }
+});
+
+test("a mixed article's public quotation uses the actual housing claim, never its namesake hotel or incidental city", async () => {
+  const sourceTarget: SourceTarget = { projectId: "cedar", projectName: "Cedar Crest", city: "Оскемен" };
+  const hotel = "В селе Кедровое строится эко-отель «Cedar Crest». Авиарейс из Усть-Каменогорска обслужит курорт.";
+  const residential = "В Усть-Каменогорске проверили ЖК «Cedar Crest».";
+  const { normalized } = await collected(`${hotel}\n\n${residential} Независимая проверка завершена.\n\n${articleText.replace(opening, "")}`, {}, sourceTarget);
+  assert.equal(normalized.identity?.status, "matched");
+  const projection = normalized.metadata.publicProjection as { text: string; provenance: { sourceUrl: string; locator: string; quote: string }[] };
+  assert.ok(projection);
+  assert.equal(projection.text, residential, "The preceding hotel sentence is not housing attribution");
+  assert.ok(projection.provenance.every(entry => normalized.text.includes(entry.quote) && entry.sourceUrl === publisher));
+  assert.match(normalized.text, /эко-отель «Cedar Crest»/u, "The immutable source text is not narrowed to the public quotation");
+});
+
 test("a publisher access failure is an explicit partial index record, never invented full text", async () => {
   const http: HttpClient = { async request(url) { return new URL(url).hostname === "news.google.com" ? response(rss([{ link: publisher, title: "ЖК PARK LINE - Издание", description: "Краткий текст индекса." }]), url, "application/xml") : { access: { status: "forbidden", message: "HTTP 403", checkedAt: fetchedAt, httpStatus: 403 } }; } };
   const context = { http, settings };
@@ -197,6 +238,28 @@ test("retained publisher bytes establish a new target independently of a later i
   assert.ok(quotation.text.includes("OTHER PARK"));
   assert.ok(body.includes(quotation.text));
   assert.deepEqual(quotation.authors, ["Автор статьи"]);
+});
+
+test("a retained hotel capture is rejudged from original bytes and cannot replay its old target quotation", async () => {
+  const scope: SourceTarget = { projectId: "cedar", projectName: "Cedar Crest", city: "Оскемен" };
+  const hotel = "Ресторан на территории эко-отеля «Cedar Crest» в селе Кедровое. Авиарейс из Усть-Каменогорска.";
+  const full = await collected(`${hotel}\n\n${detail.repeat(5)}`, {}, scope);
+  const http: HttpClient = { async request(url) {
+    return new URL(url).hostname === "news.google.com" ? response(rss([{ link: publisher, title: "Cedar Crest — Оскемен" }]), url, "application/xml")
+      : { access: { status: "forbidden", message: "Publisher HTTP 403", checkedAt: fetchedAt, httpStatus: 403 } };
+  } };
+  const context = { http, settings };
+  const discovery = await googleNewsAdapter.discover({ target: scope }, context);
+  const fetched = await googleNewsAdapter.fetch(discovery.records[0]!, context);
+  const retained = await googleNewsAdapter.normalize({ ...fetched, document: full.fetched.document,
+    payload: { ...fetched.payload as Record<string, unknown>, transport: "publisher", retainedCapture: {
+      sourceVersionId: "sv-legacy-hotel", metadata: { ...full.normalized.metadata,
+        publicProjection: { kind: "quotation", text: hotel, authors: ["Автор статьи"], sourceUrl: publisher } } } } });
+  assert.equal(retained.identity?.status, "unrelated");
+  assert.equal(retained.metadata.publicProjection, undefined);
+  assert.equal(retained.text, full.normalized.text);
+  assert.equal(retained.rawHash, full.normalized.rawHash);
+  assert.ok(retained.metadata.retainedPublisherCapture);
 });
 
 test("index name/city or exact company BIN remains a retained candidate after publisher403, including model resolution", async () => {

@@ -88,7 +88,7 @@ test('image lifecycle preserves origins, verifies transformations before another
       const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
       const { storage } = await import('../../../packages/db/src/storage.js');
       const { setJobState } = await import('../../../packages/db/src/queue.js');
-      const { claimImageReview, completeImageReview, failImageReview, listAcceptedProjectImages, readImageJobOrigins, saveCanonicalImage, setImageOriginStatus } = await import('../../../packages/db/src/image-repository.js');
+      const { claimImageReview, completeImageReview, failImageReview, listAcceptedProjectImages, readImageCollectionContext, readImageJobOrigins, readImageReferenceAssets, readPublicProjectImage, saveCanonicalImage, setImageOriginStatus } = await import('../../../packages/db/src/image-repository.js');
       const { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION } = await import('../../analysis/src/image-review-contracts.js');
       const { collectImageJob, enqueueImageCandidates, isImageCollectionJob } = await import('./images.js');
       closeDatabase = close;
@@ -416,6 +416,69 @@ test('image lifecycle preserves origins, verifies transformations before another
         } finally {
           request.mock.restore(); gateway.mock.restore();
         }
+      });
+      await t.test('confirmed canonical redirects preserve queued and reviewed photos without letting aliases override a canonical rejection', async () => {
+        const middleRecord = record('image-alias-middle',[candidate('original')]);
+        const middle = await ingestSourceRecord({ normalized: middleRecord,regionId: 'oskemen' });
+        const canonical = await ingestSourceRecord({ normalized: record('image-alias-canonical',[]),regionId: 'oskemen' });
+        assert.ok(middle.projectId); assert.ok(canonical.projectId);
+        await enqueueImageCandidates({ normalized: middleRecord,saved: middle });
+        const middleJob = (await getPool().query<{ id: string }>(
+          "SELECT id FROM jobs WHERE subject_id=$1 AND payload->'payload'->>'operation'='image'",[middle.projectId])).rows[0]!;
+        const middleOrigins = await readImageJobOrigins(middleJob.id);
+        await saveCanonicalImage({ bytes: images.original!,mediaType: 'image/jpeg',originIds: middleOrigins.map(origin => origin.id) });
+        const aliasClaim = await claimImageReview(middle.projectId,original.asset.id,middleOrigins[0]!.id,fixtureContext);
+        assert.equal(aliasClaim.status,'claimed');
+        if (aliasClaim.status !== 'claimed') throw new Error('Expected the pre-merge alias review');
+        await completeImageReview(middle.projectId,original.asset.id,aliasClaim.token,{
+          ...originalVerdict,verdict: { ...originalVerdict.verdict,relevance: 'unrelated' },
+        });
+        await mutateState(state => {
+          state.projects.find(project => project.id === projectId)!.redirectedTo = middle.projectId;
+          state.projects.find(project => project.id === middle.projectId)!.redirectedTo = canonical.projectId;
+          state.sources.find(source => source.id === normalized.sourceId)!.config.publicDisplay = true;
+        },{ scope: { projectIds: [projectId,middle.projectId,canonical.projectId],sourceIds: [normalized.sourceId] } });
+        assert.equal(await readImageCollectionContext(projectId,normalized.sourceId,saved.sourceVersionId),null);
+        assert.equal((await listAcceptedProjectImages(canonical.projectId)).total,0);
+        await mutateState(state => {
+          for (const material of state.materials.filter(material => [saved.materialId,middle.materialId].includes(material.id))) for (const link of material.links) {
+            if (link.subject.type === 'project' && [projectId,middle.projectId].includes(link.subject.id)) link.subject.id = canonical.projectId!;
+          }
+        },{ scope: { materialIds: [saved.materialId,middle.materialId] } });
+        await getPool().query('UPDATE image_origins SET public_display_permitted=true WHERE job_id=$1',[byName.original!.id]);
+        assert.equal((await readImageCollectionContext(projectId,normalized.sourceId,saved.sourceVersionId))?.project.id,canonical.projectId);
+        const gallery = await listAcceptedProjectImages(canonical.projectId);
+        assert.equal(gallery.total,4);
+        assert.equal(gallery.items.filter(image => image.id === original.asset.id).length,1);
+        assert.equal(gallery.items.find(image => image.id === original.asset.id)?.imageUrl,`/api/images/${canonical.projectId}/${original.asset.id}`);
+        assert.deepEqual((await readPublicProjectImage(canonical.projectId,original.asset.id))?.bytes,images.original);
+        assert.equal((await listAcceptedProjectImages(projectId)).total,0);
+        assert.equal(await readPublicProjectImage(projectId,original.asset.id),null);
+        assert.deepEqual((await readImageReferenceAssets(canonical.projectId,'not-an-asset')).map(image => image.id),[beautiful.asset.id,tie.asset.id].sort());
+        const transport = t.mock.method(SafeHttpClient.prototype,'request',async (url: string) => ({
+          access: { status: 'available' as const,message: 'Synthetic redirected-image transport',checkedAt: new Date().toISOString() },
+          document: { url,requestedUrl: url,contentType: 'image/jpeg',body: images.original!,fetchedAt: new Date().toISOString(),status: 200,headers: {} },
+        }));
+        const forbiddenGateway = t.mock.method(globalThis,'fetch',async () => { throw new Error('A confirmed photo must retain its cached verdict'); });
+        try {
+          await setJobState(byName.original!.id,{ status: 'queued' });
+          assert.equal((await collectImageJob(byName.original!) as { accepted: boolean }).accepted,true);
+          assert.equal(forbiddenGateway.mock.callCount(),0);
+        } finally { transport.mock.restore(); forbiddenGateway.mock.restore(); }
+        const canonicalClaim = await claimImageReview(canonical.projectId,original.asset.id,original.origins[0]!.id,fixtureContext);
+        assert.equal(canonicalClaim.status,'claimed');
+        if (canonicalClaim.status !== 'claimed') throw new Error('Expected a canonical decision');
+        await completeImageReview(canonical.projectId,original.asset.id,canonicalClaim.token,{
+          ...originalVerdict,verdict: { ...originalVerdict.verdict,relevance: 'unrelated' },
+        });
+        assert.equal((await listAcceptedProjectImages(canonical.projectId)).items.some(image => image.id === original.asset.id),false);
+        assert.equal(await readPublicProjectImage(canonical.projectId,original.asset.id),null);
+        await mutateState(state => {
+          for (const link of state.materials.find(material => material.id === saved.materialId)!.links) link.confirmed = false;
+        },{ scope: { materialIds: [saved.materialId] } });
+        assert.equal(await readImageCollectionContext(projectId,normalized.sourceId,saved.sourceVersionId),null);
+        assert.equal((await listAcceptedProjectImages(canonical.projectId)).total,0);
+        assert.deepEqual(await readImageReferenceAssets(canonical.projectId,'not-an-asset'),[]);
       });
     } finally {
       await closeDatabase?.();

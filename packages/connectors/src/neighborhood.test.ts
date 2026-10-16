@@ -140,6 +140,8 @@ test("bounded source rows yield safe nearby institutions, explicit geographic re
     assert.equal(JSON.stringify(record).includes(key), false);
     assert.equal(JSON.stringify(record).includes(encodeURIComponent(key)), false);
     assert.ok(record.provenance.some(item => item.locator.includes("json:$[id=")));
+    assert.equal(record.text.includes(park.projectId!), false);
+    for (const diagnostic of capture(record).limitations) assert.equal(record.text.includes(diagnostic), false);
   }
   assert.equal(calls.length, 4);
   assert.ok(calls.every(call => JSON.stringify(call.source?.query).toLowerCase().includes("каменогорск")));
@@ -194,6 +196,20 @@ test("an empty latest published version is retained and never searches older ver
   assert.deepEqual(calls.filter(call => call.dataset === "dososn_vko").map(call => call.version), ["v3"]);
 });
 
+test("empty or failed institutional datasets cannot become confirmed project evidence or public report text", async () => {
+  const { records } = await collect({ rows: { state_schools: [],private_schools: [],pgb_vko: [] },fail: "dososn_vko" });
+  const source = createSources().find(source => source.id === "neighborhood-data")!;
+  for (const record of records) {
+    assert.equal(record.identity?.status,"ambiguous");
+    assert.equal(record.identity?.subject,null);
+    assert.equal(record.metadata.aiUsePermitted,false);
+    assert.equal(prepareSourcePublication(source,record),null);
+    assert.deepEqual(record.pages,[]);
+  }
+  assert.equal(capture(records.find(record => capture(record).category === "hospital")!).status,"available");
+  assert.equal(capture(records.find(record => capture(record).category === "social_construction")!).datasets[0]!.accessStatus,"forbidden");
+});
+
 test("page and response caps expose partial coverage without national downloads or repeated-page loops", async () => {
   const many = Array.from({ length: 400 }, (_, index) => ({ ...stateSchool, id: `bounded-${index}` }));
   const { records, calls } = await collect({ rows: { state_schools: many } });
@@ -201,7 +217,6 @@ test("page and response caps expose partial coverage without national downloads 
   assert.deepEqual(calls.filter(call => call.dataset === "state_schools").map(call => call.source?.from), [0, 100, 200]);
   assert.equal(school.datasets[0]!.returnedRows, 300);
   assert.equal(school.datasets[0]!.truncated, true);
-  assert.match(String(school.places[0]!.details["Ограничения"]), /частичная/);
   const repeated = await collect({ rows: { state_schools: many }, repeatPages: true });
   const repeatedSchool = capture(repeated.records.find(record => capture(record).category === "school")!);
   assert.equal(repeated.calls.filter(call => call.dataset === "state_schools").length, 2);

@@ -17,6 +17,7 @@ export const sourceTargetSchema = z.object({
   companies: z.array(z.object({ id: identifier, names: z.array(text).max(20), bins: z.array(z.string().regex(/^\d{12}$/)).max(20) }).strict()).max(20).optional(),
   point: z.tuple([z.number().min(-180).max(180), z.number().min(-90).max(90)]).optional(),
   cadastralNumbers: z.array(text).max(10).optional(),
+  sourceUrls: z.array(publicUrl).max(20).optional(),
 }).strict().refine(value => !!(value.projectId || value.companyId), 'Для цели нужен ID реального проекта или компании');
 
 export const collectionRequestSchema = z.object({
@@ -57,10 +58,18 @@ export function projectTarget(project: Project, companies: Company[] = []): Sour
   const developers = participants.filter(participant => ['developer', 'authorized_company', 'brand_owner'].includes(participant.role));
   const related = companies.filter(company => company.dataset === 'production' && !company.synthetic && (company.id === project.companyId || company.legalEntities.some(entity => participants.some(participant => participant.bin === entity.bin)))).slice(0, 20);
   const developerCompanies = related.filter(company => company.id === project.companyId || company.legalEntities.some(entity => developers.some(participant => participant.bin === entity.bin)));
+  const sourceUrls = [...new Set(project.sourceUrls.flatMap(value => {
+    if (!publicUrl.safeParse(value).success) return [];
+    const url = new URL(value);
+    const match = url.origin === 'https://api.homeportal.kz' ? /^\/api\/v1\/objects-detail\/(\d{1,10})\/?$/.exec(url.pathname) :
+      /^https:\/\/(?:www\.)?homeportal\.kz$/.test(url.origin) ? /^\/(?:ru\/|kk\/|kz\/)?projects\/(\d{1,10})\/?$/.exec(url.pathname) : null;
+    return match ? [`https://api.homeportal.kz/api/v1/objects-detail/${match[1]}`] : [];
+  }))].sort().slice(0, 20);
   return sourceTargetSchema.parse({
     projectId: project.id, ...(related.some(company => company.id === project.companyId) ? { companyId: project.companyId } : {}), projectName: project.name.slice(0, 1_000),
     projectAliases: names(project.formerNames), city: project.city.slice(0, 1_000), ...(project.address.trim() ? { address: project.address.slice(0, 1_000) } : {}),
     ...(project.point ? { point: project.point } : {}), ...(project.cadastralNumbers?.length ? { cadastralNumbers: project.cadastralNumbers } : {}),
+    ...(sourceUrls.length ? { sourceUrls } : {}),
     developerNames: names([...developers.map(participant => participant.legalEntityName), ...developerCompanies.flatMap(company => [company.name, ...company.formerNames, ...company.legalEntities.map(entity => entity.name)])]),
     bins: names([...participants.map(participant => participant.bin), ...related.flatMap(company => company.legalEntities.map(entity => entity.bin))]).filter(bin => /^\d{12}$/.test(bin)),
     companies: related.map(company => ({ id: company.id, names: names([company.name, ...company.formerNames, ...company.legalEntities.map(entity => entity.name)]), bins: names(company.legalEntities.map(entity => entity.bin)).filter(bin => /^\d{12}$/.test(bin)) })),

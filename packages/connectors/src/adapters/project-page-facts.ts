@@ -112,7 +112,7 @@ export function extractProjectPageParticipants(input: PageInput): SourceParticip
       /(?:https?:\/\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)(?:\+7|8)[\s(]*\d{3}[)\s-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}(?!\d)|\b(?:ИИН|IIN)\s*:?\s*\d{12})/iu.test(block.text)) continue;
     if (rejectedSection) continue;
     if (!namesTarget(block.text, input.target)) continue;
-    const identity = matchSourceTarget(block.text, input.target, input.sourceUrl);
+    const identity = matchSourceTarget(block.text, input.target, input.sourceUrl, "publication");
     if (identity.status !== "matched" || identity.subject?.type !== "project" || identity.subject.id !== input.target.projectId) continue;
     for (const participant of extractStructuredFacts({ text: block.text, sourceUrl: input.sourceUrl }).participants) {
       if (!participant.name) continue;
@@ -153,7 +153,7 @@ export function extractNamedProjectParticipants(input: PageInput): SourcePartici
       const row = normalizeText(raw);
       if (!row || row.length > 1_200 || !namesTarget(row, input.target) || EXCLUDED.test(row) || foreignProject(row, input.target) ||
         /(?:политик[\p{L}]*\s+конфиденциальност|персональн[\p{L}]*\s+данн|privacy|data\s+processor|https?:\/\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)(?:\+7|8)[\s(]*\d{3}[)\s-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}(?!\d)|\b(?:ИИН|IIN)\s*:?\s*\d{12})/iu.test(row)) continue;
-      const identity = matchSourceTarget(row, input.target, input.sourceUrl);
+      const identity = matchSourceTarget(row, input.target, input.sourceUrl, "publication");
       if (identity.status === "unrelated" || identity.reasons.some(reason => reason.includes("competing same-name"))) continue;
       for (const participant of extractStructuredFacts({ text: row, sourceUrl: input.sourceUrl }).participants) {
         if (!participant.name) continue;

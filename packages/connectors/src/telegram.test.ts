@@ -317,3 +317,21 @@ test("Telegram fact projection excludes other project sections and keeps narrati
     assert.equal(privatePost.metadata.publicDisplayPermitted, false);
   }
 });
+
+test("portal/channel city chrome and a flight destination do not turn a namesake hotel post into housing evidence", async () => {
+  const scope: SourceTarget = { projectId: "cedar", projectName: "Cedar Crest", city: "Оскемен" };
+  const hotel = "В селе Кедровое строится эко-отель «Cedar Crest».<br>Открыт авиарейс из Оскемена.";
+  const requests: string[] = [];
+  const http = telegramHttp(() => preview("testchannel", [12, 13], "Cedar Crest", undefined, {
+    12: hotel,
+    13: `${hotel}<br><br>В Оскемене строится ЖК «Cedar Crest» на 180 квартир.`,
+  }).replaceAll("Публичный канал", "Новости Оскемена"), requests);
+  const context: ConnectorContext = { http, permissions: { automatedCollection: true }, settings: { channels: ["testchannel"] } };
+  const discovered = await telegramPreviewAdapter.discover({ target: scope }, context);
+  assert.deepEqual(discovered.records.map(record => record.externalId), ["testchannel/13"]);
+  const fetched = await telegramPreviewAdapter.fetch(discovered.records[0]!, context);
+  const normalized = await telegramPreviewAdapter.normalize(fetched, context);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.deepEqual(normalized.identity?.subject, { type: "project", id: scope.projectId });
+  assert.match(normalized.text, /эко-отель «Cedar Crest»/u, "The genuine mixed publication remains intact");
+});

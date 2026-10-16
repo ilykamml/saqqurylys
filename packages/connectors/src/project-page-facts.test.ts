@@ -7,7 +7,7 @@ const sourceUrl = "https://example.test/projects/riverside";
 const target: SourceTarget = { projectId: "project-riverside", projectName: "ЖК «Riverside»", city: "Оскемен" };
 const identity: SourceIdentityMatch = { status: "matched", subject: { type: "project", id: "project-riverside" }, method: "programmatic", evidence: [], reasons: [] };
 const developer = "ТОО «North Construction»";
-const roleParagraph = `Riverside в Оскемене. Застройщик ${developer}, БИН 080840001164.`;
+const roleParagraph = `ЖК Riverside в Оскемене. Застройщик ${developer}, БИН 080840001164.`;
 
 function page(body: string, options: { title?: string; meta?: string } = {}): string {
   return `<title>${options.title ?? "Riverside | Оскемен"}</title>${options.meta ?? ""}<main id="project"><h1>Riverside</h1>${body}</main>`;
@@ -51,7 +51,7 @@ test("inseparable contact text cannot stand in for a street and house", () => {
 });
 
 test("a role after the city sentence is recovered from the complete owning paragraph without adjacent contacts", () => {
-  const html = page(`<section><p id="owner"><span>Riverside в Оскемене.</span> Застройщик ${developer}, БИН 080840001164.</p><p>person@example.test, +7 7771234567</p></section>`);
+  const html = page(`<section><p id="owner"><span>ЖК Riverside в Оскемене.</span> Застройщик ${developer}, БИН 080840001164.</p><p>person@example.test, +7 7771234567</p></section>`);
   const participants = extractProjectPageParticipants(input(html));
   assert.equal(participants.length, 1);
   assert.equal(participants[0]!.name, developer);
@@ -66,7 +66,7 @@ test("a role after the city sentence is recovered from the complete owning parag
 });
 
 test("an explicit role before the project city keeps the real paragraph citation", () => {
-  const text = `Застройщик ${developer}, БИН 080840001164. Riverside в Оскемене.`;
+  const text = `Застройщик ${developer}, БИН 080840001164. ЖК Riverside в Оскемене.`;
   const participants = extractProjectPageParticipants(input(page(`<p id="owner">${text}</p>`)));
   assert.equal(participants.length, 1);
   assert.equal(participants[0]!.role, "developer");
@@ -76,7 +76,7 @@ test("an explicit role before the project city keeps the real paragraph citation
 
 test("explicit name-only construction roles retain bin:null and duplicate blocks do not duplicate candidates", () => {
   for (const [label, role] of [["Застройщик", "developer"], ["Генподрядчик", "general_contractor"], ["Заказчик", "customer"], ["Уполномоченная компания", "authorized_company"]]) {
-    const text = `Riverside в Оскемене. ${label} ${developer}.`;
+    const text = `ЖК Riverside в Оскемене. ${label} ${developer}.`;
     const participants = extractProjectPageParticipants(input(page(`<p>${text}</p><p>${text}</p>`)));
     assert.equal(participants.length, 1, label);
     assert.equal(participants[0]!.name, developer);
@@ -87,7 +87,7 @@ test("explicit name-only construction roles retain bin:null and duplicate blocks
 });
 
 test("each company needs its own explicit construction role in a project-owning paragraph", () => {
-  const text = `Riverside в Оскемене. Застройщик ${developer}. Генподрядчик ТОО «Steppe Foundations». Партнер ТОО «Other Company».`;
+  const text = `ЖК Riverside в Оскемене. Застройщик ${developer}. Генподрядчик ТОО «Steppe Foundations». Партнер ТОО «Other Company».`;
   const participants = extractProjectPageParticipants(input(page(`<p>${text}</p>`)));
   assert.deepEqual(participants.map(({ name, role, bin }) => ({ name, role, bin })), [
     { name: developer, role: "developer", bin: null },
@@ -182,4 +182,13 @@ test("named assertions exclude footer privacy operators, contacts, adjacent iden
     `<p>Riverside в Оскемене. Застройщик ${developer}. person@example.test</p>`,
   ]) assert.deepEqual(extractNamedProjectParticipants(input(page(body))), [], body);
   assert.deepEqual(extractNamedProjectParticipants({ ...input(page(`<p>${roleParagraph}</p>`)), identity: { ...identity, status: "ambiguous", subject: null } }), []);
+});
+
+test("a namesake hotel's company cannot become a residential participant on a mixed matched page", () => {
+  const html = page(`<p>Эко-отель «Riverside» в селе Кедровое. Застройщик ТОО «Hotel Builder», БИН 240140009999.</p>
+    <p>${roleParagraph}</p>`);
+  for (const participants of [extractProjectPageParticipants(input(html)), extractNamedProjectParticipants(input(html))]) {
+    assert.ok(participants.some(participant => participant.name === developer));
+    assert.equal(participants.some(participant => participant.name?.includes("Hotel Builder") || participant.bin === "240140009999"), false);
+  }
 });

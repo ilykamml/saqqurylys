@@ -516,14 +516,14 @@ test("a matched official project row preserves its own quoted or bare company na
   for (const name of ["ТОО «Cronus Stroy»", "ТОО Cronus Stroy"]) {
     const body = `<p>Управление государственного архитектурно-строительного контроля сообщает о результатах мониторинга.</p>
       <p>Застройщик ТОО «Neighbor Builder», БИН 190740008285, по ЖК «Other Park»;</p>
-      <p>-${name} по ЖК «Viva Park»;</p>
+      <p>-${name} по ЖК «Viva Park» в Оскемене;</p>
       <p>ТОО «Another Builder» по ЖК «Cristal»;</p>
       <p>Сведения по ЖК «Tumar Towers Oskemen».</p>
       <footer><p>Viva Park: оператор персональных данных ТОО «Privacy Company».</p></footer>`;
     const f = fixture([[row(92001, body)]]);
     const found = await govPublicationsAdapter.discover({ target }, f.context);
     const normalized = await govPublicationsAdapter.normalize(await govPublicationsAdapter.fetch(found.records[0]!));
-    assert.equal(normalized.identity?.status, "matched", "Existing document-wide sole-city corroboration remains unchanged");
+    assert.equal(normalized.identity?.status, "matched", "The target row establishes its own residential object and locality");
     assert.deepEqual(normalized.identity?.subject, { type: "project", id: target.projectId });
     const named = normalized.metadata.namedParticipants as typeof normalized.participants;
     assert.deepEqual(named.map(({ name, bin, role }) => ({ name, bin, role })), [{ name, bin: null, role: "mentioned" }]);
@@ -551,4 +551,22 @@ test("named company observations do not grant public prose rights or turn an amb
   });
   assert.equal(ambiguous.identity?.status, "ambiguous");
   assert.deepEqual(ambiguous.metadata.namedParticipants, []);
+});
+
+test("government publications do not borrow authority geography or another object's city for a namesake hotel", async () => {
+  const target: SourceTarget = { projectId: "cedar", projectName: "CEDAR CREST", city: "Оскемен" };
+  const tourism = '<p>В Усть-Каменогорске состоялся брифинг о туризме.</p><p>В селе Кедровое строят ресторан при эко-отеле «Cedar Crest».</p>';
+  const f = fixture([[row(93001, tourism), row(93002, `${tourism}<p>В Усть-Каменогорске проверили ЖК «Cedar Crest».</p>`)]]);
+  const found = await govPublicationsAdapter.discover({ target }, f.context);
+  assert.deepEqual(found.records.map(record => record.externalId), ["93002"]);
+  const relevant = await govPublicationsAdapter.normalize(await govPublicationsAdapter.fetch(found.records[0]!));
+  assert.deepEqual(relevant.identity?.subject, { type: "project", id: target.projectId });
+  assert.ok(relevant.text.includes("эко-отеле"), "The original tourism context remains in the source, not silently removed");
+  const hotel = await govPublicationsAdapter.normalize({
+    ...await govPublicationsAdapter.fetch(found.records[0]!),
+    record: { ...found.records[0]!, data: { ...found.records[0]!.data, target } },
+    document: { ...found.records[0]!.document!, body: Buffer.from(`<title>Усть-Каменогорск — туризм</title><main>${tourism}</main>`) },
+  });
+  assert.equal(hotel.identity?.status, "unrelated");
+  assert.equal(hotel.identity?.subject, null);
 });

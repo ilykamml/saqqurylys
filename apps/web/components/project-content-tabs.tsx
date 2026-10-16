@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { Language } from "../lib/i18n";
+import { animateMotion } from "./motion";
 
 type ProjectTabId = "overview" | "documents" | "construction" | "history" | "company" | "neighborhood";
 type ProjectTab = { id: ProjectTabId; label: string; content: ReactNode };
@@ -34,13 +35,71 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang }
   const [active, setActive] = useState<ProjectTabId>(fallback);
   const [targetHash, setTargetHash] = useState("");
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
+  const tabList = useRef<HTMLDivElement>(null);
+  const indicator = useRef<HTMLSpanElement>(null);
+  const indicatorAnimation = useRef<Animation | undefined>(undefined);
+  const previous = useRef<ProjectTabId>(fallback);
   const content = useRef<HTMLDivElement>(null);
   const partHref = parts.find(part => part.current)?.href;
+
+  function reserveViewport() {
+    const element = content.current;
+    if (!element) return;
+    // A shorter panel must not shrink the document underneath the current viewport.
+    element.style.minHeight = `${Math.max(0, window.innerHeight - element.getBoundingClientRect().top)}px`;
+  }
+
+  useLayoutEffect(() => () => indicatorAnimation.current?.cancel(), []);
+
+  useLayoutEffect(() => {
+    const list = tabList.current;
+    const line = indicator.current;
+    if (!list || !line) return;
+    const changed = previous.current !== active;
+    const placeIndicator = (travel = false) => {
+      const button = buttons.current[tabs.findIndex(tab => tab.id === active)];
+      if (!button) return;
+      const left = button.offsetLeft;
+      if (travel) {
+        const right = left + button.offsetWidth;
+        if (left < list.scrollLeft) list.scrollLeft = left;
+        else if (right > list.scrollLeft + list.clientWidth) list.scrollLeft = right - list.clientWidth;
+      }
+      const target = button.getBoundingClientRect();
+      const transform = `translateX(${left}px)`;
+      const width = `${target.width}px`;
+      if (!travel && line.style.width === width && line.style.transform === transform) return;
+      const from = line.getBoundingClientRect();
+      indicatorAnimation.current?.cancel();
+      line.style.width = width;
+      line.style.transform = transform;
+      list.dataset.indicatorReady = "true";
+      if (travel && from.width > 0 && target.width > 0) {
+        indicatorAnimation.current = animateMotion(line, [
+          { transform: `translateX(${left + from.left - target.left}px) scaleX(${from.width / target.width})` },
+          { transform },
+        ], { duration: 320, easing: "cubic-bezier(.22,.75,.2,1)" });
+      }
+    };
+    placeIndicator(changed);
+    const forward = tabs.findIndex(tab => tab.id === active) > tabs.findIndex(tab => tab.id === previous.current);
+    const animation = changed && !targetHash ? animateMotion(document.getElementById(`project-panel-${active}`), [
+      { transform: `translateX(${forward ? 18 : -18}px)`, clipPath: forward ? "inset(0 0 0 4%)" : "inset(0 4% 0 0)" },
+      { transform: "translateX(0)", clipPath: "inset(0)" },
+    ], { duration: 320, easing: "cubic-bezier(.22,.75,.2,1)" }) : undefined;
+    previous.current = active;
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => placeIndicator());
+    resize?.observe(list);
+    for (const button of buttons.current) if (button) resize?.observe(button);
+    return () => { resize?.disconnect(); animation?.cancel(); };
+  }, [active, tabs, targetHash]);
 
   useEffect(() => {
     const sync = () => {
       const url = new URL(window.location.href);
-      setActive(hashTab(url.hash) ?? tabs.find(tab => tab.id === url.searchParams.get("tab"))?.id ?? "overview");
+      const next = hashTab(url.hash) ?? tabs.find(tab => tab.id === url.searchParams.get("tab"))?.id ?? "overview";
+      if (next !== previous.current) reserveViewport();
+      setActive(next);
       setTargetHash(url.hash);
     };
     sync();
@@ -65,6 +124,7 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang }
   }, [active, targetHash]);
 
   function select(id: ProjectTabId, hash = "") {
+    if (id !== active) reserveViewport();
     setActive(id);
     setTargetHash(hash);
     const url = new URL(window.location.href);
@@ -100,8 +160,9 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang }
   }
 
   return <div className="project-content-tabs" onClickCapture={onLinkClick}>
-    <div className="detail-nav project-tab-list" role="tablist" aria-label={lang === "kz" ? "Жоба бөлімдері" : "Разделы проекта"}>
-      {tabs.map((tab, index) => <button key={tab.id} ref={element => { buttons.current[index] = element; }} id={`project-tab-${tab.id}`} type="button" role="tab" aria-selected={active === tab.id} aria-controls={`project-panel-${tab.id}`} tabIndex={active === tab.id ? 0 : -1} onClick={() => select(tab.id)} onKeyDown={event => onKeyDown(event, index)}>{tab.label}</button>)}
+    <div ref={tabList} className="detail-nav project-tab-list" role="tablist" aria-label={lang === "kz" ? "Жоба бөлімдері" : "Разделы проекта"}>
+      {tabs.map((tab, index) => <button key={tab.id} ref={element => { buttons.current[index] = element; }} id={`project-tab-${tab.id}`} type="button" role="tab" data-label={tab.label} aria-selected={active === tab.id} aria-controls={`project-panel-${tab.id}`} tabIndex={active === tab.id ? 0 : -1} onClick={() => select(tab.id)} onKeyDown={event => onKeyDown(event, index)}><span>{tab.label}</span></button>)}
+      <span ref={indicator} className="project-tab-indicator" aria-hidden="true" />
     </div>
     {!!parts.length && <nav className="part-switch" aria-label={scopeLabel}><span>{lang === "kz" ? "Мәліметтер" : "Показать сведения"}</span>{parts.map(part => {
       const [path, search = ""] = part.href.split("?");
@@ -109,7 +170,7 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang }
       if (active !== "overview") query.set("tab", active);
       return <Link key={part.href} href={`${path}?${query}`} scroll={false} aria-current={part.current ? "page" : undefined}>{part.label}</Link>;
     })}</nav>}
-    <div ref={content}>
+    <div ref={content} className="project-tab-panels">
       {tabs.map(tab => <div key={tab.id} id={`project-panel-${tab.id}`} className="project-tab-panel" role="tabpanel" aria-labelledby={`project-tab-${tab.id}`} tabIndex={0} hidden={active !== tab.id}>{active === tab.id ? tab.content : null}</div>)}
     </div>
   </div>;

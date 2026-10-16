@@ -34,10 +34,20 @@ function asset(row: AssetRow): ImageAsset {
 
 export async function readImageCollectionContext(projectId: string, sourceId: string, sourceVersionId: string): Promise<{ project: Project; source: Source; metadata: Record<string, unknown> } | null> {
   const result = await getPool().query<{ project: Project; source: Source; metadata: Record<string, unknown> }>(
-    `SELECT p.payload AS project,s.payload AS source,v.payload->'metadata' AS metadata
-     FROM projects p JOIN source_versions v ON v.id=$3 JOIN sources s ON s.id=v.source_id
-     WHERE p.id=$1 AND p.dataset='production' AND p.redirected_to IS NULL
-       AND COALESCE(p.payload->>'synthetic','false') <> 'true' AND s.id=$2`, [projectId, sourceId, sourceVersionId]);
+    `WITH RECURSIVE project_path AS (
+       SELECT id,redirected_to,payload,ARRAY[id] AS visited FROM projects
+       WHERE id=$1 AND dataset='production' AND COALESCE(payload->>'synthetic','false') <> 'true'
+       UNION ALL
+       SELECT p.id,p.redirected_to,p.payload,path.visited || p.id FROM projects p
+       JOIN project_path path ON p.id=path.redirected_to
+       WHERE p.dataset='production' AND COALESCE(p.payload->>'synthetic','false') <> 'true' AND NOT p.id=ANY(path.visited)
+     )
+     SELECT p.payload AS project,s.payload AS source,v.payload->'metadata' AS metadata
+     FROM project_path p JOIN source_versions v ON v.id=$3 JOIN sources s ON s.id=v.source_id
+     WHERE p.redirected_to IS NULL AND s.id=$2 AND (p.id=$1 OR EXISTS (
+       SELECT 1 FROM material_versions mv JOIN material_links link ON link.material_id=mv.material_id
+       WHERE mv.source_version_id=v.id AND link.subject_type='project' AND link.subject_id=p.id AND link.confirmed
+     ))`, [projectId, sourceId, sourceVersionId]);
   return result.rows[0] ?? null;
 }
 
@@ -212,16 +222,37 @@ export async function failImageReview(projectId: string, assetId: string, token:
     WHERE project_id=$1 AND asset_id=$2 AND model=$3 AND policy_version=$4 AND claim_token=$5`,
   [projectId,assetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,token,error]);
 }
+// Redirected IDs remain historical locators. Only a confirmed material link can carry their photos to the canonical project.
+const projectImageScopeSql = `WITH RECURSIVE project_aliases(id) AS (
+  SELECT id FROM projects WHERE id=$1 AND redirected_to IS NULL AND dataset='production'
+    AND COALESCE(payload->>'synthetic','false') <> 'true'
+  UNION
+  SELECT p.id FROM projects p JOIN project_aliases alias ON p.redirected_to=alias.id
+    WHERE p.dataset='production' AND COALESCE(p.payload->>'synthetic','false') <> 'true'
+), canonical_origins AS (
+  SELECT origin.* FROM image_origins origin WHERE origin.project_id IN (SELECT id FROM project_aliases)
+    AND (origin.project_id=$1 OR EXISTS (
+      SELECT 1 FROM material_versions mv JOIN material_links link ON link.material_id=mv.material_id
+      WHERE mv.source_version_id=origin.source_version_id AND link.subject_type='project' AND link.subject_id=$1 AND link.confirmed
+    ))
+), current_reviews AS (
+  SELECT DISTINCT ON (r.asset_id) r.* FROM image_reviews r
+  WHERE r.project_id IN (SELECT id FROM project_aliases) AND r.model=$2 AND r.policy_version=$3 AND r.status='completed'
+    AND (r.project_id=$1 OR EXISTS (SELECT 1 FROM canonical_origins origin WHERE origin.project_id=r.project_id AND origin.asset_id=r.asset_id))
+  ORDER BY r.asset_id,(r.project_id=$1) DESC,(r.relevance='project') DESC,r.updated_at DESC,r.project_id
+)`;
+
 
 export async function readImageReferenceAssets(projectId: string, exceptAssetId: string): Promise<ImageAsset[]> {
-  const result = await getPool().query<AssetRow>(`SELECT ${assetColumns.split(',').map(column => column === 'sequence::text' ? 'a.sequence::text' : `a.${column}`).join(',')}
-    FROM image_assets a JOIN image_reviews r ON r.asset_id=a.id
-    WHERE r.project_id=$1 AND a.id<>$2 AND r.model=$3 AND r.policy_version=$4 AND r.status='completed' AND r.relevance='project'
-      AND EXISTS(SELECT 1 FROM image_origins o JOIN sources s ON s.id=o.source_id
-        WHERE o.asset_id=a.id AND o.project_id=$1 AND o.native_project_gallery AND o.identity_status='matched' AND o.ai_use_permitted
+  const result = await getPool().query<AssetRow>(`${projectImageScopeSql}
+    SELECT ${assetColumns.split(',').map(column => column === 'sequence::text' ? 'a.sequence::text' : `a.${column}`).join(',')}
+    FROM image_assets a JOIN current_reviews r ON r.asset_id=a.id
+    WHERE a.id<>$4 AND r.relevance='project'
+      AND EXISTS(SELECT 1 FROM canonical_origins o JOIN sources s ON s.id=o.source_id
+        WHERE o.asset_id=a.id AND o.native_project_gallery AND o.identity_status='matched' AND o.ai_use_permitted
           AND COALESCE(s.payload->'config'->>'aiUse','true') <> 'false'
           AND (s.adapter_id NOT IN ('telegram-web','google-ads','meta-ads') OR s.payload->'config'->>'aiUse'='true'))
-    ORDER BY r.beauty_score DESC,a.id LIMIT 2`, [projectId,exceptAssetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION]);
+    ORDER BY r.beauty_score DESC,a.id LIMIT 2`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,exceptAssetId]);
   return result.rows.map(asset);
 }
 
@@ -239,8 +270,8 @@ function safeAttributionUrl(value: string): string | null {
 const publicImagePermissionSql = `p.payload->>'identityStatus'='confirmed'
   AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)
   AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
-  AND EXISTS(SELECT 1 FROM image_origins origin JOIN sources source ON source.id=origin.source_id
-    WHERE origin.project_id=p.id AND origin.asset_id=a.id AND origin.public_display_permitted
+  AND EXISTS(SELECT 1 FROM canonical_origins origin JOIN sources source ON source.id=origin.source_id
+    WHERE origin.asset_id=a.id AND origin.public_display_permitted
       AND origin.observed_sha256=a.sha256 AND source.payload->'config'->>'publicDisplay'='true')`;
 
 export interface AcceptedProjectImage {
@@ -263,16 +294,18 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const pageSize = Number.isFinite(requestedSize) ? Math.min(100,Math.max(1,Math.floor(requestedSize))) : 24;
   const parameters = [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION];
-  const where = `r.project_id=$1 AND r.model=$2 AND r.policy_version=$3 AND r.status='completed' AND r.relevance='project'
-    AND p.dataset='production' AND p.redirected_to IS NULL AND COALESCE(p.payload->>'synthetic','false') <> 'true'`;
-  const total = (await getPool().query<{ total: number }>(`SELECT count(*)::integer AS total FROM image_reviews r JOIN projects p ON p.id=r.project_id WHERE ${where}`, parameters)).rows[0]!.total;
+  const where = `r.relevance='project' AND p.id=$1`;
+  const total = (await getPool().query<{ total: number }>(`${projectImageScopeSql}
+    SELECT count(*)::integer AS total FROM current_reviews r JOIN projects p ON p.id=$1 WHERE ${where}`, parameters)).rows[0]!.total;
   const selected = await getPool().query<{ id: string; width: number; height: number; category: ImageReviewVerdict['category']; beauty_score: number; confidence: number; result: ImageReviewResult; publishable: boolean }>(
-    `SELECT a.id,a.width,a.height,r.category,r.beauty_score,r.confidence,r.result,(${publicImagePermissionSql}) AS publishable FROM image_reviews r
-     JOIN projects p ON p.id=r.project_id JOIN image_assets a ON a.id=r.asset_id WHERE ${where}
+    `${projectImageScopeSql}
+     SELECT a.id,a.width,a.height,r.category,r.beauty_score,r.confidence,r.result,(${publicImagePermissionSql}) AS publishable FROM current_reviews r
+     JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id WHERE ${where}
      ORDER BY r.beauty_score DESC,a.id ASC LIMIT $4 OFFSET $5`, [...parameters,pageSize,(page-1)*pageSize]);
   const origins = selected.rows.length ? (await getPool().query<{ asset_id: string; source_id: string; name: string; source_url: string; rights: string; observed_at: Date }>(
-    `SELECT o.asset_id,o.source_id,s.name,o.source_url,s.rights,min(o.observed_at) AS observed_at FROM image_origins o JOIN sources s ON s.id=o.source_id
-     WHERE o.project_id=$1 AND o.asset_id=ANY($2::text[]) GROUP BY o.asset_id,o.source_id,s.name,o.source_url,s.rights ORDER BY o.asset_id,o.source_id,o.source_url`, [projectId,selected.rows.map(row => row.id)])).rows : [];
+    `${projectImageScopeSql}
+     SELECT o.asset_id,o.source_id,s.name,o.source_url,s.rights,min(o.observed_at) AS observed_at FROM canonical_origins o JOIN sources s ON s.id=o.source_id
+     WHERE o.asset_id=ANY($4::text[]) GROUP BY o.asset_id,o.source_id,s.name,o.source_url,s.rights ORDER BY o.asset_id,o.source_id,o.source_url`, [...parameters,selected.rows.map(row => row.id)])).rows : [];
   return { items: selected.rows.map(row => ({ id: row.id, width: row.width, height: row.height, category: row.category,
     beautyScore: row.beauty_score, confidence: row.confidence, reviewedAt: row.result.reviewedAt, publication: row.publishable ? 'public' : 'metadata_only',
     imageUrl: row.publishable ? `/api/images/${encodeURIComponent(projectId)}/${encodeURIComponent(row.id)}` : null,
@@ -283,9 +316,9 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
 /** A visual duplicate's permission cannot publish a different canonical crop or an unlicensed original. */
 export async function readPublicProjectImage(projectId: string, imageId: string): Promise<{ bytes: Uint8Array; mediaType: ImageAsset['mediaType'] } | null> {
   const selected = await getPool().query<{ storage_key: string; media_type: ImageAsset['mediaType'] }>(
-    `SELECT a.storage_key,a.media_type FROM image_reviews r JOIN projects p ON p.id=r.project_id JOIN image_assets a ON a.id=r.asset_id
-     WHERE p.id=$1 AND a.id=$4 AND r.model=$2 AND r.policy_version=$3 AND r.status='completed' AND r.relevance='project'
-       AND p.dataset='production' AND p.redirected_to IS NULL AND COALESCE(p.payload->>'synthetic','false') <> 'true'
+    `${projectImageScopeSql}
+     SELECT a.storage_key,a.media_type FROM current_reviews r JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
+     WHERE a.id=$4 AND r.relevance='project'
        AND ${publicImagePermissionSql} LIMIT 1`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
   const row = selected.rows[0];
   return row ? { bytes: await storage.get(row.storage_key), mediaType: row.media_type } : null;

@@ -142,7 +142,8 @@ export function validateReport(value: unknown, context: AnalysisContext): Analys
     const copied = authoredTexts.some(authored => {
       for (let start = 0; start + 120 <= authored.length; start += 60) {
         const passage = authored.slice(start, start + 120);
-        if (original.includes(passage) && !allowed.some(quote => quote.includes(passage))) return true;
+        // A report-field separator beside a permitted excerpt is not private source wording.
+        if (original.includes(passage) && !allowed.some(quote => quote.includes(passage.trim()))) return true;
       }
       return false;
     });

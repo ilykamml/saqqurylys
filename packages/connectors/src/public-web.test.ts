@@ -336,7 +336,7 @@ test("nearby accommodation references remain candidates instead of confirming th
 
 test("a genuine project remains matched while its separate nearby-accommodation references do not supply project facts", async () => {
   const html = `<title>Cedar Meadow in Astana, near completion</title><main>
-    <p>Cedar Meadow in Astana, ул. Сауран, 17, застройщик ТОО «Northern Habitat», БИН 240140001234, ввод 02.10.2027, стоимость м2 - от 695 000 тг.</p>
+    <p>ЖК Cedar Meadow in Astana, ул. Сауран, 17, застройщик ТОО «Northern Habitat», БИН 240140001234, ввод 02.10.2027, стоимость м2 - от 695 000 тг.</p>
     <p>Apartments near Cedar Meadow in Astana, ул. Сауран, 17, цена от 19 000 тг, ввод 15.12.2031.</p></main>`;
   const { http } = fixture({ bing: () => rss([{ url: projectUrl, title: "Cedar Meadow in Astana", description: projectText }]), pages: { [projectUrl]: { body: html } } });
   const context = { http, settings: { maxQueries: 1 } };
@@ -1126,7 +1126,7 @@ test("redirected corporate observations retain both actual capture origin and or
 
 test("public-web exposes a target row's exact named participant without borrowing a nearby role or private prose", async () => {
   const scope: SourceTarget = { projectId: "project-viva", projectName: "Viva Park", city: "Оскемен" };
-  const html = `<title>Сообщение о строительстве</title><main><p>Оскемен</p>
+  const html = `<title>Сообщение о строительстве</title><main><h1>Долевое строительство в Оскемене</h1>
     <p>Застройщик ТОО «Neighbor Builder» по ЖК «Foreign Park».</p><p>ТОО Cronus Stroy по ЖК Viva Park;</p>
     <p>Оригинальное авторское описание другого проекта.</p></main><footer>ТОО «Footer Company»</footer>`;
   const response = received(projectUrl, html);
@@ -1152,5 +1152,26 @@ test("bounded discovery retains both fetched identity origins ahead of unfetched
     assert.ok(found.nextCursor);
     assert.ok(found.records.every(record => record.document));
     assert.equal(requests.length, 2, "Preserving fetched evidence never purchases attachment or additional developer hops");
+  }
+});
+
+test("public web and document discovery cannot reclassify a namesake hotel as the target ЖК", async () => {
+  const scope: SourceTarget = { projectId: "cedar", projectName: "CEDAR CREST", city: "Оскемен" };
+  const url = "https://example.com/news/tourism-projects";
+  const hotel = '<p>Из аэропорта планируются рейсы в Усть-Каменогорск.</p><p>Строительство ресторана при эко-отеле «Cedar Crest» в селе Кедровое.</p>';
+  for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+    for (const residential of [false, true]) {
+      const { http } = fixture({ pages: { [url]: { body: `<title>Усть-Каменогорск — CEDAR CREST</title><header>Портал Оскемена</header><main>${hotel}${residential ? '<p>В Усть-Каменогорске проверяют ЖК «CEDAR CREST».</p>' : ""}</main>` } } });
+      const context = { http };
+      const found = await adapter.discover({ url, target: scope, limit: 1 }, context);
+      assert.equal(found.access.status, "available");
+      const fetched = await adapter.fetch(found.records[0]!, context);
+      const original = new Uint8Array(fetched.document!.body);
+      const normalized = await adapter.normalize(fetched, context);
+      assert.equal(normalized.identity?.status, residential ? "matched" : "unrelated");
+      assert.deepEqual(normalized.identity?.subject, residential ? { type: "project", id: scope.projectId } : null);
+      assert.ok(normalized.text.includes("эко-отеле"), "The actual namesake context is retained, not deleted to force a match");
+      assert.deepEqual(fetched.document!.body, original);
+    }
   }
 });

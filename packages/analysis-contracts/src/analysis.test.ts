@@ -234,6 +234,31 @@ test("an independently cited public source can authorize text also present in pr
   assert.throws(() => validateReport(fabricated, context), /fabricated or mismatched evidence quote/);
 });
 
+test("whitespace beside an exactly cited public excerpt does not make its wording private", () => {
+  const publicText = "Открытый документ описывает порядок подачи заявления, перечень необходимых приложений, срок рассмотрения обращения и способ получения письменного ответа по результатам проверки.";
+  const privateText = "Редакция отдельно обсудила внутреннюю переписку участников, содержание их обращений и подробности закрытого совещания. Эти дополнительные пояснения не входят в разрешенный публичный фрагмент и не могут воспроизводиться в отчете дословно.";
+  for (const boundary of ["leading", "trailing"] as const) {
+    const { report, context } = reportFixture();
+    context.evidence[0]!.text = publicText;
+    context.readingContexts = [{ materialId: "m1", materialVersionId: "m1-v1", sourceVersionId: "v1", extractionVersion: "article-parser-1", contentHash: "private-hash", sourceUrl: "https://example.test/article", title: "Полная публикация", authors: [], text: `${privateText} ${publicText} ${privateText}` }];
+    report.findings[0]!.evidence = [{ ...citation, quote: publicText, start: 0, end: publicText.length }];
+    // A full 120-character comparison window contains only authorized text and its separator.
+    report.findings[0]!.explanation = boundary === "leading" ? ` ${publicText.slice(0, 119)}` : `${publicText.slice(-119)} `;
+    assert.equal(report.findings[0]!.explanation.length, 120);
+    assert.equal(validateReport(report, context).findings[0]!.explanation, report.findings[0]!.explanation);
+
+    const uncited = structuredClone(report);
+    uncited.findings[0]!.evidence = [];
+    assert.throws(() => validateReport(uncited, context), /reproduces non-public source reading text/);
+    const copied = structuredClone(report);
+    copied.findings[0]!.explanation = `${publicText} ${privateText}`;
+    assert.throws(() => validateReport(copied, context), /reproduces non-public source reading text/);
+    const fabricated = structuredClone(report);
+    fabricated.findings[0]!.evidence[0]!.quote = `${publicText} Несуществующее продолжение.`;
+    assert.throws(() => validateReport(fabricated, context), /fabricated or mismatched evidence quote/);
+  }
+});
+
 test("a validated public legal quotation can overlap private reading without bypassing legal citation checks", () => {
   const { report, context } = reportFixture();
   const lawText = "Стороны обязаны определить порядок исполнения обязательств, сроки предоставления документов и способы направления уведомлений. Согласованные условия доводятся до сведения каждой стороны до подписания договора.";

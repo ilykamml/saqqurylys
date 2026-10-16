@@ -382,11 +382,8 @@ export const neighborhoodAdapter: SourceAdapter = {
         ...(result.snapshot.truncated ? [`${result.snapshot.datasetId}: выборка прервана или достигла лимита; охват частичный.`] : []),
         ...(result.snapshot.missingCoordinates ? [`${result.snapshot.datasetId}: ${result.snapshot.missingCoordinates} городских строк без проверяемых координат.`] : []),
       ])];
-      const partial = results.filter(result => result.snapshot.truncated || result.snapshot.status !== "available")
-        .map(result => `${result.snapshot.datasetId}: частичная выборка`).join("; ");
       const places = results.flatMap(result => result.candidates.map(candidate => ({ ...candidate.place, observedAt,
-        ...(photos.has(candidate.place.id) ? { photo: photos.get(candidate.place.id)! } : {}),
-        details: { ...candidate.place.details, ...(partial ? { "Ограничения": partial } : {}) } })))
+        ...(photos.has(candidate.place.id) ? { photo: photos.get(candidate.place.id)! } : {}) })))
         .sort((a, b) => (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity) || a.id.localeCompare(b.id));
       const capture: NeighborhoodCapture = { schemaVersion: 1, relation: "project_surroundings", projectIdentityClaim: false, projectId: area.target.projectId!, city: area.city,
         center: area.center, radiusMeters: area.radiusMeters, category, status: results.some(result => result.snapshot.status === "available" || result.candidates.length) ? "available" : "unavailable",
@@ -451,25 +448,35 @@ export const neighborhoodAdapter: SourceAdapter = {
       city: capture.city, center, radiusMeters: capture.radiusMeters, category, status: capture.status, observedAt: capture.observedAt,
       places: places as NeighborhoodPlace[], datasets: snapshots, coverageComplete: false,
       limitations: capture.limitations.flatMap(value => { const safe = institutionalText(value); return safe ? [safe] : []; }) };
-    const lines = [fetched.record.title!, `Связь: окружение ЖК ${target.projectId}; учреждения не отождествляются с ЖК.`, `Город: ${neighborhood.city}. Радиус: ${neighborhood.radiusMeters} м; ${center ? "расстояние по прямой" : "точка ЖК не установлена, только город"}.`,
-      ...neighborhood.datasets.map(dataset => `${dataset.sourceName}: версия ${dataset.selectedVersion ?? "не установлена"}; изменение метаданных ${dataset.sourceModifiedAt ?? "не установлено"}; ${dataset.message}`),
-      ...neighborhood.places.map(place => [place.name, place.address, place.distanceMeters === null ? "Расстояние неизвестно" : `${place.distanceMeters} м по прямой`, ...Object.entries(place.details).map(([label, value]) => `${label}: ${value}`)].filter(Boolean).join("\n")), ...neighborhood.limitations];
-    const text = lines.join("\n\n");
+    const hasFacts = neighborhood.places.length > 0;
+    const text = hasFacts ? JSON.stringify({
+      city: neighborhood.city, radiusMeters: neighborhood.radiusMeters,
+      distanceMeasure: center ? "straight_line" : "not_computed", count: neighborhood.places.length,
+      datasetVersions: neighborhood.datasets.filter(dataset => dataset.relevantRows > 0).map(dataset => ({
+        datasetId: dataset.datasetId, version: dataset.selectedVersion, metadataModifiedAt: dataset.sourceModifiedAt,
+      })),
+      places: neighborhood.places.map(place => ({
+        name: place.name, address: place.address, distanceMeters: place.distanceMeters,
+        details: Object.fromEntries(Object.entries(place.details).filter(([label]) => !label.endsWith("(исходное значение)"))),
+      })),
+    }, null, 2) : "";
     const provenance = fetched.record.data?.neighborhoodProvenance as Provenance[] | undefined;
-    const evidence: Provenance[] = provenance?.length ? provenance : neighborhood.datasets.map(dataset => ({ sourceUrl: dataset.queryUrls[0] ?? dataset.versionCatalogueUrl, locator: "json:$", quote: dataset.message }));
+    const evidence: Provenance[] = hasFacts ? provenance ?? [] : [];
     const basis = `${neighborhood.datasets.map(dataset => dataset.metadataUrl ?? dataset.versionCatalogueUrl).join("; ")} — официальные институциональные факты об окружении, не идентичности или строительстве ЖК; статьи 6(4), 8(4): https://adilet.zan.kz/rus/docs/Z960000006_`;
     const significant = { ...neighborhood, observedAt: undefined, places: neighborhood.places.map(({ observedAt: _observedAt, photo, ...place }) => ({
       ...place, ...(photo ? { photo: { ...photo, observedAt: undefined, identityEvidence: Object.fromEntries(Object.entries(photo.identityEvidence).map(([role, item]) => [role, { ...item, contentHash: undefined }])) } } : {}),
     })) };
     return { sourceId: this.id, externalId: fetched.record.externalId, url: fetched.record.url, title: fetched.record.title!, kind: "official_notice", fetchedAt: fetched.document.fetchedAt,
-      ...contentHashes(fetched.document.body, neighborhood, significant), parserVersion: "egov-project-surroundings-2", text,
-      pages: [{ number: 1, text, fragments: [{ text, start: 0, end: text.length, locator: "neighborhood:institutional-facts" }] }], extractionStatus: "ready",
+      ...contentHashes(fetched.document.body, neighborhood, { ...significant, text }), parserVersion: "egov-project-surroundings-3", text,
+      pages: hasFacts ? [{ number: 1, text, fragments: [{ text, start: 0, end: text.length, locator: "neighborhood:institutional-facts" }] }] : [], extractionStatus: "ready",
       dates: [], participants: [], geometries: [], provenance: evidence,
-      identity: { status: "matched", subject: { type: "project", id: target.projectId }, method: "programmatic", evidence,
-        reasons: ["Географическое наблюдение окружения явно заданного ЖК по его исходной точке/городу; это не утверждение, что школа, больница или соцобъект являются ЖК."] },
+      identity: hasFacts ? { status: "matched", subject: { type: "project", id: target.projectId }, method: "programmatic", evidence,
+        reasons: ["Географическое наблюдение окружения явно заданного ЖК по его исходной точке/городу; это не утверждение, что школа, больница или соцобъект являются ЖК."] }
+        : { status: "ambiguous", subject: null, method: "programmatic", evidence: [], reasons: ["В полученной выборке нет строк учреждений для связи с заданным окружением."] },
       metadata: { neighborhood, geographicRelation: { kind: "project_surroundings", projectId: target.projectId, projectIdentityClaim: false }, coverageComplete: false,
         absenceInference: "none", currentStatusInference: "none", attachments: [], imageCandidates: [], publicDisplayPermitted: false, rawPublicDisplay: false,
-        publicFactsPermitted: true, publicFactsBasis: basis, publicProjection: { kind: "facts", text, basis } },
+        publicFactsPermitted: hasFacts, aiUsePermitted: hasFacts, publicFactsBasis: basis,
+        ...(hasFacts ? { publicProjection: { kind: "facts", text, basis } } : {}) },
       warnings: ["incomplete_neighborhood_coverage", ...(neighborhood.datasets.some(dataset => dataset.truncated || dataset.status !== "available") ? ["partial_neighborhood_capture"] : [])] };
   },
 };

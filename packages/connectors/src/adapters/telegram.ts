@@ -125,7 +125,7 @@ async function discoverTelegramChannels(target: SourceTarget, context: Connector
 }
 
 function postIdentity(post: TelegramPost, target: SourceTarget): SourceIdentityMatch {
-  const identity = matchSourceTarget(post.text, target, post.url);
+  const identity = matchSourceTarget(post.text, target, post.url, "publication");
   return !post.text.trim() && post.media.some(media => media.type === "image") ? { ...identity, status: "ambiguous", subject: null,
     reasons: ["В превью есть изображение без извлеченного текста; принадлежность требует проверки самого медиа, а не строки поиска или имени канала."] } : identity;
 }
@@ -137,7 +137,7 @@ function postPublication(post: TelegramPost, target: SourceTarget | undefined, i
   let text = "";
   for (let index = 0; index + 1 < boundaries.length; index += 1) {
     const section = post.text.slice(boundaries[index], boundaries[index + 1]);
-    const local = matchSourceTarget(section, target, post.url);
+    const local = matchSourceTarget(section, target, post.url, "publication");
     text += local.status === "matched" && local.subject?.type === "project" ? section : section.replace(/[^\n]/g, "\uFFFC");
   }
   const facts = extractStructuredFacts({ text, sourceUrl: post.url });

@@ -4,7 +4,7 @@ interface Token { value: string; start: number; end: number }
 interface Span { start: number; end: number }
 
 const STRING_FIELDS = ["projectId", "companyId", "projectName", "city", "address"] as const;
-const LIST_FIELDS = ["projectAliases", "developerNames", "bins", "cadastralNumbers"] as const;
+const LIST_FIELDS = ["projectAliases", "developerNames", "bins", "cadastralNumbers", "sourceUrls"] as const;
 const CITY_GROUPS = [
   ["Усть-Каменогорск", "Усть-Каменогорске", "Усть-Каменогорска", "Өскемен", "Өскеменде", "Оскемен", "Оскемене", "Ускемен", "Oskemen", "Ust Kamenogorsk"],
   ["Астана", "Астане", "Астаны", "Astana", "Нур-Султан", "Нур-Султане", "Нур-Султана", "Nur Sultan"],
@@ -146,8 +146,44 @@ export function projectSearchName(value: string): string {
     .replace(/\s+/gu, " ").trim();
 }
 
+function publicationMentionType(text: string, mention: Span): "residential" | "other" | "unknown" {
+  const before = text.slice(Math.max(0, mention.start - 100), mention.start);
+  const name = text.slice(mention.start, mention.end);
+  const after = text.slice(mention.end, mention.end + 100);
+  const residential = /(?:^|[^\p{L}])(?:МЖК|ЖК|жил(?:ой|ого|ому|ом|ым)\s+комплекс[\p{L}]*|тұрғын\s+үй\s+кешен[\p{L}]*|residential\s+complex)\s*[«"'“„]*\s*$/iu.test(before)
+    || /^(?:МЖК|ЖК|жил(?:ой|ого|ому|ом|ым)\s+комплекс[\p{L}]*)(?!\p{L})/iu.test(name)
+    || /^[»"'”“]*\s*(?:(?:в|in)\s+[\p{L}-]+(?:\s+[\p{L}-]+)?\s*)?[-—–,:]?\s*(?:(?:это|is(?:\s+a)?)\s+)?(?:МЖК|ЖК|жил(?:ой|ого|ому|ом|ым)\s+комплекс[\p{L}]*|(?:mixed[-\s]use\s+)?residential\s+(?:complex|project))(?!\p{L})/iu.test(after);
+  if (residential) return "residential";
+  // Classify the named object, not the article's overall topic: hotels can also discuss a real ЖК.
+  const other = /(?:^|[^\p{L}])(?:(?:эко[-\s]?)?отел[\p{L}]*|гостиниц[\p{L}]*|(?:гостиничн|курортн|туристическ)[\p{L}]*\s+комплекс[\p{L}]*|гор[аыуе]|вершин[\p{L}]*|ТОО|АО|ЖШС|LLP|LLC|JSC|hotel|mountain)\s*[«"'“„]*\s*$/iu.test(before)
+    || /^[»"'”“]*\s*[-—–,:]\s*(?:это\s+)?(?:(?:эко[-\s]?)?отел[\p{L}]*|гостиниц[\p{L}]*|гора|вершин[\p{L}]*|hotel|mountain)(?!\p{L})/iu.test(after);
+  return other ? "other" : "unknown";
+}
+
+function publicationHousingLists(text: string, cities: string[]): { heading: Span; row: Span; matchingCity: boolean }[] {
+  const rows: { heading: Span; row: Span; matchingCity: boolean }[] = [];
+  let cityKeys: Set<string> | undefined;
+  let heading: { span: Span; matchingCity: boolean } | undefined;
+  for (const block of text.matchAll(/[^\n]+/gu)) {
+    const value = block[0].trim();
+    if (!value) continue;
+    const locality = /^(?:долевое|жилищное)\s+строительство\s+в\s+(.{2,80}?)\s*[.:]?$/iu.exec(value);
+    if (locality) {
+      cityKeys ??= new Set(cities.map(city => tokens(city).map(token => token.value).join(" ")));
+      heading = { span: { start: block.index, end: block.index + block[0].length },
+        matchingCity: cityKeys.has(tokens(locality[1]!).map(token => token.value).join(" ")) };
+      continue;
+    }
+    // Only consecutive housing-register rows inherit locality; a new section or ordinary prose ends it.
+    if (!heading || !/^(?:[-–—•*]\s*)?(?:(?:ТОО|АО|ЖШС|LLP|LLC|JSC)(?!\p{L})|застройщик(?!\p{L}))/iu.test(value) ||
+      !/(?:^|[^\p{L}])(?:МЖК|ЖК)(?!\p{L})/iu.test(value)) { heading = undefined; continue; }
+    rows.push({ heading: heading.span, row: { start: block.index, end: block.index + block[0].length }, matchingCity: heading.matchingCity });
+  }
+  return rows;
+}
+
 /** Conservative row/article matching. Exact company identity is not evidence of a particular project. */
-export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: string): SourceIdentityMatch {
+export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: string, context: "record" | "publication" = "record"): SourceIdentityMatch {
   const target = parseTarget(input);
   const evidence: Provenance[] = [];
   const add = (span: Span) => {
@@ -163,6 +199,7 @@ export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: 
   const cities = cityAliases(target.city);
   const targetCities = allSpans(haystack, cities);
   const otherCities = target.city ? CITY_GROUPS.filter((group) => !group.some((name) => cities.includes(name))).flatMap((group) => allSpans(haystack, group)) : [];
+  const housingLists = context === "publication" && target.city && projectMentions.length ? publicationHousingLists(text, cities) : [];
   const addresses = addressEvidence(text, haystack, target.address);
   const developerNames = [...(target.developerNames ?? []), ...(!target.projectId && !target.projectName ? (target.companies ?? []).flatMap((company) => company.names) : [])]
     .map((name) => name.replace(/^\s*(?:ТОО|АО|ЖШС|LLP|LLC|JSC)(?=\s|[«"'])\s*/iu, ""));
@@ -173,13 +210,23 @@ export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: 
     .map(name => name.replace(/^\s*(?:ТОО|АО|ЖШС|LLP|LLC|JSC)(?=\s|[«"'])\s*/iu, "")))]);
   let supported = false;
   let conflicting = false;
+  const otherObjectScopes: Span[] = [];
+  let projectCandidate = false;
   for (const mention of [...projectMentions, ...addresses.exact]) {
     const scope = localSpan(text, mention);
     const local = text.slice(scope.start, scope.end);
+    const projectMention = projectMentions.some((span) => inSpan(span, scope));
+    const objectType = context === "publication" ? publicationMentionType(text, mention) : "unknown";
+    if (objectType === "other") {
+      otherObjectScopes.push(scope); continue;
+    }
+    projectCandidate = true;
     const matchingCity = targetCities.some((span) => inSpan(span, scope));
-    const unnamedLocations = [...local.matchAll(/(?:^|[^\p{L}])(?:в|В|из|Из|городе|города|г\.)\s+([\p{Lu}][\p{L}]{2,}(?:-[\p{Lu}][\p{L}]+)*)/gu)]
+    const housingList = objectType === "residential" ? housingLists.find(list => inSpan(mention, list.row)) : undefined;
+    const unnamedLocations = [...local.matchAll(/(?:^|[^\p{L}])(?:в|В|из|Из|городе|города|селе|села|пос[её]лке|пос[её]лка|г\.)\s+([\p{Lu}][\p{L}]{2,}(?:-[\p{Lu}][\p{L}]+)*)/gu)]
       .filter((match) => !["ТОО", "ЖК", "МЖК", "КЖК", "ВКО", "РК"].includes(match[1]!) && !cities.some((city) => phrases(tokens(match[1]!), city).length) && !names.some((name) => phrases(tokens(name), match[1]!).length));
-    const differentCity = otherCities.some((span) => inSpan(span, scope)) || Boolean(target.city && unnamedLocations.length);
+    const differentCity = otherCities.some((span) => inSpan(span, scope)) || Boolean(target.city && unnamedLocations.length) ||
+      Boolean(housingList && !housingList.matchingCity && !matchingCity);
     const exactAddress = addresses.exact.some((span) => inSpan(span, scope));
     const differentAddress = addresses.conflicting.some((span) => inSpan(span, scope));
     const declaredDeveloper = /(?:застройщик(?:ом|а)?|девелопер(?:ом|а)?|developer)(?!\p{L})\s*(?::|[-—]|является|выступает)?\s*((?:(?:ТОО|АО|ЖШС|LLP|LLC)\s*)?[«"„][^»"“\n]+[»"“]|[^.;\n,]{3,100})/iu.exec(local);
@@ -191,15 +238,19 @@ export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: 
     const differentDeveloper = Boolean(declaredDeveloper && developerNames.length && !developerNames.some((name) => phrases(tokens(declaredDeveloper[1]!), name).length));
     const declaredBins = [...local.matchAll(/(?:БИН|BIN)\s*[:№-]?\s*(\d{12})(?!\d)/giu)];
     const differentBin = Boolean(bins.length && declaredBins.length && !declaredBins.some((match) => bins.includes(match[1]!)));
-    const scopedCity = matchingCity || targetCities.length > 0 && otherCities.length === 0;
-    const specificProject = exactAddress && scopedCity || projectMentions.some((span) => inSpan(span, scope)) && (scopedCity || exactAddress);
+    // Local corroboration needs no repetitive ЖК label; a housing-list heading scopes only its actual consecutive rows.
+    const scopedCity = matchingCity || housingList?.matchingCity || context === "record" && targetCities.length > 0 && otherCities.length === 0;
+    const specificProject = exactAddress && scopedCity || projectMention && (scopedCity || exactAddress);
     if (differentAddress || differentDeveloper || differentBin || differentCity && !matchingCity) {
       conflicting = true; add(scope); continue;
     }
     // Multiple local cities or an unscoped developer name cannot disambiguate a generic ЖК name.
     if (specificProject && !differentCity && target.projectId) {
       supported = true; add(scope);
-      if (!matchingCity && scopedCity) targetCities.forEach(add);
+      if (!matchingCity && scopedCity) {
+        if (housingList?.matchingCity) add(housingList.heading);
+        else targetCities.forEach(add);
+      }
     }
     else add(mention);
   }
@@ -214,7 +265,9 @@ export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: 
     return result("ambiguous", ["A target BIN occurs, but its internal company ID is not uniquely mapped; a project cannot be inferred from its developer alone."]);
   }
   companyNames.forEach(add);
+  otherObjectScopes.forEach(add);
   if (conflicting) return result("unrelated", ["Same-name project has conflicting city, address, developer or BIN in its own source context."]);
+  if (otherObjectScopes.length && !projectCandidate && !companyNames.length) return result("unrelated", ["The same name identifies a non-residential object or company, not the target residential project."]);
   if (projectMentions.length || addresses.exact.length || companyNames.length) return result("ambiguous", ["Name/address candidate lacks enough source-side identifiers to establish the target project or legal entity."]);
   if (!names.length && !target.address && !bins.length && !developerNames.length) return result("ambiguous", ["Target contains no searchable identity identifiers."]);
   return result("unrelated", ["No target project name, exact street/house, company name or BIN occurs in the supplied source text."]);

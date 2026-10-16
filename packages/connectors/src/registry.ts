@@ -13,6 +13,7 @@ import { additionalOpenDataAdapters } from "./adapters/open-data.js";
 import { govPublicationsAdapter } from "./adapters/gov-publications.js";
 import { publicWebSearchAdapter, projectDocumentsAdapter } from "./adapters/public-web.js";
 import { neighborhoodAdapter } from "./adapters/neighborhood.js";
+import { krishaProjectsAdapter } from "./adapters/krisha-projects.js";
 import type { SourceAdapter } from "./types.js";
 
 const adapters = new Map<string, SourceAdapter>();
@@ -36,6 +37,7 @@ export function listAdapters(): SourceAdapter[] {
 
 for (const id of ["homeportal-search", "homeportal-detail", "homeportal-flagged"] as const) registerAdapter(new HomeportalAdapter(id));
 registerAdapter(khcGuaranteeAdapter);
+registerAdapter(krishaProjectsAdapter);
 registerAdapter(documentImportAdapter);
 registerAdapter(createWfsAdapter());
 registerAdapter(telegramPreviewAdapter);

@@ -81,6 +81,30 @@ test('actual persisted descriptors override caller identity assertions and survi
   assert.throws(() => requestedTarget({ projectId: project.id, regionId: 'almaty' }, state), /городу проекта/);
 });
 
+test('automatic cadastral targets retain only stable native Homeportal project provenance, not a growing article list', () => {
+  const { state, project } = fixture();
+  project.cadastralNumbers = ['05-085-091-1463'];
+  project.sourceUrls = [
+    'https://homeportal.kz/ru/projects/1505?from=registry',
+    'https://api.homeportal.kz/api/v1/objects-detail/1505',
+    'https://homeportal.kz/kk/projects/42/',
+    'https://api.homeportal.kz/api/v1/getobjects',
+    'https://homeportal.kz/ru/illegal-objects#1505',
+    'https://homeportal.kz.evil.example/ru/projects/1505',
+    'https://user:private@homeportal.kz/ru/projects/1505',
+    'https://news.example.org/story',
+  ];
+  const target = projectTarget(project);
+  assert.deepEqual(target.sourceUrls, ['https://api.homeportal.kz/api/v1/objects-detail/1505', 'https://api.homeportal.kz/api/v1/objects-detail/42']);
+  assert.deepEqual(target.cadastralNumbers, ['05-085-091-1463']);
+  const queued = queuedRecordSchema.parse(JSON.parse(JSON.stringify(targetRecord({ externalId: 'parcel', url: 'https://map.gov4c.kz/geoserver/wfs' }, target))));
+  assert.deepEqual(sourceTargetFromRecord(queued), target);
+  project.sourceUrls.push('https://news.example.org/another-story', 'https://developer.example.org/projects/1505');
+  assert.deepEqual(projectTarget(project), target, 'Unrelated source growth must not churn identity caches or model context');
+  assert.deepEqual(requestedTarget({ target: { projectId: project.id, sourceUrls: ['https://homeportal.kz/ru/projects/9999'] } }, state)?.target.sourceUrls, target.sourceUrls);
+  assert.equal(sourceTargetSchema.safeParse({ projectId: project.id, sourceUrls: ['https://user:private@homeportal.kz/ru/projects/1505'] }).success, false);
+});
+
 test('target alone and unrelated company news never become a project match', () => {
   const { project, company } = fixture();
   const target = projectTarget(project, [company]);

@@ -658,10 +658,42 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.deepEqual(await runnable(),[],'An operator cancellation must not be revived');
     });
 
-    await t.test('current source AI revocation still denies direct material analysis', async () => {
+    await t.test('current source AI revocation denies direct analysis and removes its evidence from aggregates', async () => {
       await mutateState(state => { state.sources.find(source => source.id === 'official-page')!.config.aiUse = false; }, { scope: { sourceIds: ['official-page'] } });
       await assert.rejects(analysisRepository.readAnalysisContext({ type: 'material', id: derivative.materialId }, [derivative.sourceVersionId]), /ИИ|разреш|доступ/);
-      await assert.rejects(analysisRepository.readAnalysisContext(projectSubject), /ИИ|разреш|доступ/);
+      const context = await analysisRepository.readAnalysisContext(projectSubject);
+      const admitted = new Set(context.sourceVersions.map(version => version.id));
+      assert.ok(!admitted.has(derivative.sourceVersionId));
+      assert.ok(!context.materials.some(material => material.id === derivative.materialId));
+      for (const fragment of context.evidence) assert.ok(admitted.has(fragment.sourceVersionId));
+      for (const reading of context.readingContexts) assert.ok(admitted.has(reading.sourceVersionId));
+      for (const report of [...context.materialReports, ...(context.projectReports ?? []), ...(context.previousReport ? [context.previousReport] : [])]) {
+        for (const versionId of report.source_versions) assert.ok(admitted.has(versionId), 'An old report must not reintroduce a revoked source');
+        for (const finding of report.findings) for (const citation of finding.evidence) assert.ok(admitted.has(citation.sourceVersionId));
+      }
+    });
+
+    await t.test('an exact parcel confirmation replaces an existing candidate without duplicating its immutable capture', async () => {
+      const parcelProject = await createProject(actor, { name: 'Искусственная проверка участка', address: 'Тестовый адрес участка', regionId: 'vko', cityId: 'oskemen', companyId: 'public-scope-company', reason: 'Изолированная проверка повторного сопоставления участка' });
+      const capture = document('official-page', 'parcel-binding-transition', 'Искусственный контур земельного участка.');
+      capture.geometries = [{
+        kind: 'land_parcel', geometry: { type: 'Polygon', coordinates: [[[82.619, 49.917], [82.620, 49.917], [82.620, 49.918], [82.619, 49.918], [82.619, 49.917]]] },
+        crs: 'EPSG:4326', originalCrs: 'EPSG:4326', accuracy: 'official', validation: 'valid', warnings: [],
+        provenance: { sourceUrl: capture.url, locator: 'feature:test-parcel:geometry', quote: 'Искусственный контур земельного участка.' },
+      }];
+      const first = await ingestSourceRecord({ normalized: capture, projectId: parcelProject.id });
+      const candidate = (await getProject(parcelProject.id))!.geometries.find(geometry => geometry.kind === 'land_parcel')!;
+      assert.equal(candidate.relation, 'candidate');
+      const immutableBefore = (await getPool().query('SELECT id,payload FROM source_versions WHERE id=$1', [first.sourceVersionId])).rows;
+
+      capture.geometries[0]!.relation = 'confirmed';
+      const refreshed = await ingestSourceRecord({ normalized: capture, projectId: parcelProject.id });
+      const parcels = (await getProject(parcelProject.id))!.geometries.filter(geometry => geometry.kind === 'land_parcel');
+      assert.equal(parcels.length, 1, 'Refining a binding must not draw two copies of the same parcel');
+      assert.equal(parcels[0]!.id, candidate.id);
+      assert.equal(parcels[0]!.relation, 'confirmed');
+      assert.equal(refreshed.sourceVersionId, first.sourceVersionId);
+      assert.deepEqual((await getPool().query('SELECT id,payload FROM source_versions WHERE id=$1', [first.sourceVersionId])).rows, immutableBefore);
     });
   } finally {
     await closeDatabase?.();
