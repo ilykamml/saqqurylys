@@ -13,8 +13,9 @@ export function externalUrl(value: string | null | undefined): string | null {
 }
 export function sourcedDate(value: SourcedDate | null | undefined, lang: Language, includeProvenance = false): string {
   if (!value) return dictionary(lang).notEstablished;
-  const formatted = value.end ? `${date(value.value, lang)} — ${date(value.end, lang)}` : date(value.value, lang);
-  return includeProvenance && value.provenance ? `${formatted} (${value.provenance})` : formatted;
+  const formatted = value.end ? `${date(value.value, lang, value.timezone)} — ${date(value.end, lang, value.timezone)}` : date(value.value, lang, value.timezone);
+  const zone = value.value?.includes("T") && value.timezone ? ` (${/^[+-]/.test(value.timezone) ? `UTC${value.timezone}` : value.timezone === "Z" ? "UTC" : value.timezone})` : "";
+  return includeProvenance && value.provenance ? `${formatted}${zone} (${value.provenance})` : `${formatted}${zone}`;
 }
 export function catalogueView(project: ProjectSummary, lang: Language): CatalogueItemView {
   return { id: project.id, name: project.name, href: href(`/projects/${encodeURIComponent(project.id)}`, lang), address: project.address, company: project.companyName, companyHref: project.companyId ? href(`/companies/${encodeURIComponent(project.companyId)}`, lang) : null, stage: label(project.stage, lang), score: project.score, zone: project.zone, zoneLabel: label(project.zone, lang), unknownCount: project.unknownCount, highlights: project.highlights, reportDate: date(project.reportAt, lang), updateStatus: label(project.updateStatus, lang), synthetic: project.synthetic, hasCoordinates: project.point !== null };
@@ -44,12 +45,54 @@ export function evidenceViews(materials: Material[], lang: Language, reportId?: 
     }));
   }) : []);
 }
-export function timelineViews(events: TimelineEvent[], lang: Language): TimelineView[] {
+export function timelineViews(events: TimelineEvent[], lang: Language, materials?: Material[]): TimelineView[] {
   const t = dictionary(lang);
-  return events.map(event => ({ id: event.id, title: event.title, description: event.description, date: event.eventDate.value ? sourcedDate(event.eventDate, lang, false) : "", published: event.publishedAt ? date(event.publishedAt, lang) : "", observed: event.observedAt ? date(event.observedAt, lang) : "", scope: event.partIds.join(", "), outcome: events.find(other => other.resolvesEventId === event.id)?.id ?? null,
-    court: event.court ? [event.court.caseNumber, label(event.court.role, lang), event.court.instance, event.court.subject, `${t.outcome}: ${event.court.outcome ?? t.notEstablished}`, `${t.state}: ${event.court.effective === null ? t.notEstablished : label(event.court.effective ? "effective" : "not_effective", lang)}`].join("\n") : null,
-    links: event.materialIds.map(id => ({ href: href(`/materials/${encodeURIComponent(id)}`, lang), label: `${t.material}: ${id}` })),
-  }));
+  return events.map(event => {
+    let publication: SourcedDate | undefined;
+    if (event.publishedAt && materials) for (const id of event.materialIds) {
+      publication = materials.find(material => material.id === id)?.versions.find(version => version.publishedAt.value === event.publishedAt)?.publishedAt;
+      if (publication) break;
+    }
+    return { id: event.id, title: event.title, description: event.description, date: event.eventDate.value ? sourcedDate(event.eventDate, lang, false) : "",
+      published: event.publishedAt ? publication ? sourcedDate(publication, lang) : date(event.publishedAt, lang) : "",
+      observed: event.observedAt ? date(event.observedAt, lang) : "", scope: event.partIds.join(", "), outcome: events.find(other => other.resolvesEventId === event.id)?.id ?? null,
+      court: event.court ? [event.court.caseNumber, label(event.court.role, lang), event.court.instance, event.court.subject, `${t.outcome}: ${event.court.outcome ?? t.notEstablished}`, `${t.state}: ${event.court.effective === null ? t.notEstablished : label(event.court.effective ? "effective" : "not_effective", lang)}`].join("\n") : null,
+      links: event.materialIds.map(id => ({ href: href(`/materials/${encodeURIComponent(id)}`, lang), label: `${t.material}: ${id}` })),
+    };
+  });
+}
+
+export interface ProjectTimelineSource {
+  href: string; label: string; publisher?: string; sourceUrl?: string; quote?: string;
+  extractionStatus?: string; reportStatus?: string; reportHref?: string;
+}
+
+/** Reuse only published, literal evidence from the exact capture represented by this event. */
+export function projectTimelineSources(event: TimelineEvent, materials: Material[], evidence: EvidenceView[], lang: Language, from: string): ProjectTimelineSource[] {
+  return [...new Set(event.materialIds)].map(id => {
+    const material = materials.find(item => item.id === id);
+    if (!material) return { href: href(`/materials/${encodeURIComponent(id)}`, lang, { from }), label: dictionary(lang).material };
+    const quotation = material.rights === "public" ? evidence.find(item => item.quote.trim()
+      && item.quote.length <= MAX_ARTICLE_QUOTATION_CHARACTERS
+      && material.versions.some(version => !isStructuredMaterial(material, version)
+        && version.fragments.some(fragment => fragment.public && fragment.id === item.id && fragment.text.includes(item.quote)
+          && (event.evidenceIds.includes(fragment.id) || version.sourceVersionId === event.id)))) : undefined;
+    const version = material.versions.find(item => quotation && item.fragments.some(fragment => fragment.id === quotation.id))
+      ?? material.versions.find(item => item.fragments.some(fragment => event.evidenceIds.includes(fragment.id)))
+      ?? material.versions.find(item => item.sourceVersionId === event.id)
+      ?? material.versions.find(item => item.id === material.currentVersionId);
+    const target = new URL(quotation?.href ?? href(`/materials/${encodeURIComponent(id)}`, lang, version ? { version: version.id } : {}), "https://catalogue.invalid");
+    target.searchParams.set("from", from);
+    const report = material.report.report;
+    const matchingReport = version && report?.inputVersionIds.includes(version.sourceVersionId) ? report : null;
+    return {
+      href: `${target.pathname}${target.search}${target.hash}`, label: version?.title || material.title,
+      publisher: quotation?.publisher ?? material.sourceName, sourceUrl: externalUrl(quotation?.sourceUrl ?? material.url) ?? undefined,
+      quote: quotation?.quote, extractionStatus: version?.extractionStatus ?? "missing",
+      reportStatus: matchingReport ? material.report.status : ["ready", "stale"].includes(material.report.status) ? "missing" : material.report.status,
+      reportHref: matchingReport ? href(`/reports/${encodeURIComponent(matchingReport.id)}`, lang, { from: `${target.pathname}${target.search}${target.hash}` }) : undefined,
+    };
+  });
 }
 export async function reportView(report: ReportVersion, materials: Material[], lang: Language, partId?: string): Promise<ReportView & { unknownGroups: { texts: string[]; findingIds: string[]; findings: FindingView[] }[] }> {
   const evidence = evidenceViews(materials, lang, report.id);
@@ -103,7 +146,7 @@ export async function reportView(report: ReportVersion, materials: Material[], l
   return {
     summary: report.body.summary, strengths: report.body.strengths, concerns: report.body.concerns, unknowns: unknowns.map(statement => statement.text), contradictions: report.body.contradictions, changes: report.body.changes_since_previous,
     findings, unknownGroups,
-    timeline: timelineViews(report.body.timeline, lang).map((event, index) => ({ ...event, scope: report.body.timeline[index]!.partIds.map(id => snapshot?.parts.find(part => part.id === id)?.name ?? dictionary(lang).notEstablished).join(", "), links: event.links.map((link, materialIndex) => ({ ...link, label: materials.find(material => material.id === report.body.timeline[index]!.materialIds[materialIndex])?.title ?? dictionary(lang).material })) })),
+    timeline: timelineViews(report.body.timeline, lang, materials).map((event, index) => ({ ...event, scope: report.body.timeline[index]!.partIds.map(id => snapshot?.parts.find(part => part.id === id)?.name ?? dictionary(lang).notEstablished).join(", "), links: event.links.map((link, materialIndex) => ({ ...link, label: materials.find(material => material.id === report.body.timeline[index]!.materialIds[materialIndex])?.title ?? dictionary(lang).material })) })),
     coverage: { period: report.body.coverage.period, checkedAt: date(report.body.coverage.checkedAt, lang), earliest: date(report.body.coverage.earliestEventAt, lang), sources: report.body.coverage.checkedSources, gaps: report.body.coverage.gaps },
   };
 }

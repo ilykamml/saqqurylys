@@ -3,6 +3,7 @@ import type { CatalogFilters, CatalogResult, Company, DurableJob, Material, Proj
 import { getPool } from './client.js';
 import { readState } from './state.js';
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
+import { selectProjectLocations } from './project-location.js';
 
 /** Production reads use indexed entity queries, never load a national snapshot or create work. */
 export async function readProject(id:string):Promise<Project|null>{
@@ -10,6 +11,9 @@ export async function readProject(id:string):Promise<Project|null>{
   const result=await getPool().query<{payload:Project;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM projects e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,'production']);
   const row=result.rows[0];if(!row)return null;
   if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
+  const location=(await selectProjectLocations([row.payload])).get(row.payload.id)!;
+  row.payload.point=location.point;
+  if(location.calculatedMarker)row.payload.geometries.push(location.calculatedMarker);
   return row.payload;
 }
 export async function readCompany(id:string):Promise<Company|null>{
@@ -54,6 +58,8 @@ export async function readCatalog(filters:CatalogFilters,admin=false):Promise<Ca
   const count=await getPool().query<{total:string}>(`SELECT count(*) AS total FROM projects p WHERE ${where}`,values);
   const order=filters.sort==='updated_asc'?'p.updated_at ASC,p.id':'p.updated_at DESC,p.id';
   const rows=await getPool().query<{payload:Project}>(`SELECT p.payload FROM projects p WHERE ${where} ORDER BY ${order} LIMIT ${parameter(pageSize)} OFFSET ${parameter((page-1)*pageSize)}`,values);
+  const locations=await selectProjectLocations(rows.rows.map(row=>row.payload));
+  for(const row of rows.rows)row.payload.point=locations.get(row.payload.id)!.point;
   const items=rows.rows.map(({payload:p})=>{const {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset}=p;return {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset};});
   return {items,total:Number(count.rows[0]!.total),page,pageSize,mode:'production'};
 }

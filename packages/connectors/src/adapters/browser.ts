@@ -11,7 +11,7 @@ import { findDirectPaymentOffer } from "../../../analysis-contracts/src/offer-fa
 import type { BrowserAdvertisement, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAdapter, SourceDate, SourceRecord } from "../types.js";
 
 const advertisementSchema: z.ZodType<BrowserAdvertisement> = z.object({
-  id: z.string().min(1).max(200), url: z.string().url(), text: z.string().max(200_000),
+  id: z.string().min(1).max(200), url: z.string().url(), text: z.string().max(200_000), creativeText: z.string().max(200_000).optional(),
   advertiserId: z.string().max(200), advertiserName: z.string().max(500).optional(), destinationUrls: z.array(z.string().url()).max(100),
   firstShownAt: z.string().optional(), lastShownAt: z.string().optional(),
   provenance: z.object({ sourceUrl: z.string().url(), locator: z.string().max(2_048), quote: z.string().max(200_000).optional(),
@@ -93,7 +93,7 @@ async function discoverMetaApi(input: DiscoveryInput, context: ConnectorContext)
       const destinationUrls = [...new Set((ad.ad_creative_link_captions ?? []).flatMap((caption) => {
         try { return [validatePublicUrl(caption.trim()).toString()]; } catch { return []; }
       }))];
-      const advertisement: BrowserAdvertisement = { id: ad.id, url: `https://www.facebook.com/ads/library/?id=${ad.id}`, text,
+      const advertisement: BrowserAdvertisement = { id: ad.id, url: `https://www.facebook.com/ads/library/?id=${ad.id}`, text, ...(text ? { creativeText: text } : {}),
         advertiserId: ad.page_id, ...(ad.page_name ? { advertiserName: ad.page_name } : {}), destinationUrls,
         provenance: { sourceUrl: url.toString(), locator: `json:data[id=${ad.id}]`, quote: text } };
       return { externalId: ad.id, url: advertisement.url, title: ad.ad_creative_link_titles?.[0] ?? (text.slice(0, 120) || ad.id), kind: "advertisement",
@@ -133,6 +133,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
     const url = validatePublicUrl(advertisement.url, hosts);
     validatePublicUrl(advertisement.provenance.sourceUrl, meta ? [...hosts, "graph.facebook.com"] : hosts, 4_096);
     for (const destination of advertisement.destinationUrls) validatePublicUrl(destination);
+    if (advertisement.creativeText && !advertisement.text.includes(advertisement.creativeText)) throw new Error("Текст креатива отсутствует в прочитанном содержимом карточки.");
     const google = url.pathname.match(/^\/advertiser\/([^/]+)\/creative\/([^/]+)\/?$/);
     if (meta ? url.pathname !== "/ads/library/" || url.searchParams.get("id") !== advertisement.id :
       google?.[2] !== advertisement.id || google?.[1] !== advertisement.advertiserId) throw new Error("ID рекламы или рекламодателя не совпадает с URL карточки.");
@@ -239,8 +240,6 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         if (!meta && !selectedAd && context.settings?.fetchCreativeDetails !== false) {
           for (let index = 0; index < records.length; index += 1) {
             const record = records[index]!;
-            const advertisement = advertisements[index]!;
-            if (advertisement.firstShownAt || advertisement.lastShownAt) continue;
             const detail = await this.fetch({ ...record, document: undefined }, context);
             if (detail.access.status === "available" && detail.document) records[index] = detail.record;
             else record.data = { ...record.data, creativeDetailAccess: detail.access };
@@ -314,22 +313,26 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           if (parsed) dates.push({ ...parsed, kind, provenance: { sourceUrl: fetched.document.url, locator: `json:data[id=${apiAd.id}].${field}`, quote: raw! } });
         }
       }
-      const text = advertisement.text;
+      const cardText = advertisement.text;
+      const text = advertisement.creativeText?.trim() ?? "";
       const extractedFacts = extractStructuredFacts({ text, sourceUrl: advertisement.url });
       dates.push(...extractedFacts.dates.filter((date) => !dates.some((existing) => existing.kind === date.kind && existing.value === date.value)));
-      const format = text.match(/(?:^|\n)(?:Формат|Format)\s*:\s*([^\n]+)/i)?.[1] ?? null;
+      const format = cardText.match(/(?:^|\n)(?:Формат|Format)\s*:\s*([^\n]+)/i)?.[1] ?? null;
       const publicName = advertisement.advertiserName && /(?:Товарищество с ограниченной ответственностью|(?:^|[\s"«])(?:ТОО|ЖШС|НАО|АО|АҚ|LLP|JSC)(?:\s|["»]))/iu.test(advertisement.advertiserName) ? advertisement.advertiserName : null;
       const paymentOffer = findDirectPaymentOffer(text);
-      const publicFacts = publicFactualProjection({ sourceUrl: advertisement.url, text, dates, participants: extractedFacts.participants,
-        fields: { creativeId: advertisement.id, advertiserId: advertisement.advertiserId, advertiserName: publicName, country: "KZ", format,
-          identityVerification: identityConfirmed ? "confirmed_account" : "candidate",
-          ...(paymentOffer ? { paymentOffer: { quote: paymentOffer.quote, provenance: { sourceUrl: advertisement.url,
-            locator: `${advertisement.provenance.locator}/text:offset:${paymentOffer.start}-${paymentOffer.end}`, quote: paymentOffer.quote } } } : {}),
-          destinations: advertisement.destinationUrls.map((value) => { const url = new URL(value); return `${url.origin}${url.pathname}`; }).filter((value) => !/(?:\d[\s()-]*){10,}/.test(value)) } });
       const frameText = advertisement.provenance.locator.includes("/frame-dom");
       const ocrText = advertisement.provenance.locator.includes("/ocr:tesseract");
       const payloadText = advertisement.provenance.locator.includes("/preview-payload");
-      const metadataOnly = !meta && !apiAd && !frameText && !ocrText && !payloadText;
+      const metadataOnly = !text;
+      const creativeTextStatus = metadataOnly ? "not_extracted" : ocrText ? "ocr_frame_text" : payloadText ? "preview_payload_text" : frameText ? "frame_dom_text" : "source_text";
+      const imageCandidates = apiAd ? [] : extractAdvertisementImageCandidates(decodeText(fetched.document.body), fetched.document.url, advertisement);
+      const creativeImageStatus = imageCandidates.length ? "source_candidates" : "not_extracted";
+      const publicFacts = publicFactualProjection({ sourceUrl: advertisement.url, text, dates, participants: extractedFacts.participants,
+        fields: { creativeId: advertisement.id, advertiserId: advertisement.advertiserId, advertiserName: publicName, country: "KZ", format,
+          identityVerification: identityConfirmed ? "confirmed_account" : "candidate", creativeTextStatus, creativeImageStatus,
+          ...(paymentOffer ? { paymentOffer: { quote: paymentOffer.quote, provenance: { sourceUrl: advertisement.url,
+            locator: `${advertisement.provenance.locator}/text:offset:${paymentOffer.start}-${paymentOffer.end}`, quote: paymentOffer.quote } } } : {}),
+          destinations: advertisement.destinationUrls.map((value) => { const url = new URL(value); return `${url.origin}${url.pathname}`; }).filter((value) => !/(?:\d[\s()-]*){10,}/.test(value)) } });
       const captureLimitations = typeof fetched.record.data?.captureLimitations === "string" ? fetched.record.data.captureLimitations : null;
       const detailAccess = z.object({ status: z.string(), message: z.string() }).safeParse(fetched.record.data?.creativeDetailAccess);
       const semantic = { id: advertisement.id, text, advertiserId: advertisement.advertiserId, advertiserName: advertisement.advertiserName ?? null,
@@ -337,19 +340,22 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), ...(apiAd ? { apiFields: apiAd } : {}) };
       const target = sourceTargetFromRecord(fetched.record);
       return { sourceId: id, externalId: advertisement.id, url: advertisement.url, title: fetched.record.title ?? `${meta ? "Meta Ads Library" : "Google Ads Transparency"} — объявление ${advertisement.id}`,
-        kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "advertising-5", text,
+        kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "advertising-6", text,
         pages: [{ number: 1, text, fragments: text ? [{ text, start: 0, end: text.length, locator: advertisement.provenance.locator }] : [] }],
-        extractionStatus: text && !metadataOnly ? "ready" : "partial", dates, participants: extractedFacts.participants, geometries: [], provenance: [advertisement.provenance],
-        imageCandidates: apiAd ? [] : extractAdvertisementImageCandidates(decodeText(fetched.document.body), fetched.document.url, advertisement),
-        ...(target ? { identity: matchSourceTarget(`${text}\n\n${advertisement.advertiserName ?? ""}`, target, advertisement.url, "publication") } : {}),
-        metadata: { ...semantic, ...publicFacts, sourceUrl: fetched.document.url, adUrl: advertisement.url, format, identityVerification: identityConfirmed ? "confirmed_account" : "candidate", verifiedFilters: fetched.record.data?.verifiedFilters,
+        extractionStatus: text ? "ready" : "partial", dates, participants: extractedFacts.participants, geometries: [], provenance: [advertisement.provenance],
+        imageCandidates,
+        ...(target ? { identity: text ? matchSourceTarget(text, target, advertisement.url, "publication") :
+          { status: "ambiguous" as const, subject: null, method: "programmatic" as const, evidence: [], reasons: ["Текст креатива недоступен; имя и местонахождение рекламного аккаунта не подтверждают связь с ЖК."] } } : {}),
+        metadata: { ...semantic, ...publicFacts, cardText, sourceUrl: fetched.document.url, adUrl: advertisement.url, format, identityVerification: identityConfirmed ? "confirmed_account" : "candidate", verifiedFilters: fetched.record.data?.verifiedFilters,
           target: target ?? null, transport: apiAd ? "meta-library-api" : "browser", destinationStatus: advertisement.destinationUrls.length ? "disclosed" : "not_disclosed",
           ...(fetched.record.data?.advertiserSearch ? { advertiserSearch: advertiserSearchSchema.parse(fetched.record.data.advertiserSearch) } : {}),
-          creativeTextStatus: metadataOnly ? "not_extracted" : ocrText ? "ocr_frame_text" : payloadText ? "preview_payload_text" : frameText ? "frame_dom_text" : "source_text",
+          creativeTextStatus, creativeImageStatus,
           ...(!meta ? { videoTranscript: false } : {}), ...(ocrText ? { ocrEngine: "tesseract" } : {}), creativeDetailAccess: detailAccess.success ? detailAccess.data : null, captureLimitations,
           aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: context?.permissions?.publicDisplay === true, fullArchive: false },
         warnings: [...coverage.limitations, ...(apiAd ? [META_API_LIMITATION] : []), ...(!identityConfirmed ? ["ID рекламодателя не подтвержден: его имя и ID сами по себе не подтверждают связь с компанией или ЖК. Текстовая привязка материала проверяется отдельно."] : []),
-          ...(metadataOnly ? ["Извлечены поля библиотеки; текст медийного креатива не получен. Для разрешенного Google preview нужны source-specific browser.resourceHosts: displayads-formats.googleusercontent.com и tpc.googlesyndication.com; дополнительные узлы не разрешаются автоматически."] : []),
+          ...(metadataOnly ? ["Извлечены только поля рекламной библиотеки; текст самого креатива не получен. Метаданные не считаются полным содержимым объявления."] : []),
+          ...(!imageCandidates.length ? [apiAd ? "Выбранные поля Meta Ads Library API не содержат изображения креатива." : "Прямое изображение или постер выбранного креатива не извлечены; наличие карточки не подтверждает получение медиа."] :
+            ["Найдены исходные URL изображения или постера; загрузка, связь с ЖК и право показа проверяются отдельно существующим сборщиком изображений."]),
           ...(ocrText ? ["OCR относится только к видимому кадру/постеру креатива; полное видео и звук не расшифрованы."] : []),
           ...(captureLimitations ? [captureLimitations] : []),
           ...(fetched.record.data?.advertiserSearch ? ["Поиск по имени ограничен первым найденным аккаунтом и не устанавливает принадлежность остальных аккаунтов."] : []),

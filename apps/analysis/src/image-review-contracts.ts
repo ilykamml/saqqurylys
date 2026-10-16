@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { SourceImageCandidate } from '../../../packages/connectors/src/types.js';
 
 export const IMAGE_REVIEW_MODEL = 'gpt-6-luna';
-export const IMAGE_REVIEW_POLICY_VERSION = 'image-review-1';
+export const IMAGE_REVIEW_POLICY_VERSION = 'image-review-2';
 
 export interface ImageReviewInput {
   image: { bytes: Uint8Array; mediaType: 'image/jpeg' };

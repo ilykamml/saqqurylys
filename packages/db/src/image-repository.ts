@@ -79,8 +79,13 @@ export async function persistImageCandidateJob(input: {
       VALUES($1,'production',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT(idempotency_key) DO NOTHING`,
     [j.id,j.kind,j.status,j.idempotencyKey,j.subject?.type,j.subject?.id,j.sourceId,j.regionId,j.inputVersionIds,j.attempts,j.maxAttempts,j.progress,
       j.stage,j.error,j.createdAt,j.startedAt,j.finishedAt,j.nextRunAt,j.cancelRequested,j.dependencies,j.costUsd,JSON.stringify(j)]);
-    const previous = (await client.query<{ asset_id: string | null; observed_sha256: string | null; status: string }>(
-      'SELECT asset_id,observed_sha256,status FROM image_origins WHERE job_id=$1 ORDER BY id LIMIT 1', [j.id])).rows[0];
+    const previous = (await client.query<{ asset_id: string | null; observed_sha256: string | null; public_display_permitted: boolean; status: string }>(
+      'SELECT asset_id,observed_sha256,public_display_permitted,status FROM image_origins WHERE job_id=$1 ORDER BY id LIMIT 1', [j.id])).rows[0];
+    if (!input.publicDisplayPermitted) {
+      await client.query(`UPDATE image_origins SET public_display_permitted=false
+        WHERE project_id=$1 AND source_id=$2 AND source_version_id=$3 AND image_url=ANY($4::text[])`,
+      [input.projectId,j.sourceId,input.sourceVersionId,input.candidates.map(candidate => candidate.url)]);
+    }
     for (const candidate of input.candidates) {
       const id = `image-origin-${createHash('sha256').update(JSON.stringify([j.id,candidate.url,candidate.provenance])).digest('hex')}`;
       await client.query(`INSERT INTO image_origins(id,job_id,project_id,source_id,source_version_id,asset_id,source_url,image_url,provenance,placement,
@@ -89,7 +94,7 @@ export async function persistImageCandidateJob(input: {
       [id,j.id,input.projectId,j.sourceId,input.sourceVersionId,previous?.asset_id ?? null,candidate.provenance.sourceUrl || input.sourceUrl,candidate.url,
         JSON.stringify(candidate.provenance),candidate.placement,candidate.caption ?? null,candidate.alt ?? null,candidate.author ?? null,candidate.width ?? null,
         candidate.height ?? null,input.identityStatus,input.nativeProjectGallery && candidate.placement === 'project_gallery',input.aiUsePermitted,
-        input.publicDisplayPermitted,previous?.observed_sha256 ?? null,previous?.status ?? 'queued',input.observedAt]);
+        input.publicDisplayPermitted,previous?.public_display_permitted || !input.publicDisplayPermitted ? previous?.observed_sha256 ?? null : null,previous?.status ?? 'queued',input.observedAt]);
     }
     return inserted.rowCount === 1;
   });
@@ -123,7 +128,7 @@ export interface CanonicalImageResult {
 
 /** Scan and geometric verification are outside the lock. Under the lock, a changed tail causes another optimistic scan. */
 export async function saveCanonicalImage(input: {
-  bytes: Uint8Array; mediaType: ImageAsset['mediaType']; originIds: string[];
+  bytes: Uint8Array; mediaType: ImageAsset['mediaType']; originIds: string[]; anonymous: boolean;
 }, signal?: AbortSignal): Promise<CanonicalImageResult> {
   if (!input.originIds.length) throw new Error('Изображение должно иметь сохранённое происхождение');
   const hash = createHash('sha256').update(input.bytes).digest('hex');
@@ -175,8 +180,8 @@ export async function saveCanonicalImage(input: {
       }
       await client.query(`INSERT INTO image_asset_hashes(sha256,asset_id,match_method,match_score) VALUES($1,$2,$3,$4) ON CONFLICT(sha256) DO NOTHING`,
         [hash,canonical.id,method,score]);
-      await client.query(`UPDATE image_origins SET asset_id=$2,observed_sha256=$3,status='stored',error=NULL,updated_at=now() WHERE id=ANY($1::text[])`,
-        [input.originIds,canonical.id,hash]);
+      await client.query(`UPDATE image_origins SET asset_id=$2,observed_sha256=$3,public_display_permitted=public_display_permitted AND $4,
+        status='stored',error=NULL,updated_at=now() WHERE id=ANY($1::text[])`, [input.originIds,canonical.id,hash,input.anonymous]);
       return { asset: canonical, duplicate, method, score };
     });
     if (decision) return decision;
@@ -272,7 +277,10 @@ const publicImagePermissionSql = `p.payload->>'identityStatus'='confirmed'
   AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
   AND EXISTS(SELECT 1 FROM canonical_origins origin JOIN sources source ON source.id=origin.source_id
     WHERE origin.asset_id=a.id AND origin.public_display_permitted
-      AND origin.observed_sha256=a.sha256 AND source.payload->'config'->>'publicDisplay'='true')`;
+      AND origin.observed_sha256=a.sha256 AND source.enabled
+      AND COALESCE(source.payload->'config'->>'publicImages','true') <> 'false'
+      AND EXISTS(SELECT 1 FROM material_versions mv JOIN material_links link ON link.material_id=mv.material_id
+        WHERE mv.source_version_id=origin.source_version_id AND link.subject_type='project' AND link.subject_id=p.id AND link.confirmed))`;
 
 export interface AcceptedProjectImage {
   id: string;

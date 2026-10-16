@@ -2,16 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createAdvertisingAdapter } from "./adapters/browser.js";
 import { parseGoogleCreativePayload } from "./playwright.js";
+import { prepareIdentityInput, validateIdentityDecision } from "../../../apps/analysis/src/identity.js";
 import type { BrowserAdvertisement, BrowserCaptureResult, ConnectorContext, HttpClient, HttpRequestOptions, SourceAccess, SourceTarget } from "./types.js";
 
 const capturedAt = "2026-10-15T09:00:00Z";
 
 function advertisement(source: "meta-ads" | "google-ads"): BrowserAdvertisement {
   const meta = source === "meta-ads";
+  const text = "ЖК Сынақ. Условия приобретения указаны рекламодателем.";
   return {
     id: meta ? "123456" : "CR123456", advertiserId: meta ? "987654" : "AR987654", advertiserName: "Проверяемый рекламодатель",
     url: meta ? "https://www.facebook.com/ads/library/?id=123456" : "https://adstransparency.google.com/advertiser/AR987654/creative/CR123456?region=KZ",
-    text: "ЖК Сынақ. Условия приобретения указаны рекламодателем.", destinationUrls: ["https://example.com/project"],
+    text, creativeText: text, destinationUrls: ["https://example.com/project"],
     firstShownAt: "02.10.2026", lastShownAt: "дата не раскрыта",
     provenance: { sourceUrl: meta ? "https://www.facebook.com/ads/library/?country=KZ&q=Сынақ" : "https://adstransparency.google.com/?region=KZ&domain=example.com", locator: "html:article:nth-of-type(1)", quote: "ЖК Сынақ. Условия приобретения указаны рекламодателем." },
   };
@@ -278,7 +280,7 @@ test("Google discovery acquires creative detail before queueing and preserves th
   context.browser = { securityPolicy: "public-network-only", async capture(input) {
     captures += 1;
     const ad = { ...advertisement("google-ads"), text: captures === 1 ? "Компания Сынақ" : "Компания Сынақ\nПоследний показ: 15 окт. 2026 г.",
-      firstShownAt: undefined, lastShownAt: captures === 1 ? undefined : "15 окт. 2026 г.",
+      creativeText: undefined, firstShownAt: undefined, lastShownAt: captures === 1 ? undefined : "15 окт. 2026 г.",
       provenance: { sourceUrl: input.url, locator: captures === 1 ? "html:creative-preview" : "html:creative-detail" } };
     return { finalUrl: input.url, html: `<main>capture ${captures}</main>`, capturedAt, verifiedFilters: { country: "KZ" }, records: [ad],
       access: { status: "available", message: "Captured", checkedAt: capturedAt } };
@@ -308,7 +310,7 @@ test("Google metadata survives detail denial without claiming the media creative
   context.browser = { securityPolicy: "public-network-only", async capture(input) {
     captures += 1;
     return { finalUrl: input.url, html: "<main>Advertiser metadata</main>", capturedAt, verifiedFilters: { country: "KZ" },
-      records: [{ ...advertisement("google-ads"), firstShownAt: undefined, lastShownAt: undefined }],
+      records: [{ ...advertisement("google-ads"), creativeText: undefined, firstShownAt: undefined, lastShownAt: undefined }],
       access: captures === 1 ? { status: "available", message: "Listing", checkedAt: capturedAt } : { status: "forbidden", message: "HTTP 403", checkedAt: capturedAt } };
   } };
   const result = await adapter.discover({ domain: "example.com", limit: 1 }, context);
@@ -341,6 +343,7 @@ test("creative payload and OCR remain candidate evidence and publish only select
     const adapter = createAdvertisingAdapter("google-ads");
     const ad = advertisement("google-ads");
     ad.text = "Формат: Видео\nСамый красивый дом. Цена: 500 000 ₸/м². Первоначальный взнос: 30%. ИИН 000101300001. Телефон +7 777 111 22 33.";
+    ad.creativeText = ad.text;
     ad.provenance.locator += marker;
     const context = permittedContext("google-ads", { records: [ad] });
     context.confirmedAdvertiserIds = [];
@@ -371,6 +374,7 @@ test("creative text distinguishes a namesake hotel and advertiser city from an a
     const ad = { ...advertisement("google-ads"), advertiserName: "Новости Оскемена",
       text: `Эко-отель «Cedar Crest» строится в селе Кедровое. Авиарейс из Оскемена.
         ${residential ? "В Оскемене строится ЖК «Cedar Crest» на 180 квартир." : ""}` };
+    ad.creativeText = ad.text;
     const context = permittedContext("google-ads", { records: [ad] });
     const discovered = await adapter.discover({ domain: "example.com", target }, context);
     const normalized = await adapter.normalize(await adapter.fetch(discovered.records[0]!, context), context);
@@ -418,4 +422,87 @@ test("Google name results cannot switch query, account, country or invent a veri
     assert.notEqual(result.access.status, "available");
     assert.deepEqual(result.records, []);
   }
+});
+
+test("account metadata never becomes creative text or source passages for project attribution", async () => {
+  const target: SourceTarget = { projectId: "project-synaq", projectName: "Сынақ", city: "Астана" };
+  const cardText = "Рекламодатель ЖК Сынақ, Астана.\nFirst shown: 2 Oct 2026.\n" + "Данные рекламного аккаунта. ".repeat(5);
+  for (const source of ["google-ads", "meta-ads"] as const) {
+    const ad = { ...advertisement(source), text: cardText, creativeText: undefined };
+    const context = permittedContext(source, { records: [ad] });
+    context.permissions!.aiUse = true;
+    const adapter = createAdvertisingAdapter(source);
+    const discovered = await adapter.discover({ ...(source === "google-ads" ? { domain: "example.com" } : { query: "Сынақ" }), target, limit: 1 }, context);
+    const normalized = await adapter.normalize(await adapter.fetch(discovered.records[0]!, context), context);
+    assert.equal(normalized.text, "");
+    assert.equal(normalized.pages[0]!.text, "");
+    assert.deepEqual(normalized.pages[0]!.fragments, []);
+    assert.equal(normalized.metadata.cardText, cardText);
+    assert.equal(normalized.extractionStatus, "partial");
+    assert.equal(normalized.metadata.creativeTextStatus, "not_extracted");
+    assert.equal(normalized.metadata.creativeImageStatus, "not_extracted");
+    assert.equal(normalized.identity?.status, "ambiguous");
+    assert.deepEqual(normalized.identity?.evidence, []);
+    const identityInput = prepareIdentityInput(normalized, target, { maxMaterialCharacters: 10_000, maxInputTokens: 10_000 });
+    assert.deepEqual(identityInput.passages, []);
+    assert.throws(() => validateIdentityDecision({ status: "matched", subject: { type: "project", id: target.projectId },
+      reasons: ["Имя и город аккаунта совпали"], evidence: [{ passageId: "p1", quote: cardText }] }, identityInput), /отсутствует в тексте источника/);
+    const projection = normalized.metadata.publicProjection as { text: string };
+    assert.equal(JSON.parse(projection.text).creativeTextStatus, "not_extracted");
+    assert.doesNotMatch(projection.text, /Данные рекламного аккаунта/);
+  }
+});
+
+test("creative-only normalization keeps exact project evidence and excludes advertiser geography", async () => {
+  const target: SourceTarget = { projectId: "project-synaq", projectName: "Сынақ", city: "Астана" };
+  const creativeText = "В Астане строится ЖК «Сынақ» на 180 квартир.";
+  for (const source of ["google-ads", "meta-ads"] as const) {
+    const cardText = `Рекламодатель Сынақ. Алматы.\nSponsored\n${creativeText}\nLearn More`;
+    const ad = { ...advertisement(source), advertiserName: "Сынақ Алматы", text: cardText, creativeText };
+    const context = permittedContext(source, { records: [ad] });
+    const adapter = createAdvertisingAdapter(source);
+    const discovered = await adapter.discover({ ...(source === "google-ads" ? { domain: "example.com" } : { query: "Сынақ" }), target, limit: 1 }, context);
+    const normalized = await adapter.normalize(await adapter.fetch(discovered.records[0]!, context), context);
+    assert.equal(normalized.text, creativeText);
+    assert.equal(normalized.pages[0]!.fragments[0]!.text, creativeText);
+    assert.equal(normalized.metadata.cardText, cardText);
+    assert.equal(normalized.identity?.status, "matched");
+    assert.ok(normalized.identity!.evidence.every((evidence) => !!evidence.quote && creativeText.includes(evidence.quote)));
+    assert.doesNotMatch(normalized.text, /Алматы|Sponsored|Learn More/);
+  }
+});
+
+test("disclosed listing dates do not suppress acquiring the actual Google creative", async () => {
+  const adapter = createAdvertisingAdapter("google-ads");
+  const creativeText = "В Астане строится ЖК «Сынақ» на 180 квартир.";
+  const target: SourceTarget = { projectId: "project-synaq", projectName: "Сынақ", city: "Астана" };
+  const context = permittedContext("google-ads");
+  let captures = 0;
+  context.browser = { securityPolicy: "public-network-only", async capture(input) {
+    captures += 1;
+    const detail = new URL(input.url).pathname.includes("/creative/");
+    const ad = { ...advertisement("google-ads"), text: detail ? `Рекламодатель в Алматы.\n${creativeText}` : "Первый показ: 02.10.2026",
+      creativeText: detail ? creativeText : undefined, provenance: { sourceUrl: input.url, locator: detail ? "html:creative-detail/frame-dom" : "html:creative-preview" } };
+    return { finalUrl: input.url, html: "<main>Source-owned card</main>", capturedAt, verifiedFilters: { country: "KZ" }, records: [ad],
+      access: { status: "available", message: "Source capture", checkedAt: capturedAt } };
+  } };
+  const normalized = [];
+  for (let run = 0; run < 2; run += 1) {
+    const result = await adapter.discover({ domain: "example.com", target, limit: 1 }, context);
+    normalized.push(await adapter.normalize(await adapter.fetch(result.records[0]!, context), context));
+  }
+  assert.equal(captures, 4);
+  assert.equal(normalized[0]!.text, creativeText);
+  assert.equal(normalized[0]!.identity?.status, "matched");
+  assert.equal(normalized[0]!.extractionStatus, "ready");
+  assert.equal(normalized[0]!.externalId, "CR123456");
+  assert.equal(normalized[1]!.externalId, normalized[0]!.externalId);
+  assert.equal(normalized[1]!.significantHash, normalized[0]!.significantHash);
+});
+
+test("a supplied creative body must occur in the captured native card, not an unrelated replacement", async () => {
+  const ad = { ...advertisement("meta-ads"), creativeText: "Непрочитанный другой ЖК" };
+  const result = await createAdvertisingAdapter("meta-ads").discover({ query: "Сынақ" }, permittedContext("meta-ads", { records: [ad] }));
+  assert.equal(result.access.status, "error");
+  assert.deepEqual(result.records, []);
 });

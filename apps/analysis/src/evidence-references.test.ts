@@ -392,13 +392,14 @@ test('model output inherits the exact task subject, restores canonical tool refe
   const source = context.evidence[0]!;
   const prepared: PreparedAnalysis = { context, facts: [], excerpts: [source], readingContexts: [], relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
   const request = { jobId: 'job', subject: context.subject, sourceVersionIds: [source.sourceVersionId], rulesVersion: 'rules', analysisVersion: 'analysis' };
-  const empty = { findings: [], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  const emptyNarrative = { findings: [], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
     coverage: { checked_source_version_ids: [source.sourceVersionId], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  const empty = { ...emptyNarrative, quotations: { q0: [] } };
   const { outputSchema } = buildAnalysisTurn(request, prepared);
   assert.equal(outputSchema.safeParse(empty).success, true);
   const emptyResult = await restoreAnalysisNarrative(request, prepared, empty, undefined);
   assert.equal(emptyResult.success, true);
-  if (emptyResult.success) assert.deepEqual(emptyResult.data, empty);
+  if (emptyResult.success) assert.deepEqual(emptyResult.data, emptyNarrative);
   for (const selected of [reference(source, 0, source.text.length), `e0:0:${source.text.length}`]) {
     const finding = { id: 'source', type: 'source_fact', event_at: null, title: 'Сообщение редакции', explanation: source.text,
       legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: [selected] } };
@@ -416,4 +417,43 @@ test('model output inherits the exact task subject, restores canonical tool refe
     assert.equal((await restoreAnalysisNarrative(request, prepared, obsolete, undefined)).success, false);
     await assert.rejects(restoreAnalysisNarrative(request, prepared, { ...wire, findings: [{ ...finding, support: { scope: context.scope, evidence: [`e0:0:${source.text.length + 1}`] } }] }, undefined), /outside/);
   }
+});
+
+test('a model cannot multiply news quotations across findings or spend more than the remaining publication allowance', async () => {
+  const context = articleContext();
+  context.readingContexts[0]!.quotationPolicy!.remainingCharacters = 294;
+  const reading = context.readingContexts[0]!;
+  const prepared: PreparedAnalysis = { context, facts: [], excerpts: context.evidence, readingContexts: [{ ...reading, truncated: false }],
+    relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
+  const request = { jobId: 'job', subject: context.subject, sourceVersionIds: ['capture'], rulesVersion: 'rules', analysisVersion: 'analysis' };
+  const quotation = (quote: string) => ({ readingReference: articleReadingReference(reading), quote });
+  for (const selected of [
+    Array.from({ length: 5 }, (_, index) => quotation(meaningfulQuote.slice(index, index + 20))),
+    [quotation(meaningfulQuote.slice(0, 73))],
+  ]) {
+    const wire = { quotations: { q0: selected }, findings: [
+      { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
+        legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
+    ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+    coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+    const restored = await restoreAnalysisNarrative(request, prepared, wire, async () => {
+      assert.fail('Invalid quotation plans must be rejected before any publication');
+    });
+    assert.equal(restored.success, false);
+  }
+});
+
+test('a finding cannot cite an unselected quotation slot even when the article is allowed', async () => {
+  const context = articleContext();
+  const prepared: PreparedAnalysis = { context, facts: [], excerpts: context.evidence, readingContexts: [],
+    relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
+  const request = { jobId: 'job', subject: context.subject, sourceVersionIds: ['capture'], rulesVersion: 'rules', analysisVersion: 'analysis' };
+  const wire = { quotations: { q0: [] }, findings: [
+    { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
+      legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
+  ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  await assert.rejects(restoreAnalysisNarrative(request, prepared, wire, async () => {
+    assert.fail('An unselected quotation cannot be published');
+  }), /Quotation q0:0 was not selected/);
 });

@@ -8,6 +8,9 @@ import pg from 'pg';
 import { requireDatabaseUrl } from '../../config/src/index.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import { createSources } from '../../domain/src/sources.js';
+import { createRegions } from '../../domain/src/demo.js';
+import { pdfFixture } from '../../connectors/src/test-support/pdf.js';
+import { capturePublicDocumentPermission } from '../../connectors/src/public-documents.js';
 
 function document(sourceId: string, externalId: string, text: string, metadata: Record<string, unknown>): NormalizedSourceRecord {
   const hash = createHash('sha256').update(text).digest('hex');
@@ -37,10 +40,13 @@ test('collection permissions survive storage, direct analysis and changed public
     const { mutateState } = await import('./state.js');
     const { ingestSourceRecord, saveMaterialExtraction } = await import('./ingest.js');
     const { analysisRepository } = await import('./analysis-repository.js');
-    const { getMaterial, getPublicMaterialFile } = await import('./service.js');
+    const { getMaterial, getPublicMaterialFile, getProject } = await import('./service.js');
     closeDatabase = close;
     await migrate();
-    await mutateState(state => { state.sources.push(...createSources().map(source => ({ ...source, coverage: [], config: { ...source.config, publicDisplay: true, aiUse: true } }))); }, { forceDatabase: true });
+    await mutateState(state => {
+      state.regions.push(...createRegions());
+      state.sources.push(...createSources().map(source => ({ ...source, coverage: [], config: { ...source.config, publicDisplay: true, aiUse: true } })));
+    }, { forceDatabase: true });
 
     for (const sourceId of ['google-ads', 'meta-ads', 'telegram-web', 'official-page']) await t.test(`${sourceId}: denied text cannot be queued or read for direct analysis`, async () => {
       const normalized = document(sourceId, `denied-${sourceId}`, 'Этот искусственный текст запрещено передавать модели.', { aiUsePermitted: false });
@@ -94,6 +100,116 @@ test('collection permissions survive storage, direct analysis and changed public
       const publicFile = await getPublicMaterialFile(first.materialId, retainedPublic.id);
       assert.ok(publicFile);
       assert.equal(Buffer.from(publicFile.bytes).toString('utf8'), publicDocument.text);
+    });
+
+    await t.test('a public official PDF is served by exact bytes and filename independently of HTML rights, with live source and city revocation', async () => {
+      const native = { ...document('homeportal-detail', 'public-document-project', 'Искусственный ЖК документов', {}), kind: 'project' as const,
+        project: { name: 'Искусственный ЖК документов', address: 'Искусственная улица, 15', stage: 'construction' as const, parts: [] } };
+      const project = await ingestSourceRecord({ normalized: native, regionId: 'oskemen' });
+      assert.ok(project.projectId);
+      await mutateState(state => {
+        const source = state.sources.find(source => source.id === 'gov-publications')!;
+        source.enabled = true;
+        source.config = { ...source.config, publicDisplay: false, publicFacts: false, publicQuotations: false };
+      }, { scope: { sourceIds: ['gov-publications'] } });
+      const normalized = document('gov-publications', 'official-public-pdf', 'Public construction notice.', {});
+      normalized.url = 'https://www.gov.kz/uploads/public-construction-notice.pdf';
+      const bytes = pdfFixture(normalized.text);
+      normalized.rawHash = createHash('sha256').update(bytes).digest('hex');
+      normalized.metadata = { requestedUrl: normalized.url, finalUrl: normalized.url, filename: 'Публичное уведомление.pdf',
+        publicDisplayPermitted: false, target: { projectId: project.projectId } };
+      const fetched = { body: bytes, url: normalized.url, requestedUrl: normalized.url, contentType: 'application/pdf', fetchedAt: normalized.fetchedAt, status: 200, headers: {} };
+      normalized.metadata.publicDocument = capturePublicDocumentPermission(normalized, fetched);
+      const saved = await ingestSourceRecord({ normalized, document: fetched, projectId: project.projectId });
+      const material = (await getMaterial(saved.materialId))!;
+      const version = material.versions.find(version => version.sourceVersionId === saved.sourceVersionId)!;
+      assert.equal(version.publicFileAvailable, true);
+      assert.equal(version.text, normalized.text);
+      const original = (await getPublicMaterialFile(material.id, version.id))!;
+      assert.equal(original.contentType, 'application/pdf');
+      assert.equal(original.filename, 'Публичное уведомление.pdf');
+      assert.deepEqual(Buffer.from(original.bytes), bytes);
+      const refreshed = await ingestSourceRecord({ normalized: { ...normalized, metadata: { ...normalized.metadata, publicDocument: undefined } }, document: fetched, projectId: project.projectId });
+      assert.equal((await getMaterial(refreshed.materialId))!.versions.find(item => item.id === version.id)!.publicFileAvailable, true);
+      const extracted = await saveMaterialExtraction({ materialId: material.id, sourceVersionId: saved.sourceVersionId,
+        extraction: { status: 'ready', text: normalized.text, pages: normalized.pages, needsOcrPages: [], language: 'unknown', parserVersion: 'document-reextraction-2', warnings: [] } });
+      assert.equal((await getMaterial(material.id))!.versions.find(version => version.id === extracted.materialVersionId)!.text, normalized.text);
+      await mutateState(state => { state.sources.find(source => source.id === 'gov-publications')!.config.publicDocuments = false; }, { scope: { sourceIds: ['gov-publications'] } });
+      assert.equal(await getPublicMaterialFile(material.id, version.id), null);
+      const revoked = (await getMaterial(material.id))!.versions.find(item => item.id === version.id)!;
+      assert.equal(revoked.publicFileAvailable, false);
+      assert.equal(revoked.text, '');
+      assert.ok(revoked.metadata?.publicOriginalRestriction);
+      await mutateState(state => {
+        state.sources.find(source => source.id === 'gov-publications')!.config.publicDocuments = true;
+        state.regions.find(region => region.id === 'oskemen')!.publicEnabled = false;
+      }, { scope: { sourceIds: ['gov-publications'], regionIds: ['oskemen'] } });
+      assert.equal(await getPublicMaterialFile(material.id, version.id), null);
+      await mutateState(state => { state.regions.find(region => region.id === 'oskemen')!.publicEnabled = true; }, { scope: { regionIds: ['oskemen'] } });
+      assert.deepEqual(Buffer.from((await getPublicMaterialFile(material.id, version.id))!.bytes), bytes);
+    });
+
+    await t.test('project markers use current whole-project parcel evidence in either collection order and lose it on revocation', async () => {
+      const polygon = { type: 'Polygon', coordinates: [[[82,49],[83,49],[83,50],[82,50],[82,49]]] };
+      for (const order of [0,1]) {
+        const externalId = `location-fixture-${order}`;
+        const anchor: NormalizedSourceRecord = { ...document('homeportal-detail', externalId, `Искусственный ЖК географии ${order}`, { sourceCity: { id: 73 } }), kind: 'project',
+          project: { name: `Искусственный ЖК географии ${order}`, address: 'Искусственная улица, 42', stage: 'construction', externalCityId: '73', parts: [] } };
+        const created = await ingestSourceRecord({ normalized: anchor, regionId: 'oskemen' });
+        const projectId = created.projectId!;
+        assert.ok(projectId);
+        const capture = (sourceId: string, id: string, text: string): NormalizedSourceRecord => ({
+          ...document(sourceId, id, text, sourceId === 'homeportal-detail' ? { sourceCity: { id: 73 } } : {}),
+          identity: { status: 'matched', subject: { type: 'project', id: projectId }, method: 'programmatic', evidence: [], reasons: ['Authored geometry fixture'] },
+        });
+        const home = capture('homeportal-detail', externalId, 'Исходная точка первичного источника вне участка');
+        home.kind = 'project';
+        home.geometries = [{ kind: 'project_point', geometry: { type: 'Point', coordinates: [84,48] }, crs: 'EPSG:4326', originalCrs: 'EPSG:4326',
+          accuracy: 'source_reported', validation: 'valid', warnings: [], provenance: { sourceUrl: home.url, locator: 'json:locationData' } }];
+        const krisha = capture('krisha-projects', `${externalId}-listing`, 'Точка подтверждённой карточки внутри участка');
+        krisha.kind = 'project';
+        krisha.geometries = [{ ...home.geometries[0]!, geometry: { type: 'Point', coordinates: [82.25,49.25] },
+          provenance: { sourceUrl: krisha.url, locator: 'json:listing:point' } }];
+        const parcel = capture('egkn', `${externalId}-parcel`, 'Точный официальный участок');
+        parcel.kind = 'geometry';
+        parcel.geometries = [{ kind: 'land_parcel', geometry: polygon, crs: 'EPSG:4326', originalCrs: 'EPSG:4326',
+          accuracy: 'official', relation: 'confirmed', validation: 'valid', warnings: [], provenance: { sourceUrl: parcel.url, locator: 'geojson:geometry' } }];
+        let parcelMaterialId = '';
+        let krishaMaterialId = '';
+        let hasKrisha = false;
+        for (const normalized of order === 0 ? [home,parcel,krisha] : [parcel,krisha,home]) {
+          const saved = await ingestSourceRecord({ normalized, projectId });
+          if (normalized === parcel) parcelMaterialId = saved.materialId;
+          if (normalized === krisha) { krishaMaterialId = saved.materialId; hasKrisha = true; }
+          if (normalized === parcel && !hasKrisha) {
+            const projected = (await getProject(projectId))!;
+            assert.ok(projected.point && projected.point[0] > 82 && projected.point[0] < 83 && projected.point[1] > 49 && projected.point[1] < 50);
+            assert.ok(projected.geometries.some(geometry => geometry.method.startsWith('postgis:ST_PointOnSurface:')));
+          }
+        }
+        const projected = (await getProject(projectId))!;
+        assert.deepEqual(projected.point, [82.25,49.25]);
+        assert.deepEqual(projected.geometries.find(geometry => geometry.kind === 'land_parcel')!.geojson, polygon);
+        assert.deepEqual(projected.geometries.find(geometry => geometry.sourceId === 'homeportal-detail')!.geojson.coordinates, [84,48], 'The conflicting source fact is not rewritten');
+        await mutateState(state => {
+          state.materials.find(material => material.id === parcelMaterialId)!.links.forEach(link => { link.partIds = ['different-body']; });
+          state.materials.find(material => material.id === krishaMaterialId)!.links.forEach(link => { link.confirmed = false; });
+        }, { scope: { materialIds: [parcelMaterialId,krishaMaterialId], projectIds: [projectId] } });
+        const withdrawn = (await getProject(projectId))!;
+        assert.deepEqual(withdrawn.point, [84,48], 'A parcel scoped to another body and a withdrawn listing cannot retain a trusted marker');
+        assert.equal(withdrawn.geometries.some(geometry => geometry.method.startsWith('postgis:ST_PointOnSurface:')), false);
+        const candidate = capture('egkn', `${externalId}-candidate`, 'Неподтверждённый участок не переносит метку');
+        candidate.kind = 'geometry';
+        candidate.geometries = [{ ...parcel.geometries[0]!, relation: 'candidate' }];
+        await ingestSourceRecord({ normalized: candidate, projectId });
+        assert.deepEqual((await getProject(projectId))!.point, [84,48]);
+        await mutateState(state => { state.materials.find(material => material.id === parcelMaterialId)!.links.forEach(link => { link.partIds = []; link.confirmed = false; }); },
+          { scope: { materialIds: [parcelMaterialId], projectIds: [projectId] } });
+        assert.deepEqual((await getProject(projectId))!.point, [84,48]);
+      }
+      const wrongCity: NormalizedSourceRecord = { ...document('homeportal-detail', 'foreign-city-fixture', 'ЖК другого города', { sourceCity: { id: 99 } }), kind: 'project',
+        project: { name: 'ЖК другого города', address: 'Другая улица, 1', stage: 'construction', externalCityId: '99', parts: [] } };
+      assert.equal((await ingestSourceRecord({ normalized: wrongCity, regionId: 'oskemen' })).projectId, null, 'A selected city never overrides a conflicting native city ID');
     });
   } finally {
     await closeDatabase?.();

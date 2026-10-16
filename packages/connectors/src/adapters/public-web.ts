@@ -7,6 +7,7 @@ import { canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
 import { legalNameKey } from "../legal-identity.js";
 import { validatePublicUrl } from "../http.js";
 import { DOCUMENT_CAPTURE_TIMEOUT_MS, googleDriveDownloadUrl, isPdfDocument, MAX_DOCUMENT_BYTES } from "../documents.js";
+import { capturePublicDocumentPermission } from "../public-documents.js";
 import { publicAttributedQuotation } from "../quotations.js";
 import { extractProgressMeasurements } from "../progress-facts.js";
 import { publicFactualProjection } from "./page.js";
@@ -416,6 +417,9 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
           });
           records.set(link.url, candidate);
         }
+        if (link.kind === "document" && dedicated && context?.confirmedDomains?.includes(new URL(document.url).hostname)) {
+          Object.assign(candidate.data!, { discoveredOn: document.url, linkLocator: link.locator, linkText: link.text, linkRelation: link.kind });
+        }
         if (link.projectWebsite && dedicated) {
           record.data!.websiteLinkOrigin = true;
           candidate.data!.projectWebsiteOrigin = { provenance: { sourceUrl: document.url, locator: link.locator, quote: link.text }, originRawHash: sha256(document.body),
@@ -715,6 +719,11 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     unscopedMentionedDates: publisherIdentificationOnly ? [] : allDates, unscopedMentionedParticipants: publisherIdentificationOnly ? [] : allParticipants,
     ...publication,
     rawPublicDisplay: false, aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: context?.permissions?.publicDisplay === true };
+  const permission = capturePublicDocumentPermission(normalized, document, context,
+    typeof normalized.metadata.discoveredOn === "string" && typeof normalized.metadata.linkLocator === "string" ?
+      { sourceUrl: normalized.metadata.discoveredOn, locator: normalized.metadata.linkLocator,
+        ...(typeof normalized.metadata.linkText === "string" ? { quote: normalized.metadata.linkText } : {}) } : undefined);
+  if (permission) normalized.metadata.publicDocument = permission;
   Object.assign(normalized, contentHashes(document.body,
     { text: normalized.text, title: normalized.title, dates: normalized.dates, participants: normalized.participants, projectFacts, namedParticipants, developerLinks, progressMeasurements,
       ...(normalized.metadata.socialProfiles ? { socialProfiles: normalized.metadata.socialProfiles } : {}),

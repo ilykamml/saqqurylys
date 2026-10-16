@@ -482,6 +482,35 @@ test("actual departmental informational notice gets a text-only facts projection
   assert.ok(normalized.imageCandidates?.length, "internal image candidates remain separate from public text-only permission");
 });
 
+test("translated departmental notices retain factual access without granting authored or cross-posted articles", async () => {
+  const notices = [
+    '<p>The local executive body reminds buyers about permits.</p><p>Additionally, we inform you that LLP \"Sample Builder\" (LCD \"Park Line\") was brought to administrative responsibility.</p>',
+    '<p>Мемлекеттік сәулет-құрылыс бақылау басқармасы хабарлайды.</p><p>ЖК «Park Line» бойынша әкімшілік жауапкершілік туралы ақпарат.</p>',
+  ];
+  for (const body of notices) {
+    const f = fixture([[row(89006, body)]]);
+    const found = await govPublicationsAdapter.discover({ target: TARGET }, f.context);
+    const normalized = await govPublicationsAdapter.normalize(await govPublicationsAdapter.fetch(found.records[0]!));
+    assert.equal(normalized.metadata.publicFactsPermitted, true);
+    const projection = normalized.metadata.publicProjection;
+    assert.ok(projection && typeof projection === "object" && "text" in projection);
+    assert.equal(projection.text, normalized.text);
+    assert.equal(normalized.metadata.rawPublicDisplay, false);
+    assert.equal(normalized.metadata.publicDisplayPermitted, false);
+  }
+  for (const extra of [
+    { body: `${notices[0]}<p>Author: Independent journalist</p>` },
+    { body: notices[0], mass_media_catalog: { items: ["third-party-publication"], content_type_slug: "spisok_smi_gosorgana" } },
+    { body: notices[0], projects: "vko-gask;other-authority" },
+  ]) {
+    const f = fixture([[row(89007, "", extra)]]);
+    const found = await govPublicationsAdapter.discover({ target: TARGET }, f.context);
+    const normalized = await govPublicationsAdapter.normalize(await govPublicationsAdapter.fetch(found.records[0]!));
+    assert.equal(normalized.metadata.publicFactsPermitted, false);
+    assert.equal(normalized.metadata.publicProjection, undefined);
+  }
+});
+
 test("authored third-party material or an unestablished notice type never gets blanket facts publication permission", async () => {
   const officialWords = `<p>Управление государственного архитектурно-строительного контроля сообщает о мониторинге.</p>${HISTORY}`;
   for (const extra of [{ body: `${officialWords}<p>Автор: Журналист третьей стороны</p>` },

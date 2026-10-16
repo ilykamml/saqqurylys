@@ -27,21 +27,27 @@ export function href(path: string, lang: Language, values: Record<string, string
   return `${path}?${query}`;
 }
 const kazakhMonths = ["қаң.", "ақп.", "нау.", "сәу.", "мам.", "мау.", "шіл.", "там.", "қыр.", "қаз.", "қар.", "жел."];
-export function date(value: string | null | undefined, lang: Language = "ru"): string {
+export function date(value: string | null | undefined, lang: Language = "ru", sourceTimezone?: string): string {
   if (!value) return dictionary(lang).notEstablished;
   // Preserve source precision: a year or month is not an invented exact timestamp.
   if (/^\d{4}(?:-\d{2})?$/.test(value)) return value;
   const parsed = new Date(value);
   if (Number.isNaN(parsed.valueOf())) return value;
   const withTime = value.includes("T");
-  const timeZone = withTime ? process.env.SERVICE_TIMEZONE || "Asia/Almaty" : "UTC";
-  // Chromium can lack kk locale data; use stable numeric parts rather than its "M10" fallback.
-  if (lang === "kz") {
-    const parts = new Intl.DateTimeFormat("en-GB", { timeZone, year: "numeric", month: "numeric", day: "numeric", ...(withTime ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" as const } : {}) }).formatToParts(parsed);
-    const part = (type: Intl.DateTimeFormatPartTypes) => parts.find(item => item.type === type)!.value;
-    return `${part("year")} ж. ${part("day")} ${kazakhMonths[Number(part("month")) - 1]}${withTime ? `, ${part("hour")}:${part("minute")}` : ""}`;
+  const timeZone = withTime ? (sourceTimezone === "Z" ? "UTC" : sourceTimezone) || process.env.SERVICE_TIMEZONE || "Asia/Almaty" : "UTC";
+  try {
+    // Chromium can lack kk locale data; use stable numeric parts rather than its "M10" fallback.
+    if (lang === "kz") {
+      const parts = new Intl.DateTimeFormat("en-GB", { timeZone, year: "numeric", month: "numeric", day: "numeric", ...(withTime ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" as const } : {}) }).formatToParts(parsed);
+      const part = (type: Intl.DateTimeFormatPartTypes) => parts.find(item => item.type === type)!.value;
+      return `${part("year")} ж. ${part("day")} ${kazakhMonths[Number(part("month")) - 1]}${withTime ? `, ${part("hour")}:${part("minute")}` : ""}`;
+    }
+    return new Intl.DateTimeFormat("ru-KZ", { dateStyle: "medium", ...(withTime ? { timeStyle: "short" as const } : {}), timeZone }).format(parsed);
+  } catch (error) {
+    if (!sourceTimezone) throw error;
+    // An unrecognized source zone must not silently become the service's local time.
+    return value;
   }
-  return new Intl.DateTimeFormat("ru-KZ", { dateStyle: "medium", ...(withTime ? { timeStyle: "short" as const } : {}), timeZone }).format(parsed);
 }
 
 const labelEntries: Record<string, [string, string]> = {

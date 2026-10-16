@@ -16,6 +16,8 @@ import { calendarAssessmentDay, refreshOverdueFactsInState } from './overdue-fac
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
 import type { DurableJob } from '../../domain/src/index.js';
 import { articleAttribution, publicMaterialTitle } from './publication.js';
+import { publicDocumentPermission } from '../../connectors/src/public-documents.js';
+import { loadTargetWebPresence } from './web-presence.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -58,7 +60,7 @@ function safeMetadata(value:unknown):unknown{
   return value;
 }
 function publicMetadata(metadata:Record<string,unknown>,publishedText=''):Record<string,unknown>{
-  const result=safeMetadata(Object.fromEntries(Object.entries(metadata).filter(([key])=>['court','procedure','publication','filename','warnings','extractionWarnings','sourceExternalId'].includes(key)))) as Record<string,unknown>;
+  const result=safeMetadata(Object.fromEntries(Object.entries(metadata).filter(([key])=>['court','procedure','publication','filename','filenameProvenance','publicDocument','publicOriginalRestriction','warnings','extractionWarnings','sourceExternalId'].includes(key)))) as Record<string,unknown>;
   if(metadata.publicTextOnly===true)result.publicTextOnly=true;
   const listing=metadata.saleListing;
   if(listing&&typeof listing==='object'&&!Array.isArray(listing)&&(metadata.publicFactsPermitted===true||metadata.publicDisplayPermitted===true&&metadata.rawPublicDisplay!==false)){
@@ -80,9 +82,48 @@ function publicProject(project:Project):Project{
   const result=structuredClone(project);redactGeometryOriginals(result);const snapshot=result.report.report?.body.projectSnapshot;if(snapshot)redactGeometryOriginals(snapshot);return result;
 }
 
-function publicMaterial(material: Material): Material {
+/** Re-evaluate only file-specific grants; old quotations and page text keep their separate publication policy. */
+async function publicDocumentRestrictions(material: Material): Promise<Map<string, string>> {
+  const versions = material.versions.filter(version => version.metadata?.publicDocument !== undefined && version.metadata.publicTextOnly !== true);
+  const restrictions = new Map<string, string>();
+  if (!versions.length) return restrictions;
+  const [sources, regions] = await Promise.all([readReferenceRows('sources'), readReferenceRows('regions')]);
+  const source = sources.find(item => item.id === material.sourceId);
+  let reason = !source?.enabled ? 'Источник документа отключён.' : source.config.publicDocuments === false ? 'Показ оригиналов документов этого источника отключён в настройках.' : '';
+  const projectIds = [...new Set([...material.links.filter(link => link.confirmed && link.subject.type === 'project').map(link => link.subject.id),
+    ...versions.flatMap(version => {
+      const target = version.metadata?.target;
+      return target && typeof target === 'object' && 'projectId' in target && typeof target.projectId === 'string' ? [target.projectId] : [];
+    })])];
+  const projects = projectIds.length ? (await getPool().query<{ payload: Project }>(
+    "SELECT payload FROM projects WHERE dataset='production' AND id=ANY($1::text[])", [projectIds])).rows.map(row => row.payload) : [];
+  const visibleProjects = projects.filter(project => project.identityStatus === 'confirmed' && !project.redirectedTo
+    && regions.find(region => region.id === project.cityId)?.publicEnabled === true
+    && regions.find(region => region.id === project.regionId)?.publicEnabled === true);
+  if (!reason && !visibleProjects.length) reason = 'Город или регион документа недоступен для публичного показа либо принадлежность области не подтверждена.';
+  const configuredDomains = Array.isArray(source?.config.confirmedDomains) ? source.config.confirmedDomains.filter((value): value is string => typeof value === 'string') : [];
+  const discovered = !reason ? await Promise.all(visibleProjects.map(project => loadTargetWebPresence({ projectId: project.id }))) : [];
+  const domains = [...new Set([...configuredDomains, ...discovered.flatMap(presence => presence.domains)])];
+  for (const version of versions) {
+    const permission = !reason && source && version.rawHash && version.publicStorageKey === `public/${version.rawHash.slice(0, 2)}/${version.rawHash}`
+      ? publicDocumentPermission(version.metadata!, version.rawHash, version.contentType, material.url ?? '', domains) : undefined;
+    if (!permission) restrictions.set(version.id, reason || 'Происхождение именно этого PDF больше не подтверждает публичный показ оригинала.');
+  }
+  return restrictions;
+}
+
+async function publicMaterial(material: Material): Promise<Material> {
   const result = structuredClone(material);
+  const restrictions = await publicDocumentRestrictions(result);
   for (const version of result.versions) {
+    const restriction = restrictions.get(version.id);
+    if (restriction) {
+      version.publicStorageKey = null;
+      version.text = '';
+      version.fragments = [];
+      version.terms = [];
+      version.metadata = { ...version.metadata, publicOriginalRestriction: restriction };
+    }
     version.publicFileAvailable = result.rights === 'public' && !!version.publicStorageKey;
     version.storageKey = null;
     version.publicStorageKey = null;
@@ -194,15 +235,19 @@ export async function getMaterialsForReport(reportId: string): Promise<Material[
   const report=await readReport(reportId);if(!report)return [];
   const versions=[...new Set([...report.inputVersionIds,...report.body.source_versions])];
   const evidence=report.body.findings.flatMap(f=>f.evidenceIds);
-  if(!getConfig().demoMode){const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT DISTINCT m.payload,r.analysis_body FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);return publicMaterial(row.payload);});}
-  return (await readState()).materials.filter(m=>m.versions.some(v=>versions.includes(v.sourceVersionId)||v.fragments.some(e=>evidence.includes(e.id)))).map(publicMaterial);
+  if(!getConfig().demoMode){const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT DISTINCT m.payload,r.analysis_body FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);return publicMaterial(row.payload);}));}
+  return Promise.all((await readState()).materials.filter(m=>m.versions.some(v=>versions.includes(v.sourceVersionId)||v.fragments.some(e=>evidence.includes(e.id)))).map(publicMaterial));
 }
 export async function getPublicMaterialFile(id: string, versionId?: string): Promise<{bytes:Uint8Array;contentType:string;filename:string}|null> {
   const material = await readMaterial(id);
   if (!material || material.rights !== 'public') return null;
   const version = material.versions.find(v => v.id === (versionId || material.currentVersionId) || v.sourceVersionId === versionId);
   if (!version?.publicStorageKey || !version.publicStorageKey.startsWith('public/')) return null;
-  return { bytes:await storage.get(version.publicStorageKey),contentType:version.contentType,filename:`${material.id}-${version.version}${version.contentType.includes('pdf') ? '.pdf' : '.txt'}` };
+  if ((await publicDocumentRestrictions(material)).has(version.id)) return null;
+  const capturedName = version.metadata?.filename;
+  const filename = typeof capturedName === 'string' && capturedName.trim() && !/[\\/\u0000-\u001f\u007f]/u.test(capturedName)
+    ? capturedName : `${material.id}-${version.version}${version.contentType.includes('pdf') ? '.pdf' : '.txt'}`;
+  return { bytes:await storage.get(version.publicStorageKey),contentType:version.contentType,filename };
 }
 export async function compareProjects(ids: string[]): Promise<Comparison> {
   const unique=[...new Set(ids)];if(unique.length<2||unique.length>4)throw new DataError('Выберите от двух до четырех разных ЖК');

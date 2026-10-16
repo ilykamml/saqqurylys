@@ -263,6 +263,8 @@ export interface BrowserAdvertisement {
   id: string;
   url: string;
   text: string;
+  /** Actual creative copy only, excluding library controls and advertiser/account metadata. Missing never means the card text is creative copy. */
+  creativeText?: string;
   advertiserId: string;
   advertiserName?: string;
   destinationUrls: string[];

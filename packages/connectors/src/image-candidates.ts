@@ -165,8 +165,16 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
 export function extractAdvertisementImageCandidates(html: string, sourceUrl: string, ad: BrowserAdvertisement): SourceImageCandidate[] {
   const $ = load(html);
   const isDetail = new URL(sourceUrl).origin === new URL(ad.url).origin && new URL(sourceUrl).pathname === new URL(ad.url).pathname && new URL(sourceUrl).searchParams.get("id") === new URL(ad.url).searchParams.get("id");
-  let region = $("creative-details, creative-detail").filter(() => isDetail).first();
-  if (!region.length) {
+  const meta = /^(?:www\.)?facebook\.com$/.test(new URL(ad.url).hostname);
+  let region = meta ? $("[data-saq-advertisement-id]").filter((_index, node) => $(node).attr("data-saq-advertisement-id") === ad.id &&
+    !$(node).closest("[hidden], [inert], [aria-hidden='true']").length) : $("creative-details, creative-detail").filter(() => isDetail).first();
+  if (meta) {
+    // The browser marks only the visible card it matched to a disclosed native ID. A URL or a neighboring card is insufficient.
+    if (region.length !== 1) return [];
+    const disclosedIds = new Set([...region.text().matchAll(/(?:Library ID|ID в Библиотеке|ID Библиотеки|Идентификатор библиотеки)\s*:\s*(\d{3,30})/gi)].map((match) => match[1]));
+    if (disclosedIds.size !== 1 || !disclosedIds.has(ad.id)) return [];
+  }
+  if (!meta && !region.length) {
     const anchor = $("a[href]").toArray().find((node) => {
       try { const url = new URL($(node).attr("href")!, sourceUrl); return url.origin === new URL(ad.url).origin && url.pathname === new URL(ad.url).pathname && (url.searchParams.get("id") ?? ad.id) === ad.id; } catch { return false; }
     });
@@ -184,7 +192,8 @@ export function extractAdvertisementImageCandidates(html: string, sourceUrl: str
       }
     }
   }
-  const options: HtmlImageOptions = { placement: "advertisement", regionSelector: "[data-saq-image-region]", includeMetadata: false };
+  const options: HtmlImageOptions = { placement: "advertisement", regionSelector: "[data-saq-image-region]", includeMetadata: false,
+    ...(meta ? { locatorPrefix: `html:library-id:${ad.id}` } : {}) };
   const candidates = region.length ? extractHtmlImageCandidates(`<div data-saq-image-region>${$.html(region)}</div>`, sourceUrl, options) : [];
   // Snapshots belong to a single detail capture, not arbitrary cards on a search page.
   if (!isDetail) return candidates;

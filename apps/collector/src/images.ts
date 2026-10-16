@@ -17,7 +17,7 @@ import { storage } from '../../../packages/db/src/storage.js';
 import { isDatabaseConnectionError } from '../../../packages/db/src/client.js';
 import { prepareImageForReview } from '../../../packages/images/src/index.js';
 import { reviewProjectImage } from '../../analysis/src/image-review.js';
-import type { ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
+import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
 import { createConnectorContext } from './context.js';
 
 const imageTypes = ['image/jpeg','image/png','image/webp'] as const;
@@ -49,7 +49,12 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
     || !normalized.identity && !!saved.projectId && normalized.kind === 'project' && !!normalized.project ? 'matched' : 'ambiguous';
   const nativeProjectGallery = identityStatus === 'matched' && normalized.kind === 'project' && !!normalized.project;
   const aiUsePermitted = mayUseMaterialInAi(context.source,normalized.metadata);
-  const publicDisplayPermitted = context.source.config.publicDisplay === true && normalized.metadata.publicDisplayPermitted !== false;
+  const publicSource = ['homeportal-search','homeportal-detail','krisha-projects','google-news','gov-publications','public-web-search','project-documents'].includes(context.source.adapterId);
+  const credentials = createConnectorContext(context.source).credentials;
+  const anonymous = !credentials?.apiKey && !credentials?.bearerToken && !credentials?.cookie;
+  const publicDisplayPermitted = context.source.config.publicImages !== false && normalized.metadata.publicImagesPermitted !== false
+    && (publicSource && identityStatus === 'matched' && anonymous
+      || context.source.config.publicDisplay === true && normalized.metadata.publicDisplayPermitted !== false);
   const groups = new Map<string,SourceImageCandidate[]>();
   for (const candidate of normalized.imageCandidates) {
     let url: string;
@@ -62,7 +67,7 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
   let count = 0;
   const slot = new Date().toISOString().slice(0,10);
   for (const [url,candidates] of groups) {
-    const key = `image-${createHash('sha256').update(JSON.stringify([saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,publicDisplayPermitted])).digest('hex')}`;
+    const key = `image-${createHash('sha256').update(JSON.stringify([saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,publicDisplayPermitted,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION])).digest('hex')}`;
     const job = createJobInState(emptyState('production'), { kind: 'fetch', key, subject: { type: 'project', id: projectId }, sourceId: normalized.sourceId,
       regionId: context.project.cityId, inputVersionIds: [saved.sourceVersionId], payload: { operation: 'image', projectId, sourceVersionId: saved.sourceVersionId, imageUrl: url, collectionSlot: slot } });
     if (await persistImageCandidateJob({ job, projectId, sourceVersionId: saved.sourceVersionId, sourceUrl: normalized.url, candidates,
@@ -126,7 +131,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       throw new Error('MIME и сигнатура изображения не совпадают либо превышен лимит размера');
     }
     await setJobState(job.id,{ stage: 'image_deduplication', progress: 20 });
-    const canonical = await saveCanonicalImage({ bytes, mediaType: mime as typeof imageTypes[number], originIds: origins.map(item => item.id) },signal);
+    const canonical = await saveCanonicalImage({ bytes, mediaType: mime as typeof imageTypes[number], originIds: origins.map(item => item.id), anonymous: !authenticated },signal);
     const permittedOrigins = origins.filter(item => item.aiUsePermitted);
     if (!permittedOrigins.length || !mayUseMaterialInAi(context.source,context.metadata ?? {})) {
       const message = 'Использование изображения в ИИ не разрешено настройками источника';

@@ -52,7 +52,7 @@ function ReportFinding({ finding, lang, compact = false }: { finding: FindingVie
   </article>;
 }
 
-export async function StoredReport({ state, materials, lang, selected, partId, title }: { state: ReportState; materials: Material[]; lang: Language; selected?: ReportVersion | null; partId?: string; title?: string }) {
+export async function StoredReport({ state, materials, lang, selected, partId, title, from }: { state: ReportState; materials: Material[]; lang: Language; selected?: ReportVersion | null; partId?: string; title?: string; from?: string }) {
   const t = dictionary(lang);
   const report = selected === undefined ? state.report : selected;
   const status = selected === null ? "missing" : state.status;
@@ -73,10 +73,10 @@ export async function StoredReport({ state, materials, lang, selected, partId, t
       <div className="summary-grid">{groups.filter(group => group.values.length > 0).map(group => <section className="panel" key={group.title}><h2>{group.title}</h2><ul>{group.values.map((text, index) => <li key={index}>{text}</li>)}</ul></section>)}</div>
       {(unknownGroups.length > 0 || (!partId && gaps.length > 0)) && <section><h2>{t.unknowns}</h2>{unknownGroups.map((group, index) => <div key={index}><ul>{group.texts.map((text, textIndex) => <li key={textIndex}>{text}</li>)}</ul>{group.findings.map(finding => <ReportFinding finding={finding} lang={lang} compact key={finding.id} />)}</div>)}{!partId && gaps.length > 0 && <ul>{gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul>}</section>}
       {partId && !findings.length && !unknownGroups.length && <p className="muted">{lang === "kz" ? "Бұл блок бойынша қорытынды жарияланбаған" : "Выводы по этому блоку ещё не опубликованы"}</p>}
-      <p><Link href={href(`/reports/${encodeURIComponent(report.id)}`, lang)}>{t.openReport} →</Link></p>
+      <p><Link href={href(`/reports/${encodeURIComponent(report.id)}`, lang, { from })}>{t.openReport} →</Link></p>
       {(lang === "kz" && report.body.language !== "kk") || (lang === "ru" && report.body.language === "kk") ? <p className="muted">{lang === "kz" ? "Есеп орыс тілінде жарияланған" : "Отчёт опубликован на казахском языке"}</p> : null}
       {status !== "ready" && <p className="notice">{label(status, lang)} — {t.report} {date(report.publishedAt, lang)}</p>}
-      <details className="map-geometry-details"><summary>{lang === "kz" ? "Есеп нұсқасы" : "Версия отчёта"} {report.version}</summary><Metadata rows={[{ label: t.prepared, value: date(report.generatedAt, lang) }, { label: t.published, value: date(report.publishedAt, lang) }, { label: t.cutoff, value: date(report.observationCutoffAt, lang) }, { label: t.reportLanguage, value: report.body.language === "kk" ? "Қазақша" : "Русский" }, { label: t.scope, value: report.body.scope.partIds.map(id => report.body.projectSnapshot?.parts.find(part => part.id === id)?.name ?? t.notEstablished).join(", ") || t.all }]} />{state.history.map(version => <p key={version.id}><Link href={href(`/reports/${encodeURIComponent(version.id)}`, lang)}>{t.version} {version.version} — {date(version.publishedAt, lang)}</Link></p>)}</details>
+      <details className="map-geometry-details"><summary>{lang === "kz" ? "Есеп нұсқасы" : "Версия отчёта"} {report.version}</summary><Metadata rows={[{ label: t.prepared, value: date(report.generatedAt, lang) }, { label: t.published, value: date(report.publishedAt, lang) }, { label: t.cutoff, value: date(report.observationCutoffAt, lang) }, { label: t.reportLanguage, value: report.body.language === "kk" ? "Қазақша" : "Русский" }, { label: t.scope, value: report.body.scope.partIds.map(id => report.body.projectSnapshot?.parts.find(part => part.id === id)?.name ?? t.notEstablished).join(", ") || t.all }]} />{state.history.map(version => <p key={version.id}><Link href={href(`/reports/${encodeURIComponent(version.id)}`, lang, { from })}>{t.version} {version.version} — {date(version.publishedAt, lang)}</Link></p>)}</details>
     </> : <p className="muted">{t.noReport}</p>}
   </section>;
 }

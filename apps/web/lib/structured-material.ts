@@ -2,6 +2,18 @@ import type { Material, MaterialVersion } from "@saq/domain";
 import { isDocumentContentType, isStructuredFactInput, isStructuredDateKey, localizedStructuredRows, readStructuredFacts, structuredFactGroupTitle, structuredFactLabel, structuredFactValue, type StructuredFactRow } from "../../../packages/analysis-contracts/src/structured-facts";
 import { date, type Language } from "./i18n";
 
+const creativeTextStatusLabels: Record<string, [string, string]> = {
+  not_extracted: ["Текст креатива не извлечён", "Креатив мәтіні алынбаған"],
+  ocr_frame_text: ["Текст распознан на кадре креатива", "Мәтін креатив кадрынан танылған"],
+  preview_payload_text: ["Текст найден в данных предпросмотра", "Мәтін алдын ала қарау деректерінен табылған"],
+  frame_dom_text: ["Текст получен из HTML креатива", "Мәтін креативтің HTML кодынан алынған"],
+  source_text: ["Текст получен из источника", "Мәтін дереккөзден алынған"],
+};
+const creativeImageStatusLabels: Record<string, [string, string]> = {
+  source_candidates: ["Найдены ссылки на изображения. Получение и публичный показ не подтверждены", "Кескін сілтемелері табылған. Алынғаны және ашық көрсетілімі расталмаған"],
+  not_extracted: ["Изображения креатива не извлечены", "Креатив кескіндері алынбаған"],
+};
+
 export interface StructuredFactGroup { title: string; rows: { label: string; value: string }[]; notice?: string }
 
 export function isDocumentMedia(version: Pick<MaterialVersion, "contentType">): boolean {
@@ -53,9 +65,15 @@ export function mapStructuredMaterialFields(material: Pick<Material, "sourceId">
       rows.push({ label: item.kind === "first_shown_at" ? (lang === "kz" ? "Дереккөздегі алғашқы көрсетілім" : "Первый показ по источнику") :
         lang === "kz" ? "Дереккөздегі соңғы көрсетілім" : "Последний показ по источнику", value: date(item.value, lang) });
     }
+    if (typeof facts.creativeTextStatus === "string" && Object.hasOwn(creativeTextStatusLabels, facts.creativeTextStatus)) {
+      rows.push({ label: lang === "kz" ? "Креатив мәтінін алу" : "Извлечение текста креатива", value: creativeTextStatusLabels[facts.creativeTextStatus]![lang === "kz" ? 1 : 0] });
+    }
+    if (typeof facts.creativeImageStatus === "string" && Object.hasOwn(creativeImageStatusLabels, facts.creativeImageStatus)) {
+      rows.push({ label: lang === "kz" ? "Креатив кескіндерін алу" : "Извлечение изображений креатива", value: creativeImageStatusLabels[facts.creativeImageStatus]![lang === "kz" ? 1 : 0] });
+    }
     if (rows.length) groups.unshift({ title: lang === "kz" ? "Жарнама кітапханасының деректері" : "Факты рекламной библиотеки", rows,
-      notice: lang === "kz" ? "Тек жариялауға рұқсат етілген деректер көрсетілген; жарнаманың толық мәтіні мен медиасы жарияланбайды." :
-        "Показаны только разрешенные информационные факты; полный текст и медиа объявления не публикуются." });
+      notice: lang === "kz" ? "Бұл жарнама туралы деректер, оның мәтіні немесе кескіні емес. Креатив тек ашық түпнұсқаға рұқсат бар болса бөлек көрсетіледі." :
+        "Это факты о рекламе, а не её текст или изображение. Креатив показывается отдельно только при разрешённом публичном оригинале." });
   }
   return groups;
 }

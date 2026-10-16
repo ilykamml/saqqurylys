@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SafeHttpClient } from "./http.js";
 import { createPlaywrightBrowserBridge } from "./playwright.js";
+import { extractAdvertisementImageCandidates } from "./image-candidates.js";
 import { mockPublicHttp } from "./test-support/http.js";
 import type { HttpRequestOptions, HttpResult } from "./types.js";
 
@@ -81,6 +82,70 @@ test("persistent 403 and 429 bodies never become a successful empty advertising 
     assert.equal(result.emptyResultsVerified, true, "Even a recognizable empty label cannot promote an HTTP restriction");
     agent.assertNoPendingInterceptors();
   });
+});
+
+test("a publisher rejection keeps its body but never executes source-supplied verification JavaScript", async t => {
+  const { agent } = mockPublicHttp(t);
+  const requested: string[] = [];
+  const original = SafeHttpClient.prototype.request;
+  t.mock.method(SafeHttpClient.prototype, "request", async function (this: SafeHttpClient, url: string, options?: HttpRequestOptions) {
+    requested.push(url);
+    return original.call(this, url, options);
+  });
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(403, `<!doctype html><body><p>Source access rejected</p>
+    <script>fetch("/__rd_verify_must_not_execute", {method:"POST"}).finally(() => location.reload());</script>
+    </body>`, { headers: { "content-type": "text/html" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.equal(result.access.status, "forbidden");
+  assert.equal(result.access.httpStatus, 403);
+  assert.match(result.html, /__rd_verify_must_not_execute/);
+  assert.deepEqual(requested, [metaUrl]);
+  assert.deepEqual(result.records, []);
+  agent.assertNoPendingInterceptors();
+});
+
+test("Google advertiser discovery activates visible native suggestions and obtains their disclosed account URL", async t => {
+  const { agent } = mockPublicHttp(t);
+  const origin = "https://adstransparency.google.com";
+  agent.get(origin).intercept({ path: "/?region=KZ" }).reply(200, `<!doctype html><body>
+    <button>Kazakhstan</button>
+    <input placeholder="Находите просмотренную рекламу по имени рекламодателя или сайту" oninput="document.querySelector('[role=listbox]').hidden=false">
+    <div role="listbox" hidden>
+      <button role="option" onclick="location.href='/advertiser/AR987654?region=KZ'">Компания Сынақ — Казахстан</button>
+      <button role="option" onclick="location.href='/advertiser/AR111111?region=KZ'">Другая компания Сынақ</button>
+    </div></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  agent.get(origin).intercept({ path: "/advertiser/AR987654?region=KZ" }).reply(200, `<!doctype html><body><button>Kazakhstan</button>
+    <section><a href="/advertiser/AR987654">Компания Сынақ</a><a href="/advertiser/AR987654/creative/CR123456?region=KZ">First shown: 2 Oct 2026</a></section>
+    </body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: origin + "/?region=KZ", advertiserQuery: "Компания Сынақ", ...captureLimits });
+  assert.equal(result.access.status, "available");
+  assert.equal(result.finalUrl, origin + "/advertiser/AR987654?region=KZ");
+  assert.deepEqual(result.advertiserSearch, { query: "Компания Сынақ", candidateCount: 2, selectedAdvertiserId: "AR987654" });
+  assert.equal(result.records?.[0]?.id, "CR123456");
+  assert.equal(result.records?.[0]?.advertiserId, "AR987654");
+  assert.match(result.html, /data-saq-advertiser-search/);
+  agent.assertNoPendingInterceptors();
+});
+
+test("default Google creative CDN admission preserves the actual frame copy separately from account metadata", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  const origin = "https://adstransparency.google.com";
+  const path = "/advertiser/AR987654/creative/CR123456?region=KZ";
+  const creativeText = "В Астане строится ЖК Сынақ на 180 квартир.";
+  agent.get(origin).intercept({ path }).reply(200, `<!doctype html><body><button>Kazakhstan</button>
+    <creative-details><p>Advertiser: Компания из Алматы</p><creative><div class="creative-container" style="width:400px;height:200px">
+      <iframe src="https://displayads-formats.googleusercontent.com/public-preview" style="width:400px;height:200px"></iframe>
+    </div></creative></creative-details></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  agent.get("https://displayads-formats.googleusercontent.com").intercept({ path: "/public-preview" }).reply(200,
+    `<!doctype html><body><p>${creativeText}</p></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: origin + path, ...captureLimits });
+  assert.equal(result.access.status, "available");
+  assert.equal(result.verifiedFilters.country, "KZ");
+  assert.equal(result.records?.[0]?.creativeText, creativeText);
+  assert.match(result.records![0]!.text, /Компания из Алматы/);
+  assert.doesNotMatch(result.records![0]!.creativeText!, /Алматы|Advertiser/);
+  assert.ok(lookups.includes("displayads-formats.googleusercontent.com"));
+  agent.assertNoPendingInterceptors();
 });
 
 test("a visible Google gate is returned before advertiser-field interaction and retains the committed HTTP status", async t => {
@@ -188,7 +253,9 @@ test("Meta details use the disclosed creative inside its own dialog, not retaine
       <p>Показ начат 16 сен 2026 г.</p>
       <p>Последний показ: 15 окт 2026 г.</p>
       <a href="/987654321/">Disclosed advertiser</a>
+      <p>Sponsored</p>
       <p>Visible creative text about a residential project.</p>
+      <img width="600" height="400" src="https://cdn.example.com/selected-creative.jpg">
       <a href="https://l.facebook.com/l.php?u=${encodeURIComponent(destination)}">Learn More</a>
       <a href="/444444" hidden>Hidden page</a>
       <footer><a href="/555555">Footer noise</a><a href="https://outside.example/footer">Footer destination</a></footer>
@@ -207,6 +274,8 @@ test("Meta details use the disclosed creative inside its own dialog, not retaine
   assert.equal(record.firstShownAt, "16 сен 2026 г.");
   assert.equal(record.lastShownAt, "15 окт 2026 г.");
   assert.match(record.text, /Visible creative text about a residential project\./);
+  assert.equal(record.creativeText, "Visible creative text about a residential project.");
+  assert.deepEqual(extractAdvertisementImageCandidates(result.html, result.finalUrl, record).map((image) => image.url), ["https://cdn.example.com/selected-creative.jpg"]);
   assert.doesNotMatch(record.text, /Retained|Other creative|Hidden|Navigation noise|Footer noise|Footer destination|Ad blocking/);
   assert.equal(record.provenance.quote, record.text);
   assert.equal(record.provenance.sourceUrl, metaOrigin + path);

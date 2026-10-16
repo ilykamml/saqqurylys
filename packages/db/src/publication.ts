@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { MAX_ARTICLE_QUOTATION_CHARACTERS } from '../../analysis-contracts/src/types.js';
 import type { QuotationAttribution, SourceReadingContext } from '../../analysis-contracts/src/types.js';
 import { isTechnicalSourceText, redactSensitiveText } from '../../analysis-contracts/src/validation.js';
-import type { ExtractedPage, NormalizedSourceRecord } from '../../connectors/src/types.js';
+import type { ExtractedPage, FetchedDocument, NormalizedSourceRecord } from '../../connectors/src/types.js';
+import { isPdfDocument } from '../../connectors/src/documents.js';
+import { publicDocumentPermission } from '../../connectors/src/public-documents.js';
 import { canonicalUrl } from '../../connectors/src/hash.js';
 import type { Material, MaterialVersion, Source } from '../../domain/src/index.js';
 
@@ -38,9 +40,18 @@ export function publicMaterialTitle(sourceId: string, originalTitle: string, pub
   return /^[\d:./ -]{3,80}$/u.test(identifier) && /\d/u.test(identifier) ? `${title} ${identifier}` : title;
 }
 
-/** Permission for an extracted fact or quotation never publishes the source's raw file. */
-export function prepareSourcePublication(source: Source, normalized: NormalizedSourceRecord): SourcePublication | null {
-  if (source.config.publicDisplay === true && normalized.metadata.publicDisplayPermitted !== false && normalized.metadata.rawPublicDisplay !== false) {
+/** A document-file grant is independent of page text; facts and quotations never publish the source's raw file. */
+export function prepareSourcePublication(source: Source, normalized: NormalizedSourceRecord, document?: FetchedDocument): SourcePublication | null {
+  const documentGrant = normalized.kind === 'document' && source.adapterId !== 'document-import' && source.enabled
+    && source.config.publicDocuments !== false && document && document.status >= 200 && document.status < 300 && isPdfDocument(document)
+    && createHash('sha256').update(document.body).digest('hex') === normalized.rawHash
+    ? publicDocumentPermission(normalized.metadata, normalized.rawHash, 'application/pdf', normalized.url) : undefined;
+  if (documentGrant) {
+    return { text: normalized.text, pages: normalized.pages, extractionVersion: `${normalized.parserVersion}:public-document-1`, textOnly: false,
+      basis: `${documentGrant.kind === 'official' ? 'Публичный официальный PDF' : 'Буклет с подтверждённого сайта проекта'}: ${documentGrant.provenance.sourceUrl}, ${documentGrant.provenance.locator}; анонимно полученный оригинал, SHA-256 ${normalized.rawHash}` };
+  }
+  if (source.config.publicDisplay === true && !(normalized.kind === 'document' && source.config.publicDocuments === false)
+    && normalized.metadata.publicDisplayPermitted !== false && normalized.metadata.rawPublicDisplay !== false) {
     return { text: normalized.text, pages: normalized.pages, extractionVersion: normalized.parserVersion, textOnly: false, basis: source.rights };
   }
   let text = '';

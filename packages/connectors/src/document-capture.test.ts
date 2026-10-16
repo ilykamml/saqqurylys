@@ -19,7 +19,7 @@ const share = "https://drive.google.com/file/d/AbCdEfGhIjKlMnOpQrStUvWxYz012345/
 const exported = "https://drive.google.com/uc?export=download&id=AbCdEfGhIjKlMnOpQrStUvWxYz012345";
 
 // One generated 33-MiB stream exercises all former 15/16/30/32-MiB barriers, not a committed brochure.
-test("only explicit PDF capture crosses ordinary HTTP, extraction and private archive limits", async t => {
+test("only explicit PDF capture crosses ordinary HTTP, extraction and original archive limits", async t => {
   const { agent } = mockPublicHttp(t);
   const large = pdfFixture("Corporate portfolio. Other completed projects, not a construction permit.", 33 * 1024 * 1024);
   const pool = agent.get(origin);
@@ -61,16 +61,18 @@ test("only explicit PDF capture crosses ordinary HTTP, extraction and private ar
     assert.match(extracted.text, /Corporate portfolio/); assert.match(extracted.text, /not a construction permit/);
   });
 
-  await t.test("archive allowance is explicit, private and PDF-only; uploads keep their former limits", async () => {
+  await t.test("archive allowance is explicit and PDF-only; uploads keep their former limits", async () => {
     await assert.rejects(storage.put(large), /30 МБ/);
-    await assert.rejects(storage.put(large, "public", { documentMaxBytes: MAX_DOCUMENT_BYTES }), /30 МБ/);
+    await assert.rejects(storage.put(large, "public"), /30 МБ/);
     await assert.rejects(importDocument({ bytes: large, mediaType: "application/pdf" }), /32 MiB/);
     const original = await storage.put(large, "private", { documentMaxBytes: large.length });
     assert.match(original.key, /^private\//); assert.equal(original.byteLength, large.length);
     const saved = await storage.get(original.key);
     assert.equal(createHash("sha256").update(saved).digest("hex"), original.hash);
     assert.equal((await stat(join(directory, original.key))).mode & 0o777, 0o600);
-    await assert.rejects(stat(join(directory, "public")), { code: "ENOENT" });
+    const publicOriginal = await storage.put(large, "public", { documentMaxBytes: MAX_DOCUMENT_BYTES });
+    assert.match(publicOriginal.key, /^public\//);
+    assert.equal(createHash("sha256").update(await storage.get(publicOriginal.key)).digest("hex"), original.hash);
     const ordinary = await storage.put(Buffer.from("not PDF"), "private", { documentMaxBytes: 1 });
     assert.equal(ordinary.byteLength, 7, "Small non-PDF files retain the ordinary archive contract, not the PDF allowance");
   });

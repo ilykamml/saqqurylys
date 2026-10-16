@@ -4,7 +4,8 @@ import { Metadata } from "@saq/ui";
 import { ReportDocument } from "../../../components/stored-report";
 import { BackLink } from "../../../components/document-ui";
 import { PrintButton } from "../../../components/print-button";
-import { date, dictionary, href, language, type SearchValues } from "../../../lib/i18n";
+import { date, dictionary, href, language, one, type SearchValues } from "../../../lib/i18n";
+import { documentReturnLocation } from "../../../lib/catalogue-location";
 
 export default async function ReportPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
@@ -17,8 +18,9 @@ export default async function ReportPage({ params, searchParams }: { params: Pro
   const scopeProjects = report.body.projectSnapshot ? [report.body.projectSnapshot] : subject && "parts" in subject ? [subject] : report.body.scope.partIds.length ? await Promise.all(linkedProjectIds.map(id => getProject(id))) : [];
   const parts = scopeProjects.flatMap(project => project?.identityStatus === "confirmed" && !project.redirectedTo ? project.parts : []);
   const partNames = report.body.scope.partIds.map(id => parts.find(part => part.id === id)?.name ?? t.notEstablished);
+  const from = documentReturnLocation(one(query.from));
   return <main id="main" className="report-page" lang={lang === "kz" ? "kk" : "ru"}>
-    <BackLink to={href(`/${subjectPath}/${encodeURIComponent(report.subject.id)}`, lang)}>{subjectName}</BackLink>
+    <BackLink to={from ?? href(`/${subjectPath}/${encodeURIComponent(report.subject.id)}`, lang)}>{subjectName}</BackLink>
     <div className="page-heading"><div><p className="eyebrow brand-color">{lang === "kz" ? "Толық есеп" : "Подробный отчёт"}</p><h1>{subjectName}</h1><div className="page-meta"><span>{date(report.publishedAt, lang)}, {t.version.toLocaleLowerCase("ru")} {report.version}</span><span>{partNames.join(", ") || (lang === "kz" ? "Барлық блоктар" : "Все блоки")}</span></div></div><PrintButton label={lang === "kz" ? "Басып шығару және PDF" : "Печать и PDF"} /></div>
     {((lang === "kz" && report.body.language !== "kk") || (lang === "ru" && report.body.language === "kk")) && <p className="muted">{report.body.language === "kk" ? "Отчёт опубликован на казахском языке" : "Есеп орыс тілінде жарияланған"}</p>}
     <ReportDocument report={report} materials={materials} lang={lang} />

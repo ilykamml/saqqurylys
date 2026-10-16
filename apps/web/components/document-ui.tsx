@@ -36,7 +36,7 @@ export function ProjectCover({ id, name, src, className = "", transition = true 
   return transition ? <ViewTransition name={`project-cover-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}`} default="none" share="project-morph">{cover}</ViewTransition> : cover;
 }
 
-export function SourceList({ materials, lang, versions }: { materials: Material[]; lang: Language; versions?: string[] }) {
+export function SourceList({ materials, lang, versions, from }: { materials: Material[]; lang: Language; versions?: string[]; from?: string }) {
   const t = dictionary(lang);
   if (!materials.length) return <p className="muted">{t.noEntries}</p>;
   const entries = materials.map(material => {
@@ -47,8 +47,8 @@ export function SourceList({ materials, lang, versions }: { materials: Material[
     const group = entries.filter(entry => entry.category === category);
     if (!group.length) return null;
     return <section key={category} data-material-category={category}><h3>{materialCategoryTitle(category, lang)}</h3><div className="source-list">{group.map(({ material, version }) =>
-      <Link className="source-row" key={material.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, version ? { version: version.id } : {})}>
-        <Icon name={category === "document" ? "document" : category === "observation" ? "map" : "arrow"} size={22} /><div><strong>{version?.title ?? material.title}</strong><small>{material.sourceName}{version?.publishedAt.value && <span> — {date(version.publishedAt.value, lang)}</span>}{!version?.publishedAt.value && version?.sourceCreatedAt.value && <span> — {date(version.sourceCreatedAt.value, lang)}</span>}</small></div><Icon name="arrow" size={18} />
+      <Link className="source-row" key={material.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { ...(version ? { version: version.id } : {}), ...(from ? { from } : {}) })}>
+        <Icon name={category === "document" ? "document" : category === "observation" ? "map" : "arrow"} size={22} /><div><strong>{version?.title ?? material.title}</strong><small>{material.sourceName}{version?.publishedAt.value && <span> — {date(version.publishedAt.value, lang, version.publishedAt.timezone)}</span>}{!version?.publishedAt.value && version?.sourceCreatedAt.value && <span> — {date(version.sourceCreatedAt.value, lang, version.sourceCreatedAt.timezone)}</span>}</small></div><Icon name="arrow" size={18} />
       </Link>
     )}</div></section>;
   })}</div>;

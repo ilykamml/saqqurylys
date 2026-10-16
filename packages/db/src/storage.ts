@@ -32,7 +32,7 @@ export class LocalStorage implements Storage {
 
   async put(bytes: Uint8Array, visibility: 'private' | 'public' = 'private', options: DocumentByteAllowance = {}): Promise<StoredFile> {
     const documentMaxBytes = documentByteLimit(options.documentMaxBytes);
-    const maxBytes = visibility === 'private' && hasPdfSignature(bytes) && documentMaxBytes !== undefined ? documentMaxBytes : 30 * 1024 * 1024;
+    const maxBytes = hasPdfSignature(bytes) && documentMaxBytes !== undefined ? documentMaxBytes : 30 * 1024 * 1024;
     if (!bytes.byteLength || bytes.byteLength > maxBytes) throw new Error(`Файл должен быть непустым и не превышать ${maxBytes / (1024 * 1024)} МБ`);
     const hash = createHash('sha256').update(bytes).digest('hex');
     const key = `${visibility}/${hash.slice(0, 2)}/${hash}`;

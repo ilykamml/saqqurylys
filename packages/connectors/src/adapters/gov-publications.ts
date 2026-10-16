@@ -292,7 +292,8 @@ export const govPublicationsAdapter: SourceAdapter = {
         if (!result.document) return { access: result.access, record };
         const final = validatePublicUrl(result.document.url, [url.hostname]);
         if (final.protocol !== "https:") throw new Error("Документ перенаправлен за пределы HTTPS.");
-        return { access: result.access, record, document: { ...result.document, headers: {} } };
+        const disposition = result.document.headers["content-disposition"];
+        return { access: result.access, record, document: { ...result.document, headers: disposition ? { "content-disposition": disposition } : {} } };
       }
       const url = articleUrl(record.url);
       if (record.document) {
@@ -355,16 +356,16 @@ export const govPublicationsAdapter: SourceAdapter = {
         ...(typeof attachment.quote === "string" ? { quote: attachment.quote } : {}) });
     }
     normalized.imageCandidates = normalized.imageCandidates?.map(image => ({ ...image, placement: "article" }));
-    normalized.parserVersion += "/gov-publications-4";
+    normalized.parserVersion += "/gov-publications-5";
     normalized.metadata = { ...normalized.metadata, publication: publication ?? null, attachment: attachment ?? null, documents, target: target ?? null, namedParticipants,
       aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: false, rawPublicDisplay: false, publicFactsPermitted: false };
     const sourceMetadata = normalized.metadata.htmlMetadata as Record<string, unknown> | undefined;
     const informationalNotice = !isAttachment && publication?.bodyAvailable === true && publication.externallyAttributed === false &&
       OSKEMEN_PROJECTS.includes(String(publication.project)) && Array.isArray(publication.projectSlugs) && publication.projectSlugs.length === 1 &&
       normalized.extractionStatus === "ready" && Boolean(normalized.text.trim()) &&
-      /(?:Управлени[ея]|государственн[\p{L}\s-]{0,80}контрол|местн[\p{L}\s]{0,30}исполнительн[\p{L}\s]{0,30}орган|акимат)/iu.test(normalized.text) &&
-      /(?:мониторинг|административн[\p{L}\s]{0,60}ответственност|уведомля|информиру|сообща|общественн[\p{L}\s]{0,20}(?:слушан|обсужден))/iu.test(normalized.text) &&
-      !sourceMetadata?.author && !/(?:©|(?:^|\n)\s*(?:автор|источник|по материалам)\s*[:—-]|корреспондент|интервью)/iu.test(normalized.text);
+      /(?:Управлени[ея]|государственн[\p{L}\s-]{0,80}контрол|местн[\p{L}\s]{0,30}исполнительн[\p{L}\s]{0,30}орган|акимат|local\s+executive\s+bod(?:y|ies)|state[\p{L}\s-]{0,80}control|әкімдік|мемлекеттік[\p{L}\s-]{0,80}бақылау|басқарма)/iu.test(normalized.text) &&
+      /(?:мониторинг|административн[\p{L}\s]{0,60}ответственност|уведомля|информиру|сообща|общественн[\p{L}\s]{0,20}(?:слушан|обсужден)|we\s+inform|administrative\s+(?:responsibility|liability)|public\s+(?:hearing|discussion)|хабарлай|әкімшілік[\p{L}\s]{0,60}жауапкершілік)/iu.test(normalized.text) &&
+      !sourceMetadata?.author && !/(?:©|copyright|(?:^|\n)\s*(?:автор|источник|по материалам|author|source|дереккөз)\s*[:—-]|корреспондент|интервью|correspondent|interview)/iu.test(normalized.text);
     if (informationalNotice) {
       const basis = `${normalized.url} — официальное информационное сообщение выбранного государственного органа о событиях и фактах; только текстовая производная, без HTML, изображений и прав на вложения. Закон РК об авторском праве, статья 8(4): https://adilet.zan.kz/rus/docs/Z960000006_`;
       normalized.metadata.publicFactsPermitted = true;

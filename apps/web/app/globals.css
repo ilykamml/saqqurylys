@@ -278,15 +278,21 @@ body:has(.gallery-dialog[open]) { overflow: hidden; }
 .timeline > li { position: relative; border-bottom: 1px solid var(--line); padding: 22px 0 24px 12px; margin: 0; }
 .timeline > li::before { content: ""; position: absolute; left: -24px; top: 32px; width: 9px; height: 9px; background: var(--primary); border: 2px solid #fff; border-radius: 50%; }
 .timeline h3 { font-size: 20px; }
-.history-layout { display: grid; grid-template-columns: minmax(0, 7fr) minmax(280px, 3fr); gap: 48px; margin-top: 30px; align-items: start; }
+.history-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 32px; max-width: 1000px; margin-top: 30px; }
 .history-year { font-size: 38px; letter-spacing: -1px; color: var(--primary); margin-bottom: 12px; }
-.history-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 24px; padding: 24px 0; border-bottom: 1px solid var(--line); }
-.history-row[data-selected="true"] { background: var(--surface); }
+.history-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 24px; padding: 24px 0; border-bottom: 1px solid var(--line); scroll-margin-top: 24px; }
 .history-row time { color: var(--muted); font-size: 13px; }
-.history-event-button { background: none; border: 0; color: var(--text); font-size: 20px; font-weight: 500; padding: 0; text-align: left; min-height: 0; justify-content: start; line-height: 1.4; }
-.history-event-button:hover { background: transparent; color: var(--primary); }
+.history-row h3 { font-size: 20px; line-height: 1.4; margin: 0; }
+.history-row h3 a { font-size: inherit; color: var(--text); }
+.history-row h3 a:hover { color: var(--primary); }
 .history-row p { color: var(--muted); font-size: 14px; margin: 10px 0; }
 .history-row a { font-size: 13px; }
+.history-quotation { margin: 16px 0; padding: 4px 0 4px 18px; border-left: 2px solid var(--primary); font-size: 16px; line-height: 1.6; }
+.history-row .history-status { font-size: 12px; }
+.history-details { margin-top: 16px; font-size: 13px; }
+.history-details .metadata { margin-block: 16px; }
+.history-other-sources { font-size: 13px; }
+.history-report { font-size: 14px; }
 .selected-event { background: var(--surface); padding: 28px; position: sticky; top: 28px; }
 .selected-event h2 { font-size: 30px; margin-block: 28px; }
 .selected-event .metadata { grid-template-columns: 1fr; }

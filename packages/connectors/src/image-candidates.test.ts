@@ -147,6 +147,20 @@ test("ad extraction scopes creative cards and captured frames, ignoring other ad
   assert.deepEqual(extractAdvertisementImageCandidates(library, ad.provenance.sourceUrl, ad).map((image) => image.url), ["https://cdn.example.com/selected.jpg"]);
 });
 
+test("Meta image extraction uses only the browser-selected visible native card, never a listing neighbor", () => {
+  const metaAd: BrowserAdvertisement = { id: "123456", advertiserId: "987654", url: "https://www.facebook.com/ads/library/?id=123456&country=KZ",
+    text: "Library ID: 123456\nSponsored\nЖК Сынақ", creativeText: "ЖК Сынақ", destinationUrls: [],
+    provenance: { sourceUrl: "https://www.facebook.com/ads/library/?country=KZ&q=Сынақ", locator: "html:library-id:123456" } };
+  const html = `<section><span>Library ID: 111111</span><img src="https://cdn.example.com/neighbor.jpg"></section>
+    <section hidden data-saq-advertisement-id="123456"><span>Library ID: 123456</span><img src="https://cdn.example.com/hidden.jpg"></section>
+    <article data-saq-advertisement-id="123456"><span>Library ID: 123456</span><img width="600" height="400" src="https://cdn.example.com/creative.jpg"><video poster="https://cdn.example.com/poster.jpg"></video></article>`;
+  const candidates = extractAdvertisementImageCandidates(html, metaAd.provenance.sourceUrl, metaAd);
+  assert.deepEqual(candidates.map((candidate) => candidate.url), ["https://cdn.example.com/creative.jpg", "https://cdn.example.com/poster.jpg"]);
+  assert.ok(candidates.every((candidate) => candidate.placement === "advertisement" && candidate.provenance.locator.startsWith("html:library-id:123456")));
+  assert.deepEqual(extractAdvertisementImageCandidates(html.replace("data-saq-advertisement-id=\"123456\"><span>Library ID: 123456</span><img width", "data-saq-advertisement-id=\"123456\"><span>Library ID: 654321</span><img width"), metaAd.provenance.sourceUrl, metaAd), []);
+  assert.deepEqual(extractAdvertisementImageCandidates(`${html}<article data-saq-advertisement-id="123456"><span>Library ID: 123456</span><img src="https://cdn.example.com/ambiguous.jpg"></article>`, metaAd.provenance.sourceUrl, metaAd), []);
+});
+
 test("Telegram normalizer emits only actual post photo and video poster, not channel avatar or video URL", async () => {
   const url = "https://t.me/s/project_channel";
   const html = `<a class="tgme_channel_info_header_photo"><img src="https://cdn.example.com/avatar.jpg"></a><div class="tgme_widget_message" data-post="project_channel/12"><a class="tgme_widget_message_date" href="https://t.me/project_channel/12"><time datetime="2026-10-15T10:00:00Z"></time></a><span class="tgme_widget_message_author_name">Канал проекта</span><div class="tgme_widget_message_text">ЖК PARK LINE</div><a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn.example.com/photo.jpg')"></a><video src="https://cdn.example.com/video.mp4" poster="https://cdn.example.com/poster.jpg"></video></div>`;

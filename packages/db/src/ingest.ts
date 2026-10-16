@@ -16,6 +16,9 @@ import { applySourceIdentity, sourceIdentityChecksSchema } from './source-links.
 import { storeSourceReading, withSourceReadingVersion } from './analysis-input.js';
 import { legalNameKey, selectNamedRegistration } from '../../connectors/src/legal-identity.js';
 import { canonicalUrl } from '../../connectors/src/hash.js';
+import { publicDocumentPermission } from '../../connectors/src/public-documents.js';
+import { isPdfDocument } from '../../connectors/src/documents.js';
+import { selectProjectLocations } from './project-location.js';
 import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim, type NamedRegistrationReference } from './named-company-resolution.js';
 
 export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
@@ -63,7 +66,11 @@ function identifyProject(state:StoreState,input:IngestSourceInput,recordId:strin
   }
   if(!normalized.project)return null;
   const region=state.regions.find(r=>r.id===input.regionId);
-  const city=region?.kind==='city'?region:state.regions.find(r=>r.kind==='city'&&r.parentId===region?.id&&String(r.externalIds[normalized.sourceId]||'')===normalized.project?.externalCityId);
+  const externalCityKey=['homeportal-search','homeportal-detail'].includes(normalized.sourceId)?'homeportal-search':normalized.sourceId;
+  const externalCity=normalized.project.externalCityId;
+  const city=region?.kind==='city'
+    ? !externalCity||String(region.externalIds[externalCityKey]??'')===externalCity?region:undefined
+    : state.regions.find(r=>r.kind==='city'&&r.parentId===region?.id&&String(r.externalIds[externalCityKey]??'')===externalCity);
   if(!city)return null;
   const area=state.regions.find(r=>r.id===city.parentId)||city;
   const now=new Date().toISOString();
@@ -267,6 +274,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
   if(getConfig().demoMode)throw new Error('Сбор реальных источников запрещен в DEMO_MODE. Укажите DEMO_MODE=false для производственной базы.');
   const normalized={...input.normalized,metadata:{...input.normalized.metadata}};
   if(!/^[a-f0-9]{64}$/.test(normalized.rawHash)||!/^[a-f0-9]{64}$/.test(normalized.significantHash)||!/^[a-f0-9]{64}$/.test(normalized.normalizedHash))throw new Error('Адаптер должен вернуть SHA-256 исходного и значимого содержимого');
+  const contentType=normalized.kind==='document'&&input.document&&isPdfDocument(input.document)?'application/pdf':input.document?.contentType||'text/plain; charset=utf-8';
   const raw=input.document?.body||Buffer.from(normalized.text,'utf8');
   const original=raw.length?await storage.put(raw,'private',input.document&&normalized.kind==='document'?{documentMaxBytes:raw.length}:undefined):null;
   const affectedProjectIds=new Set<string>();
@@ -277,7 +285,12 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const newRecord=!record;
     const project=identifyProject(state,input,recordId);
     let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
-    const publication=prepareSourcePublication(source,normalized);
+    const priorDocument=material?.versions.find(version=>version.id===material.currentVersionId);
+    if(normalized.metadata.publicDocument===undefined&&priorDocument?.rawHash===normalized.rawHash&&priorDocument.metadata?.publicDocument){
+      const metadata={...normalized.metadata,publicDocument:priorDocument.metadata.publicDocument};
+      if(publicDocumentPermission(metadata,normalized.rawHash,contentType,normalized.url))normalized.metadata.publicDocument=structuredClone(metadata.publicDocument);
+    }
+    const publication=prepareSourcePublication(source,normalized,input.document);
     const publicDisplay=publication!==null;
     const publishedText=publication?.text??normalized.text;
     const publishedPages=publication?.pages??normalized.pages;
@@ -287,7 +300,8 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const previousMaterial=material&&material.rights!=='public'&&publication?material:null;
     if(previousMaterial)material=state.materials.find(item=>item.id===`material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0,32)}`);
     const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
-    const publicCopy=publication?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public'):null;
+    const publicCopy=publication?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public',
+      !publication.textOnly&&normalized.kind==='document'&&normalized.metadata.publicDocument?{documentMaxBytes:raw.length}:undefined):null;
     if(!material){
       material={id:`material-${createHash('sha256').update(previousMaterial?`${recordId}:public`:recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:previousMaterial?.id??null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};
       state.materials.push(material);
@@ -332,7 +346,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       ? material.versions.findLast(v=>v.sourceVersionId===sourceVersionId&&v.text===publishedText&&v.extractionVersion.startsWith(`${publicExtractionVersion}:private-reading-1:`)):undefined;
     const existingExtraction=retainedExtraction??material.versions.find(v=>v.sourceVersionId===sourceVersionId&&v.extractionVersion===extractionVersion);
     const restoredCurrent=!!existingExtraction&&material.currentVersionId!==existingExtraction.id;
-    if(!existing)state.sourceVersions.push({id:sourceVersionId,sourceRecordId:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,rawHash:normalized.rawHash,significantHash:normalized.significantHash,normalizedHash:normalized.normalizedHash,storageKey:original?.key||null,publicStorageKey:publication?.textOnly?null:publicCopy?.key||null,contentType:input.document?.contentType||'text/plain; charset=utf-8',byteLength:raw.length,fetchedAt:normalized.fetchedAt,sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),sourceModifiedAt:sourcedDate(normalized.dates,['source_modified_at']),status:'available',metadata:{...normalized.metadata,provenance:normalized.provenance,warnings:normalized.warnings}});
+    if(!existing)state.sourceVersions.push({id:sourceVersionId,sourceRecordId:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,rawHash:normalized.rawHash,significantHash:normalized.significantHash,normalizedHash:normalized.normalizedHash,storageKey:original?.key||null,publicStorageKey:publication?.textOnly?null:publicCopy?.key||null,contentType,byteLength:raw.length,fetchedAt:normalized.fetchedAt,sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),sourceModifiedAt:sourcedDate(normalized.dates,['source_modified_at']),status:'available',metadata:{...normalized.metadata,provenance:normalized.provenance,warnings:normalized.warnings}});
     const versionNumber=material.versions.length+1;
     const versionId=`${material.id}-v${versionNumber}`;
     const publicEvidence=publicDisplay&&material.rights==='public';
@@ -340,7 +354,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(!evidence.length&&publishedText)evidence.push({id:`${versionId}-text`,materialId:material.id,sourceVersionId,extractionVersion,page:null,locator:'normalized:text',text:publishedText,public:publicEvidence});
     const canAnalyze=allowedAi&&(!normalized.identity||normalized.identity.status==='matched')&&(material.rights==='public'||material.rights==='metadata_only')&&evidence.some(fragment=>fragment.public);
     if(!existingExtraction){
-    material.versions.push({id:versionId,sourceVersionId,version:versionNumber,title:normalized.title,text:publishedText,extractionVersion,extractionStatus:normalized.extractionStatus==='unsupported'?'failed':normalized.extractionStatus,fragments:evidence,createdAt:new Date().toISOString(),sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),fetchedAt:normalized.fetchedAt,storageKey:original?.key||null,publicStorageKey:publicCopy?.key||null,contentType:publication?.textOnly?'text/plain; charset=utf-8':input.document?.contentType||'text/plain; charset=utf-8',rawHash:normalized.rawHash,significantHash:normalized.significantHash,metadata:{...structuredClone(normalized.metadata),...(publication?{publicationBasis:publication.basis,publicTextOnly:publication.textOnly}:{}),analysisInput:analysisInput??undefined},terms:[]});
+    material.versions.push({id:versionId,sourceVersionId,version:versionNumber,title:normalized.title,text:publishedText,extractionVersion,extractionStatus:normalized.extractionStatus==='unsupported'?'failed':normalized.extractionStatus,fragments:evidence,createdAt:new Date().toISOString(),sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),fetchedAt:normalized.fetchedAt,storageKey:original?.key||null,publicStorageKey:publicCopy?.key||null,contentType:publication?.textOnly?'text/plain; charset=utf-8':contentType,rawHash:normalized.rawHash,significantHash:normalized.significantHash,metadata:{...structuredClone(normalized.metadata),...(publication?{publicationBasis:publication.basis,publicTextOnly:publication.textOnly}:{}),analysisInput:analysisInput??undefined},terms:[]});
     material.currentVersionId=versionId;material.title=normalized.title;
     }
     if(existingExtraction){material.currentVersionId=existingExtraction.id;material.title=existingExtraction.title;}
@@ -392,8 +406,9 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
           continue;
         }
         const geometry:Geometry={id,kind:geo.kind,geojson:{type:geo.geometry.type,coordinates:geo.geometry.coordinates},sourceCrs:geo.originalCrs,sourceId:source.id,sourceVersionId,accuracy:geo.accuracy==='official'?'official':'approximate',method:geo.provenance.locator,original:geo.originalGeometry??geo.geometry,relation:geo.kind==='project_point'?'confirmed':geo.relation??'candidate'};
-        project.geometries.push(geometry);if(geometry.kind==='project_point'&&(normalized.sourceId!=='krisha-projects'||!project.point))project.point=geometry.geojson.coordinates as [number,number];
+        project.geometries.push(geometry);
       }
+      project.point=(await selectProjectLocations([project],state.materials)).get(project.id)!.point;
       for(const date of normalized.dates.filter(d=>['planned_completion','commissioning_act_date'].includes(d.kind))){
         const assertion=sourcedDate([date],[date.kind]);
         const partIds=[...new Set(material.links.filter(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id).flatMap(link=>link.partIds))].sort();
@@ -546,7 +561,11 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
     const existing=material.versions.find(v=>v.sourceVersionId===input.sourceVersionId&&v.extractionVersion===extractionVersion);if(existing)return {materialVersionId:existing.id,analysisJobId:null};
     const number=material.versions.length+1;const id=`${material.id}-v${number}`;
-    const publicEvidence=material.rights==='public'&&previous.metadata?.publicDisplayPermitted!==false&&!previous.fragments.some(fragment=>!fragment.public)&&(!!previous.publicStorageKey||previous.fragments.some(fragment=>fragment.public));
+    const publicDocument=source?.enabled&&source.config.publicDocuments!==false&&previous.rawHash
+      &&previous.publicStorageKey===`public/${previous.rawHash.slice(0,2)}/${previous.rawHash}`
+      &&publicDocumentPermission(previous.metadata??{},previous.rawHash,previous.contentType,material.url??'');
+    const publicEvidence=material.rights==='public'&&(publicDocument||previous.metadata?.publicDisplayPermitted!==false)
+      &&!previous.fragments.some(fragment=>!fragment.public)&&(!!previous.publicStorageKey||previous.fragments.some(fragment=>fragment.public));
     // Re-extracting an original never widens an already authorized public projection.
     const fragments:Evidence[]=projected
       ? previous.fragments.map((fragment,index)=>({...fragment,id:`${id}-public-${index}`,extractionVersion}))

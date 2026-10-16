@@ -99,3 +99,23 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(JSON.stringify(source), original);
   });
 }
+
+for (const lang of ["ru", "kz"] as const) {
+  test(`advertising extraction states stay distinct without publishing candidate media or creative text (${lang})`, () => {
+    const facts = { creativeId: "1549679196454906", advertiserId: "100088242949424", country: "KZ", identityVerification: "candidate_account" };
+    const source = version({ contentType: "application/json", extractionVersion: "ad-library-public-facts", text: JSON.stringify(facts) });
+    const baseline = mapStructuredMaterialFields({ sourceId: "meta-ads" }, source, lang)[0]!.rows;
+    const displayedStates = new Set<string>();
+    for (const creativeTextStatus of ["not_extracted", "ocr_frame_text", "preview_payload_text", "frame_dom_text", "source_text"]) {
+      source.text = JSON.stringify({ ...facts, creativeTextStatus, creativeImageStatus: "source_candidates", creativeText: "PRIVATE CREATIVE TEXT", images: ["https://private.example.test/candidate.jpg"] });
+      const groups = mapStructuredMaterialFields({ sourceId: "meta-ads" }, source, lang);
+      const rows = groups[0]!.rows;
+      assert.equal(rows.length, baseline.length + 2);
+      displayedStates.add(rows[baseline.length]!.value);
+      assert.doesNotMatch(JSON.stringify(groups), /PRIVATE CREATIVE TEXT|private\.example\.test|source_candidates|ocr_frame_text|preview_payload_text|frame_dom_text|source_text|not_extracted/);
+    }
+    assert.equal(displayedStates.size, 5);
+    source.text = JSON.stringify({ ...facts, creativeTextStatus: "__proto__", creativeImageStatus: "PRIVATE UNRECOGNIZED STATUS" });
+    assert.deepEqual(mapStructuredMaterialFields({ sourceId: "meta-ads" }, source, lang)[0]!.rows, baseline);
+  });
+}

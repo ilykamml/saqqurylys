@@ -138,8 +138,8 @@ test('R2: name/city advertising discovery, literal nonzero payments and rejected
     const city = entry.identity === 'other_city' ? 'Алматы' : 'Оскемене';
     const advertiser = entry.identity === 'advertiser_only' ? `ТОО «${entry.name.replace(/^ЖК\s+/u, '')}»` : 'ТОО «Каталог Жилья»';
     const creative = entry.identity === 'advertiser_only' ? `Магазин бытовой техники в Оскемене. ${entry.offer}` : `${project} в ${city}. ${entry.offer}`;
-    const selected = `<article><div>ID Библиотеки: <span>${entry.id + 1_000_000}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/119900">${advertiser}</a><p>${creative}</p></article>`;
-    const decoy = `<article><div>ID Библиотеки: <span>${entry.id + 2_000_000}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/119901">ТОО «Чужой Рекламодатель»</a><p>ЖК Дальний Берег в Алматы. Внесите 500 000 тенге за бронь.</p></article>`;
+    const selected = `<article><div>ID Библиотеки: <span>${entry.id + 1_000_000}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/119900">${advertiser}</a><p>Sponsored</p><p>${creative}</p></article>`;
+    const decoy = `<article><div>ID Библиотеки: <span>${entry.id + 2_000_000}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/119901">ТОО «Чужой Рекламодатель»</a><p>Sponsored</p><p>ЖК Дальний Берег в Алматы. Внесите 500 000 тенге за бронь.</p></article>`;
     return `<!doctype html><html><body><button>Kazakhstan</button>${entry.id % 2 ? decoy + selected : selected + decoy}</body></html>`;
   }, { headers: { 'content-type': 'text/html; charset=utf-8' } }).persist();
 

@@ -144,7 +144,7 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
     const card = cards.find(card => card.name.replace(/^ЖК\s+/u, '') === query);
     assert.ok(card);
     if (card.gate) return { statusCode: 403, data: '<!doctype html><body><button>Kazakhstan</button><p>Access denied</p></body>', responseOptions: { headers: { 'content-type': 'text/html; charset=utf-8' } } };
-    const ad = (id: number, creative: string) => `<article><div>ID Библиотеки: <span>${id}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/229900">ТОО «Рекламная Витрина»</a><p>${creative}</p></article>`;
+    const ad = (id: number, creative: string) => `<article><div>ID Библиотеки: <span>${id}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/229900">ТОО «Рекламная Витрина»</a><p>Sponsored</p><p>${creative}</p></article>`;
     const own = ad(card.id + 1_000_000, `${card.name} в Оскемене. ${card.creative ?? 'Выберите квартиру и планировку.'}`);
     const decoys = ad(card.id + 2_000_000, 'ЖК Другая Река в Алматы. Внесите 500 000 тенге за бронь.') +
       ad(card.id + 3_000_000, `${card.name} в Алматы. Выберите квартиру.`);

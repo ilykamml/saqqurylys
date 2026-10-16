@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 import { chromium, type Route, type Request } from "playwright";
 import { load } from "cheerio";
-import { z } from "zod";
 import { parseCookie } from "undici";
 import { SafeHttpClient, SourceHttpError, validatePublicUrl } from "./http.js";
 import { sourceAccess } from "./common.js";
@@ -91,6 +90,7 @@ export function parseGoogleCreativePayload(payload: string): { text: string; des
 /** Runs in the source page, using visible cards and source-disclosed IDs rather than portal-specific CSS classes. */
 export function extractAdvertisingPage(isAdvertisement: boolean) {
   const text = document.body.innerText;
+  if (isAdvertisement) for (const element of document.querySelectorAll("[data-saq-advertisement-id]")) element.removeAttribute("data-saq-advertisement-id");
   const countryLabel = /^(?:(?:Страна(?:\/регион)?|Country(?:\/region)?|Где показано|Shown in|Местоположение|Location|Регион|Region|Ел)\s*[:：]?\s*)?(?:Казахстан|Kazakhstan|Қазақстан)\s*[▼⌄▾]?$/i;
   const countryVerified = [...document.querySelectorAll<HTMLElement>("button, [role='button'], [role='combobox'], select, material-button, mat-select, region-filter, location-filter")]
     .filter((element) => element.getClientRects().length > 0 && !element.closest("[role='listbox'], [role='menu'], [role='option']"))
@@ -99,7 +99,7 @@ export function extractAdvertisingPage(isAdvertisement: boolean) {
         [element.innerText, element.getAttribute("aria-label") ?? "", ...[...element.querySelectorAll(".button-text")].map((child) => child.textContent ?? "")];
       return values.some((value) => countryLabel.test(value.replace(/[\u200b-\u200d\ufeff]/g, "").replace(/\s+/g, " ").trim()));
     });
-  const records: { id: string; url: string; text: string; advertiserId: string; advertiserName?: string; destinationUrls: string[];
+  const records: { id: string; url: string; text: string; creativeText?: string; advertiserId: string; advertiserName?: string; destinationUrls: string[];
     firstShownAt?: string; lastShownAt?: string; provenance: { sourceUrl: string; locator: string; quote: string } }[] = [];
   const challenge = /captcha|провер[а-я]*.{0,20}человек|verify.{0,20}human/i.test(text);
   const authentication = /\/(?:login|checkpoint)(?:\/|$)/.test(location.pathname) || /(?:Log in|Sign in) to continue|Войдите, чтобы продолжить/i.test(text);
@@ -216,7 +216,11 @@ export function extractAdvertisingPage(isAdvertisement: boolean) {
     });
     const firstShownAt = cardText.match(/(?:Started running on|First shown|Начало показа рекламы|Начало показа|Первый показ|Показ начат)\s*:?\s*([^\n]{4,80})/i)?.[1]?.trim();
     const lastShownAt = cardText.match(/(?:Last shown|Последний показ)\s*:?\s*([^\n]{4,80})/i)?.[1]?.trim();
-    records.push({ id, url: url.toString(), text: cardText, advertiserId, ...(advertiserName ? { advertiserName } : {}),
+    const creativeText = metaId ? cardText.split(/\n(?:Sponsored|Реклама|Демеушілік)\s*\n/i)[1]?.replace(/(?:^|\n)(?:Learn More|Подробнее|Толығырақ)\s*$/i, "").trim() :
+      [...card.querySelectorAll<HTMLElement>("creative .creative-container:not(.hidden-in-dom)")]
+        .filter((element) => element.getClientRects().length > 0).map((element) => element.innerText.trim()).filter(Boolean).join("\n\n");
+    if (metaId) card.setAttribute("data-saq-advertisement-id", metaId);
+    records.push({ id, url: url.toString(), text: cardText, ...(creativeText ? { creativeText } : {}), advertiserId, ...(advertiserName ? { advertiserName } : {}),
       destinationUrls: [...new Set(destinations)], ...(firstShownAt ? { firstShownAt } : {}), ...(lastShownAt ? { lastShownAt } : {}),
       provenance: { sourceUrl: location.href, locator: disclosedCard ? `html:library-id:${id}` : anchor ? `html:a[href='${anchor.getAttribute("href")}']` : "html:creative-detail", quote: cardText } });
     if (records.length >= 100) break;
@@ -253,6 +257,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
       }
       const hosts = [...new Set([target.hostname, ...pageHosts, ...(advertisement ? [
         "static.xx.fbcdn.net", "scontent.xx.fbcdn.net", "www.gstatic.com", "fonts.gstatic.com", "fonts.googleapis.com", "www.google.com",
+        ...(target.hostname === "adstransparency.google.com" ? ["displayads-formats.googleusercontent.com", "tpc.googlesyndication.com"] : []),
       ] : []), ...(options.resourceHosts ?? [])])];
       for (const host of hosts) validatePublicUrl(`https://${host}`);
       const timeout = AbortSignal.timeout(Math.min(60_000, input.timeoutMs));
@@ -267,7 +272,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
       let resourceAccess: SourceAccess | undefined;
       let closeOnAbort: (() => void) | undefined;
       let advertiserSearch: BrowserCaptureResult["advertiserSearch"];
-      let advertiserSearchResponse: unknown;
+      let advertiserSearchEvidence: { sourceUrl: string; locator: string; quote: string }[] = [];
       try {
         signal.throwIfAborted();
         browser = await chromium.launch({ headless: true, executablePath: options.executablePath, timeout: Math.min(30_000, input.timeoutMs),
@@ -367,6 +372,8 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
             const responseHeaders = { ...result.document.headers };
             for (const key of ["content-encoding", "content-length", "transfer-encoding", "connection", "set-cookie"]) delete responseHeaders[key];
             if (advertisement && result.document.setCookieHeaders?.length) responseHeaders["set-cookie"] = result.document.setCookieHeaders.join("\n");
+            // A rejected response may contain anti-abuse JavaScript. Retain its body, never execute a challenge or follow its scripts.
+            if (result.access.status !== "available") responseHeaders["content-security-policy"] = "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox";
             await route.fulfill({ status: result.document.status, headers: responseHeaders, body: Buffer.from(result.document.body) });
           } catch (error) {
             // Unapproved third-party resources (including analytics) stay blocked. Only parsed cards with a verified country can be accepted by the adapter.
@@ -420,36 +427,39 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
           }
         };
         await navigate(target.toString());
-        const searchGate = input.advertiserQuery === undefined ? undefined : await page.evaluate(extractAdvertisingPage, false);
+        const searchGate = advertisement ? await page.evaluate(extractAdvertisingPage, false) : undefined;
         if (input.advertiserQuery !== undefined && (primaryAccess ?? primaryAttemptAccess)?.status === "available" &&
           !searchGate?.challenge && !searchGate?.authentication && !searchGate?.consent) {
           const query = input.advertiserQuery.trim();
-          const responsePromise = page.waitForResponse((response) => {
-            const url = new URL(response.url());
-            if (url.origin !== target.origin || url.pathname !== "/anji/_/rpc/SearchService/SearchSuggestions" ||
-              response.request().method() !== "POST") return false;
-            try {
-              const payload: unknown = JSON.parse(new URLSearchParams(response.request().postData() ?? "").get("f.req") ?? "");
-              return !!payload && typeof payload === "object" && "1" in payload && payload["1"] === query;
-            } catch { return false; }
-          }, { timeout: Math.min(15_000, input.timeoutMs) }).then(response => ({ response }), error => ({ error }));
-          await page.getByPlaceholder(/имени рекламодателя|advertiser name|жарнама беруші/i).fill(query);
-          const outcome = await responsePromise;
-          if ("error" in outcome) throw outcome.error;
-          if (outcome.response.status() !== 200) throw new Error("Google не предоставил ответ поиска рекламодателей.");
-          const body = await outcome.response.body();
-          if (body.length > 128 * 1024) throw new Error("Ответ поиска рекламодателей превышает лимит.");
-          const payload = z.object({ "1": z.array(z.object({ "1": z.object({
-            "1": z.string().min(1).max(500), "2": z.string().regex(/^AR\d{1,30}$/), "3": z.string().regex(/^[A-Z]{2}$/),
-          }) })).max(10).optional() }).strict().parse(JSON.parse(body.toString("utf8")));
-          advertiserSearchResponse = payload;
-          const candidates = payload["1"] ?? [];
-          const selectedAdvertiserId = candidates[0]?.["1"]["2"];
-          advertiserSearch = { query, candidateCount: candidates.length, ...(selectedAdvertiserId ? { selectedAdvertiserId } : {}) };
-          // This is a search candidate, not a confirmed relationship with the target company.
-          if (selectedAdvertiserId) await navigate(`https://adstransparency.google.com/advertiser/${selectedAdvertiserId}?region=KZ`);
+          const searchInput = page.getByPlaceholder(/имени рекламодателя|advertiser name|жарнама беруші/i);
+          await searchInput.fill(query);
+          // Read and activate the public controls. No unpublished RPC response or numeric field schema is consumed.
+          await page.waitForFunction(() => [...document.querySelectorAll<HTMLElement>("[role='option'], [role='listbox'] a[href], a[href*='/advertiser/']")]
+            .some((element) => element.getClientRects().length > 0 && !!element.innerText.trim()) ||
+            /(?:^|\n)\s*(?:No (?:advertisers|results) (?:found|match[^\n]*)|Ничего не найдено|Рекламодатели не найдены)\s*[.!]?\s*(?:\n|$)/i.test(document.body.innerText),
+          undefined, { timeout: Math.min(15_000, input.timeoutMs) });
+          if (await searchInput.inputValue() !== query) throw new Error("Интерфейс изменил поисковую фразу рекламодателя.");
+          const suggestions = page.locator("[role='option']:visible, [role='listbox'] a[href]:visible, a[href*='/advertiser/']:visible");
+          const candidateCount = Math.min(10, await suggestions.count());
+          advertiserSearchEvidence = await suggestions.evaluateAll((elements) => elements.slice(0, 10).map((element, index) => ({
+            sourceUrl: location.href, locator: `html:advertiser-suggestion:${index + 1}`, quote: (element as HTMLElement).innerText.trim().slice(0, 500),
+          })));
+          if (candidateCount) {
+            await suggestions.first().click();
+            await page.waitForURL((url) => url.origin === target.origin && /^\/advertiser\/AR\d{1,30}\/?$/.test(url.pathname),
+              { timeout: Math.min(15_000, input.timeoutMs) });
+            await navigate();
+            const selectedAdvertiserId = new URL(page.url()).pathname.match(/^\/advertiser\/(AR\d{1,30})\/?$/)?.[1];
+            if (!selectedAdvertiserId) throw new Error("Публичный поиск не раскрыл ID выбранного рекламодателя.");
+            advertiserSearch = { query, candidateCount, selectedAdvertiserId };
+          } else {
+            const emptySearch = await page.evaluate(extractAdvertisingPage, false);
+            if (!emptySearch.emptyResultsVerified) throw new Error("Пустая выдача рекламодателей не подтверждена интерфейсом.");
+            advertiserSearch = { query, candidateCount: 0 };
+          }
         }
-        if (advertisement) {
+        if (advertisement && (primaryAccess ?? primaryAttemptAccess)?.status === "available" &&
+          !searchGate?.challenge && !searchGate?.authentication && !searchGate?.consent) {
           await page.waitForFunction(() => {
             if (document.querySelector("creative-preview")?.textContent?.trim()) return true;
             if ([...document.querySelectorAll<HTMLAnchorElement>("a[href]")].some((link) =>
@@ -486,10 +496,8 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
               for (const record of captured.records) {
                 record.destinationUrls = [...new Set([...record.destinationUrls, ...content.destinationUrls])];
                 if (content.text) {
-                  const previousLines = new Set(record.text.split("\n"));
-                  const additional = content.text.split("\n").filter((line) => !previousLines.has(line)).join("\n");
-                  if (additional) record.text += `\n\n${additional}`;
-                  if (record.text.length > 200_000) throw new Error("Creative payload text exceeds extraction character limit");
+                  if (!record.creativeText?.includes(content.text)) record.creativeText = [record.creativeText, content.text].filter(Boolean).join("\n\n");
+                  if (record.creativeText && record.creativeText.length > 200_000) throw new Error("Creative payload text exceeds extraction character limit");
                   record.provenance = { ...record.provenance, locator: record.provenance.locator.includes("/preview-payload") ? record.provenance.locator : `${record.provenance.locator}/preview-payload`, quote: record.text };
                 }
               }
@@ -527,8 +535,8 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
           for (const record of captured.records) {
             record.destinationUrls = [...new Set([...record.destinationUrls, ...frameSnapshots.flatMap((frame) => frame.destinationUrls)])];
             if (creativeText) {
-              record.text += `\n\n${creativeText}`;
-              if (record.text.length > 200_000) throw new Error("Creative text exceeds extraction character limit");
+              if (!record.creativeText?.includes(creativeText)) record.creativeText = [record.creativeText, creativeText].filter(Boolean).join("\n\n");
+              if (record.creativeText && record.creativeText.length > 200_000) throw new Error("Creative text exceeds extraction character limit");
               record.provenance = { ...record.provenance, locator: `${record.provenance.locator}/frame-dom`, quote: record.text };
             }
           }
@@ -549,8 +557,8 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
               visualSnapshot.ocrText = ocrText;
               if (ocrText) {
                 for (const record of captured.records) {
-                  if (!record.text.includes(ocrText)) record.text += `\n\n${ocrText}`;
-                  if (record.text.length > 200_000) throw new Error("Creative OCR exceeds extraction character limit");
+                  if (!record.creativeText?.includes(ocrText)) record.creativeText = [record.creativeText, ocrText].filter(Boolean).join("\n\n");
+                  if (record.creativeText && record.creativeText.length > 200_000) throw new Error("Creative OCR exceeds extraction character limit");
                   record.provenance = { ...record.provenance, locator: `${record.provenance.locator}/ocr:tesseract`, quote: record.text };
                 }
               }
@@ -559,8 +567,13 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
             }
           }
         }
+        for (const record of captured.records) {
+          if (record.creativeText && !record.text.includes(record.creativeText)) record.text += `\n\n${record.creativeText}`;
+          if (record.text.length > 200_000) throw new Error("Creative and card text exceed extraction character limit");
+          record.provenance.quote = record.text;
+        }
         signal.throwIfAborted();
-        const html = `${await page.content()}${advertiserSearch ? `\n<script type="application/json" data-saq-advertiser-search>${JSON.stringify({ ...advertiserSearch, response: advertiserSearchResponse }).replace(/</g, "\\u003c")}</script>` : ""}${frameSnapshots.length || visualSnapshot ? `\n<script type="application/json" data-saq-captured-frames>${JSON.stringify({ frames: frameSnapshots, visual: visualSnapshot ?? null }).replace(/</g, "\\u003c")}</script>` : ""}`;
+        const html = `${await page.content()}${advertiserSearch ? `\n<script type="application/json" data-saq-advertiser-search>${JSON.stringify({ ...advertiserSearch, evidence: advertiserSearchEvidence }).replace(/</g, "\\u003c")}</script>` : ""}${frameSnapshots.length || visualSnapshot ? `\n<script type="application/json" data-saq-captured-frames>${JSON.stringify({ frames: frameSnapshots, visual: visualSnapshot ?? null }).replace(/</g, "\\u003c")}</script>` : ""}`;
         if (Buffer.byteLength(html) > Math.min(8 * 1024 * 1024, input.maxBytes)) throw new Error("Browser HTML exceeds capture byte limit");
         const verifiedCards = advertisement && captured.countryVerified && captured.records.length > 0;
         const currentPrimaryAccess = primaryAccess ?? primaryAttemptAccess;

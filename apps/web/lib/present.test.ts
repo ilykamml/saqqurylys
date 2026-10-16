@@ -21,7 +21,7 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context);
 } });
 // Static loading would evaluate the server-only marker before the test hook is installed.
-const { evidenceViews, materialReport, reportView, sourcedDate } = await import("./present");
+const { evidenceViews, materialReport, projectTimelineSources, reportView, sourcedDate, timelineViews } = await import("./present");
 hooks.deregister();
 
 for (const lang of ["ru", "kz"] as const) {
@@ -250,5 +250,79 @@ for (const lang of ["ru", "kz"] as const) {
     const report = material.report.report!;
     report.inputVersionIds = [version.sourceVersionId];
     assert.equal(await materialReport(material, version.sourceVersionId), report);
+  });
+
+  test(`chronology opens the immutable material and literal published quotation rather than another capture (${lang})`, () => {
+    const { materials, projects } = createDemoData();
+    const material = materials[0]!;
+    material.kind = "news";
+    material.rights = "public";
+    const version = material.versions[0]!;
+    const fragment = version.fragments[0]!;
+    const quote = "В источнике назван нужный жилой комплекс.";
+    Object.assign(version, { contentType: "text/plain", metadata: { publicTextOnly: true }, text: quote, fragments: [{ ...fragment, text: quote, public: true }] });
+    const newer = { ...structuredClone(version), id: "different-capture", sourceVersionId: "different-source-version",
+      fragments: [{ ...version.fragments[0]!, id: "different-evidence", text: "Совсем другая публикация." }] };
+    material.versions = [version, newer];
+    material.currentVersionId = newer.id;
+    const event = { ...projects[0]!.timeline[0]!, id: version.sourceVersionId, materialIds: [material.id, material.id], evidenceIds: [fragment.id] };
+    const candidates = evidenceViews([material], lang, "current-project-report").reverse();
+    const from = `/projects/project-a?lang=${lang}&tab=history&from=%2F%3Fview%3Dmap#event-capture`;
+    const before = JSON.stringify(material);
+    const source = projectTimelineSources(event, [material], candidates, lang, from)[0]!;
+    assert.equal(projectTimelineSources(event, [material], candidates, lang, from).length, 1);
+    assert.equal(source.quote, quote);
+    const target = new URL(source.href, "https://example.test");
+    assert.equal(target.searchParams.get("version"), version.id);
+    assert.equal(target.searchParams.get("report"), "current-project-report");
+    assert.equal(target.searchParams.get("from"), from);
+    assert.equal(decodeURIComponent(target.hash), `#fragment-${fragment.id}`);
+    assert.equal(JSON.stringify(material), before);
+    assert.equal(projectTimelineSources(event, [material], candidates.map(item => ({ ...item, quote: "Несуществующая цитата" })), lang, from)[0]!.quote, undefined);
+  });
+
+  test(`chronology uses an actually published quote of the same capture and keeps missing public data distinct from extraction (${lang})`, () => {
+    const { materials, projects } = createDemoData();
+    const material = materials[0]!;
+    material.kind = "news";
+    material.rights = "public";
+    const original = material.versions[0]!;
+    const fragment = original.fragments[0]!;
+    const published = { ...structuredClone(original), id: "published-quote-version", contentType: "text/plain", metadata: { publicTextOnly: true },
+      fragments: [{ ...fragment, id: "published-quote", origin: "article_quotation" as const, text: "Опубликованная точная короткая цитата.", public: true }] };
+    material.versions = [{ ...original, fragments: [] }, published];
+    material.report = { report: null, status: "missing", history: [], lastError: null };
+    const event = { ...projects[0]!.timeline[0]!, id: original.sourceVersionId, materialIds: [material.id], evidenceIds: [fragment.id] };
+    const candidates = evidenceViews([material], lang);
+    const quoted = projectTimelineSources(event, [material], candidates, lang, "/projects/project-a?tab=history")[0]!;
+    assert.equal(quoted.quote, published.fragments[0]!.text);
+    assert.equal(new URL(quoted.href, "https://example.test").searchParams.get("version"), published.id);
+    material.rights = "metadata_only";
+    const absent = projectTimelineSources(event, [material], candidates, lang, "/projects/project-a?tab=history")[0]!;
+    assert.equal(absent.quote, undefined);
+    assert.equal(absent.extractionStatus, original.extractionStatus);
+    assert.equal(absent.reportStatus, "missing");
+    assert.equal(absent.reportHref, undefined);
+    assert.equal(projectTimelineSources(event, [{ ...material, rights: "public" }], [], lang, "/projects/project-a?tab=history")[0]!.quote, undefined);
+  });
+
+  test(`source publication time keeps its recorded zone while collection time stays a separate clock (${lang})`, () => {
+    const { materials, projects } = createDemoData();
+    const material = materials[0]!;
+    const version = material.versions[0]!;
+    version.publishedAt = { value: "2024-10-16T15:53:40.762Z", precision: "instant", timezone: "+00:00", provenance: "API created_date: 2024-10-16T15:53:40.762+00:00" };
+    const sourceTime = sourcedDate(version.publishedAt, lang);
+    assert.match(sourceTime, /15:53/);
+    assert.match(sourceTime, /UTC\+00:00/);
+    assert.match(sourcedDate({ ...version.publishedAt, timezone: "+05:00" }, lang), /20:53.*UTC\+05:00/);
+    const event = { ...projects[0]!.timeline[0]!, materialIds: [material.id], eventDate: { value: null, precision: "unknown" as const, provenance: "not established" },
+      publishedAt: version.publishedAt.value, observedAt: "2026-10-16T18:00:00.000Z" };
+    const before = JSON.stringify([material, event]);
+    const view = timelineViews([event], lang, [material])[0]!;
+    assert.equal(view.date, "");
+    assert.equal(view.published, sourceTime);
+    assert.equal(view.observed, date(event.observedAt, lang));
+    assert.equal(JSON.stringify([material, event]), before);
+    assert.equal(sourcedDate({ value: "2024-10-17", precision: "day", provenance: "17 October 2024, 11:00 without a zone" }, lang), date("2024-10-17", lang));
   });
 }

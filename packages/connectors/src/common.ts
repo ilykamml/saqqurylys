@@ -5,6 +5,7 @@ import { extractStructuredFacts } from "./facts.js";
 import { extractHtmlSourceDates } from "./source-dates.js";
 import { extractHtmlImageCandidates } from "./image-candidates.js";
 import { MAX_DOCUMENT_BYTES } from "./documents.js";
+import { capturePublicDocumentPermission } from "./public-documents.js";
 import { extractSocialProfiles } from "./social-profiles.js";
 import type { AdapterCapabilities, ConnectorContext, DiscoveryResult, FetchResult, MaterialKind, NormalizedSourceRecord, SourceAccess, SourceCoverage } from "./types.js";
 
@@ -62,7 +63,7 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     documents: html.links.filter((link) => /\.pdf(?:$|[?#])/i.test(link.url))
     .map((link) => ({ url: canonicalUrl(link.url), text: link.text })).sort((a, b) => a.url.localeCompare(b.url)) } :
     { title, text: normalizeText(extraction.text).replace(/\s+/g, " "), status: extraction.status };
-  return { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(fetched.record.url), title, kind,
+  const normalized: NormalizedSourceRecord = { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(fetched.record.url), title, kind,
     fetchedAt: document.fetchedAt, ...contentHashes(document.body, { text: extraction.text, dates: facts.dates, participants: facts.participants, ...socialFacts }, significant),
     parserVersion: `${extraction.parserVersion}${html ? "/source-dates-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
     dates: facts.dates, participants: facts.participants, geometries: [],
@@ -75,6 +76,9 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
       responseContentType: document.headers["content-type"] ?? document.contentType,
       language: extraction.language, needsOcrPages: extraction.needsOcrPages, ...(html ? { links: html.links, htmlMetadata: html.metadata, ...socialFacts } : {}) },
     warnings: extraction.warnings };
+  const permission = capturePublicDocumentPermission(normalized, document, context);
+  if (permission) normalized.metadata.publicDocument = permission;
+  return normalized;
 }
 
 export { defaultHttpClient };

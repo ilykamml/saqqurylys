@@ -6,6 +6,7 @@ import { extractStructuredFacts, parseSourceDate } from "../facts.js";
 import { matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
 import { validatePublicUrl } from "../http.js";
 import { DOCUMENT_CAPTURE_TIMEOUT_MS, googleDriveDownloadUrl, isPdfDocument, MAX_DOCUMENT_BYTES } from "../documents.js";
+import { capturePublicDocumentPermission } from "../public-documents.js";
 import { extractHtmlImageCandidates } from "../image-candidates.js";
 import { extractProgressMeasurements, type ProgressMeasurementCandidate } from "../progress-facts.js";
 import { extractNamedProjectParticipants } from "./project-page-facts.js";
@@ -307,6 +308,10 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
           rawHash: normalized.rawHash, extractionStatus: normalized.extractionStatus },
         ...publicFactualProjection({ sourceUrl: normalized.url, text: normalized.text, dates: normalized.dates, participants: normalized.participants, progressMeasurements }),
         aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: context?.permissions?.publicDisplay === true };
+      const documentPermission = capturePublicDocumentPermission(normalized, fetched.document!, context,
+        typeof discoveredOn === "string" && typeof fetched.record.data?.locator === "string" ?
+          { sourceUrl: discoveredOn, locator: fetched.record.data.locator, ...(typeof linkText === "string" ? { quote: linkText } : {}) } : undefined);
+      if (documentPermission) normalized.metadata.publicDocument = documentPermission;
       normalized.warnings.push(...coverage.limitations);
       return normalized;
     },
