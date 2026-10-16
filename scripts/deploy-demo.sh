@@ -6,7 +6,8 @@ ROOT=/opt/saq-demo
 STATE=$ROOT/state
 HOME_DIR=/var/lib/saq-demo-deploy
 REPO=$HOME_DIR/repository.git
-REMOTE=https://github.com/ilykamml/saqqurylys.git
+REMOTE=git@github.com:ilykamml/saqqurylys.git
+export GIT_SSH_COMMAND="/usr/bin/ssh -i $HOME_DIR/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME_DIR/known_hosts"
 NODE=/opt/node-v24.21.0-linux-x64/bin/node
 SMOKE=/usr/local/lib/saq-demo/deploy-demo-smoke.mjs
 [[ $EUID == 0 ]] || { echo 'Run as root' >&2; exit 1; }
