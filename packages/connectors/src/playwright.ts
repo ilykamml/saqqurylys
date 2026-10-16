@@ -216,7 +216,7 @@ export function extractAdvertisingPage(isAdvertisement: boolean) {
     });
     const firstShownAt = cardText.match(/(?:Started running on|First shown|Начало показа рекламы|Начало показа|Первый показ|Показ начат)\s*:?\s*([^\n]{4,80})/i)?.[1]?.trim();
     const lastShownAt = cardText.match(/(?:Last shown|Последний показ)\s*:?\s*([^\n]{4,80})/i)?.[1]?.trim();
-    const creativeText = metaId ? cardText.split(/\n(?:Sponsored|Реклама|Демеушілік)\s*\n/i)[1]?.replace(/(?:^|\n)(?:Learn More|Подробнее|Толығырақ)\s*$/i, "").trim() :
+    const creativeText = metaId ? cardText.split(/\n[^\S\n]*(?:Sponsored|Реклама|Демеушілік)[^\S\n]*\n/i)[1]?.replace(/(?:^|\n)[^\S\n]*(?:Learn More|Подробнее|Толығырақ)\s*$/i, "").trim() :
       [...card.querySelectorAll<HTMLElement>("creative .creative-container:not(.hidden-in-dom)")]
         .filter((element) => element.getClientRects().length > 0).map((element) => element.innerText.trim()).filter(Boolean).join("\n\n");
     if (metaId) card.setAttribute("data-saq-advertisement-id", metaId);
@@ -462,6 +462,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
           !searchGate?.challenge && !searchGate?.authentication && !searchGate?.consent) {
           await page.waitForFunction(() => {
             if (document.querySelector("creative-preview")?.textContent?.trim()) return true;
+            if ([...document.querySelectorAll<HTMLElement>("creative-details creative .creative-container:not(.hidden-in-dom)")].some((element) => element.getClientRects().length > 0)) return true;
             if ([...document.querySelectorAll<HTMLAnchorElement>("a[href]")].some((link) =>
               link.hostname === "adstransparency.google.com" && /^\/advertiser\/[^/]+\/creative\//.test(link.pathname) ||
               /^(?:www\.)?facebook\.com$/.test(link.hostname) && link.pathname === "/ads/library/" && new URL(link.href).searchParams.has("id"))) return true;

@@ -142,6 +142,7 @@ test("default Google creative CDN admission preserves the actual frame copy sepa
   assert.equal(result.access.status, "available");
   assert.equal(result.verifiedFilters.country, "KZ");
   assert.equal(result.records?.[0]?.creativeText, creativeText);
+  assert.match(result.records![0]!.provenance.locator, /\/frame-dom$/);
   assert.match(result.records![0]!.text, /Компания из Алматы/);
   assert.doesNotMatch(result.records![0]!.creativeText!, /Алматы|Advertiser/);
   assert.ok(lookups.includes("displayads-formats.googleusercontent.com"));
@@ -280,6 +281,30 @@ test("Meta details use the disclosed creative inside its own dialog, not retaine
   assert.equal(record.provenance.quote, record.text);
   assert.equal(record.provenance.sourceUrl, metaOrigin + path);
   agent.assertNoPendingInterceptors();
+});
+
+test("Meta platform labels tolerate layout whitespace without absorbing their CTA or trimming advertiser prose", async t => {
+  const path = "/ads/library/?id=424242&country=KZ";
+  const creativeText = "ЖК Сынақ в Астане. Learn More — дословная фраза рекламодателя.";
+  for (const [locale, sponsored, cta] of [
+    ["English", "Sponsored", "Learn More"],
+    ["Russian", "Реклама", "Подробнее"],
+    ["Kazakh", "Демеушілік", "Толығырақ"],
+  ] as const) await t.test(locale, async sub => {
+    const { agent } = mockPublicHttp(sub);
+    agent.get(metaOrigin).intercept({ path }).reply(200, `<!doctype html><body><button>Kazakhstan</button>
+      <article><span>ID Библиотеки: 424242</span><p>Показ начат 16 сен 2026 г.</p><a href="/987654321">Account in Алматы</a>
+        <p>&nbsp; ${sponsored} </p><p>${creativeText}</p>
+        <a href="https://developer.example/project">&nbsp; ${cta} </a>
+      </article></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+    const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaOrigin + path, ...captureLimits });
+    assert.equal(result.access.status, "available");
+    assert.equal(result.records?.length, 1);
+    assert.equal(result.records![0]!.creativeText, creativeText);
+    assert.ok(result.records![0]!.text.includes(cta), "The acquired native card retains the platform label as provenance");
+    assert.deepEqual(result.records![0]!.destinationUrls, ["https://developer.example/project"]);
+    agent.assertNoPendingInterceptors();
+  });
 });
 
 test("a Meta detail URL never substitutes for a matching visible source ID", async t => {

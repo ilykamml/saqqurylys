@@ -419,7 +419,7 @@ test('model output inherits the exact task subject, restores canonical tool refe
   }
 });
 
-test('a model cannot multiply news quotations across findings or spend more than the remaining publication allowance', async () => {
+test('a model cannot request more than four new article quotations across findings', async () => {
   const context = articleContext();
   context.readingContexts[0]!.quotationPolicy!.remainingCharacters = 294;
   const reading = context.readingContexts[0]!;
@@ -427,20 +427,55 @@ test('a model cannot multiply news quotations across findings or spend more than
     relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
   const request = { jobId: 'job', subject: context.subject, sourceVersionIds: ['capture'], rulesVersion: 'rules', analysisVersion: 'analysis' };
   const quotation = (quote: string) => ({ readingReference: articleReadingReference(reading), quote });
-  for (const selected of [
-    Array.from({ length: 5 }, (_, index) => quotation(meaningfulQuote.slice(index, index + 20))),
-    [quotation(meaningfulQuote.slice(0, 73))],
-  ]) {
-    const wire = { quotations: { q0: selected }, findings: [
-      { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
-        legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
-    ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
-    coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
-    const restored = await restoreAnalysisNarrative(request, prepared, wire, async () => {
-      assert.fail('Invalid quotation plans must be rejected before any publication');
-    });
-    assert.equal(restored.success, false);
-  }
+  const selected = Array.from({ length: 5 }, (_, index) => quotation(meaningfulQuote.slice(index, index + 20)));
+  const wire = { quotations: { q0: selected }, findings: [
+    { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
+      legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
+  ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  const restored = await restoreAnalysisNarrative(request, prepared, wire, async () => {
+    assert.fail('Invalid quotation plans must be rejected before any publication');
+  });
+  assert.equal(restored.success, false);
+});
+
+test('a model can allocate the remaining article allowance to one sufficient quotation', async () => {
+  const context = articleContext();
+  const reading = context.readingContexts[0]!;
+  reading.quotationPolicy!.remainingCharacters = 294;
+  const prepared: PreparedAnalysis = { context, facts: [], excerpts: context.evidence, readingContexts: [{ ...reading, truncated: false }],
+    relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
+  const request = { jobId: 'job', subject: context.subject, sourceVersionIds: ['capture'], rulesVersion: 'rules', analysisVersion: 'analysis' };
+  const wire = { quotations: { q0: [{ readingReference: articleReadingReference(reading), quote: meaningfulQuote }] }, findings: [
+    { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
+      legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
+  ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  const saved = { ...context.evidence[0]!, id: 'admitted-quotation', text: meaningfulQuote };
+  const expected = { evidenceId: saved.id, sourceVersionId: saved.sourceVersionId, quote: meaningfulQuote, start: 0, end: meaningfulQuote.length };
+  const restored = await restoreAnalysisNarrative(request, prepared, wire, async () => {
+    context.evidence.push(saved);
+    return [expected];
+  });
+  assert.equal(restored.success, true);
+  if (restored.success) assert.deepEqual(restored.data.findings[0]!.evidence, [expected]);
+});
+
+test('a model quotation within its individual limit cannot exceed the cumulative publication allowance', async () => {
+  const context = articleContext();
+  const reading = context.readingContexts[0]!;
+  reading.quotationPolicy!.remainingCharacters = meaningfulQuote.length + 1;
+  const prepared: PreparedAnalysis = { context, facts: [], excerpts: context.evidence, readingContexts: [{ ...reading, truncated: false }],
+    relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
+  const request = { jobId: 'job', subject: context.subject, sourceVersionIds: ['capture'], rulesVersion: 'rules', analysisVersion: 'analysis' };
+  const wire = { quotations: { q0: [{ readingReference: articleReadingReference(reading), quote: meaningfulQuote }] }, findings: [
+    { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
+      legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
+  ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  await assert.rejects(restoreAnalysisNarrative(request, prepared, wire, async () => {
+    assert.fail('An over-budget quotation must never reach publication');
+  }), error => error instanceof ArticleQuotationLimitError && error.observed === meaningfulQuote.length + 2 && error.limit === meaningfulQuote.length + 1);
 });
 
 test('a finding cannot cite an unselected quotation slot even when the article is allowed', async () => {

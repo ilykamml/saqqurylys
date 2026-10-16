@@ -25,7 +25,7 @@ const referencedNarrativeSchema = narrativeSchema.extend({
 });
 type ReferencedNarrative = z.infer<typeof referencedNarrativeSchema>;
 
-export const EVE_RUNNER_VERSION = "eve-0.79.1-source-facts-29";
+export const EVE_RUNNER_VERSION = "eve-0.79.1-source-facts-30";
 
 function quotationGroups(prepared: PreparedAnalysis) {
   const verifiedSources = new Set(prepared.context.sourceVersions.filter(source => source.identityStatus === "verified").map(source => source.id));
@@ -39,8 +39,8 @@ function quotationGroups(prepared: PreparedAnalysis) {
   return [...bySource].map(([sourceVersionId, readings], index) => {
     const remaining = Math.max(0, Math.min(...readings.map(reading => reading.quotationPolicy!.remainingCharacters)));
     const perQuoteLimit = Math.min(MAX_ARTICLE_QUOTATION_CHARACTERS, ...readings.map(reading => reading.quotationPolicy!.maxCharacters));
-    const maxQuotes = perQuoteLimit < 20 ? 0 : Math.min(4, Math.floor((remaining + 2) / 22));
-    const maxQuoteCharacters = maxQuotes ? Math.min(perQuoteLimit, Math.floor((remaining - 2 * (maxQuotes - 1)) / maxQuotes)) : 20;
+    const maxQuotes = Math.min(perQuoteLimit, remaining) < 20 ? 0 : 4;
+    const maxQuoteCharacters = maxQuotes ? Math.min(perQuoteLimit, remaining) : 20;
     return { key: `q${index}`, sourceVersionId, readings, maxQuotes, maxQuoteCharacters, remaining };
   });
 }
@@ -98,7 +98,7 @@ export function buildAnalysisTurn(request: AnalysisRequest, prepared: PreparedAn
   const quotationPlan = groups.map(({ key, sourceVersionId, readings, maxQuotes, maxQuoteCharacters, remaining }) => ({
     key, sourceVersionId, readingReferences: readings.map(articleReadingReference), maxQuotes, maxQuoteCharacters, remainingCharacters: remaining,
   }));
-  const quotationInstructions = `Новые цитаты выбирай один раз в quotations по плану ниже; для неиспользованной статьи верни пустой массив. Findings ссылаются на выбранную цитату как qN:индекс, начиная с нуля; одну ссылку можно использовать в нескольких findings без повторного текста. Уже публичные отрывки выбирай через eN:start:end, не добавляй их в quotations. Дословные подтверждения должны быть короткими и достаточными для вывода; сохраняй полный смысловой разбор своими словами, не копируй абзацы ради ссылки. В quotes не исправляй оригинальные буквы, пробелы и пунктуацию. Число цитат и длина каждой ограничены схемой, суммарный бюджет и точность дополнительно проверяет программа. План цитат: ${JSON.stringify(quotationPlan)}.`;
+  const quotationInstructions = `Новые цитаты выбирай один раз в quotations по плану ниже; для неиспользованной статьи верни пустой массив. Findings ссылаются на выбранную цитату как qN:индекс, начиная с нуля; одну ссылку можно использовать в нескольких findings без повторного текста. Уже публичные отрывки выбирай через eN:start:end, не добавляй их в quotations. Дословные подтверждения должны быть короткими и достаточными для вывода; сохраняй полный смысловой разбор своими словами, не копируй абзацы ради ссылки. В quotes не исправляй оригинальные буквы, пробелы и пунктуацию. remainingCharacters — общий остаток для всех новых цитат одной статьи, а не отдельный лимит каждой; maxQuoteCharacters — предел одного фрагмента. Распределяй общий остаток между действительно нужными цитатами, учитывая два символа разделителя между непересекающимися отрывками; заполнять все четыре позиции не нужно. Число цитат и длина каждой ограничены схемой, суммарный бюджет и точность дополнительно проверяет программа. План цитат: ${JSON.stringify(quotationPlan)}.`;
   return { message: `${quotationInstructions}\n${message}`, outputSchema };
 }
 

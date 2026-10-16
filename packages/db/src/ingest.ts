@@ -285,7 +285,8 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const newRecord=!record;
     const project=identifyProject(state,input,recordId);
     let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
-    const priorDocument=material?.versions.find(version=>version.id===material.currentVersionId);
+    const priorVersionId=material?.currentVersionId;
+    const priorDocument=material?.versions.find(version=>version.id===priorVersionId);
     if(normalized.metadata.publicDocument===undefined&&priorDocument?.rawHash===normalized.rawHash&&priorDocument.metadata?.publicDocument){
       const metadata={...normalized.metadata,publicDocument:priorDocument.metadata.publicDocument};
       if(publicDocumentPermission(metadata,normalized.rawHash,contentType,normalized.url))normalized.metadata.publicDocument=structuredClone(metadata.publicDocument);

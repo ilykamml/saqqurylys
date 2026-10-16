@@ -293,7 +293,8 @@ export const govPublicationsAdapter: SourceAdapter = {
         const final = validatePublicUrl(result.document.url, [url.hostname]);
         if (final.protocol !== "https:") throw new Error("Документ перенаправлен за пределы HTTPS.");
         const disposition = result.document.headers["content-disposition"];
-        return { access: result.access, record, document: { ...result.document, headers: disposition ? { "content-disposition": disposition } : {} } };
+        const headers: Record<string, string> = disposition ? { "content-disposition": disposition } : {};
+        return { access: result.access, record, document: { ...result.document, headers } };
       }
       const url = articleUrl(record.url);
       if (record.document) {
