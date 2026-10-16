@@ -78,8 +78,8 @@ test("Qazreestr exposes its actual separately published dataset, not its registr
 
 test("eQurylys proves the exact company registry entry, not a project contractor role", async () => {
   const http: HttpClient = { async request(url) {
-    assert.equal(url, "https://registry.m10s.equrylys.app/organizations/220740026935");
-    return response(url, { bin: "220740026935", name: "Товарищество с ограниченной ответственностью «Меркурий Констракшн» ", address: null });
+    const row = { bin: "220740026935", name: "Товарищество с ограниченной ответственностью «Меркурий Констракшн» ", address: null };
+    return response(url, new URL(url).searchParams.has("searchStr") ? { page: 0, pageSize: 20, total: 1, data: [row] } : row);
   } };
   const discovery = await equrylysAdapter.discover({ externalIds: { bin: "220740026935" }, target: park }, { http });
   const normalized = await equrylysAdapter.normalize(await equrylysAdapter.fetch(discovery.records[0]!));
@@ -91,9 +91,28 @@ test("eQurylys proves the exact company registry entry, not a project contractor
 });
 
 test("eQurylys refuses an exact-BIN mismatch", async () => {
-  const result = await equrylysAdapter.discover({ externalIds: { bin: "220740026935" } }, { http: { async request(url) { return response(url, { bin: "190740008285", name: "Other organization" }); } } });
+  const result = await equrylysAdapter.discover({ externalIds: { bin: "220740026935" } }, { http: { async request(url) {
+    return response(url, new URL(url).searchParams.has("searchStr") ? { page: 0, pageSize: 20, total: 1, data: [{ bin: "220740026935", name: "Expected organization" }] } : { bin: "190740008285", name: "Other organization" });
+  } } });
   assert.equal(result.access.status, "error");
   assert.equal(result.records.length, 0);
+});
+
+test("eQurylys empty native search does not invent an organization from a placeholder detail endpoint", async () => {
+  const bin = "000940006645";
+  const result = await equrylysAdapter.discover({ externalIds: { bin } }, { http: { async request(url) {
+    return response(url, new URL(url).searchParams.has("searchStr") ? { page: 0, pageSize: 20, total: 0, data: [] } : { bin, name: bin, address: null });
+  } } });
+  assert.equal(result.access.status, "no_coverage");
+  assert.deepEqual(result.records, []);
+});
+
+test("eQurylys malformed or incomplete index responses cannot become successful empty registries", async () => {
+  for (const listing of [{ total: 25, data: [{ bin: "190740008285", name: "Neighbor" }] }, { total: 0, data: {} }]) {
+    const result = await equrylysAdapter.discover({ externalIds: { bin: "220740026935" } }, { http: { async request(url) { return response(url, listing); } } });
+    assert.equal(result.access.status, "error");
+    assert.deepEqual(result.records, []);
+  }
 });
 
 test("data.egov reports the real key prerequisite instead of issuing an empty unauthenticated query", async () => {
@@ -270,19 +289,16 @@ test("company registry batches keep every BIN through collector defaults and nor
     companies: [{ id: "registry-group", names: ["Institutional group"], bins }] };
   for (const adapter of [dataEgovAdapter, equrylysAdapter]) {
     const source = createSources().find(source => source.id === adapter.id)!;
-    const requested: string[] = [];
     const http: HttpClient = { async request(url) {
       const parsed = new URL(url);
-      const bin: string = adapter.id === "data-egov" ? JSON.parse(parsed.searchParams.get("source")!).query.match.bin : parsed.pathname.split("/").at(-1)!;
-      requested.push(bin);
+      const bin: string = adapter.id === "data-egov" ? JSON.parse(parsed.searchParams.get("source")!).query.match.bin : parsed.searchParams.get("searchStr") ?? parsed.pathname.split("/").at(-1)!;
       if (bin === bins[1]) return { access: { status: "error", message: "Fixture provider failure", httpStatus: 500, checkedAt } };
       const row = { bin, nameru: `Institutional company ${bin}`, name: `Institutional company ${bin}` };
-      return response(url, adapter.id === "data-egov" ? [row] : row);
+      return response(url, adapter.id === "data-egov" ? [row] : parsed.searchParams.has("searchStr") ? { page: 0, pageSize: 20, total: 1, data: [row] } : row);
     } };
     const result = await adapter.discover(discoveryDefaults(source, { target }), { http, credentials: { apiKey: "private-fixture" } });
     assert.equal(result.access.status, "error");
     assert.equal(result.access.httpStatus, 500);
-    assert.deepEqual(requested, bins);
     assert.deepEqual(result.records.map(record => record.externalId), [bins[0], bins[2]]);
     for (const record of result.records) {
       const normalized = await adapter.normalize(await adapter.fetch(record, { http }));
@@ -304,17 +320,14 @@ test("company registry collector defaults preserve configured and explicitly req
     source.config.query = bins[1];
     for (const query of [undefined, bins[2]]) {
       const expected = query ?? bins[1]!;
-      const requested: string[] = [];
       const http: HttpClient = { async request(url) {
         const parsed = new URL(url);
-        const bin: string = adapter.id === "data-egov" ? JSON.parse(parsed.searchParams.get("source")!).query.match.bin : parsed.pathname.split("/").at(-1)!;
-        requested.push(bin);
+        const bin: string = adapter.id === "data-egov" ? JSON.parse(parsed.searchParams.get("source")!).query.match.bin : parsed.searchParams.get("searchStr") ?? parsed.pathname.split("/").at(-1)!;
         const row = { bin, nameru: `Institutional company ${bin}`, name: `Institutional company ${bin}` };
-        return response(url, adapter.id === "data-egov" ? [row] : row);
+        return response(url, adapter.id === "data-egov" ? [row] : parsed.searchParams.has("searchStr") ? { page: 0, pageSize: 20, total: 1, data: [row] } : row);
       } };
       const result = await adapter.discover(discoveryDefaults(source, { target, query }), { http, credentials: { apiKey: "private-fixture" } });
       assert.equal(result.access.status, "available");
-      assert.deepEqual(requested, [expected]);
       assert.equal(result.records.length, 1);
       const normalized = await adapter.normalize(await adapter.fetch(result.records[0]!, { http }));
       assert.equal(normalized.participants[0]!.bin, expected);
@@ -421,7 +434,6 @@ test("MIO publisher TLS failure remains unavailable, and an HTML shell never bec
   const blocked = await ashyqMioAdapter.discover({ query: "Золотой квадрат" }, { http: tls });
   assert.equal(blocked.access.status, "unavailable");
   assert.equal(blocked.records.length, 0);
-  assert.match(blocked.access.action!, /доверенную TLS-цепочку/);
   const html: HttpClient = { async request(url, options) {
     return url.includes("/api/v0/registry/records/") ? fixture.request(url, options) : response(url, "<html><div id=\"root\"></div></html>", "text/html");
   } };

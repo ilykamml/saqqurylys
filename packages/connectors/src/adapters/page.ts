@@ -3,15 +3,17 @@ import { adapterCapabilities, defaultHttpClient, failedDiscovery, normalizeFetch
 import { decodeText, extractHtml } from "../extraction.js";
 import { canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
 import { extractStructuredFacts, parseSourceDate } from "../facts.js";
-import { matchSourceTarget, sourceTargetFromRecord } from "../entity-match.js";
+import { matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
 import { validatePublicUrl } from "../http.js";
 import { DOCUMENT_CAPTURE_TIMEOUT_MS, googleDriveDownloadUrl, isPdfDocument, MAX_DOCUMENT_BYTES } from "../documents.js";
 import { extractHtmlImageCandidates } from "../image-candidates.js";
+import { extractProgressMeasurements, type ProgressMeasurementCandidate } from "../progress-facts.js";
 import { extractNamedProjectParticipants } from "./project-page-facts.js";
+import { capturedDocument, isDocumentFileLink, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks } from "./public-web-links.js";
 import type { AdapterCapabilities, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, MaterialKind, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceRecord } from "../types.js";
 
 const DOCUMENT_TYPES = ["text/html", "application/xhtml+xml", "application/pdf", "text/plain", "text/markdown"];
-const DOWNLOAD_TYPES = [...DOCUMENT_TYPES, "application/octet-stream"];
+const DOWNLOAD_TYPES = PUBLIC_WEB_DOCUMENT_TYPES;
 export interface PageAdapterOptions {
   id: string;
   name: string;
@@ -30,7 +32,9 @@ function configuredStrings(value: unknown, fallback: string[], name: string): st
 }
 
 function pageDomains(options: PageAdapterOptions, context?: ConnectorContext): string[] {
-  const domains = configuredStrings(context?.settings?.domains, options.domains, "domains");
+  const linkedDomains = options.id === "developer-page" && Array.isArray(context?.settings?.targetDomains) ?
+    context.settings.targetDomains.filter((value): value is string => typeof value === "string") : [];
+  const domains = [...new Set([...configuredStrings(context?.settings?.domains, options.domains, "domains"), ...linkedDomains])];
   if (!domains.length) throw new Error("Не настроены точные домены источника.");
   for (const host of domains) {
     const url = validatePublicUrl(`https://${host}`);
@@ -39,17 +43,20 @@ function pageDomains(options: PageAdapterOptions, context?: ConnectorContext): s
   return domains;
 }
 
-function pagePdfLinks(html: string, sourceUrl: string): { url: string; text: string; locator: string }[] {
+function pageDocumentLinks(html: string, sourceUrl: string): { url: string; text: string; locator: string }[] {
   const $ = load(html);
   const links: { url: string; text: string; locator: string }[] = [];
-  $("a[href], object[data], embed[src], iframe[src], link[type='application/pdf'][href]").each((index, node) => {
+  $("a[href], object[data], embed[src], iframe[src], link[type][href]").each((index, node) => {
     const element = $(node);
     const raw = element.attr("href") ?? element.attr("data") ?? element.attr("src");
     if (!raw) return;
     try {
       const url = new URL(raw, sourceUrl).toString();
-      if (element.attr("type") !== "application/pdf" && !/\.pdf(?:$|[?#])/i.test(url) && !/\.pdf$/i.test(element.attr("download") ?? "") && !googleDriveDownloadUrl(url)) return;
-      links.push({ url, text: element.text().trim() || element.attr("title") || element.attr("download") || "", locator: `html:pdf-link:${index}` });
+      const mediaType = (element.attr("type") ?? "").split(";")[0]!.trim().toLowerCase();
+      const typedDocument = !mediaType.includes("html") && PUBLIC_WEB_DOCUMENT_TYPES.includes(mediaType);
+      if (element.is("link") && /\b(?:icon|stylesheet|preload|prefetch|preconnect)\b/iu.test(element.attr("rel") ?? "")) return;
+      if (!typedDocument && !isDocumentFileLink(url) && element.attr("download") === undefined) return;
+      links.push({ url, text: element.text().trim() || element.attr("title") || element.attr("download") || "", locator: `html:document-link:${index}` });
     } catch { /* Malformed embedded references are not documents. */ }
   });
   return links;
@@ -60,17 +67,17 @@ async function acquirePage(url: string, domains: string[], context?: ConnectorCo
   const download = googleDriveDownloadUrl(url);
   const requiresPdf = Boolean(download || /\.pdf(?:$|[?#])/iu.test(url));
   const response = await (context?.http ?? defaultHttpClient).request(download ?? url, { allowedHosts: domains, acceptedMediaTypes: DOWNLOAD_TYPES, signal: context?.signal,
-    ...(documentCapture || requiresPdf ? { documentMaxBytes: MAX_DOCUMENT_BYTES, limits: { timeoutMs: DOCUMENT_CAPTURE_TIMEOUT_MS } } : {}) });
+    ...(documentCapture || requiresPdf ? { limits: { timeoutMs: DOCUMENT_CAPTURE_TIMEOUT_MS } } : {}), ...(requiresPdf ? { documentMaxBytes: MAX_DOCUMENT_BYTES } : {}) });
   if (response.access.status !== "available" || !response.document) return response;
   validatePublicUrl(response.document.url, domains);
   const pdf = isPdfDocument(response.document);
   if (requiresPdf && !pdf) return { access: sourceAccess(download ? "needs_user_action" : "unsupported", "Источник не вернул публичный PDF; viewer, вход и CAPTCHA не считаются документом и не обходятся.") };
   if (pdf) return { ...response, document: { ...response.document, requestedUrl: url, contentType: "application/pdf" } };
-  if (["application/pdf", "application/octet-stream"].includes(response.document.contentType)) return { access: sourceAccess("error", "PDF response has no PDF signature.") };
+  if (response.document.contentType === "application/pdf") return { access: sourceAccess("error", "PDF response has no PDF signature.") };
   if (!response.document.contentType.includes("html")) return response;
   const html = decodeText(response.document.body);
   const render = context?.settings?.renderJavaScript === true;
-  if (!render && (extractHtml(html, response.document.url).text.trim() || embeddedPageFields(response.document).fields.length || pagePdfLinks(html, response.document.url).length)) return response;
+  if (!render && (extractHtml(html, response.document.url).text.trim() || embeddedPageFields(response.document).fields.length || pageDocumentLinks(html, response.document.url).length)) return response;
   if (!render) return { access: sourceAccess("needs_configuration", "HTML не содержит материала; для JavaScript-сайта требуется разрешенный отдельный браузер.",
     { action: "Задать renderJavaScript=true, domains и browser.resourceHosts точными именами узлов; подключить отдельный браузер с pageHosts. Личные сессии не используются." }) };
   if (!context?.permissions?.automatedCollection) return { access: sourceAccess("permission_required", "JavaScript-сбор страницы не разрешен в настройках источника.") };
@@ -80,26 +87,15 @@ async function acquirePage(url: string, domains: string[], context?: ConnectorCo
   if (capture.access.status !== "available") return { access: capture.access };
   validatePublicUrl(capture.finalUrl, domains);
   if (Buffer.byteLength(capture.html) > 8 * 1024 * 1024) throw new Error("Браузерный снимок превышает лимит.");
-  if (!extractHtml(capture.html, capture.finalUrl).text.trim() && !embeddedPageFields({ ...response.document, body: new TextEncoder().encode(capture.html) }).fields.length && !pagePdfLinks(capture.html, capture.finalUrl).length) return { access: sourceAccess("needs_user_action", "Браузер не получил читаемый материал JavaScript-страницы; пустая страница не считается документом.") };
+  if (!extractHtml(capture.html, capture.finalUrl).text.trim() && !embeddedPageFields({ ...response.document, body: new TextEncoder().encode(capture.html) }).fields.length && !pageDocumentLinks(capture.html, capture.finalUrl).length) return { access: sourceAccess("needs_user_action", "Браузер не получил читаемый материал JavaScript-страницы; пустая страница не считается документом.") };
   return { access: capture.access, document: { body: new TextEncoder().encode(capture.html), contentType: "text/html", url: capture.finalUrl,
     requestedUrl: url, fetchedAt: capture.capturedAt, status: capture.access.httpStatus ?? 200, headers: {} } };
 }
 
-function embeddedPageFields(document: FetchedDocument): { fields: { text: string; provenance: Provenance }[]; dates: SourceDate[] } {
+function embeddedPageFields(document: FetchedDocument): { fields: { text: string; provenance: Provenance }[] } {
   const fields: { text: string; provenance: Provenance }[] = [];
-  const dates: SourceDate[] = [];
-  if (!document.contentType.includes("html")) return { fields, dates };
+  if (!document.contentType.includes("html")) return { fields };
   const $ = load(decodeText(document.body));
-  const addDate = (raw: string, kind: string, locator: string) => {
-    const parsed = parseSourceDate(raw);
-    if (parsed) dates.push({ ...parsed, kind, provenance: { sourceUrl: document.url, locator, quote: raw } });
-  };
-  $("time[datetime], [itemprop='datePublished'], [itemprop='dateModified']").each((index, node) => {
-    const element = $(node);
-    const raw = element.attr("datetime") ?? element.attr("content") ?? element.text().trim();
-    const property = element.attr("itemprop");
-    addDate(raw, property === "dateModified" ? "source_modified_at" : property === "datePublished" || element.is("[pubdate]") ? "published_at" : "source_date", `html:date:${index}`);
-  });
   const visit = (value: unknown, locator: string, depth = 0) => {
     if (depth > 12 || fields.length >= 100) return;
     if (Array.isArray(value)) { value.slice(0, 100).forEach((item, index) => visit(item, `${locator}[${index}]`, depth + 1)); return; }
@@ -114,18 +110,15 @@ function embeddedPageFields(document: FetchedDocument): { fields: { text: string
       const text = extractHtml(`<main>${raw}</main>`, document.url, 200_000).text;
       if (text) fields.push({ text, provenance: { sourceUrl: document.url, locator: `${locator}.${key}`, quote: text } });
     }
-    for (const [key, kind] of [["datePublished", "published_at"], ["dateModified", "source_modified_at"]] as const) {
-      if (typeof object[key] === "string") addDate(object[key], kind, `${locator}.${key}`);
-    }
   };
   $("script[type='application/ld+json']").slice(0, 32).each((index, node) => {
     try { visit(JSON.parse($(node).text()), `html:jsonld:${index}`); } catch { /* Invalid optional structured data never replaces actual page text. */ }
   });
-  return { fields, dates };
+  return { fields };
 }
 
 /** The factual projection excludes marketing prose, contacts and personal identifiers. */
-export function publicFactualProjection(input: { sourceUrl: string; text: string; dates: SourceDate[]; participants: NormalizedSourceRecord["participants"]; fields?: Record<string, unknown> }): Record<string, unknown> {
+export function publicFactualProjection(input: { sourceUrl: string; text: string; dates: SourceDate[]; participants: NormalizedSourceRecord["participants"]; fields?: Record<string, unknown>; progressMeasurements?: readonly ProgressMeasurementCandidate[] }): Record<string, unknown> {
   const commercial: { kind: string; value: number; unit: string; scale?: string; provenance: Provenance }[] = [];
   for (const match of input.text.matchAll(/(?:цена|стоимость|бағасы|баға|от)(?:\s+(?<beforeUnit>м[²2]|кв\.?\s*м))?\s*[:–-]?\s*(?:от|бастап)?\s*[:–-]?\s*(?<amount>\d(?:[\d \u00a0\u202f.,]*\d)?)\s*(?<scale>млн|тыс\.?)?\s*(?:₸|тенге|тг\.?|KZT)(?:\s*\/\s*(?<afterUnit>м[²2]|кв\.?\s*м))?/giu)) {
     const raw = match.groups!.amount!.replace(/[ \u00a0\u202f]/g, "");
@@ -142,11 +135,14 @@ export function publicFactualProjection(input: { sourceUrl: string; text: string
     name: name && !/(?:\+?\d[\s()-]*){10,}|ИИН|IIN|ЖСН/iu.test(name) ? name : null, bin, role,
   })).filter((participant) => participant.name || participant.bin);
   const dates = input.dates.map(({ kind, value, precision }) => ({ kind, value, precision }));
-  if (!commercial.length && !participants.length && !dates.length && !Object.keys(input.fields ?? {}).length) return {};
+  const progressMeasurements = input.progressMeasurements ?? [];
+  if (!commercial.length && !participants.length && !dates.length && !Object.keys(input.fields ?? {}).length && !progressMeasurements.length) return {};
+  const progressProvenance = progressMeasurements.flatMap(measurement => [...Object.values(measurement.provenance).flat(), ...(measurement.comparison?.provenance ?? [])]);
+  const distinctProgressProvenance = [...new Map(progressProvenance.map(proof => [JSON.stringify(proof), proof])).values()];
   const basis = "https://adilet.zan.kz/rus/docs/Z960000006_ — factual information Art6(4),8(4)";
-  return { publicFactsPermitted: true, publicFactsBasis: basis, rawPublicDisplay: false,
-    publicProjection: { kind: "facts", text: JSON.stringify({ sourceUrl: input.sourceUrl, ...(input.fields ?? {}), dates, participants, commercial: distinctCommercial }),
-      basis, sourceUrl: input.sourceUrl, provenance: [...distinctCommercial.map((fact) => fact.provenance), ...input.dates.map(({ provenance }) => ({ sourceUrl: provenance.sourceUrl, locator: provenance.locator }))] } };
+  return { ...(progressMeasurements.length ? { progressMeasurements } : {}), publicFactsPermitted: true, publicFactsBasis: basis, rawPublicDisplay: false,
+    publicProjection: { kind: "facts", text: JSON.stringify({ sourceUrl: input.sourceUrl, ...(input.fields ?? {}), ...(progressMeasurements.length ? { progressMeasurements } : {}), dates, participants, commercial: distinctCommercial }),
+      basis, sourceUrl: input.sourceUrl, provenance: [...distinctCommercial.map((fact) => fact.provenance), ...input.dates.map(({ provenance }) => ({ sourceUrl: provenance.sourceUrl, locator: provenance.locator })), ...distinctProgressProvenance] } };
 }
 
 /** Configured domains are exact names; adding a developer never requires another parser implementation. */
@@ -163,9 +159,12 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
     async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
       try {
         const domains = pageDomains(options, context);
-        const seeds = input.url ? [input.url] : configuredStrings(context?.settings?.seedUrls, options.seedUrls ?? [], "seedUrls");
-        if (!seeds.length) return failedDiscovery(sourceAccess("needs_configuration", "Укажите URL исходной страницы или seedUrls."), coverage);
-        if (seeds.length > 5) throw new Error("Один обход принимает не более пяти исходных страниц.");
+        const configuredSeeds = input.url ? [input.url] : configuredStrings(context?.settings?.seedUrls, options.seedUrls ?? [], "seedUrls");
+        if (configuredSeeds.length > 5) throw new Error("Один обход принимает не более пяти исходных страниц.");
+        const knownSites = !input.url && options.id === "developer-page" && Array.isArray(context?.settings?.targetWebsiteUrls) ?
+          context.settings.targetWebsiteUrls.filter((value): value is string => typeof value === "string") : [];
+        const seeds = [...new Set([...knownSites, ...configuredSeeds])].slice(0, 5);
+        if (!seeds.length) return failedDiscovery(sourceAccess("needs_configuration", "Укажите URL исходной страницы или seedUrls; подтверждённый сайт цели пока не обнаружен."), coverage);
         const offset = input.cursor ? Number(input.cursor) : 0;
         if (!Number.isSafeInteger(offset) || offset < 0 || offset > 5_000) throw new Error("Некорректный курсор страницы.");
         const maxPages = context?.settings?.maxPages ?? 100;
@@ -179,17 +178,20 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
           const document = result.document;
           const id = canonicalUrl(googleDriveDownloadUrl(seed) ? seed : document.url);
           const html = document.contentType.includes("html") ? extractHtml(decodeText(document.body), document.url) : undefined;
-          const pdfLinks = html ? pagePdfLinks(decodeText(document.body), document.url) : [];
-          const pdfUrls = new Set(pdfLinks.map((link) => link.url));
-          html?.links.push(...pdfLinks);
+          const reviewed = await reviewedPageLinks({ document, target: input.target, context,
+            identity: input.target && html ? matchSourceTarget(html.text, input.target, document.url, "publication") : undefined });
+          const documentLinks = [...(html ? pageDocumentLinks(decodeText(document.body), document.url) : []),
+            ...reviewed.links.filter(link => link.kind === "document")];
+          const documentUrls = new Set(documentLinks.map((link) => link.url));
+          html?.links.push(...documentLinks);
           if (!seen.has(id) && (!html || html.text.trim() || embeddedPageFields(document).fields.length)) {
             seen.add(id);
-            records.push({ externalId: id, url: googleDriveDownloadUrl(seed) ? document.requestedUrl : document.url, kind: isPdfDocument(document) ? "document" : kind,
-              title: html?.title, document, data: { target: input.target } });
+            records.push({ externalId: id, url: googleDriveDownloadUrl(seed) ? document.requestedUrl : document.url, kind: capturedDocument(document) ? "document" : document.contentType.includes("html") && kind === "document" ? "project" : kind,
+              title: html?.title, document, data: { target: input.target, ...(reviewed.review ? { pageReview: reviewed.review } : {}) } });
           }
           const followPages = context?.settings?.followPageLinks !== false && kind === "news";
-          const links = (html?.links ?? []).filter((link) => pdfUrls.has(link.url) || followPages && /\/(?:news|novosti|press|project|projects|akcii|akcii_view|residential|complex|zhk)(?:[/?#]|$)/i.test(new URL(link.url).pathname))
-            .sort((a, b) => Number(!pdfUrls.has(a.url)) - Number(!pdfUrls.has(b.url)) ||
+          const links = (html?.links ?? []).filter((link) => documentUrls.has(link.url) || followPages && /\/(?:news|novosti|press|project|projects|akcii|akcii_view|residential|complex|zhk)(?:[/?#]|$)/i.test(new URL(link.url).pathname))
+            .sort((a, b) => Number(!documentUrls.has(a.url)) - Number(!documentUrls.has(b.url)) ||
               Number(!/\/(?:news|novosti|press)\//i.test(a.url)) - Number(!/\/(?:news|novosti|press)\//i.test(b.url)));
           for (const link of links) {
             if (records.length >= maxPages) break;
@@ -198,7 +200,7 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
               const externalId = canonicalUrl(target.toString());
               if (seen.has(externalId)) continue;
               seen.add(externalId);
-              records.push({ externalId, url: target.toString(), title: link.text || undefined, kind: pdfUrls.has(link.url) ? "document" : kind,
+              records.push({ externalId, url: target.toString(), title: link.text || undefined, kind: documentUrls.has(link.url) ? "document" : kind,
                 data: { target: input.target, discoveredOn: document.url, locator: link.locator, linkText: link.text } });
             } catch { /* Every linked host, including document storage, needs an exact configured domain. */ }
           }
@@ -223,7 +225,8 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
       } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Недопустимый URL."), record }; }
     },
     async normalize(fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
-      const normalized = await normalizeFetchedDocument(options.id, fetched, fetched.document && isPdfDocument(fetched.document) ? "document" : fetched.record.kind ?? kind, context);
+      const normalized = await normalizeFetchedDocument(options.id, fetched, fetched.document && capturedDocument(fetched.document) ? "document" :
+        fetched.document?.contentType.includes("html") && (fetched.record.kind ?? kind) === "document" ? "project" : fetched.record.kind ?? kind, context);
       const embedded = embeddedPageFields(fetched.document!);
       for (const field of embedded.fields) {
         if (normalizeText(normalized.text).includes(normalizeText(field.text))) continue;
@@ -231,7 +234,6 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
         normalized.pages.push({ number: normalized.pages.length + 1, text: field.text, fragments: [{ text: field.text, start: 0, end: field.text.length, locator: field.provenance.locator }] });
         normalized.provenance.push(field.provenance);
       }
-      normalized.dates.push(...embedded.dates);
       const linkText = fetched.record.data?.linkText;
       const discoveredOn = fetched.record.data?.discoveredOn;
       if (typeof linkText === "string" && typeof discoveredOn === "string") {
@@ -250,7 +252,8 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
       const facts = extractStructuredFacts({ text: normalized.text, pages: factPages, sourceUrl: fetched.document!.url });
       normalized.participants = facts.participants;
       if (htmlDocument) {
-        normalized.dates = [...facts.dates, ...normalized.dates.filter((date) => date.provenance.locator.startsWith("html:meta:") || embedded.dates.includes(date) || date.kind === "listed_date")];
+        normalized.dates = [...normalized.dates.filter(date => date.provenance.locator.startsWith("html:source-date:") || date.kind === "listed_date"),
+          ...facts.dates.map(date => date.kind === "published_at" ? { ...date, kind: "mentioned_at" } : date)];
         for (const page of normalized.pages) {
           for (const fragment of page.fragments) {
             for (const match of fragment.text.matchAll(/(?<![\p{L}\p{N}])([а-яәғқңөұүһіё]+\s+\d{4})(?!\d)/giu)) {
@@ -269,7 +272,9 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
       }
       normalized.dates = normalized.dates.filter((date, index, all) => all.findIndex((candidate) => candidate.kind === date.kind && candidate.value === date.value) === index);
       const target = sourceTargetFromRecord(fetched.record);
-      if (target) normalized.identity = matchSourceTarget(normalized.text, target, normalized.url, "publication");
+      if (target) normalized.identity = !normalized.text.trim() && capturedDocument(fetched.document!) && ["unsupported", "needs_ocr", "partial"].includes(normalized.extractionStatus) ?
+        { status: "ambiguous", method: "programmatic", subject: null, evidence: [], reasons: ["Получен оригинал вложения, но текст пока не извлечён; принадлежность цели требует извлечения или OCR."] } :
+        matchSourceTarget(normalized.text, target, normalized.url, "publication");
       const namedParticipants = target && htmlDocument ? extractNamedProjectParticipants({
         html: decodeText(fetched.document!.body), sourceUrl: normalized.url, target, identity: normalized.identity,
       }) : [];
@@ -283,11 +288,24 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
           normalized.participants = normalized.participants.filter(participant => participant.bin && bins.has(participant.bin)).map(participant => ({ ...participant, role: "mentioned" }));
         } else normalized.participants = [];
       }
-      Object.assign(normalized, contentHashes(fetched.document!.body, { text: normalized.text, dates: normalized.dates, participants: normalized.participants, namedParticipants }));
-      normalized.parserVersion = `${normalized.parserVersion}/page-3`;
+      const projectBound = !target || normalized.identity?.status === "matched" && normalized.identity.subject?.type === "project";
+      const progressNames = target ? [target.projectName ?? "", ...(target.projectAliases ?? [])].map(name => projectSearchName(name).toLowerCase()).filter(Boolean) : [];
+      const progressMeasurements = projectBound ? extractProgressMeasurements({
+        sourceUrl: normalized.url, pages: normalized.pages, role: options.id === "developer-page" ? "developer_statement" : "unattributed_statement",
+      }).filter(measurement => !target || progressNames.includes(projectSearchName(measurement.objectLabel).toLowerCase())) : [];
+      const reviewed = await reviewedPageLinks({ document: fetched.document!, target, identity: normalized.identity, context, previous: fetched.record.data?.pageReview });
+      const normalizedContent = { text: normalized.text, dates: normalized.dates, participants: normalized.participants, namedParticipants, progressMeasurements,
+        ...(normalized.metadata.socialProfiles ? { socialProfiles: normalized.metadata.socialProfiles } : {}) };
+      Object.assign(normalized, contentHashes(fetched.document!.body, normalizedContent,
+        capturedDocument(fetched.document!) && !normalized.text.trim() ? { rawHash: normalized.rawHash } : normalizedContent));
+      normalized.parserVersion = `${normalized.parserVersion}/page-5`;
       normalized.metadata = { ...normalized.metadata, discoveredOn: discoveredOn ?? null, linkLocator: fetched.record.data?.locator ?? null, linkText: linkText ?? null,
-        target: target ?? null, namedParticipants,
-        ...publicFactualProjection({ sourceUrl: normalized.url, text: normalized.text, dates: normalized.dates, participants: normalized.participants }),
+        target: target ?? null, namedParticipants, progressMeasurements,
+        ...(reviewed.review ? { pageReview: reviewed.review } : {}),
+        documentCapture: { status: capturedDocument(fetched.document!) ? "obtained" : htmlDocument ? "html_candidate" : "unsupported",
+          contentType: fetched.document!.contentType, sourceUrl: fetched.document!.url, requestedUrl: fetched.document!.requestedUrl,
+          rawHash: normalized.rawHash, extractionStatus: normalized.extractionStatus },
+        ...publicFactualProjection({ sourceUrl: normalized.url, text: normalized.text, dates: normalized.dates, participants: normalized.participants, progressMeasurements }),
         aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: context?.permissions?.publicDisplay === true };
       normalized.warnings.push(...coverage.limitations);
       return normalized;

@@ -346,6 +346,7 @@ test('image lifecycle preserves origins, verifies transformations before another
         process.env.ANALYSIS_MODEL = IMAGE_REVIEW_MODEL;
         const modelOrigins: { caption?: string; alt?: string; sourceUrl: string; placement: string; nativeProjectGallery: boolean }[] = [];
         let relevance: ImageReviewVerdict['relevance'] = 'uncertain';
+        let gatewayFailure: 'network' | 'quota' | 401 | 403 | 502 | 503 | 504 | undefined = 'network';
         const request = t.mock.method(SafeHttpClient.prototype,'request',async (url: string) => {
           assert.equal(url,evidenceJob.payload.imageUrl);
           return { access: { status: 'available' as const,message: 'Synthetic origin evidence transport',checkedAt: new Date().toISOString() },
@@ -353,6 +354,9 @@ test('image lifecycle preserves origins, verifies transformations before another
         });
         // Exercise the real collector/hash/model-request path with a recorded gateway response, not real model evidence.
         const gateway = t.mock.method(globalThis,'fetch',async (input: string | URL | Request, init?: RequestInit) => {
+          if (gatewayFailure === 'network') throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
+          if (gatewayFailure !== undefined) return new Response(JSON.stringify({ error: { code: gatewayFailure === 'quota' ? 'insufficient_quota' : 'service_unavailable', message: 'Synthetic gateway refusal' } }),
+            { status: gatewayFailure === 'quota' ? 503 : gatewayFailure, headers: { 'content-type': 'application/json' } });
           assert.equal(String(input),'https://model-fixture.example.org/v1/chat/completions');
           const body = JSON.parse(String(init?.body)) as { messages: { role: string; content: { type: string; text?: string }[] }[] };
           const text = body.messages.find(message => message.role === 'user')!.content.find(part => part.type === 'text')!.text!;
@@ -365,6 +369,31 @@ test('image lifecycle preserves origins, verifies transformations before another
             }) } }],usage: { prompt_tokens: 100,completion_tokens: 50,total_tokens: 150 } }),{ headers: { 'content-type': 'application/json' } });
         });
         try {
+          const stopping = new AbortController();
+          stopping.abort(new Error('Image worker stopping'));
+          await assert.rejects(collectImageJob(evidenceJob,stopping.signal));
+          const interrupted = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1',[evidenceJob.id])).rows[0]!.payload;
+          assert.equal(interrupted.status,'queued'); assert.equal(interrupted.cancelRequested,false);
+          assert.equal(gateway.mock.callCount(),0);
+          await assert.rejects(repeatCollection());
+          const unavailable = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1',[evidenceJob.id])).rows[0]!.payload;
+          assert.equal(unavailable.id,evidenceJob.id);
+          assert.equal(unavailable.status,'queued'); assert.equal(unavailable.cancelRequested,false);
+          assert.ok(Date.parse(unavailable.nextRunAt)>Date.now());
+          assert.equal(gateway.mock.callCount(),1);
+          for (const status of [502,503,504] as const) {
+            gatewayFailure = status;
+            await assert.rejects(repeatCollection());
+            const pending = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1',[evidenceJob.id])).rows[0]!.payload;
+            assert.equal(pending.status,'queued'); assert.equal(pending.cancelRequested,false);
+          }
+          for (const refusal of [401,403,'quota'] as const) {
+            gatewayFailure = refusal;
+            await assert.rejects(repeatCollection());
+            assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1',[evidenceJob.id])).rows[0]!.status,'failed');
+          }
+          gatewayFailure = undefined;
+          gateway.mock.resetCalls();
           const baseline = await repeatCollection();
           assert.equal(baseline.accepted,false); assert.equal(baseline.reviewCached,false);
           assert.equal(baseline.assetId,original.asset.id); assert.equal(baseline.duplicate,true);

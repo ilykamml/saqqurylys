@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { neighborhoodAdapter, neighborhoodDistanceMeters, neighborhoodPoint, publicNeighborhoodPlace } from "./adapters/neighborhood.js";
 import type { NeighborhoodCapture } from "./adapters/neighborhood.js";
-import type { FetchedDocument, HttpClient, HttpResult, NormalizedSourceRecord, SourceTarget } from "./types.js";
+import type { FetchResult, FetchedDocument, HttpClient, HttpResult, NormalizedSourceRecord, SourceTarget } from "./types.js";
 import { prepareSourcePublication } from "../../db/src/publication.js";
 import { createSources } from "../../domain/src/sources.js";
 
@@ -27,6 +27,8 @@ interface FixtureInput {
   rows?: Partial<Record<Dataset, Record<string, unknown>[]>>;
   versions?: Partial<Record<Dataset, string[]>>;
   fail?: Dataset;
+  failure?: HttpResult | Error;
+  failFrom?: number;
   metadataLabels?: Partial<Record<Dataset, Record<string, string>>>;
   repeatPages?: boolean;
   photoHttp?: HttpClient;
@@ -69,18 +71,26 @@ function fixture(input: FixtureInput = {}): { http: HttpClient; calls: Call[] } 
     assert.equal(source.size, 100);
     assert.ok(Number.isInteger(source.from) && source.from >= 0 && source.from <= 200);
     calls.push({ dataset, version, source, url: value });
-    if (input.fail === dataset) return { access: { status: "forbidden", message: `Denied ${encodeURIComponent(key)}`, action: `https://data.egov.kz/profile?apiKey=${key}`, checkedAt } };
+    if (input.fail === dataset && source.from >= (input.failFrom ?? 0)) {
+      if (input.failure instanceof Error) throw input.failure;
+      return input.failure ?? { access: { status: "forbidden", message: `Denied ${encodeURIComponent(key)}`, action: `https://data.egov.kz/profile?apiKey=${key}`, checkedAt } };
+    }
     const selected = input.repeatPages ? rows[dataset].slice(0, 100) : rows[dataset].slice(source.from, source.from + source.size);
     return response(value, selected.map(row => ({ ...row, full_name_of_the_director: "PRIVATE DIRECTOR", phone_number_of_the_director: "87012345678", email: "private@example.kz", iin: "750326350639", transportEcho: key, escapedEcho: encodeURIComponent(key) })));
   } };
   return { http, calls };
 }
-async function collect(input: FixtureInput = {}, target: SourceTarget = park): Promise<{ records: NormalizedSourceRecord[]; calls: Call[] }> {
+async function collect(input: FixtureInput = {}, target: SourceTarget = park): Promise<{ records: NormalizedSourceRecord[]; fetches: FetchResult[]; calls: Call[] }> {
   const source = fixture(input);
   const discovery = await neighborhoodAdapter.discover({ target }, { http: source.http, credentials: { apiKey: key } });
   const records: NormalizedSourceRecord[] = [];
-  for (const record of discovery.records) records.push(await neighborhoodAdapter.normalize(await neighborhoodAdapter.fetch(record)));
-  return { records, calls: source.calls };
+  const fetches: FetchResult[] = [];
+  for (const record of discovery.records) {
+    const fetched = await neighborhoodAdapter.fetch(record);
+    fetches.push(fetched);
+    if (fetched.access.status === "available") records.push(await neighborhoodAdapter.normalize(fetched));
+  }
+  return { records, fetches, calls: source.calls };
 }
 function capture(record: NormalizedSourceRecord): NeighborhoodCapture {
   assert.ok(record.metadata.neighborhood && typeof record.metadata.neighborhood === "object");
@@ -196,8 +206,8 @@ test("an empty latest published version is retained and never searches older ver
   assert.deepEqual(calls.filter(call => call.dataset === "dososn_vko").map(call => call.version), ["v3"]);
 });
 
-test("empty or failed institutional datasets cannot become confirmed project evidence or public report text", async () => {
-  const { records } = await collect({ rows: { state_schools: [],private_schools: [],pgb_vko: [] },fail: "dososn_vko" });
+test("empty institutional successes are not evidence and failed datasets never reach normalization", async () => {
+  const { records, fetches } = await collect({ rows: { state_schools: [], private_schools: [], pgb_vko: [] }, fail: "dososn_vko" });
   const source = createSources().find(source => source.id === "neighborhood-data")!;
   for (const record of records) {
     assert.equal(record.identity?.status,"ambiguous");
@@ -206,8 +216,12 @@ test("empty or failed institutional datasets cannot become confirmed project evi
     assert.equal(prepareSourcePublication(source,record),null);
     assert.deepEqual(record.pages,[]);
   }
-  assert.equal(capture(records.find(record => capture(record).category === "hospital")!).status,"available");
-  assert.equal(capture(records.find(record => capture(record).category === "social_construction")!).datasets[0]!.accessStatus,"forbidden");
+  assert.equal(records.length, 2);
+  assert.equal(capture(records.find(record => capture(record).category === "hospital")!).status, "available");
+  const failed = fetches.find(result => result.record.externalId.endsWith(":social_construction"))!;
+  assert.equal(failed.access.status, "forbidden");
+  assert.equal(failed.document, undefined);
+  await assert.rejects(neighborhoodAdapter.normalize(failed), /Cannot normalize neighborhood access state forbidden/);
 });
 
 test("page and response caps expose partial coverage without national downloads or repeated-page loops", async () => {
@@ -224,18 +238,93 @@ test("page and response caps expose partial coverage without national downloads 
   assert.equal(repeatedSchool.datasets[0]!.truncated, true);
 });
 
-test("source failure and schema drift are unavailable captures, not fabricated empty success or older fallback", async () => {
-  const { records } = await collect({ fail: "pgb_vko", metadataLabels: { dososn_vko: { ...labels.dososn_vko, customer_ru: "ФИО руководителя" } } });
-  const medical = capture(records.find(record => capture(record).category === "hospital")!);
-  assert.equal(medical.status, "unavailable");
-  assert.deepEqual(medical.places, []);
-  assert.equal(medical.datasets[0]!.accessStatus, "forbidden");
-  assert.equal(capture(records.find(record => capture(record).category === "social_construction")!).status, "unavailable");
-  assert.equal(JSON.stringify(records).includes(key), false);
-  assert.equal(JSON.stringify(records).includes(encodeURIComponent(key)), false);
+test("source failure and schema drift return failed fetches without fabricated empty documents or older fallback", async () => {
+  const { records, fetches } = await collect({ fail: "pgb_vko", metadataLabels: { dososn_vko: { ...labels.dososn_vko, customer_ru: "ФИО руководителя" } } });
+  assert.equal(records.length, 1);
+  assert.equal(capture(records[0]!).category, "school");
+  const medical = fetches.find(result => result.record.externalId.endsWith(":hospital"))!;
+  assert.equal(medical.access.status, "forbidden");
+  const social = fetches.find(result => result.record.externalId.endsWith(":social_construction"))!;
+  assert.equal(social.access.status, "error");
+  for (const failed of [medical, social]) {
+    assert.equal(failed.document, undefined);
+    assert.equal(failed.record.document, undefined);
+    await assert.rejects(neighborhoodAdapter.normalize(failed), /Cannot normalize neighborhood access state/);
+  }
+  assert.equal(JSON.stringify(fetches).includes(key), false);
+  assert.equal(JSON.stringify(fetches).includes(encodeURIComponent(key)), false);
   const unauthenticated = await neighborhoodAdapter.discover({ target: park }, { http: { async request() { throw new Error("No unauthenticated network call allowed"); } } });
   assert.equal(unauthenticated.access.status, "needs_authentication");
   assert.deepEqual(unauthenticated.records, []);
+});
+
+test("refreshing positive published evidence returns a failed fetch instead of an empty replacement, then accepts recovery", async () => {
+  const first = await collect({ versions: { dososn_vko: ["v3"] }, rows: { pgb_vko: [] } });
+  const positive = first.records.find(record => capture(record).category === "social_construction")!;
+  const publicationSource = createSources().find(source => source.id === "neighborhood-data")!;
+  assert.equal(positive.identity?.status, "matched");
+  assert.equal(capture(positive).datasets[0]!.selectedVersion, "v3");
+  assert.ok(prepareSourcePublication(publicationSource, positive));
+  assert.equal(prepareSourcePublication({ ...publicationSource, config: { ...publicationSource.config, publicFacts: false } }, positive), null);
+  const failedSource = fixture({ versions: { dososn_vko: ["v3", "v4"] }, rows: { pgb_vko: [] },
+    fail: "dososn_vko", failure: new Error(`request_failed: timeout ${encodeURIComponent(key)}`) });
+  const failed = await neighborhoodAdapter.fetch({ externalId: positive.externalId, url: positive.url, data: { target: park } },
+    { http: failedSource.http, credentials: { apiKey: key } });
+  assert.equal(failed.access.status, "error");
+  assert.match(failed.access.message, /request_failed: timeout/);
+  assert.equal(failed.document, undefined);
+  assert.equal(failed.record.document, undefined);
+  assert.equal(failed.payload, undefined);
+  assert.deepEqual(failedSource.calls.filter(call => call.dataset === "dososn_vko").map(call => call.version), ["v4"]);
+  assert.equal(JSON.stringify(failed).includes(encodeURIComponent(key)), false);
+  await assert.rejects(neighborhoodAdapter.normalize(failed), /Cannot normalize neighborhood access state error/);
+  // worker.ts fetchAndIngest records failed access and returns before normalize/ingest.
+  // There is no replacement version or identity update for this result.
+  assert.ok(prepareSourcePublication(publicationSource, positive));
+  const recovered = await collect({ versions: { dososn_vko: ["v3", "v4"] }, rows: { pgb_vko: [] } });
+  const current = recovered.records.find(record => capture(record).category === "social_construction")!;
+  assert.equal(current.identity?.status, "matched");
+  assert.equal(capture(current).datasets[0]!.selectedVersion, "v4");
+  assert.equal(capture(current).places.length, 1);
+  assert.notEqual(current.significantHash, positive.significantHash);
+});
+
+test("API error objects, invalid JSON and available responses without documents are failed fetches, not empty successes", async () => {
+  for (const failure of [response("", { error: "request_failed" }), response("", "{invalid"),
+    { access: { status: "available" as const, message: "Missing response body", checkedAt } }]) {
+    const { records, fetches } = await collect({ fail: "dososn_vko", failure, rows: { pgb_vko: [] } });
+    const failed = fetches.find(result => result.record.externalId.endsWith(":social_construction"))!;
+    assert.equal(failed.access.status, "error");
+    assert.equal(failed.document, undefined);
+    assert.equal(records.some(record => capture(record).category === "social_construction"), false);
+    const medical = capture(records.find(record => capture(record).category === "hospital")!);
+    assert.equal(medical.status, "available");
+    assert.deepEqual(medical.places, []);
+    assert.equal(capture(records.find(record => capture(record).category === "school")!).places.length, 2);
+    await assert.rejects(neighborhoodAdapter.normalize(failed), /Cannot normalize neighborhood access state error/);
+  }
+});
+
+test("a failed dataset cannot make an empty sibling a successful empty category, while real partial positives remain usable", async () => {
+  const emptySibling = await collect({ rows: { state_schools: [] }, fail: "private_schools", failure: new Error("request_failed: timeout") });
+  const failed = emptySibling.fetches.find(result => result.record.externalId.endsWith(":school"))!;
+  assert.equal(failed.access.status, "error");
+  assert.equal(failed.document, undefined);
+  assert.equal(emptySibling.records.some(record => capture(record).category === "school"), false);
+  assert.deepEqual(emptySibling.records.map(record => capture(record).category), ["hospital", "social_construction"]);
+  const partial = await collect({ fail: "private_schools", failure: new Error("request_failed: timeout") });
+  const school = partial.records.find(record => capture(record).category === "school")!;
+  assert.equal(school.identity?.status, "matched");
+  assert.equal(capture(school).places.length, 1);
+  assert.equal(capture(school).datasets.find(dataset => dataset.datasetId === "private_schools")!.accessStatus, "error");
+  assert.ok(school.warnings.includes("partial_neighborhood_capture"));
+  const paged = await collect({ rows: { dososn_vko: Array.from({ length: 100 }, (_, index) => ({ ...construction, id: `row-${index}` })) },
+    fail: "dososn_vko", failFrom: 100, failure: new Error("request_failed: timeout") });
+  const social = paged.records.find(record => capture(record).category === "social_construction")!;
+  assert.equal(social.identity?.status, "matched");
+  assert.equal(capture(social).places.length, 1);
+  assert.equal(capture(social).datasets[0]!.truncated, true);
+  assert.equal(capture(social).datasets[0]!.accessStatus, "error");
 });
 
 test("source geometry is explicit and radius limits reject invalid collection contexts before networking", async () => {

@@ -23,7 +23,14 @@ function assertConfirmed(fact: VerifiedRiskFact): void {
       throw new Error("R1 requires established absence of every applicable legal route, including alternative bases; an empty registry search is insufficient");
     }
   }
-  if (fact.factor === "R4" && (details.verifiedCollective !== true || typeof details.participantCount !== "number" || !Number.isInteger(details.participantCount) || details.participantCount < 2)) throw new Error("R4 requires a verified collective appeal, not comments or reposts");
+  if (fact.factor === "R4") {
+    const count = details.participantCount;
+    const minimum = details.minimumParticipantCount;
+    const collectiveCount = typeof count === "number" && Number.isInteger(count) && count >= 2
+      || count == null && typeof minimum === "number" && Number.isInteger(minimum) && minimum >= 2
+        && details.participantCountBasis === "explicit_collective_appeal";
+    if (details.verifiedCollective !== true || !collectiveCount) throw new Error("R4 requires a verified collective appeal, not comments or reposts");
+  }
   if (fact.factor === "R5") {
     const advertised = details.advertisedReadyPercent;
     const observed = details.observedReadyPercent;

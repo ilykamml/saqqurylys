@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import type { Company, Project, Source, Subject } from '../../domain/src/index.js';
+import type { Company, DurableJob, Project, Source, Subject } from '../../domain/src/index.js';
 import type { StoreState } from './state.js';
 
 const ACTIVE_PROJECT = `p.dataset='production' AND p.redirected_to IS NULL
@@ -22,19 +22,23 @@ function settings(source: Source): { limit: number; cursor: string; ids: string[
   };
 }
 
-/** Read due sources' bounded subject windows, prioritizing unfinished pages without loading history. */
-export async function loadSchedulerTargets(client: pg.PoolClient, state: StoreState, dueSourceIds: string[]): Promise<void> {
+/** Read this tick's bounded unscheduled subject windows, not just the first batch of the daily slot. */
+export async function loadSchedulerTargets(client: pg.PoolClient, state: StoreState, dueSourceIds: string[], now: Date): Promise<void> {
   const projects = new Map<string, Project>();
   const companies = new Map<string, Company>();
   for (const source of state.sources.filter(item => dueSourceIds.includes(item.id))) {
     const { limit, cursor, ids, unfinished } = settings(source);
     const supportedCities = source.coverage.filter(coverage => coverage.supported).map(coverage => coverage.regionId);
+    const slot = Math.floor(now.getTime() / (source.schedule.intervalHours * 3_600_000));
+    const keyPrefix = `scheduled-target-${source.id}-`;
     if (source.config.collectionScope === 'project') {
       const rows = await client.query<{ payload: Project }>(
         `SELECT p.payload FROM projects p ${REGION_JOINS} WHERE ${ACTIVE_PROJECT}
          AND ($1::text[]='{}' OR p.id=ANY($1::text[])) AND p.city_id=ANY($4::text[])
+         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.dataset='production'
+           AND j.idempotency_key=$6||'project-'||p.id||'-'||$7)
          ORDER BY CASE WHEN ('project:'||p.id)=ANY($5::text[]) THEN 0 ELSE 1 END,
-           CASE WHEN p.id>$2 THEN 0 ELSE 1 END,p.id LIMIT $3`, [ids, cursor, limit, supportedCities, unfinished]);
+           CASE WHEN p.id>$2 THEN 0 ELSE 1 END,p.id LIMIT $3`, [ids, cursor, limit, supportedCities, unfinished, keyPrefix, String(slot)]);
       for (const row of rows.rows) projects.set(row.payload.id, row.payload);
     } else if (source.config.collectionScope === 'company') {
       const rows = await client.query<{ payload: Company }>(
@@ -43,8 +47,10 @@ export async function loadSchedulerTargets(client: pg.PoolClient, state: StoreSt
          AND ($1::text[]='{}' OR c.id=ANY($1::text[]))
          AND EXISTS (SELECT 1 FROM projects p ${REGION_JOINS} WHERE ${ACTIVE_PROJECT}
            AND p.city_id=ANY($4::text[]) AND (p.company_id=c.id OR COALESCE(c.payload->'projectIds','[]'::jsonb) ? p.id))
+         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.dataset='production'
+           AND j.idempotency_key=$6||'company-'||c.id||'-'||$7)
          ORDER BY CASE WHEN ('company:'||c.id)=ANY($5::text[]) THEN 0 ELSE 1 END,
-           CASE WHEN c.id>$2 THEN 0 ELSE 1 END,c.id LIMIT $3`, [ids, cursor, limit, supportedCities, unfinished]);
+           CASE WHEN c.id>$2 THEN 0 ELSE 1 END,c.id LIMIT $3`, [ids, cursor, limit, supportedCities, unfinished, keyPrefix, String(slot)]);
       for (const row of rows.rows) companies.set(row.payload.id, row.payload);
       if (rows.rows.length) {
         const related = await client.query<{ payload: Project }>(
@@ -58,6 +64,23 @@ export async function loadSchedulerTargets(client: pg.PoolClient, state: StoreSt
   }
   state.projects = [...projects.values()];
   state.companies = await loadTargetCompanies(client, state.projects, [...companies.values()]);
+  const keys = state.sources.filter(source => dueSourceIds.includes(source.id)).flatMap(source => {
+    const type = source.config.collectionScope;
+    if (type !== 'project' && type !== 'company') return [];
+    const slot = Math.floor(now.getTime() / (source.schedule.intervalHours * 3_600_000));
+    const subjects = type === 'project' ? state.projects : state.companies;
+    return subjects.map(subject => `scheduled-target-${source.id}-${type}-${subject.id}-${slot}`);
+  });
+  // Other sources' windows may overlap. Load their exact slot keys for dedupe,
+  // plus only each source's queue tail to preserve minDelayMs across batches.
+  state.jobs = (await client.query<{ payload: DurableJob }>(`
+    SELECT payload FROM jobs WHERE dataset='production' AND
+      (idempotency_key=ANY($1::text[]) OR id IN (
+        SELECT DISTINCT ON(source_id) id FROM jobs
+        WHERE dataset='production' AND source_id=ANY($2::text[])
+          AND status IN ('queued','running') AND NOT cancel_requested AND next_run_at >= $3
+        ORDER BY source_id,next_run_at DESC,id
+      ))`, [keys, dueSourceIds, now.toISOString()])).rows.map(row => row.payload);
 }
 
 async function loadTargetCompanies(client: pg.PoolClient, projects: Project[], existing: Company[]): Promise<Company[]> {

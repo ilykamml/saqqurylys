@@ -12,12 +12,17 @@ export const ANALYSIS_QUEUE = 'saq-analysis';
 export const IMAGES_QUEUE = 'images';
 let connection: Redis | undefined;
 const queues: Partial<Record<'collector' | 'analysis' | 'images', Queue>> = {};
+let dispatching: Promise<{ dispatched: number; waiting: number }> | undefined;
+let closing: Promise<void> | undefined;
 
 export function getQueue(kind: 'collector' | 'analysis' | 'images'): Queue {
-  connection ??= new Redis(requireRedisUrl(), { maxRetriesPerRequest: null, lazyConnect: true, retryStrategy: times => Math.min(times * 200, 3000) });
+  if (closing) throw new Error('Очереди останавливаются');
+  // An eager connection lets BullMQ wait through reconnects instead of caching a rejected first connect() promise.
+  connection ??= new Redis(requireRedisUrl(), { maxRetriesPerRequest: null, retryStrategy: times => Math.min(times * 200, 3000) });
   const existing = queues[kind];
   if (existing) return existing;
   const queue = new Queue(kind === 'analysis' ? ANALYSIS_QUEUE : kind === 'images' ? IMAGES_QUEUE : COLLECTOR_QUEUE, { connection });
+  queue.on('error', error => console.error(JSON.stringify({ event: 'queue_connection_error', queue: kind, message: error.message })));
   queues[kind] = queue;
   return queue;
 }
@@ -47,6 +52,7 @@ export function enqueueAnalysisInState(state: StoreState, subject: Subject, inpu
   const schedule=material?state.sources.find(s=>s.id===material.sourceId)?.schedule:null;
   const nextRunAt = options?.immediate ? new Date().toISOString() : nextAnalysisWindow(schedule?.timezone||config.timezone,schedule?.analysisHour??config.analysisHour);
   const job=createJobInState(state, { kind: 'analysis', key: `analysis-${key}`, subject, inputVersionIds: versions, nextRunAt, dependencies: options?.dependencies, payload: { rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion } });
+  if(options?.immediate&&job.status==='queued'&&!job.cancelRequested&&Date.parse(job.nextRunAt)>Date.parse(nextRunAt))job.nextRunAt=nextRunAt;
   if(options?.immediate&&job.status==='completed'&&!job.cancelRequested){
     job.status='queued';job.progress=0;job.stage=null;job.startedAt=null;job.finishedAt=null;job.error=null;job.nextRunAt=nextRunAt;
   }
@@ -85,7 +91,17 @@ async function initializeQueuePriorities(): Promise<void> {
   }
 }
 
-export async function dispatchPendingJobs(): Promise<{ dispatched: number; waiting: number }> {
+export function dispatchPendingJobs(): Promise<{ dispatched: number; waiting: number }> {
+  if (closing) return Promise.reject(new Error('Очереди останавливаются'));
+  if (!dispatching) {
+    dispatching = dispatchJobs();
+    const finished = () => { dispatching = undefined; };
+    void dispatching.then(finished, finished);
+  }
+  return dispatching;
+}
+
+async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> {
   if (getConfig().demoMode) return { dispatched: 0, waiting: 0 };
   await initializeQueuePriorities();
   const pending=await getPool().query<{payload:DurableJob;blocked:boolean}>("SELECT j.payload,EXISTS(SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id WHERE dependency.status IS DISTINCT FROM 'completed') AS blocked FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running') AND NOT j.cancel_requested ORDER BY CASE WHEN j.payload->'payload'->>'critical'='true' THEN 0 ELSE 1 END,j.next_run_at LIMIT 1000");
@@ -126,6 +142,7 @@ export async function setJobState(id: string, update: Partial<Pick<DurableJob, '
     Object.assign(job,update);
     if(job.cancelRequested)job.status='cancelled';
     if(['completed','failed','cancelled','needs_configuration','needs_user_action'].includes(job.status))job.finishedAt=new Date().toISOString();
+    else if (job.status === 'queued' || job.status === 'running') job.finishedAt = null;
     return job;
   };
   if(getConfig().demoMode)return mutateState(state=>{const job=state.jobs.find(j=>j.id===id);if(!job)throw new Error('Задание не найдено');return apply(job);});
@@ -139,10 +156,23 @@ export async function setJobState(id: string, update: Partial<Pick<DurableJob, '
 }
 
 export async function closeQueues(): Promise<void> {
-  await Promise.all(Object.values(queues).map(queue => queue.close()));
-  priorityReady.clear();
-  delete queues.collector;
-  delete queues.analysis;
-  delete queues.images;
-  if (connection) { const current = connection; connection = undefined; await current.quit(); }
+  if (closing) return closing;
+  closing = (async () => {
+    const currentQueues = Object.values(queues);
+    const current = connection;
+    connection = undefined;
+    delete queues.collector;
+    delete queues.analysis;
+    delete queues.images;
+    // QUIT can wait forever in ioredis's offline queue. SQL owns pending work, so disconnect it on shutdown.
+    current?.disconnect();
+    const results = await Promise.allSettled(currentQueues.map(queue => queue.close()));
+    // The dispatch caller still receives its original result or error; no dispatch can reopen resources while closing.
+    if (dispatching) await Promise.allSettled([dispatching]);
+    priorityReady.clear();
+    const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+    if (failures.length) throw new AggregateError(failures, 'Не удалось закрыть очереди');
+  })();
+  try { await closing; }
+  finally { closing = undefined; }
 }

@@ -14,30 +14,28 @@ x-app: &app
     - application-storage:/app/storage
     - proxy-state:/app/.eve/codex-proxy
   restart: unless-stopped
+  stop_grace_period: 45s
 services:
-  migrate:
-    <<: *app
-    command: ["npm", "run", "db:migrate"]
-    restart: "no"
-    depends_on:
-      db:
-        condition: service_healthy
   web:
     <<: *app
     ports:
       - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    environment:
+      <<: *runtime-env
+      SAQ_WAIT_FOR: database
     depends_on:
-      migrate:
-        condition: service_completed_successfully
+      db:
+        condition: service_healthy
   collector:
     <<: *app
     command: ["npm", "run", "collector"]
     environment:
       <<: *runtime-env
       DEMO_MODE: "false"
+      SAQ_WAIT_FOR: database,redis
     depends_on:
-      migrate:
-        condition: service_completed_successfully
+      db:
+        condition: service_healthy
       redis:
         condition: service_healthy
   codex-proxy:
@@ -68,9 +66,10 @@ services:
     environment:
       <<: *runtime-env
       DEMO_MODE: "false"
+      SAQ_WAIT_FOR: database,redis,analysis
     depends_on:
-      migrate:
-        condition: service_completed_successfully
+      db:
+        condition: service_healthy
       redis:
         condition: service_healthy
       analysis-eve:

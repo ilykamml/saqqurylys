@@ -1,0 +1,311 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { SafeHttpClient } from "./http.js";
+import { createPlaywrightBrowserBridge } from "./playwright.js";
+import { mockPublicHttp } from "./test-support/http.js";
+import type { HttpRequestOptions, HttpResult } from "./types.js";
+
+const metaOrigin = "https://www.facebook.com";
+const metaPath = "/ads/library/?country=KZ&q=transport";
+const metaUrl = metaOrigin + metaPath;
+const emptyPage = "<!doctype html><html><body><button>Kazakhstan</button><p>No ads found</p></body></html>";
+const bridgeOptions = { executablePath: process.env.CONNECTOR_BROWSER_EXECUTABLE, minIntervalMs: 250 };
+const captureLimits = { purpose: "advertisement" as const, maxBytes: 1024 * 1024, timeoutMs: 15_000 };
+
+test("an ordinary 200 page executes source JavaScript and keeps separately scoped session cookies", async t => {
+  const { agent } = mockPublicHttp(t);
+  const initial = `<!doctype html><html><body><p>Source session initialization</p><script>
+    document.cookie = "script=own; Path=/; Secure; SameSite=Lax";
+    fetch("/ordinary-js-session", { method: "POST", body: "source-generated", credentials: "same-origin" })
+      .then(response => { if (response.ok) location.reload(); });
+    </script></body></html>`;
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(200, initial, { headers: { "content-type": "text/html", "set-cookie": [
+    "first=one; Path=/; Secure; HttpOnly",
+    "second=two; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/; Secure; SameSite=Lax",
+    "pathOnly=private; Path=/restricted; Secure",
+  ] } });
+  let sourcePost = false;
+  agent.get(metaOrigin).intercept({ path: "/ordinary-js-session", method: "POST", body: body => body?.toString() === "source-generated", headers: headers => {
+    assert.match(headers.cookie ?? "", /(?:^|; )first=one(?:;|$)/);
+    assert.match(headers.cookie ?? "", /(?:^|; )second=two(?:;|$)/);
+    assert.match(headers.cookie ?? "", /(?:^|; )script=own(?:;|$)/);
+    assert.doesNotMatch(headers.cookie ?? "", /pathOnly=/);
+    sourcePost = true;
+    return true;
+  } }).reply(200, "ordinary response", { headers: { "content-type": "text/plain", "set-cookie": "session=ready; Path=/; Secure; HttpOnly" } });
+  agent.get(metaOrigin).intercept({ path: metaPath, headers: headers => /(?:^|; )session=ready(?:;|$)/.test(headers.cookie ?? "") })
+    .reply(200, emptyPage, { headers: { "content-type": "text/html" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.equal(sourcePost, true, "Only the JavaScript supplied by the fixture initiates its session request");
+  assert.equal(result.access.status, "available");
+  assert.equal(result.access.httpStatus, 200);
+  assert.equal(result.finalUrl, metaUrl);
+  assert.equal(result.verifiedFilters.country, "KZ");
+  assert.equal(result.emptyResultsVerified, true);
+  agent.assertNoPendingInterceptors();
+});
+
+test("manual main-document redirects preserve browser cookie scope without an unmediated native redirect", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  const finalUrl = "https://facebook.com/ads/library/?country=KZ&q=transport";
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(302, "", { headers: { location: finalUrl, "set-cookie": [
+    "hostOnly=www; Path=/; Secure; HttpOnly",
+    "shared=firstParty; Domain=.facebook.com; Path=/ads/library/; Secure; HttpOnly",
+    "wrongPath=private; Domain=.facebook.com; Path=/restricted; Secure",
+    "foreign=mustNotEscape; Domain=.attacker.example.org; Path=/; Secure",
+  ] } });
+  let finalRequested = false;
+  agent.get("https://facebook.com").intercept({ path: metaPath, headers: headers => {
+    assert.match(headers.cookie ?? "", /(?:^|; )shared=firstParty(?:;|$)/);
+    assert.doesNotMatch(headers.cookie ?? "", /hostOnly=|wrongPath=|foreign=/);
+    finalRequested = true;
+    return true;
+  } }).reply(200, emptyPage, { headers: { "content-type": "text/html" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.equal(result.access.status, "available");
+  assert.equal(result.access.httpStatus, 200);
+  assert.equal(result.finalUrl, finalUrl);
+  assert.equal(finalRequested, true);
+  assert.deepEqual(lookups, ["www.facebook.com", "facebook.com"], "Each independent navigation goes through SafeHttp DNS admission");
+  agent.assertNoPendingInterceptors();
+});
+
+test("persistent 403 and 429 bodies never become a successful empty advertising collection", async t => {
+  for (const [status, access] of [[403, "forbidden"], [429, "rate_limited"]] as const) await t.test(String(status), async sub => {
+    const { agent } = mockPublicHttp(sub);
+    agent.get(metaOrigin).intercept({ path: metaPath }).reply(status, emptyPage, { headers: { "content-type": "text/html" } });
+    const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+    assert.equal(result.access.status, access);
+    assert.equal(result.access.httpStatus, status);
+    assert.match(result.html, /No ads found/);
+    assert.equal(result.emptyResultsVerified, true, "Even a recognizable empty label cannot promote an HTTP restriction");
+    agent.assertNoPendingInterceptors();
+  });
+});
+
+test("a visible Google gate is returned before advertiser-field interaction and retains the committed HTTP status", async t => {
+  const { agent } = mockPublicHttp(t);
+  agent.get("https://adstransparency.google.com").intercept({ path: "/?region=KZ" })
+    .reply(403, "<!doctype html><body><p>Verify that you are human</p></body>", { headers: { "content-type": "text/html" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({
+    url: "https://adstransparency.google.com/?region=KZ", advertiserQuery: "Transport", ...captureLimits,
+  });
+  assert.equal(result.access.status, "needs_user_action");
+  assert.equal(result.access.httpStatus, 403);
+  assert.match(result.html, /Verify that you are human/);
+  assert.equal(result.advertiserSearch, undefined);
+  agent.assertNoPendingInterceptors();
+});
+
+test("subresource redirects fail closed with a transport restriction rather than CAPTCHA or empty success", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(200,
+    emptyPage.replace("</body>", '<script src="/redirected-script"></script></body>'), { headers: { "content-type": "text/html" } });
+  agent.get(metaOrigin).intercept({ path: "/redirected-script" }).reply(302, "", { headers: { location: "https://www.gstatic.com/script.js" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.equal(result.access.status, "error");
+  assert.match(result.access.message, /browser_resource_redirect/);
+  assert.equal(result.emptyResultsVerified, true);
+  assert.deepEqual(lookups, ["www.facebook.com", "www.facebook.com"], "No browser or SafeHttp request is sent to the redirected resource");
+  agent.assertNoPendingInterceptors();
+});
+
+test("redirect loops retain their bound and do not become human-verification claims", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(302, "", { headers: { location: metaUrl } }).times(4);
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.equal(result.access.status, "error");
+  assert.match(result.access.message, /redirect_limit/);
+  assert.equal(result.access.httpStatus, 302);
+  assert.deepEqual(lookups, Array<string>(4).fill("www.facebook.com"));
+  agent.assertNoPendingInterceptors();
+});
+
+test("an opted-in error body cannot navigate to a private or non-admitted origin", async t => {
+  const { agent, lookups } = mockPublicHttp(t, { "private.example.org": "127.0.0.1" });
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(302, "", { headers: { location: "https://private.example.org/page" } });
+  const result = await createPlaywrightBrowserBridge({ ...bridgeOptions, resourceHosts: ["private.example.org"] })
+    .capture({ url: metaUrl, ...captureLimits });
+  assert.equal(result.access.status, "error");
+  assert.match(result.access.message, /unsafe_dns/);
+  assert.deepEqual(lookups, ["www.facebook.com", "private.example.org"]);
+  agent.assertNoPendingInterceptors();
+});
+
+test("non-advertising captures retain default SafeHttp rejection and never execute the forbidden body", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  agent.get("https://example.org").intercept({ path: "/official" }).reply(403,
+    '<!doctype html><body><script>fetch("/must-not-run")</script></body>', { headers: { "content-type": "text/html", "set-cookie": "private=mustNotImport; Path=/; Secure" } });
+  const result = await createPlaywrightBrowserBridge({ ...bridgeOptions, pageHosts: ["example.org"] }).capture({
+    url: "https://example.org/official", purpose: "official_document", maxBytes: 1024 * 1024, timeoutMs: 15_000,
+  });
+  assert.equal(result.access.status, "forbidden");
+  assert.equal(result.access.httpStatus, 403);
+  assert.equal(result.html, "");
+  assert.deepEqual(lookups, ["example.org"]);
+  agent.assertNoPendingInterceptors();
+});
+
+test("canceling a capture settles its in-flight mediated request before returning", async t => {
+  const { agent } = mockPublicHttp(t);
+  const controller = new AbortController();
+  let resourceSignal: AbortSignal | undefined;
+  let resourceSettled = false;
+  const original = SafeHttpClient.prototype.request;
+  t.mock.method(SafeHttpClient.prototype, "request", async function (this: SafeHttpClient, value: string, options?: HttpRequestOptions): Promise<HttpResult> {
+    if (value !== `${metaOrigin}/held-resource`) return original.call(this, value, options);
+    const signal = options?.signal;
+    assert.ok(signal);
+    resourceSignal = signal;
+    const canceled = new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    controller.abort(new Error("Explicit capture cancellation"));
+    await canceled;
+    resourceSettled = true;
+    return { access: { status: "unavailable", message: "Canceled test resource", checkedAt: new Date().toISOString() } };
+  });
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(200,
+    emptyPage.replace("</body>", '<script>fetch("/held-resource").catch(() => {})</script></body>'), { headers: { "content-type": "text/html" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits, signal: controller.signal });
+  assert.equal(result.access.status, "unavailable");
+  assert.equal(resourceSignal?.aborted, true);
+  assert.equal(resourceSettled, true);
+  agent.assertNoPendingInterceptors();
+});
+
+test("Meta details use the disclosed creative inside its own dialog, not retained cards or earlier dialogs", async t => {
+  const { agent } = mockPublicHttp(t);
+  const path = "/ads/library/?id=424242&country=KZ&view_all_page_id=666666";
+  const destination = "https://developer.example/project?source=ad";
+  agent.get(metaOrigin).intercept({ path }).reply(200, `<!doctype html><body>
+    <button>Kazakhstan</button>
+    <nav><a href="https://outside.example/navigation">Navigation noise</a></nav>
+    <div role="dialog" hidden><span>ID Библиотеки: 424242</span><p>Показ начат 1 янв 2025 г.</p><a href="/111111">Hidden advertiser</a></div>
+    <div role="dialog"><p>Ad blocking can affect advertising tools.</p></div>
+    <article><span>Library ID: 424242</span><p>Started running on 1 Oct 2026</p><a href="/222222">Retained advertiser</a><p>Retained listing content</p></article>
+    <article><span>ID Библиотеки: 707070</span><p>Показ начат 3 окт 2026 г.</p><a href="/333333">Other advertiser</a><p>Other creative content</p></article>
+    <div role="dialog"><section>
+      <span>ID Библиотеки: <strong>424242</strong></span>
+      <p>Показ начат 16 сен 2026 г.</p>
+      <p>Последний показ: 15 окт 2026 г.</p>
+      <a href="/987654321/">Disclosed advertiser</a>
+      <p>Visible creative text about a residential project.</p>
+      <a href="https://l.facebook.com/l.php?u=${encodeURIComponent(destination)}">Learn More</a>
+      <a href="/444444" hidden>Hidden page</a>
+      <footer><a href="/555555">Footer noise</a><a href="https://outside.example/footer">Footer destination</a></footer>
+    </section></div>
+  </body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaOrigin + path, ...captureLimits });
+  assert.equal(result.access.status, "available");
+  assert.equal(result.verifiedFilters.country, "KZ");
+  assert.equal(result.records?.length, 1);
+  const record = result.records![0]!;
+  assert.equal(record.id, "424242");
+  assert.equal(new URL(record.url).searchParams.get("id"), "424242");
+  assert.equal(record.advertiserId, "987654321");
+  assert.equal(record.advertiserName, "Disclosed advertiser");
+  assert.deepEqual(record.destinationUrls, [destination]);
+  assert.equal(record.firstShownAt, "16 сен 2026 г.");
+  assert.equal(record.lastShownAt, "15 окт 2026 г.");
+  assert.match(record.text, /Visible creative text about a residential project\./);
+  assert.doesNotMatch(record.text, /Retained|Other creative|Hidden|Navigation noise|Footer noise|Footer destination|Ad blocking/);
+  assert.equal(record.provenance.quote, record.text);
+  assert.equal(record.provenance.sourceUrl, metaOrigin + path);
+  agent.assertNoPendingInterceptors();
+});
+
+test("a Meta detail URL never substitutes for a matching visible source ID", async t => {
+  const path = "/ads/library/?id=424242&country=KZ";
+  for (const [name, content] of [
+    ["missing disclosed ID", '<article><p>First shown: 16 Sep 2026</p><a href="/987654321">Advertiser</a><p>Creative-looking text without source identity.</p></article>'],
+    ["missing disclosed ID with localized date", '<article><p>Показ начат 16 сен 2026 г.</p><a href="/987654321">Advertiser</a><p>Creative-looking text without source identity.</p></article>'],
+    ["different source ID", '<article><span>ID Библиотеки: 707070</span><p>Показ начат 16 сен 2026 г.</p><a href="/987654321">Advertiser</a><p>A different creative.</p></article>'],
+    ["requested ID hidden", '<article hidden><span>ID Библиотеки: 424242</span><p>Показ начат 16 сен 2026 г.</p><a href="/987654321">Hidden advertiser</a></article><p>First shown: not disclosed for the visible page.</p>'],
+  ]) {
+    await t.test(name!, async t => {
+      const { agent } = mockPublicHttp(t);
+      agent.get(metaOrigin).intercept({ path }).reply(200, `<!doctype html><body><button>Kazakhstan</button>${content}</body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+      const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaOrigin + path, ...captureLimits });
+      assert.deepEqual(result.records, []);
+      assert.equal(result.emptyResultsVerified, false);
+      agent.assertNoPendingInterceptors();
+    });
+  }
+});
+
+test("competing visible Meta detail dialogs do not arbitrarily choose an advertiser or creative", async t => {
+  const { agent } = mockPublicHttp(t);
+  const path = "/ads/library/?id=424242&country=KZ";
+  agent.get(metaOrigin).intercept({ path }).reply(200, `<!doctype html><body><button>Kazakhstan</button>
+    <div role="dialog"><span>ID Библиотеки: 424242</span><p>Показ начат 16 сен 2026 г.</p><a href="/111111">One advertiser</a><p>One creative</p></div>
+    <div role="dialog"><span>ID Библиотеки: 424242</span><p>Показ начат 4 окт 2026 г.</p><a href="/222222">Another advertiser</a><p>Another creative</p></div>
+  </body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaOrigin + path, ...captureLimits });
+  assert.deepEqual(result.records, []);
+  assert.equal(result.emptyResultsVerified, false);
+  agent.assertNoPendingInterceptors();
+});
+
+test("missing or conflicting Meta Page IDs remain unknown instead of promoting a slug or unrelated URL parameter", async t => {
+  const path = "/ads/library/?id=424242&country=KZ";
+  for (const [name, links] of [
+    ["vanity slug only", '<a href="/disclosed-advertiser">Advertiser name</a><a href="https://developer.example/project?id=987654321&view_all_page_id=987654321">Project destination</a>'],
+    ["conflicting disclosed pages", '<a href="/111111">One page</a><a href="/222222">Another page</a>'],
+  ]) {
+    await t.test(name!, async t => {
+      const { agent } = mockPublicHttp(t);
+      agent.get(metaOrigin).intercept({ path }).reply(200, `<!doctype html><body><button>Kazakhstan</button>
+        <article><span>ID Библиотеки: 424242</span><p>Показ начат 16 сен 2026 г.</p>${links}<p>The source creative remains readable.</p></article>
+      </body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+      const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaOrigin + path, ...captureLimits });
+      assert.equal(result.records?.length, 1);
+      assert.equal(result.records![0]!.advertiserId, "");
+      assert.equal(result.records![0]!.lastShownAt, undefined);
+      assert.match(result.records![0]!.text, /source creative remains readable/);
+      agent.assertNoPendingInterceptors();
+    });
+  }
+});
+
+test("Meta search cards retain separate source-disclosed identities and localized shown dates", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(200, `<!doctype html><body><button>Kazakhstan</button>
+    <article><div>ID Библиотеки: <span>424242</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/111111">First advertiser</a><p>First project creative.</p></article>
+    <article><span>ID Библиотеки: 707070</span><p>Показ начат 4 окт 2026 г.</p><a href="/222222">Second advertiser</a><p>Second project creative.</p></article>
+  </body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.equal(result.records?.length, 2);
+  assert.deepEqual(result.records!.map(record => [record.id, record.advertiserId, record.firstShownAt]), [
+    ["424242", "111111", "16 сен 2026 г."],
+    ["707070", "222222", "4 окт 2026 г."],
+  ]);
+  assert.doesNotMatch(result.records![0]!.text, /Second project/);
+  assert.doesNotMatch(result.records![1]!.text, /First project/);
+  assert.deepEqual(lookups, ["www.facebook.com"]);
+  agent.assertNoPendingInterceptors();
+});
+
+test("a Meta listing cannot revive ambiguous card metadata through its detail hyperlinks", async t => {
+  const { agent } = mockPublicHttp(t);
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(200, `<!doctype html><body><button>Kazakhstan</button>
+    <article><span>ID Библиотеки: 424242</span><p>Показ начат 16 сен 2026 г.</p><a href="/111111">One advertiser</a><p>One creative</p><a href="/ads/library/?id=424242&amp;country=KZ">View ad</a></article>
+    <article><span>ID Библиотеки: 424242</span><p>Показ начат 4 окт 2026 г.</p><a href="/222222">Another advertiser</a><p>Another creative</p><a href="/ads/library/?id=424242&amp;country=KZ">View ad</a></article>
+  </body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.deepEqual(result.records, []);
+  assert.equal(result.emptyResultsVerified, false);
+  agent.assertNoPendingInterceptors();
+});
+
+test("localized and non-ad empty-state markers finish a capture without waiting for the browser deadline", async t => {
+  for (const label of ["Рекламодатели не найдены", "Ничего не найдено", "No results found"]) await t.test(label, async sub => {
+    const { agent } = mockPublicHttp(sub);
+    agent.get(metaOrigin).intercept({ path: metaPath }).reply(200,
+      `<!doctype html><body><button>Kazakhstan</button><p>${label}</p></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+    const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+    assert.equal(result.access.status, "available");
+    assert.equal(result.verifiedFilters.country, "KZ");
+    assert.deepEqual(result.records, []);
+    assert.equal(result.emptyResultsVerified, true);
+    agent.assertNoPendingInterceptors();
+  });
+});

@@ -1,5 +1,6 @@
 import { HomeportalAdapter } from "./adapters/homeportal.js";
 import { khcGuaranteeAdapter } from "./adapters/khc.js";
+import { khcEngineeringAdapter } from "./adapters/khc-engineering.js";
 import { createPageAdapter, documentImportAdapter } from "./adapters/page.js";
 import { createWfsAdapter } from "./adapters/wfs.js";
 import { telegramPreviewAdapter } from "./adapters/telegram.js";
@@ -37,6 +38,7 @@ export function listAdapters(): SourceAdapter[] {
 
 for (const id of ["homeportal-search", "homeportal-detail", "homeportal-flagged"] as const) registerAdapter(new HomeportalAdapter(id));
 registerAdapter(khcGuaranteeAdapter);
+registerAdapter(khcEngineeringAdapter);
 registerAdapter(krishaProjectsAdapter);
 registerAdapter(documentImportAdapter);
 registerAdapter(createWfsAdapter());
@@ -52,8 +54,6 @@ for (const adapter of [...companyAdapters, ...permitAdapters, ...landDocumentAda
 registerAdapter(createPageAdapter({ id: "official-page", name: "Официальная страница или PDF", domains: ["gov.kz", "www.gov.kz", "api.gov.kz", "khc.kz", "www.khc.kz", "adilet.zan.kz"],
   kind: "official_notice", rights: { status: "official_documents", note: "Указывать официальный источник и редакцию; персональные данные и право показа файла проверяются отдельно." } }));
 registerAdapter(createPageAdapter({ id: "developer-page", name: "Страница подтвержденного сайта застройщика", domains: [], kind: "news" }));
-for (const page of [
-  { id: "khc-progress", name: "КЖК, страницы и доступные PDF отчетов", seedUrls: ["https://khc.kz/ru/engineering-otchet/"] },
-  { id: "khc-guarantee-cases", name: "КЖК, опубликованные гарантийные случаи", seedUrls: ["https://khc.kz/ru/equity/uslugi/358/3263/"] },
-]) registerAdapter(createPageAdapter({ ...page, domains: ["khc.kz", "www.khc.kz"], kind: "official_notice",
+registerAdapter(createPageAdapter({ id: "khc-guarantee-cases", name: "КЖК, опубликованные гарантийные случаи",
+  seedUrls: ["https://khc.kz/ru/equity/uslugi/358/3263/"], domains: ["khc.kz", "www.khc.kz"], kind: "official_notice",
   rights: { status: "official_documents", note: "Только прочитанная страница и найденные PDF, не полный архив отчетов. Фотографии требуют отдельного права показа." } }));

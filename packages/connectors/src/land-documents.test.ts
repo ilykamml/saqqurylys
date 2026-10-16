@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LocalStorage } from "../../db/src/storage.js";
 import { landDocumentAdapters } from "./adapters/land-documents.js";
 import { createWfsAdapter } from "./adapters/wfs.js";
 import { sha256 } from "./hash.js";
@@ -16,6 +20,32 @@ function response(url: string, content: string | Uint8Array, contentType = "text
   const document: FetchedDocument = { url, requestedUrl: url, body: typeof content === "string" ? encoder.encode(content) : content,
     contentType, fetchedAt: at, status: 200, headers };
   return { access: { status: "available" as const, message: "HTTP 200", checkedAt: at }, document };
+}
+
+/** Exercises the native public handshake separately from the document/attachment responder. */
+function nativeGovClient(respond: HttpClient["request"]): HttpClient {
+  let session = 0;
+  let initialized = false;
+  return { async request(url, options) {
+    const path = new URL(url).pathname;
+    if (path === "/api/v1/public/_/c/k6") {
+      assert.equal(options?.method, "POST");
+      assert.deepEqual(options?.json, {});
+      assert.equal(options?.limits?.maxRedirects, 0);
+      assert.equal(options?.authentication, undefined);
+      session += 1;
+      initialized = true;
+      const result = response(url, "", "application/json", { "set-cookie": `cookiesession1=private-other; Path=/, _gk6=private-native-${session}; Path=/; HttpOnly` });
+      return { ...result, document: { ...result.document, status: 204 } };
+    }
+    if (path.startsWith("/api/v1/public/content-manager/documents")) {
+      assert.equal(initialized, true, "Native API requests reuse the discovery's initialized ephemeral session");
+      assert.deepEqual(options?.authentication, { origin: "https://www.gov.kz", headers: { cookie: `_gk6=private-native-${session}` } });
+      assert.equal(options?.limits?.maxRedirects, 0);
+      assert.deepEqual(options?.acceptedMediaTypes, ["application/json"]);
+    } else assert.equal(options?.authentication, undefined, "The native session must not follow attachment or SPA requests");
+    return respond(url, options);
+  } };
 }
 
 function source(id: string): SourceAdapter {
@@ -168,11 +198,11 @@ test("GOV.KZ SPA detail loads the official document API and retains exact compan
   const url = "https://www.gov.kz/org/vko/documents/details/77?lang=ru";
   const row = { id: 77, title: "Постановление", projects: "vko", content: '<p>Заявитель: ТОО «Mercury Construction», БИН 220740026935</p><a href="/uploads/2026/act.pdf">Постановление.pdf</a>',
     created_date: "2026-10-01T10:00:00Z", updated_date: "2026-10-15T10:00:00Z", full_text: [], other_files: [] };
-  const http: HttpClient = { async request(requested) {
+  const http = nativeGovClient(async (requested) => {
     if (requested === url) return response(requested, '<html><body><div id="root"></div><script src="/app.js"></script></body></html>');
     assert.equal(requested, "https://www.gov.kz/api/v1/public/content-manager/documents/77");
     return response(requested, JSON.stringify(row), "application/json");
-  } };
+  });
   const discovery = await adapter.discover({ url, target, limit: 2 }, { http });
   assert.equal(discovery.records.length, 2);
   const normalized = await adapter.normalize(await adapter.fetch(discovery.records[0]!, { http }));
@@ -342,12 +372,18 @@ test("a supplied cadastral number requires a labeled exact document value, not a
   assert.equal(substring.identity?.subject, null);
 });
 
-test("malformed successful government search responses are errors rather than no-documents findings", async () => {
-  const http: HttpClient = { async request(url) { return response(url, '[{"id":17,"unknown":"schema changed"}]', "application/json"); } };
-  const discovery = await source("gov-akimat").discover({ target, limit: 2 }, { http });
-  assert.equal(discovery.access.status, "error");
-  assert.match(discovery.access.message, /content_item/);
-  assert.equal(discovery.records.length, 0);
+test("malformed successful native document responses are errors rather than no-documents findings", async () => {
+  for (const payload of [
+    '[{"id":17,"unknown":"schema changed"}]', '{"status":500,"error":"Internal Server Error"}', "not JSON",
+    '[{"id":17,"title":"Документ","projects":["vko","../outside"]}]',
+    '[{"id":17,"title":"Документ","projects":"vko-other"}]',
+  ]) {
+    const http = nativeGovClient(async (url) => response(url, payload, "application/json"));
+    const discovery = await source("gov-akimat").discover({ query: "PARK LINE", target, limit: 2 }, { http, settings: { projects: "vko" } });
+    assert.equal(discovery.access.status, "error", payload);
+    assert.match(discovery.access.message, /GOV.KZ documents/);
+    assert.equal(discovery.records.length, 0);
+  }
 });
 
 test("EGKN accepts the actual null CRS on an empty targeted collection without fabricating geometry", async () => {
@@ -473,4 +509,293 @@ test("narrative hearing attachments distinguish a namesake hotel from an indepen
     assert.match(normalized.text, /эко-отель «Cedar Crest»/u);
     assert.equal(new TextDecoder().decode(fetched.document.body), html, "Identity never rewrites the original attachment bytes");
   }
+});
+
+test("native GOV document filters discover root rows, read original detail JSON and retain guarded original attachments", async () => {
+  const row = { id: 8042, projects: ["akimvko; vko-oskemen", "vko-oskemen"], title: "Постановление об изменении плана",
+    documentnumber: "42", created_date: "2026-10-01T10:00:00Z", updated_date: "2026-10-15T10:00:00Z", type: 1,
+    content: "<p>Строительство ЖК PARK LINE, город Оскемен, проспект И. Есенберлина, дом 56.</p>",
+    full_text: [{ name: "План.pdf", file: { url: "/uploads/2026/plan.pdf" } }],
+    other_files: [{ name: "Приложение.pdf", url: "/uploads/2026/appendix.pdf" }, { name: "Неофициальный.pdf", url: "https://foreign.example/appendix.pdf" }] };
+  const calls: URL[] = [];
+  const pdf = onePagePdf("Original plan attachment");
+  const http = nativeGovClient(async (value) => {
+    const url = new URL(value);
+    calls.push(url);
+    if (url.pathname === "/api/v1/public/content-manager/documents") {
+      assert.equal(url.searchParams.get("projects"), "vko-oskemen");
+      assert.equal(url.searchParams.get("page"), "1");
+      assert.equal(url.searchParams.get("size"), "5");
+      assert.equal(url.searchParams.get("sort-by"), "created_date:DESC");
+      assert.equal(url.searchParams.has("title") && url.searchParams.has("content"), false);
+      return response(value, url.searchParams.has("title") ? "[]" : JSON.stringify([row]), "application/json");
+    }
+    if (url.pathname === "/org/vko-oskemen/documents/details/8042") return response(value, '<div id="root"></div>');
+    if (url.pathname === "/api/v1/public/content-manager/documents/8042") {
+      return response(value, JSON.stringify(row), "application/json", { "set-cookie": "do-not-persist=private-native", etag: '"detail-v1"' });
+    }
+    assert.equal(url.pathname, "/uploads/2026/plan.pdf");
+    return response(value, pdf, "application/pdf");
+  });
+  const adapter = source("gov-akimat");
+  const discovery = await adapter.discover({ query: "PARK LINE", target, limit: 5 }, { http, settings: { projects: "vko-oskemen" } });
+  assert.equal(discovery.access.status, "available");
+  assert.deepEqual(discovery.records.map((record) => new URL(record.url).pathname), [
+    "/org/vko-oskemen/documents/details/8042", "/uploads/2026/plan.pdf", "/uploads/2026/appendix.pdf",
+  ]);
+  const queries = calls.filter((url) => url.pathname === "/api/v1/public/content-manager/documents");
+  assert.equal(queries[0]!.searchParams.get("title"), "contains:PARK LINE");
+  assert.equal(queries[1]!.searchParams.get("content"), "contains:PARK LINE");
+  assert.equal(discovery.records[0]!.data?.discoveredOn, queries[1]!.href);
+  assert.deepEqual(discovery.records[0]!.data?.rejectedAttachmentUrls, ["https://foreign.example/appendix.pdf"]);
+  const normalized = await adapter.normalize(await adapter.fetch(discovery.records[0]!, { http }));
+  assert.deepEqual(normalized.identity?.subject, { type: "project", id: target.projectId });
+  assert.deepEqual(normalized.metadata.projects, ["akimvko", "vko-oskemen"]);
+  assert.equal(normalized.metadata.documentId, "8042");
+  assert.equal(normalized.metadata.ownershipEstablished, false);
+  assert.equal(normalized.metadata.permitStatus, undefined);
+  assert.equal(normalized.project, undefined);
+  assert.equal(normalized.rawHash, sha256(encoder.encode(JSON.stringify(row))));
+  assert.equal(normalized.provenance[0]!.sourceUrl, "https://www.gov.kz/api/v1/public/content-manager/documents/8042");
+  assert.deepEqual(normalized.participants, []);
+  const fetchedAttachment = await adapter.fetch(discovery.records[1]!, { http });
+  assert.equal(fetchedAttachment.access.status, "available");
+  assert.deepEqual(fetchedAttachment.document!.body, pdf);
+  assert.doesNotMatch(JSON.stringify({ discovery, normalized }), /private-native|private-other|set-cookie/);
+  assert.equal(calls.some((url) => url.pathname === "/api/v2/search"), false);
+});
+
+test("native title-only and content-only results are independent alternatives and cross-post duplicates are one document", async () => {
+  const titleOnly = { id: 901, projects: "vko; akimvko", title: "PARK LINE", content: "<p>Архивная карточка</p>", full_text: [], other_files: [] };
+  const bodyOnly = { id: 902, projects: ["vko", "akimvko"], title: "Перечень объектов", content: "<p>ЖК PARK LINE находится в городе Алматы.</p>", full_text: [], other_files: [] };
+  const http = nativeGovClient(async (value) => {
+    const url = new URL(value);
+    if (url.pathname === "/api/v1/public/content-manager/documents") {
+      assert.equal(url.searchParams.has("projects"), false, "Unscoped native discovery must remain a filtered search, not a generic page");
+      assert.equal(url.searchParams.has("title") && url.searchParams.has("content"), false);
+      return response(value, JSON.stringify(url.searchParams.has("title") ? [titleOnly] : [titleOnly, bodyOnly]), "application/json");
+    }
+    if (url.pathname.startsWith("/org/")) return response(value, '<div id="root"></div>');
+    return response(value, JSON.stringify(url.pathname.endsWith("/901") ? titleOnly : bodyOnly), "application/json");
+  });
+  const adapter = source("gov-akimat");
+  const discovery = await adapter.discover({ query: "PARK LINE", target, limit: 5 }, { http });
+  assert.equal(discovery.access.status, "available");
+  assert.equal(discovery.records.length, 2);
+  const titleResult = await adapter.normalize(await adapter.fetch(discovery.records[0]!, { http }));
+  assert.equal(titleResult.identity?.status, "ambiguous", "A catalogue title alone cannot bind a project or developer");
+  const otherCity = await adapter.normalize(await adapter.fetch(discovery.records[1]!, { http }));
+  assert.equal(otherCity.identity?.status, "unrelated");
+  assert.equal(otherCity.identity?.subject, null);
+  assert.equal(otherCity.metadata.permitStatus, undefined);
+});
+
+test("native target query bounds retain exact BIN ahead of project and address without inferring a developer role", async () => {
+  const row = { id: 903, projects: "vko", title: "Реестр заявителей",
+    content: "<p>ТОО «Mercury Construction», БИН 220740026935</p>", full_text: [], other_files: [] };
+  const filters: string[] = [];
+  const http = nativeGovClient(async (value) => {
+    const url = new URL(value);
+    if (url.pathname === "/api/v1/public/content-manager/documents") {
+      filters.push(url.searchParams.get("title") ?? url.searchParams.get("content")!);
+      return response(value, url.searchParams.get("content") === "contains:220740026935" ? JSON.stringify([row]) : "[]", "application/json");
+    }
+    if (url.pathname.startsWith("/org/")) return response(value, '<div id="root"></div>');
+    return response(value, JSON.stringify(row), "application/json");
+  });
+  const adapter = source("gov-akimat");
+  const discovery = await adapter.discover({ target, limit: 5 }, { http });
+  assert.deepEqual(filters, ["contains:220740026935", "contains:220740026935", "contains:PARK LINE", "contains:PARK LINE", "contains:Есенберлина", "contains:Есенберлина"]);
+  assert.equal(discovery.records.length, 1);
+  const normalized = await adapter.normalize(await adapter.fetch(discovery.records[0]!, { http }));
+  assert.deepEqual(normalized.identity?.subject, { type: "company", id: "mercury-internal-id" });
+  assert.equal(normalized.participants.some((participant) => participant.role === "developer"), false);
+  assert.equal(normalized.project, undefined);
+  assert.equal(normalized.metadata.ownershipEstablished, false);
+});
+
+test("native scoped empty documents stay limited negative evidence and cursor scanning is not exposed", async () => {
+  let calls = 0;
+  const http = nativeGovClient(async (url) => {
+    calls += 1;
+    assert.equal(new URL(url).searchParams.get("projects"), "vko-oskemen");
+    return response(url, "[]", "application/json");
+  });
+  const adapter = source("gov-akimat");
+  const result = await adapter.discover({ query: "MUZTAU", limit: 5 }, { http, settings: { projects: "vko-oskemen" } });
+  assert.equal(result.access.status, "available");
+  assert.deepEqual(result.records, []);
+  assert.equal(calls, 2);
+  assert.equal(result.coverage.complete, false);
+  assert.match(result.access.message, /в проверенных целевых фильтрах/i);
+  assert.match(result.access.message, /не установлено/);
+  assert.equal(result.nextCursor, undefined);
+  const cursor = await adapter.discover({ query: "MUZTAU", cursor: "page-2" }, { http });
+  assert.equal(cursor.access.status, "unsupported");
+  assert.equal(calls, 2);
+});
+
+test("native document pagination is capped per targeted filter and reports incomplete results", async () => {
+  const row = { id: 904, projects: "vko", title: "PARK LINE", content: "<p>Архив</p>", full_text: [], other_files: [] };
+  const pages: string[] = [];
+  const http = nativeGovClient(async (value) => {
+    const url = new URL(value);
+    if (url.pathname === "/api/v1/public/content-manager/documents") {
+      pages.push(`${url.searchParams.has("title") ? "title" : "content"}:${url.searchParams.get("page")}`);
+      assert.equal(url.searchParams.get("size"), "5");
+      return response(value, JSON.stringify([row, row, row, row, row]), "application/json");
+    }
+    if (url.pathname.startsWith("/org/")) return response(value, '<div id="root"></div>');
+    return response(value, JSON.stringify(row), "application/json");
+  });
+  const result = await source("gov-akimat").discover({ query: "PARK LINE", limit: 5 }, { http });
+  assert.equal(result.access.status, "available");
+  assert.deepEqual(pages, ["title:1", "content:1", "title:2", "content:2"]);
+  assert.equal(result.records.length, 1);
+  assert.ok(result.coverage.limitations.some((value) => /поиск неполон/.test(value)));
+});
+
+test("native request and bootstrap failures are not successful empty document registries", async () => {
+  const error = { status: "error" as const, message: "HTTP 500: native documents unavailable", checkedAt: at, httpStatus: 500 };
+  const failed = await source("gov-akimat").discover({ query: "PARK LINE" }, {
+    http: nativeGovClient(async () => ({ access: error })),
+  });
+  assert.equal(failed.access.status, "error");
+  assert.equal(failed.access.httpStatus, 500);
+  assert.deepEqual(failed.records, []);
+  let calls = 0;
+  const bootstrap: HttpClient = { async request(url) {
+    calls += 1;
+    return response(url, "", "application/json");
+  } };
+  const blocked = await source("gov-akimat").discover({ query: "PARK LINE" }, { http: bootstrap });
+  assert.equal(blocked.access.status, "needs_user_action");
+  assert.deepEqual(blocked.records, []);
+  assert.equal(calls, 1);
+});
+
+test("native detail schema errors and mismatched IDs never become acquired document records", async () => {
+  const row = { id: 905, projects: "vko", title: "PARK LINE", content: "<p>Карточка</p>" };
+  for (const detail of [{ error: "not a document" }, { ...row, id: 999 }]) {
+    const http = nativeGovClient(async (value) => {
+      const url = new URL(value);
+      if (url.pathname === "/api/v1/public/content-manager/documents") return response(value, url.searchParams.has("title") ? JSON.stringify([row]) : "[]", "application/json");
+      if (url.pathname.startsWith("/org/")) return response(value, '<div id="root"></div>');
+      return response(value, JSON.stringify(detail), "application/json");
+    });
+    const result = await source("gov-akimat").discover({ query: "PARK LINE", limit: 5 }, { http });
+    assert.equal(result.access.status, "error");
+    assert.deepEqual(result.records, []);
+    assert.match(result.access.message, /некорректную карточку документа или другой id/);
+  }
+});
+
+test("native document limit stops targeted pagination and marks the unvisited alternatives incomplete", async () => {
+  const rows = [
+    { id: 906, projects: "vko", title: "Постановление по ЖК PARK LINE", content: "<p>Архив</p>" },
+    { id: 907, projects: "vko", title: "Изменение по ЖК PARK LINE", content: "<p>Архив</p>" },
+  ];
+  const filters: string[] = [];
+  const http = nativeGovClient(async (value) => {
+    const url = new URL(value);
+    if (url.pathname === "/api/v1/public/content-manager/documents") {
+      filters.push(`${url.searchParams.has("title") ? "title" : "content"}:${url.searchParams.get("page")}`);
+      return response(value, JSON.stringify(rows), "application/json");
+    }
+    if (url.pathname.startsWith("/org/")) return response(value, '<div id="root"></div>');
+    assert.equal(url.pathname, "/api/v1/public/content-manager/documents/906");
+    return response(value, JSON.stringify(rows[0]), "application/json");
+  });
+  const result = await source("gov-akimat").discover({ query: "PARK LINE", limit: 1 }, { http });
+  assert.equal(result.access.status, "available");
+  assert.equal(result.records.length, 1);
+  assert.deepEqual(filters, ["title:1"]);
+  assert.ok(result.coverage.limitations.some((value) => /поиск неполон/.test(value)));
+});
+
+test("a later native filtered page failure remains an error rather than a completed negative search", async () => {
+  const row = { id: 908, projects: "vko", title: "PARK LINE", content: null, full_text: null, other_files: null };
+  const pages: string[] = [];
+  const http = nativeGovClient(async (value) => {
+    const url = new URL(value);
+    assert.equal(url.pathname, "/api/v1/public/content-manager/documents");
+    pages.push(url.searchParams.get("page")!);
+    if (url.searchParams.get("page") === "1") return response(value, JSON.stringify([row, row, row, row, row]), "application/json");
+    return { access: { status: "error", message: "HTTP 500 on filtered page 2", checkedAt: at, httpStatus: 500 } };
+  });
+  const result = await source("gov-akimat").discover({ query: "PARK LINE", limit: 5 }, { http });
+  assert.equal(result.access.status, "error");
+  assert.equal(result.access.httpStatus, 500);
+  assert.deepEqual(result.records, []);
+  assert.deepEqual(pages, ["1", "1", "2"]);
+  assert.equal(result.coverage.complete, false);
+});
+
+test("three-query native discovery archives and parses cards plus attachments within the collector's twelve-request budget", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "saq-gov-native-budget-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const storage = new LocalStorage(directory);
+  const row = { id: 909, projects: "vko-oskemen", title: "Решение по земельному участку", documentnumber: "19",
+    content: "<p>Строительство ЖК PARK LINE, город Оскемен, проспект И. Есенберлина, дом 56.</p>",
+    full_text: [{ name: "План.pdf", url: "/uploads/2026/plan.pdf" }],
+    other_files: [1, 2, 3].map((index) => ({ name: `Приложение ${index}.pdf`, url: `/uploads/2026/appendix-${index}.pdf` })) };
+  const pdf = onePagePdf("Original document attachment");
+  const filters: string[] = [];
+  let bootstraps = 0;
+  let requests = 0;
+  let budgetExceeded = false;
+  const native = nativeGovClient(async (value) => {
+    const url = new URL(value);
+    if (url.pathname === "/api/v1/public/content-manager/documents") {
+      const filter = url.searchParams.get("title") ?? url.searchParams.get("content")!;
+      filters.push(filter);
+      const matched = url.searchParams.has("content") && (filter === "contains:PARK LINE" || filter === "contains:Есенберлина");
+      return response(value, matched ? JSON.stringify([row]) : "[]", "application/json");
+    }
+    if (url.pathname.startsWith("/org/")) return response(value, '<div id="root"></div>');
+    if (url.pathname === "/api/v1/public/content-manager/documents/909") return response(value, JSON.stringify(row), "application/json");
+    assert.match(url.pathname, /^\/uploads\/2026\/(?:plan|appendix-[12])\.pdf$/);
+    return response(value, pdf, "application/pdf");
+  });
+  // The same hard boundary used by the collector: bootstrap, listing, detail and later attachment fetches all count.
+  const http: HttpClient = { async request(url, options) {
+    requests += 1;
+    if (requests > 12) {
+      budgetExceeded = true;
+      return { access: { status: "no_coverage", message: "Collector request budget exhausted", checkedAt: at } };
+    }
+    if (new URL(url).pathname === "/api/v1/public/_/c/k6") bootstraps += 1;
+    return native.request(url, options);
+  } };
+  const adapter = source("gov-akimat");
+  const discovery = await adapter.discover({ target, limit: 5 }, { http });
+  assert.equal(discovery.access.status, "available");
+  assert.deepEqual(filters, ["contains:220740026935", "contains:220740026935", "contains:PARK LINE", "contains:PARK LINE", "contains:Есенберлина", "contains:Есенберлина"]);
+  assert.equal(bootstraps, 1);
+  assert.equal(discovery.records.length, 4, "Reserve real fetches for three attachments rather than returning one that cannot be acquired");
+  assert.ok(discovery.coverage.limitations.some((value) => /acquisition.*поиск неполон/.test(value)));
+  const card = discovery.records[0]!;
+  assert.ok(card.document, "Discovery must acquire a card, not leave a budget-starved unfetched candidate");
+  const original = await storage.put(card.document.body, "private");
+  const restored = { ...card, document: { ...card.document, body: await storage.get(original.key) } };
+  const fetched = await adapter.fetch(restored, { http });
+  assert.equal(fetched.access.status, "available");
+  const normalized = await adapter.normalize(fetched);
+  const derivative = await storage.put(encoder.encode(JSON.stringify(normalized)), "private");
+  const persisted = JSON.parse(new TextDecoder().decode(await storage.get(derivative.key)));
+  assert.equal(original.hash, sha256(encoder.encode(JSON.stringify(row))));
+  assert.equal(persisted.rawHash, original.hash);
+  assert.deepEqual(persisted.identity.subject, { type: "project", id: target.projectId });
+  assert.match(persisted.text, /Строительство ЖК PARK LINE.*Есенберлина.*56/);
+  assert.equal(persisted.metadata.documentId, "909");
+  assert.equal(persisted.metadata.ownershipEstablished, false);
+  for (const record of discovery.records.slice(1)) {
+    const attachment = await adapter.fetch(record, { http });
+    assert.equal(attachment.access.status, "available");
+    assert.ok(attachment.document);
+    const archived = await storage.put(attachment.document.body, "private");
+    assert.deepEqual(await storage.get(archived.key), Buffer.from(pdf));
+  }
+  assert.equal(budgetExceeded, false, "Both the retained card and its returned original attachments must remain usable in the same pass");
+  assert.ok(requests <= 12);
 });

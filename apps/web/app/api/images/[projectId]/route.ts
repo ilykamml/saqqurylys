@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getProject, getRegions, listAcceptedProjectImages } from '@saq/db';
+import { demoProjectGallery } from '../../../../lib/gallery';
 
 export const dynamic = 'force-dynamic';
 
@@ -9,6 +10,10 @@ export async function GET(request: Request, context: { params: Promise<{ project
   const query = new URL(request.url).searchParams;
   try {
     const project = await getProject(projectId);
+    if (project && project.identityStatus === 'confirmed' && !project.redirectedTo) {
+      const demo = demoProjectGallery(project, Number(query.get('page')) || 1, Number(query.get('pageSize')) || 24);
+      if (demo) return NextResponse.json(demo, { headers: { 'Cache-Control': 'no-store' } });
+    }
     if (!project || project.synthetic || project.dataset !== 'production' || project.identityStatus !== 'confirmed' || project.redirectedTo) {
       return NextResponse.json({ error: 'not_found' },{ status: 404 });
     }

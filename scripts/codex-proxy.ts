@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { spawn } from 'node:child_process';
 
@@ -51,16 +51,27 @@ async function setup(): Promise<void> {
   const code = await run('tar', ['-xzf', archive, '-C', directory, 'cli-proxy-api']);
   if (code !== 0) throw new Error(`Release extraction failed: ${code}`);
   await chmod(binary, 0o700);
+  await configure();
+  console.log(`CLIProxyAPI ${VERSION} installed with verified checksum. Local API: http://127.0.0.1:8317/v1`);
+  console.log('Existing Codex authorization is preserved. Use npm run proxy:login if subscription sign-in is needed.');
+}
+
+async function configure(): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await chmod(directory, 0o700);
+  await mkdir(join(directory, 'auth'), { recursive: true, mode: 0o700 });
   if (!existsSync(keyFile)) {
     await mkdir(resolve(keyFile, '..'), { recursive: true, mode: 0o700 });
     await writeFile(keyFile, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
   }
   const apiKey = process.env.ANALYSIS_API_KEY || (await readFile(keyFile, 'utf8')).trim();
   if (apiKey.length < 24) throw new Error('Use a randomly generated local proxy API key of at least 24 characters.');
-  const yaml = `config-version: 8\nserver:\n  host: ${JSON.stringify(process.env.CODEX_PROXY_HOST || '127.0.0.1')}\n  port: 8317\n  max-request-body-bytes: 2097152\nmanagement:\n  allow-remote: false\n  secret-key: ""\n  disable-control-panel: true\naccess:\n  api-keys:\n    - ${JSON.stringify(apiKey)}\noauth:\n  auth-dir: ${JSON.stringify(join(directory, 'auth'))}\nrouting:\n  retry:\n    request-retry: 0\n`;
-  await writeFile(config, yaml, { mode: 0o600 });
-  console.log(`CLIProxyAPI ${VERSION} installed with verified checksum. Local API: http://127.0.0.1:8317/v1`);
-  console.log('No account has been authorized. Run npm run proxy:login when ready for device-code sign-in.');
+  const yaml = `config-version: 8\nserver:\n  host: ${JSON.stringify(process.env.CODEX_PROXY_HOST || '127.0.0.1')}\n  port: 8317\n  max-request-body-bytes: 2097152\nmanagement:\n  allow-remote: false\n  secret-key: ""\n  disable-control-panel: true\naccess:\n  api-keys:\n    - ${JSON.stringify(apiKey)}\noauth:\n  auth-dir: ${JSON.stringify(join(directory, 'auth'))}\nrouting:\n  retry:\n    request-retry: 0\n    max-retry-interval: 0\nobservability:\n  logs:\n    debug: false\n    request-log: false\n`;
+  const pending = join(directory, `.config-${randomBytes(8).toString('hex')}.yaml`);
+  await writeFile(pending, yaml, { mode: 0o600, flag: 'wx' });
+  try { await rename(pending, config); }
+  finally { await rm(pending, { force: true }); }
+  console.log('Proxy configured: Codex subscription only; upstream API keys are not used.');
 }
 
 async function status(): Promise<void> {
@@ -89,13 +100,14 @@ async function status(): Promise<void> {
 
 try {
   if (command === 'setup') await setup();
+  else if (command === 'configure') await configure();
   else if (command === 'status') await status();
   else if (command === 'start' || command === 'login') {
     if (!existsSync(binary) || !existsSync(config)) throw new Error('Run npm run proxy:setup first.');
     const args = ['--config', config];
     if (command === 'login') args.push('--codex-device-login', '--no-browser');
     process.exitCode = await run(binary, args);
-  } else throw new Error('Usage: codex-proxy.ts setup | start | login | status');
+  } else throw new Error('Usage: codex-proxy.ts setup | configure | start | login | status');
 } catch (error) {
   console.error(error instanceof Error ? error.message : 'Proxy command failed');
   process.exitCode = 1;

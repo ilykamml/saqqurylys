@@ -117,17 +117,16 @@ class MioAdapter implements SourceAdapter {
       const distributions = object(object(response.aspects)["dataset-distributions"]).distributions;
       if (!Array.isArray(distributions)) throw new Error("MIO dataset metadata has no distribution list");
       const distribution = distributions.map((value) => object(object(object(value).aspects)["dcat-distribution-strings"])).find((distribution) =>
-        typeof distribution.downloadURL === "string" && decodeURIComponent(new URL(distribution.downloadURL).pathname) === decodeURIComponent(new URL(MIO_CSV_URL).pathname));
+        typeof distribution.downloadURL === "string" && new URL(distribution.downloadURL).href === MIO_CSV_URL);
       if (!distribution) throw new Error("Verified MIO distribution is no longer listed by the official dataset metadata");
-      const downloadUrl = validatePublicUrl(new URL(String(distribution.downloadURL)).toString(), ["magda-minio-web.data.gov.kz", "ashyq.data.gov.kz"]).toString();
-      if (new URL(downloadUrl).protocol !== "https:") throw new Error("MIO official distribution must use HTTPS");
-      const result = await client.request(downloadUrl, { allowedHosts: ["magda-minio-web.data.gov.kz", "ashyq.data.gov.kz"], acceptedMediaTypes: ["text/csv", "application/csv", "application/octet-stream", "text/plain"], limits: { maxBytes: 8 * 1024 * 1024 }, signal: context?.signal });
+      const downloadUrl = validatePublicUrl(new URL(String(distribution.downloadURL)).toString(), ["magda-minio-web.data.gov.kz"]).toString();
+      const result = await client.request(downloadUrl, { allowedHosts: ["magda-minio-web.data.gov.kz"], acceptedMediaTypes: ["text/csv", "application/csv", "application/octet-stream", "text/plain"], limits: { maxBytes: 8 * 1024 * 1024 }, signal: context?.signal });
       if (!result.document || result.access.status !== "available") {
         const tlsFailure = /certificate|cert\b|TLS/i.test(result.access.message);
         return failedDiscovery({
           ...result.access, status: tlsFailure ? "unavailable" : result.access.status,
           message: `Не загружена официальная CSV-дистрибуция МИО: ${result.access.message}`,
-          action: tlsFailure ? `${MIO_METADATA_URL} — издатель должен предоставить корректную доверенную TLS-цепочку на magda-minio-web.data.gov.kz; проверка TLS не отключается.` : downloadUrl,
+          action: tlsFailure ? `${MIO_METADATA_URL} — допускается только закреплённый сертификат точной CSV-дистрибуции; замена или истечение сертификата требуют проверки и обновления привязки.` : downloadUrl,
         }, MIO_COVERAGE);
       }
       const rows = parseMio(result.document).filter((row) => {
@@ -199,15 +198,32 @@ export const equrylysAdapter: SourceAdapter = {
     const limitations: string[] = [];
     const failures: SourceAccess[] = [];
     for (const bin of bins) {
-      const record: SourceRecord = { externalId: bin, url: `${EQ_API}/organizations/${bin}`, kind: "official_notice", data: { target: input.target } };
-      const result = await this.fetch(record, context);
-      if (!result.document || result.access.status !== "available") {
-        if (result.access.status === "not_found") { limitations.push(`БИН ${bin}: карточка организации в текущем реестре не найдена.`); continue; }
-        failures.push({ ...result.access, message: `БИН ${bin}: ${result.access.message}` });
-        if (["needs_authentication", "forbidden", "rate_limited"].includes(result.access.status)) break;
-        continue;
-      }
       try {
+        const indexUrl = new URL(`${EQ_API}/organizations`);
+        indexUrl.searchParams.set("page", "0");
+        indexUrl.searchParams.set("searchStr", bin);
+        const index = await (context?.http ?? defaultHttpClient).request(indexUrl.toString(), { allowedHosts: ["registry.m10s.equrylys.app"], acceptedMediaTypes: JSON_TYPES, signal: context?.signal });
+        if (!index.document || index.access.status !== "available") {
+          failures.push({ ...index.access, message: `БИН ${bin}: ${index.access.message}` });
+          if (["needs_authentication", "forbidden", "rate_limited"].includes(index.access.status)) break;
+          continue;
+        }
+        const listing = object(JSON.parse(decodeText(index.document.body)));
+        if (!Array.isArray(listing.data) || listing.data.length > 100 || !Number.isSafeInteger(listing.total) || Number(listing.total) < listing.data.length) throw new Error("eQurylys returned an unrecognized organization search response");
+        const match = listing.data.map(object).find(row => string(row.bin) === bin);
+        if (!match) {
+          if (Number(listing.total) > listing.data.length) throw new Error("eQurylys organization search is incomplete; the exact BIN was not established");
+          limitations.push(`БИН ${bin}: в полученной выдаче реестра запись не найдена.`);
+          continue;
+        }
+        const record: SourceRecord = { externalId: bin, url: `${EQ_API}/organizations/${bin}`, kind: "official_notice",
+          data: { target: input.target, equrylysDiscovery: { indexUrl: indexUrl.toString(), fetchedAt: index.document.fetchedAt, bin } } };
+        const result = await this.fetch(record, context);
+        if (!result.document || result.access.status !== "available") {
+          failures.push({ ...result.access, message: `БИН ${bin}: ${result.access.message}` });
+          if (["needs_authentication", "forbidden", "rate_limited"].includes(result.access.status)) break;
+          continue;
+        }
         const row = parseJsonDocument(result);
         if (string(row.bin) !== bin || !string(row.name)) throw new Error("eQurylys organization response differs from the exact requested BIN");
         records.push({ ...record, title: string(row.name)!, document: result.document });
@@ -232,11 +248,11 @@ export const equrylysAdapter: SourceAdapter = {
     const provenance = Object.entries(fields).filter(([_field, value]) => value !== null).map(([field, value]): Provenance => ({ sourceUrl: fetched.document!.url, locator: `json:$.${field}`, quote: value! }));
     const target = sourceTargetFromRecord(fetched.record);
     return { sourceId: this.id, externalId: bin, url: fetched.record.url, title: name, kind: "official_notice", fetchedAt: fetched.document!.fetchedAt,
-      ...contentHashes(fetched.document!.body, fields), parserVersion: "equrylys-organization-1", text,
+      ...contentHashes(fetched.document!.body, fields), parserVersion: "equrylys-organization-2", text,
       pages: [{ number: 1, text, fragments: [{ text, start: 0, end: text.length, locator: "json:$" }] }], extractionStatus: "ready", dates: [], geometries: [], provenance,
       participants: [{ name, bin, role: "registered_organization", provenance: provenance[0]! }],
       ...(target ? { identity: matchSourceTarget(text, target, fetched.document!.url) } : {}),
-      metadata: { sourceReported: fields, publicFactsPermitted: true, publicFactsBasis: `${EQ_API}/organizations/${bin} — официальная публичная институциональная карточка eQurylys: только БИН, наименование и адрес организации; статьи 6(4), 8(4) https://adilet.zan.kz/rus/docs/Z960000006_`, rawPublicDisplay: false }, warnings: [] };
+      metadata: { sourceReported: fields, nativeDiscovery: fetched.record.data?.equrylysDiscovery, publicFactsPermitted: true, publicFactsBasis: `${EQ_API}/organizations/${bin} — официальная публичная институциональная карточка eQurylys: только БИН, наименование и адрес организации; статьи 6(4), 8(4) https://adilet.zan.kz/rus/docs/Z960000006_`, rawPublicDisplay: false }, warnings: [] };
   },
 };
 
@@ -340,14 +356,15 @@ export const dataEgovAdapter: SourceAdapter = {
     const explicit = string(input.externalIds?.bin) ?? (/^\d{12}$/.test(input.query ?? "") ? input.query! : null);
     const bins = [...new Set(explicit ? [explicit] : [...(input.target?.bins ?? []), ...(input.target?.companies ?? []).flatMap((company) => company.bins)])];
     const name = !bins.length ? string(input.query) : null;
-    if (bins.length > 5 || bins.some((bin) => !/^\d{12}$/.test(bin)) || !bins.length && (!name || name.length < 3 || name.length > 120)) return failedDiscovery(sourceAccess("needs_configuration", "Для gbd_ul/v1 нужны от одного до пяти точных БИН или название компании от 3 до 120 символов.", { action: EGOV_METADATA }), EGOV_COVERAGE);
+    const nameSearch = name ? legalNameKey(name) : null;
+    if (bins.length > 5 || bins.some((bin) => !/^\d{12}$/.test(bin)) || !bins.length && (!name || name.length < 3 || name.length > 120 || !nameSearch)) return failedDiscovery(sourceAccess("needs_configuration", "Для gbd_ul/v1 нужны от одного до пяти точных БИН или название компании от 3 до 120 символов.", { action: EGOV_METADATA }), EGOV_COVERAGE);
     const records: SourceRecord[] = [];
     const failures: SourceAccess[] = [];
     const conflicts: string[] = [];
     const client = context?.http ?? defaultHttpClient;
     for (const bin of bins.length ? bins : [null]) {
       const publicUrl = new URL(`https://data.egov.kz/api/v4/${EGOV_DATASET}/${EGOV_VERSION}`);
-      const query = bin ? { match: { bin } } : { bool: { should: [{ match_phrase: { nameru: name } }, { match_phrase: { namekz: name } }], minimum_should_match: 1 } };
+      const query = bin ? { match: { bin } } : { bool: { should: [{ match_phrase: { nameru: nameSearch } }, { match_phrase: { namekz: nameSearch } }], minimum_should_match: 1 } };
       publicUrl.searchParams.set("source", JSON.stringify({ size: 5, query }));
       const requestUrl = new URL(publicUrl);
       requestUrl.searchParams.set("apiKey", key);

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { deriveVerifiedOfferFactors } from '../../analysis-contracts/src/index.js';
-import type { Material } from '../../domain/src/index.js';
+import type { EvidenceFragment, SourceFact, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+import type { Material, MaterialVersion, Project } from '../../domain/src/index.js';
 import type { StoreState } from './state.js';
 
 /** Only a confirmed, single-project advertisement can produce these two literal factors. */
@@ -9,9 +10,118 @@ export function recordOfferFactsInState(state:StoreState,material:Material):void
   state.riskFacts=state.riskFacts.filter(row=>!row.id.startsWith(prefix));
   const links=material.links.filter(link=>link.confirmed&&link.subject.type==='project');if(links.length!==1)return;
   const link=links[0]!;const project=state.projects.find(p=>p.id===link.subject.id);const version=material.versions.find(v=>v.id===material.currentVersionId);if(!project||!version)return;
-  const parts=project.parts.filter(part=>!link.partIds.length||link.partIds.includes(part.id));
-  const projectStage=parts.length?(parts.every(part=>part.stage==='construction'||part.stage==='paused')?'construction':parts.every(part=>part.stage===parts[0]!.stage)?parts[0]!.stage:'unknown'):project.stage;
+  const parts=project.parts.filter(part=>link.partIds.includes(part.id));
+  const projectStage=!link.partIds.length?project.stage:parts.length!==link.partIds.length?'unknown':parts.every(part=>part.stage==='construction'||part.stage==='paused')?'construction':parts.every(part=>part.stage===parts[0]!.stage)?parts[0]!.stage:'unknown';
   const entities=state.companies.flatMap(company=>company.legalEntities).filter(entity=>entity.id===link.legalEntityId);
   const facts=deriveVerifiedOfferFactors({materialKind:material.kind,projectStage,bindingVerified:project.identityStatus==='confirmed',scope:{projectId:project.id,partIds:[...link.partIds],companyBins:entities.map(entity=>entity.bin)},fragments:version.fragments});
   for(const fact of facts)state.riskFacts.push({id:`${prefix}${fact.factor}-${createHash('sha256').update(project.id).digest('hex').slice(0,16)}`,subject:{type:'material',id:material.id},sourceVersionIds:[version.sourceVersionId],fact});
+}
+
+export type SelectedOfferSource = { material: Material; version: MaterialVersion; source: SourceVersionInput };
+type AdmittedOfferSource = SelectedOfferSource & { fragments: EvidenceFragment[] };
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const sameParts = (left: readonly string[], right: readonly string[]) => left.length === right.length && new Set(left).size === left.length && left.every(id => right.includes(id));
+const sameProjectScope = (left: SourceVersionInput['scope'], right: SourceVersionInput['scope']) => left.projectId === right.projectId && sameParts(left.partIds, right.partIds);
+const coversScope = (proofs: readonly SourceVersionInput['scope'][], advertising: SourceVersionInput['scope']) =>
+  proofs.some(proof => proof.projectId === advertising.projectId && !proof.partIds.length) ||
+  advertising.partIds.length > 0 && advertising.partIds.every(id =>
+    proofs.some(proof => proof.projectId === advertising.projectId && proof.partIds.includes(id)));
+
+/** Only the selected immutable, publicly readable capture can supply advertising or its native stage claim. */
+function admittedOfferSource(selected: SelectedOfferSource, projects: readonly Project[], evidence: readonly EvidenceFragment[]): EvidenceFragment[] {
+  const { material, version, source } = selected;
+  const links = material.links.filter(link => link.confirmed && link.subject.type === 'project');
+  const project = projects.find(project => project.id === source.scope.projectId && project.identityStatus === 'confirmed' && !project.redirectedTo);
+  if (!project || links.length !== 1 || links[0]!.subject.id !== project.id || !sameParts(links[0]!.partIds, source.scope.partIds) ||
+    source.scope.partIds.some(id => !project.parts.some(part => part.id === id)) || source.identityStatus !== 'verified' ||
+    material.rights !== 'public' || source.materialId !== material.id || source.id !== version.sourceVersionId ||
+    source.sourceUrl !== material.url || !['ready', 'partial'].includes(source.extractionStatus) ||
+    !material.versions.some(original => original.id === version.id && original.sourceVersionId === source.id &&
+      original.extractionVersion === version.extractionVersion && original.text === version.text)) return [];
+  return evidence.filter(fragment => fragment.materialId === material.id && fragment.sourceVersionId === source.id &&
+    fragment.extractionVersion === version.extractionVersion && version.fragments.some(original =>
+      original.public && original.id === fragment.id && original.sourceVersionId === fragment.sourceVersionId &&
+      original.extractionVersion === fragment.extractionVersion && original.locator === fragment.locator && original.text === fragment.text));
+}
+
+/** A native interpretation must retain its own selected, exactly quoted source fields. */
+function quotedSourceFact(selected: AdmittedOfferSource, facts: readonly SourceFact[], key: string, value: string): SourceFact | undefined {
+  return facts.find(fact => fact.sourceId === selected.material.sourceId && fact.materialId === selected.material.id &&
+    fact.materialVersionId === selected.version.id && fact.sourceVersionId === selected.source.id &&
+    fact.extractionVersion === selected.version.extractionVersion && fact.group.kind === 'source' && fact.key === key &&
+    fact.value === value && sameProjectScope(fact.scope, selected.source.scope) && fact.evidence.length > 0 &&
+    fact.evidence.every(citation => citation.sourceVersionId === selected.source.id && citation.quote.length > 0 &&
+      Number.isInteger(citation.start) && Number.isInteger(citation.end) && citation.start >= 0 && citation.end > citation.start &&
+      selected.fragments.some(fragment => fragment.id === citation.evidenceId && citation.end <= fragment.text.length &&
+        fragment.text.slice(citation.start, citation.end) === citation.quote)));
+}
+
+/** Reuse this capture's native Almaty-day, numbered, unflagged whole-card interpretation, not its date alone. */
+function nativeHomeportalCommissioned(selected: AdmittedOfferSource, facts: readonly SourceFact[]): boolean {
+  const metadata = selected.version.metadata;
+  const reported = metadata?.sourceReported;
+  const completion = metadata?.completionCard;
+  const objectId = selected.source.sourceUrl?.match(/^https:\/\/homeportal\.kz\/ru\/projects\/(\d{1,10})$/u)?.[1];
+  if (!['homeportal-search', 'homeportal-detail'].includes(selected.material.sourceId) || !objectId ||
+    !/^homeportal-json-4(?::|$)/u.test(selected.version.extractionVersion) || metadata?.sourceFlagged !== false ||
+    !record(reported) || reported.parser !== 'homeportal-json-4' || reported.flagged !== false || reported.stage !== 'commissioned' ||
+    !record(completion) || completion.scope !== 'object_card' || !record(completion.actualCompletion)) return false;
+  const actual = completion.actualCompletion;
+  const number = typeof reported.actNumber === 'string' || typeof reported.actNumber === 'number' && Number.isFinite(reported.actNumber)
+    ? String(reported.actNumber).trim() : '';
+  if (!number || actual.state !== 'present' || actual.precision !== 'day' || typeof actual.raw !== 'string' ||
+    !record(actual.provenance) || actual.provenance.locator !== 'json:$.data.basicData.act_date' ||
+    actual.provenance.sourceUrl !== `https://api.homeportal.kz/api/v1/objects-detail/${objectId}`) return false;
+  return !!quotedSourceFact(selected, facts, 'basicData.act_number', number) &&
+    !!quotedSourceFact(selected, facts, 'commissioning_act_date', actual.raw.trim());
+}
+
+/** R2 and R3 use only the admitted selected snapshot; mutable project/part stages and cached offer facts are not evidence. */
+export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSource[]; projects: Project[];
+  evidence: EvidenceFragment[]; sourceFacts: SourceFact[] }): VerifiedRiskFact[] {
+  const admitted = input.selected.flatMap(selected => {
+    const fragments = admittedOfferSource(selected, input.projects, input.evidence);
+    return fragments.length ? [{ ...selected, fragments }] : [];
+  });
+  const nativeStages = admitted.flatMap(selected => {
+    if (selected.material.sourceId !== 'krisha-projects' || selected.version.metadata?.nativeIdentityVerified !== true) return [];
+    const reported = selected.version.metadata.sourceReported;
+    if (!record(reported) || typeof reported.stateText !== 'string') return [];
+    const fact = quotedSourceFact(selected, input.sourceFacts, 'stateText', reported.stateText);
+    return fact ? [{ selected, fact }] : [];
+  });
+  const commissionedScopes = [
+    ...nativeStages.filter(stage => stage.fact.value === 'Сдан в эксплуатацию').map(stage => stage.fact.scope),
+    ...admitted.filter(selected => nativeHomeportalCommissioned(selected, input.sourceFacts)).map(selected => selected.source.scope),
+  ];
+  // Prefer the independently acquired ad when native status and another advertising form coexist.
+  const ads = admitted.filter(selected => selected.material.kind === 'advertisement')
+    .sort((left, right) => Number(left.material.sourceId === 'krisha-projects') - Number(right.material.sourceId === 'krisha-projects') ||
+      left.material.id.localeCompare(right.material.id));
+  const factors: VerifiedRiskFact[] = [];
+  // Payment is independent of construction stage and must survive a selected commissioning capture.
+  for (const ad of ads) {
+    const payment = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'unknown', bindingVerified: true,
+      scope: ad.source.scope, fragments: ad.fragments }).find(fact => fact.factor === 'R2');
+    if (payment) { factors.push(payment); break; }
+  }
+  for (const ad of ads) {
+    if (coversScope(commissionedScopes, ad.source.scope)) continue;
+    const native = nativeStages.find(stage => sameProjectScope(stage.fact.scope, ad.source.scope) &&
+      ['Строящийся', 'Приостановлен'].includes(stage.fact.value));
+    if (!native) continue;
+    const factor = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'construction', bindingVerified: true,
+      scope: ad.source.scope, fragments: ad.fragments }).find(fact => fact.factor === 'R3');
+    if (!factor) continue;
+    for (const citation of native.fact.evidence) if (!factor.evidence.some(previous =>
+      previous.evidenceId === citation.evidenceId && previous.start === citation.start && previous.end === citation.end)) factor.evidence.push(citation);
+    factor.explanation = 'Сохранена реклама жилья; выбранная карточка Krisha относит тот же объект к строящимся или приостановленным. Это заявление рекламного источника, а не независимое официальное подтверждение стадии.';
+    factor.details = { ...factor.details, verificationMethod: 'selected_native_advertising_stage_v1',
+      stageClaim: { materialId: native.selected.material.id, materialVersionId: native.selected.version.id,
+        sourceVersionId: native.selected.source.id, extractionVersion: native.selected.version.extractionVersion,
+        rawHash: native.selected.version.rawHash, sourceUrl: native.selected.source.sourceUrl, stateText: native.fact.value } };
+    factors.push(factor);
+    break;
+  }
+  return factors;
 }

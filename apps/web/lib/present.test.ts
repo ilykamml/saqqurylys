@@ -21,7 +21,7 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context);
 } });
 // Static loading would evaluate the server-only marker before the test hook is installed.
-const { evidenceViews, reportView, sourcedDate } = await import("./present");
+const { evidenceViews, materialReport, reportView, sourcedDate } = await import("./present");
 hooks.deregister();
 
 for (const lang of ["ru", "kz"] as const) {
@@ -194,9 +194,61 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(evidenceViews([material], lang, "historical-report")[0]!.locator, item.locator);
     version.contentType = "application/json";
     version.metadata = { ...version.metadata, publicTextOnly: false };
-    assert.equal(evidenceViews([material], lang, "historical-report")[0]!.locator, item.locator);
+    const structured = evidenceViews([material], lang, "historical-report")[0]!;
+    assert.equal(structured.quote, "");
+    assert.equal(structured.href, item.href);
+    assert.equal(structured.id, item.id);
     version.contentType = "application/pdf";
     assert.match(evidenceViews([material], lang, "historical-report")[0]!.locator, /\b1\b/);
     assert.equal(sourcedDate(version.publishedAt, lang, false), date(version.publishedAt.value, lang));
+  });
+
+  test(`reports show the exact selected short quotation with its captured publisher rather than a whole news fragment (${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    material.kind = "news";
+    const version = material.versions[0]!;
+    material.versions = [version];
+    version.contentType = "text/plain; charset=utf-8";
+    const quote = "Редакция приводит ответ управления о сроках строительства и позицию подрядчика.";
+    const prefix = "Предыстория статьи. ".repeat(90);
+    const text = `${prefix}${quote} Продолжение сохранённой статьи. `.repeat(3);
+    version.text = text;
+    version.metadata = { publicTextOnly: true };
+    version.fragments = [{ ...version.fragments[0]!, text, locator: "html:private-root:offset:120-9000",
+      attribution: { publisher: "Издание «Пример»", title: "Заголовок выбранной статьи", sourceUrl: "https://publisher.example.test/captured-article", authors: ["Редакция"] } }];
+    const fragment = version.fragments[0]!;
+    const report = material.report.report!;
+    const finding = report.body.findings[0]!;
+    finding.evidenceIds = [fragment.id];
+    finding.evidenceCitations = [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: prefix.length, end: prefix.length + quote.length }];
+    const before = JSON.stringify(material);
+    assert.equal(evidenceViews([material], lang, report.id)[0]!.quote, "");
+    const view = await reportView(report, [material], lang);
+    const item = view.findings[0]!.evidence[0]!;
+    assert.equal(item.quote, quote);
+    assert.equal(item.title, "Заголовок выбранной статьи");
+    assert.equal(item.publisher, "Издание «Пример»");
+    assert.equal(item.sourceUrl, "https://publisher.example.test/captured-article");
+    assert.deepEqual(item.authors, ["Редакция"]);
+    assert.equal(item.locator.includes("html:"), false);
+    assert.equal(JSON.stringify(material), before);
+    finding.evidenceCitations[0]!.quote = quote.replace("сроках", "условиях");
+    assert.equal((await reportView(report, [material], lang)).findings[0]!.evidence[0]!.quote, "");
+    delete finding.evidenceCitations;
+    assert.equal((await reportView(report, [material], lang)).findings[0]!.evidence[0]!.quote, "");
+    version.text = JSON.stringify({ message: quote });
+    fragment.text = version.text;
+    finding.evidenceCitations = [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: version.text.indexOf(quote), end: version.text.indexOf(quote) + quote.length }];
+    assert.equal((await reportView(report, [material], lang)).findings[0]!.evidence[0]!.quote, "");
+  });
+
+  test(`a supplementary quote version does not hide the report for its unchanged current capture (${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    const version = material.versions[0]!;
+    material.versions = [version, { ...structuredClone(version), id: "supplementary-quote", version: version.version + 1,
+      fragments: [{ ...version.fragments[0]!, id: "supplementary-evidence", origin: "article_quotation" }] }];
+    const report = material.report.report!;
+    report.inputVersionIds = [version.sourceVersionId];
+    assert.equal(await materialReport(material, version.sourceVersionId), report);
   });
 }

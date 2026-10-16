@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { scoreRisk } from '../../analysis-contracts/src/index.js';
+import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
+import { HomeportalAdapter } from '../../connectors/src/adapters/homeportal.js';
+import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
+import type { Material, MaterialLink, Project } from '../../domain/src/index.js';
+import { deriveSelectedOfferFactors, recordOfferFactsInState } from './offer-facts.js';
+import type { SelectedOfferSource } from './offer-facts.js';
+import { demoState } from './state.js';
+import type { StoreState } from './state.js';
+
+type AdvertisementFixture = { state: StoreState; project: Project; material: Material; link: MaterialLink };
+
+function advertisementFixture(): AdvertisementFixture {
+  const state = demoState();
+  const project = state.projects.find(value => value.id === 'demo-arly')!;
+  const material = state.materials.find(value => value.id === 'demo-material-3')!;
+  const link = material.links.find(value => value.subject.id === project.id)!;
+  project.stage = 'construction';
+  project.parts.forEach(part => { part.stage = 'unknown'; });
+  link.partIds = [];
+  state.riskFacts = [];
+  return { state, project, material, link };
+}
+
+test('project-wide construction advertisement is not hidden by unknown block stages', () => {
+  const { state, project, material } = advertisementFixture();
+  const version = material.versions.find(value => value.id === material.currentVersionId)!;
+  version.text = JSON.stringify({ sourceUrl: 'https://example.test/projects/arly', name: project.name, stateText: 'Строящийся', nativeId: 12345 });
+  version.fragments[0]!.text = version.text;
+  recordOfferFactsInState(state, material);
+  const facts = state.riskFacts.map(row => row.fact);
+  assert.deepEqual(facts.map(fact => fact.factor), ['R3']);
+  assert.equal(facts[0]!.scope.projectId, project.id);
+  assert.deepEqual(facts[0]!.scope.partIds, []);
+  const evidence = facts[0]!.evidence[0]!;
+  assert.equal(evidence.quote, 'Строящийся');
+  const original = material.versions.find(version => version.id === material.currentVersionId)!.fragments.find(fragment => fragment.id === evidence.evidenceId)!;
+  assert.equal(original.text.slice(evidence.start, evidence.end), evidence.quote);
+  const risk = scoreRisk(facts);
+  assert.equal(risk.score, 10);
+  assert.deepEqual(risk.unknownFactors, ['R1', 'R2', 'R4', 'R5', 'R6']);
+});
+
+test('a block-specific advertisement never inherits the project-wide stage', () => {
+  const { state, project, material, link } = advertisementFixture();
+  link.partIds = [project.parts[0]!.id];
+  recordOfferFactsInState(state, material);
+  assert.deepEqual(state.riskFacts.map(row => row.fact.factor), []);
+  project.parts[0]!.stage = 'construction';
+  recordOfferFactsInState(state, material);
+  assert.deepEqual(state.riskFacts.map(row => row.fact.scope.partIds), [[project.parts[0]!.id]]);
+  link.partIds.push(project.parts[1]!.id);
+  recordOfferFactsInState(state, material);
+  assert.deepEqual(state.riskFacts.map(row => row.fact.factor), []);
+});
+
+test('unknown block references and a later completed project cannot keep construction advertising confirmed', () => {
+  const { state, project, material, link } = advertisementFixture();
+  recordOfferFactsInState(state, material);
+  assert.deepEqual(state.riskFacts.map(row => row.fact.factor), ['R3']);
+  link.partIds = ['missing-block'];
+  recordOfferFactsInState(state, material);
+  assert.deepEqual(state.riskFacts.map(row => row.fact.factor), []);
+  link.partIds = [];
+  project.stage = 'commissioned';
+  recordOfferFactsInState(state, material);
+  assert.deepEqual(state.riskFacts.map(row => row.fact.factor), []);
+});
+
+type NativeCapture = Pick<NormalizedSourceRecord, 'sourceId' | 'url' | 'text' | 'metadata' | 'parserVersion' | 'fetchedAt'>;
+
+function selectedCapture(fixture: AdvertisementFixture, id: string, capture: NativeCapture, partIds: string[] = []): SelectedOfferSource {
+  const material = structuredClone(fixture.material);
+  material.id = id;
+  material.sourceId = capture.sourceId;
+  material.url = capture.url;
+  material.kind = capture.sourceId.startsWith('homeportal-') ? 'official_notice' : 'advertisement';
+  material.metadata = capture.metadata;
+  material.links = [{ ...fixture.link, id: `${id}-link`, partIds: [...partIds] }];
+  const version = { ...material.versions[0]!, id: `${id}-v1`, sourceVersionId: `${id}-sv1`,
+    text: capture.text, fetchedAt: capture.fetchedAt, extractionVersion: capture.parserVersion, metadata: capture.metadata,
+    rawHash: createHash('sha256').update(capture.text).digest('hex'), significantHash: createHash('sha256').update(capture.text).digest('hex') };
+  version.fragments = [{ ...version.fragments[0]!, id: `${id}-e1`, materialId: id, sourceVersionId: version.sourceVersionId,
+    extractionVersion: version.extractionVersion, text: version.text, locator: 'normalized:text', public: true }];
+  material.versions = [version];
+  material.currentVersionId = version.id;
+  return { material, version, source: { id: version.sourceVersionId, materialId: id,
+    contentHash: createHash('sha256').update(`${version.significantHash}:${version.extractionVersion}:${version.id}`).digest('hex'),
+    fetchedAt: version.fetchedAt, issuedAt: null, eventAt: null, publishedAt: null, mediaType: version.contentType,
+    sourceUrl: material.url, extractionStatus: 'ready', identityStatus: 'verified',
+    subjects: [{ type: 'material', id }, { type: 'project', id: fixture.project.id }],
+    scope: { projectId: fixture.project.id, partIds: [...partIds], companyBins: [] }, kind: material.kind } };
+}
+
+function nativeStageCapture(fixture: AdvertisementFixture, id: string, stateText: string, partIds: string[] = []): SelectedOfferSource {
+  const text = JSON.stringify({ name: fixture.project.name, stateText });
+  return selectedCapture(fixture, id, { sourceId: 'krisha-projects', url: `https://krisha.kz/complex/show/ust-kamenogorsk/${id}/`,
+    text, parserVersion: 'krisha-native-fixture-1', fetchedAt: '2026-10-16T09:00:00Z',
+    metadata: { publicTextOnly: true, nativeIdentityVerified: true, sourceReported: { stateText } } }, partIds);
+}
+
+async function officialCapture(fixture: AdvertisementFixture, fields: Record<string, unknown>,
+  extra: Record<string, unknown> = {}, partIds: string[] = [], fetchedAt = '2026-10-16T09:00:00Z'): Promise<SelectedOfferSource> {
+  const url = 'https://homeportal.kz/ru/projects/1505';
+  const normalized = await new HomeportalAdapter('homeportal-search').normalize({
+    access: { status: 'available', checkedAt: fetchedAt, message: 'OK' }, record: { externalId: '1505', url, kind: 'project' },
+    document: { url: 'https://api.homeportal.kz/api/v1/objects-detail/1505', requestedUrl: 'https://api.homeportal.kz/api/v1/objects-detail/1505',
+      contentType: 'application/json', fetchedAt, status: 200, headers: {},
+      body: new TextEncoder().encode(JSON.stringify({ success: true, data: {
+        basicData: { name: fixture.project.name, address: fixture.project.address, ...fields }, ...extra,
+      } })) },
+  });
+  return selectedCapture(fixture, 'selected-homeportal', normalized, partIds);
+}
+
+function selectedInput(project: Project, selected: SelectedOfferSource[]) {
+  const evidence = selected.flatMap(capture => capture.version.fragments);
+  const sourceFacts = selected.flatMap(({ material, version, source }) => snapshotSourceFacts({ sourceId: material.sourceId,
+    materialId: material.id, materialVersionId: version.id, sourceVersionId: source.id, contentType: version.contentType,
+    extractionVersion: version.extractionVersion, text: version.text, metadata: version.metadata, scope: source.scope, evidence, companyBins: [] }));
+  return { selected, projects: [project], evidence, sourceFacts };
+}
+
+test('selected R3 honors native Homeportal act validation rather than an isolated date', async t => {
+  for (const [name, fields, extra, fetchedAt, retained] of [
+    ['missing act number', { act_date: '2020-01-02' }, {}, '2026-10-16T09:00:00Z', true],
+    ['year-only act date', { act_number: 'Акт 40', act_date: '2020' }, {}, '2026-10-16T09:00:00Z', true],
+    ['multi-part object card', { act_number: 'Акт первой очереди 40', act_date: '2020-01-02' },
+      { apartmentData: [{ spot_number: 'Корпус А' }, { spot_number: 'Корпус Б' }] }, '2026-10-16T09:00:00Z', true],
+    ['complete numbered whole-card act', { act_number: 'Акт 40', act_date: '2020-01-02' }, {}, '2026-10-16T09:00:00Z', false],
+    ['Almaty day has arrived before UTC midnight', { act_number: 'Акт 40', act_date: '17.10.2026' }, {}, '2026-10-16T20:30:00Z', false],
+    ['the same source day is still in the future in Almaty', { act_number: 'Акт 40', act_date: '17.10.2026' }, {}, '2026-10-16T18:30:00Z', true],
+  ] as const) await t.test(name, async () => {
+    const fixture = advertisementFixture();
+    const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся');
+    const official = await officialCapture(fixture, fields, extra, [], fetchedAt);
+    const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, official]));
+    assert.equal(factors.some(fact => fact.factor === 'R3'), retained);
+  });
+});
+
+test('selected commissioning must cover the advertisement scope, not merely intersect it', async t => {
+  for (const proof of ['native', 'official'] as const) {
+    for (const scope of ['whole', 'both', 'A'] as const) await t.test(`${proof} part A against ${scope} advertisement`, async () => {
+      const fixture = advertisementFixture();
+      const [partA, partB] = fixture.project.parts;
+      assert.ok(partA && partB);
+      const partIds = scope === 'whole' ? [] : scope === 'both' ? [partA.id, partB.id] : [partA.id];
+      const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся', partIds);
+      const commissioned = proof === 'native' ? nativeStageCapture(fixture, 'selected-commissioned', 'Сдан в эксплуатацию', [partA.id]) :
+        await officialCapture(fixture, { act_number: 'Акт А', act_date: '2020-01-02' }, {}, [partA.id]);
+      const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, commissioned]));
+      assert.equal(factors.some(fact => fact.factor === 'R3'), scope !== 'A');
+    });
+  }
+  const fixture = advertisementFixture();
+  const parts = fixture.project.parts.map(part => part.id);
+  const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся', parts);
+  const both = nativeStageCapture(fixture, 'selected-both', 'Сдан в эксплуатацию', parts);
+  const whole = await officialCapture(fixture, { act_number: 'Акт всего объекта', act_date: '2020-01-02' });
+  for (const proof of [both, whole]) assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, proof]))
+    .some(fact => fact.factor === 'R3'), false, 'Both explicit parts or whole-project proof cover the part-scoped advertisement');
+  const commissionedA = nativeStageCapture(fixture, 'selected-A', 'Сдан в эксплуатацию', [parts[0]!]);
+  const commissionedB = await officialCapture(fixture, { act_number: 'Акт Б', act_date: '2020-01-02' }, {}, [parts[1]!]);
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, commissionedA, commissionedB]))
+    .some(fact => fact.factor === 'R3'), false, 'Independent selected proofs for A and B jointly cover an explicit A+B advertisement');
+  const wholeAdvertisement = nativeStageCapture(fixture, 'selected-whole-construction', 'Строящийся');
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [wholeAdvertisement, commissionedA, commissionedB]))
+    .some(fact => fact.factor === 'R3'), true, 'Even every currently known part does not replace a whole-project commissioning proof');
+});
+
+test('selected R3 ignores later mutable project and part stages but still requires a quoted native claim', () => {
+  for (const partScoped of [false, true]) {
+    const fixture = advertisementFixture();
+    const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся',
+      partScoped ? [fixture.project.parts[0]!.id] : []);
+    const input = selectedInput(fixture.project, [construction]);
+    const before = deriveSelectedOfferFactors(input);
+    assert.equal(before[0]?.factor, 'R3');
+    fixture.project.stage = 'commissioned';
+    fixture.project.parts.forEach(part => { part.stage = 'commissioned'; });
+    assert.deepEqual(deriveSelectedOfferFactors(input), before);
+    fixture.project.stage = 'construction';
+    fixture.project.parts.forEach(part => { part.stage = 'construction'; });
+    input.sourceFacts = [];
+    assert.deepEqual(deriveSelectedOfferFactors(input), [], 'Metadata and mutable stages without selected quoted facts cannot confirm R3');
+  }
+});
+
+test('Homeportal metadata cannot withdraw R3 without its selected source identity and exact act-field evidence', async t => {
+  for (const invalid of ['act-number fact missing', 'date from another source version', 'foreign source', 'flagged record', 'foreign detail endpoint'] as const) {
+    await t.test(invalid, async () => {
+      const fixture = advertisementFixture();
+      const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся');
+      const official = await officialCapture(fixture, { act_number: 'Акт 40', act_date: '2020-01-02' });
+      const input = selectedInput(fixture.project, [construction, official]);
+      if (invalid === 'act-number fact missing') input.sourceFacts = input.sourceFacts.filter(fact => fact.key !== 'basicData.act_number');
+      if (invalid === 'date from another source version') {
+        const date = input.sourceFacts.find(fact => fact.key === 'commissioning_act_date')!;
+        date.evidence[0]!.sourceVersionId = 'unselected-source-version';
+      }
+      if (invalid === 'foreign source') official.material.sourceId = 'public-web';
+      if (invalid === 'flagged record') official.version.metadata!.sourceFlagged = true;
+      if (invalid === 'foreign detail endpoint') {
+        const completion = official.version.metadata!.completionCard as { actualCompletion: { provenance: { sourceUrl: string } } };
+        completion.actualCompletion.provenance.sourceUrl = 'https://api.homeportal.kz/api/v1/objects-detail/9999';
+      }
+      assert.equal(deriveSelectedOfferFactors(input).some(fact => fact.factor === 'R3'), true);
+    });
+  }
+});
+
+test('selected R2 is independent of missing construction stage and selected official commissioning', async () => {
+  const fixture = advertisementFixture();
+  fixture.project.stage = 'unknown';
+  const payment = selectedCapture(fixture, 'selected-payment', { sourceId: 'meta-ads', url: 'https://www.facebook.com/ads/library/?id=123456&country=KZ',
+    text: 'Первоначальный взнос: 20%.', metadata: {}, parserVersion: 'meta-ads-fixture-1', fetchedAt: '2026-10-16T09:00:00Z' });
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [payment])).map(fact => fact.factor), ['R2']);
+  const official = await officialCapture(fixture, { act_number: 'Акт 40', act_date: '2020-01-02' });
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [payment, official])).map(fact => fact.factor), ['R2']);
+});
+
+test('selected R2 never borrows a payment fragment from a sibling or unselected extraction', () => {
+  const fixture = advertisementFixture();
+  const capture = selectedCapture(fixture, 'selected-payment', { sourceId: 'meta-ads',
+    url: 'https://www.facebook.com/ads/library/?id=123456&country=KZ', text: 'Первоначальный взнос: 20%.',
+    metadata: {}, parserVersion: 'meta-ads-fixture-1', fetchedAt: '2026-10-16T09:00:00Z' });
+  for (const invalid of ['materialId', 'sourceVersionId', 'extractionVersion'] as const) {
+    const input = selectedInput(fixture.project, [capture]);
+    input.evidence = input.evidence.map(fragment => ({ ...fragment, [invalid]: 'not-the-selected-capture' }));
+    assert.deepEqual(deriveSelectedOfferFactors(input), [], invalid);
+  }
+  const input = selectedInput(fixture.project, [capture]);
+  capture.source.identityStatus = 'uncertain';
+  assert.deepEqual(deriveSelectedOfferFactors(input), [], 'An unverified binding cannot supply the automatic R2 fact');
+});
+
+test('selected context recomputes stale automatic R2 under zero/archive guards and preserves human precedence', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'saq-selected-offer-'));
+  const environment = { DEMO_MODE: process.env.DEMO_MODE, STORAGE_DIR: process.env.STORAGE_DIR };
+  process.env.DEMO_MODE = 'true';
+  process.env.STORAGE_DIR = directory;
+  try {
+    // Storage captures STORAGE_DIR on import; it must bind this test's disposable directory, never the runtime store.
+    const { analysisRepository } = await import('./analysis-repository.js');
+    for (const [text, confirmed] of [
+      ['Платная бронь — 0 тенге.', false],
+      ['Архивное предложение 2024 года: «Внесите 100 000 тенге за бронь».', false],
+      ['Первоначальный взнос: 20%.', true],
+    ] as const) {
+      const fixture = advertisementFixture();
+      fixture.project.stage = 'unknown';
+      const capture = selectedCapture(fixture, 'cached-payment', { sourceId: 'document-import', url: 'https://example.test/payment',
+        text, metadata: {}, parserVersion: 'payment-fixture-1', fetchedAt: '2026-10-16T09:00:00Z' });
+      fixture.state.materials = [capture.material];
+      fixture.state.projects = [fixture.project];
+      fixture.state.sourceVersions = [];
+      const fragment = capture.version.fragments[0]!;
+      const cached = { id: 'legacy-automatic-payment', subject: { type: 'material' as const, id: capture.material.id },
+        sourceVersionIds: [capture.source.id], fact: { factor: 'R2' as const, state: 'confirmed' as const, verifiedBy: 'deterministic' as const,
+          scope: capture.source.scope, criterion: 'literal payment', explanation: 'Stale ingestion cache',
+          evidence: [{ evidenceId: fragment.id, sourceVersionId: capture.source.id, start: 0, end: text.length, quote: text }],
+          details: { verificationMethod: 'literal_first_party_payment_offer_v1' } } };
+      fixture.state.riskFacts = [cached];
+      await writeFile(join(directory, 'demo-state.json'), JSON.stringify(fixture.state));
+      const context = await analysisRepository.readAnalysisContext({ type: 'project', id: fixture.project.id }, [capture.source.id]);
+      const automatic = context.riskFacts.find(fact => fact.factor === 'R2');
+      assert.equal(!!automatic, confirmed, text);
+      if (automatic) assert.notEqual(automatic.explanation, cached.fact.explanation, 'Selected evidence replaces the cached automatic fact');
+      const human = { ...cached, id: 'human-payment-review', fact: { ...cached.fact, state: 'not_confirmed' as const, verifiedBy: 'human' as const } };
+      fixture.state.riskFacts.push(human);
+      await writeFile(join(directory, 'demo-state.json'), JSON.stringify(fixture.state));
+      const reviewed = await analysisRepository.readAnalysisContext({ type: 'project', id: fixture.project.id }, [capture.source.id]);
+      assert.equal(reviewed.riskFacts.find(fact => fact.factor === 'R2')?.verifiedBy, 'human');
+      assert.equal(reviewed.riskFacts.find(fact => fact.factor === 'R2')?.state, 'not_confirmed');
+    }
+  } finally {
+    for (const [key, value] of Object.entries(environment)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    await rm(directory, { recursive: true, force: true });
+  }
+});

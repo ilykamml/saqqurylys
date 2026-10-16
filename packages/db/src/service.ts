@@ -12,8 +12,10 @@ import { getPool } from './client.js';
 import { readCatalog, readCompany, readJob, readMaterial, readProject, readReferenceRows, readReport } from './reads.js';
 import type { LegalChunk } from '../../analysis-contracts/src/types.js';
 import { recordOfferFactsInState } from './offer-facts.js';
+import { calendarAssessmentDay, refreshOverdueFactsInState } from './overdue-facts.js';
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
 import type { DurableJob } from '../../domain/src/index.js';
+import { articleAttribution, publicMaterialTitle } from './publication.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -55,8 +57,21 @@ function safeMetadata(value:unknown):unknown{
   if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).filter(([key])=>!sensitiveKey.test(key)&&!/^raw$|^original$/i.test(key)).map(([key,child])=>[key,safeMetadata(child)]));
   return value;
 }
-function publicMetadata(metadata:Record<string,unknown>):Record<string,unknown>{
-  return safeMetadata(Object.fromEntries(Object.entries(metadata).filter(([key])=>['court','procedure','publication','filename','warnings','extractionWarnings','sourceExternalId'].includes(key)))) as Record<string,unknown>;
+function publicMetadata(metadata:Record<string,unknown>,publishedText=''):Record<string,unknown>{
+  const result=safeMetadata(Object.fromEntries(Object.entries(metadata).filter(([key])=>['court','procedure','publication','filename','warnings','extractionWarnings','sourceExternalId'].includes(key)))) as Record<string,unknown>;
+  if(metadata.publicTextOnly===true)result.publicTextOnly=true;
+  const listing=metadata.saleListing;
+  if(listing&&typeof listing==='object'&&!Array.isArray(listing)&&(metadata.publicFactsPermitted===true||metadata.publicDisplayPermitted===true&&metadata.rawPublicDisplay!==false)){
+    const value=listing as Record<string,unknown>;
+    const price=value.price&&typeof value.price==='object'?value.price as Record<string,unknown>:null;
+    result.saleListing={
+      ...(typeof value.sourceUrl==='string'?{sourceUrl:value.sourceUrl}:{}),
+      ...(price&&typeof price.amount==='number'&&Number.isFinite(price.amount)&&price.amount>=0&&typeof price.currency==='string'?{price:{amount:price.amount,currency:price.currency}}:{}),
+      ...(typeof value.description==='string'&&value.description.trim()&&publishedText.includes(value.description)?{description:value.description}:{}),
+      provenance:Array.isArray(value.provenance)?safeMetadata(value.provenance.filter(item=>item&&typeof item==='object'&&typeof item.quote==='string'&&item.quote.trim()&&publishedText.includes(item.quote))):[],
+    };
+  }
+  return result;
 }
 function redactGeometryOriginals(project:Omit<Project,'report'>):void{
   for(const geometry of [...project.geometries,...project.parts.flatMap(part=>part.geometries)])delete geometry.original;
@@ -71,15 +86,21 @@ function publicMaterial(material: Material): Material {
     version.publicFileAvailable = result.rights === 'public' && !!version.publicStorageKey;
     version.storageKey = null;
     version.publicStorageKey = null;
-    if(version.metadata)version.metadata=publicMetadata(version.metadata);
     if (result.rights !== 'public') { version.text = ''; version.fragments = []; version.terms = []; }
     else {
       const hasPrivateFragments=version.fragments.some(fragment=>!fragment.public);
       version.fragments=version.fragments.filter(fragment=>fragment.public);
+      if(result.kind==='news'){
+        const attribution=articleAttribution(version);
+        version.fragments=version.fragments.map(fragment=>({...fragment,attribution}));
+      }
       if(hasPrivateFragments||!version.fragments.length){version.text=version.fragments.map(fragment=>fragment.text).join('\n');version.terms=[];}
     }
+    version.title = publicMaterialTitle(result.sourceId, version.title, version.text);
+    if(version.metadata)version.metadata=publicMetadata(version.metadata,version.text);
   }
-  result.metadata = publicMetadata(result.metadata);
+  if(result.sourceId==='egkn')result.title=result.versions.find(version=>version.id===result.currentVersionId)?.title??publicMaterialTitle(result.sourceId,result.title,'');
+  result.metadata = publicMetadata(result.metadata,result.versions.find(version=>version.id===result.currentVersionId)?.text??'');
   return result;
 }
 
@@ -414,6 +435,7 @@ export async function requestRefresh(actor: Actor, input: RefreshInput) {
     let job;
     if (input.subject && (!input.kind || input.kind==='analysis')) {
       const entity=subjectEntity(state,input.subject);
+      if(input.subject.type==='project')refreshOverdueFactsInState(state,input.subject.id,calendarAssessmentDay());
       const materials=input.subject.type==='material' ? [entity as Material] : state.materials.filter(m=>m.links.some(l=>l.confirmed&&l.subject.type===input.subject!.type&&l.subject.id===input.subject!.id));
       const versions=materials.map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.sourceVersionId).filter((id):id is string=>!!id);
       job=enqueueAnalysisInState(state,input.subject,versions,{immediate:true});

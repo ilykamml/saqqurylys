@@ -1,11 +1,14 @@
+import { findDirectPaymentOffer } from "../../../analysis-contracts/src/offer-factors.js";
 import { load, type CheerioAPI } from "cheerio";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, sourceAccess, sourceCoverage } from "../common.js";
 import { cityAliases, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
+import { parseSourceDate } from "../facts.js";
 import { decodeText } from "../extraction.js";
 import { canonicalJson, canonicalUrl, contentHashes, normalizeText } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
 import { createImageCandidate } from "../image-candidates.js";
 import { publicFactualProjection } from "./page.js";
+import { windowData } from "./krisha-data.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceImageCandidate, SourceRecord, SourceTarget } from "../types.js";
 
 const ORIGIN = "https://krisha.kz";
@@ -16,6 +19,10 @@ const MAX_COMPLEXES = 5_000;
 const MAX_CARDS = 100;
 const MAX_PHOTOS = 500;
 const MAX_IMAGE_CANDIDATES = 100;
+const PARAMETER_ROOT = ".offer__content > .complex-parameters";
+const SIDEBAR_ROOT = ".offer__sidebar .complex__short-description";
+const DESCRIPTION_ROOT = ".offer__content > .offer__description > .text";
+const PARAMETER_KEYS: Record<string, true> = { housingClass: true, "count.of.floors": true, "ceilings.height": true, "home.type": true, "facing.type": true, "count.of.apartments": true, parking: true, heating: true, lifts: true };
 const COVERAGE = sourceCoverage("Публичный каталог новостроек Krisha: точное название и город, нативные идентификаторы и карточка из выдачи, без угадывания URL.", [
   "Не более одной однозначно совпавшей записи, трех запросов обнаружения и одного запроса карточки; не полный реестр недвижимости.",
   "Рекламные сведения и отметка документов отражают заявления Krisha, а не самостоятельную юридическую проверку.",
@@ -36,7 +43,17 @@ interface NativeDiscovery {
   provenance: Provenance[];
 }
 interface DocumentsBlock { title: string | null; text: string | null; items: string[] }
-interface NativeCard { complex: NativeObject; documents: DocumentsBlock; canonicalUrl: string | null }
+interface DomFact { label: string; value: string; provenance: Provenance[] }
+interface NativeParameter extends DomFact { key: string }
+interface NativeCard {
+  complex: NativeObject;
+  documents: DocumentsBlock;
+  parameters: NativeParameter[];
+  completion?: DomFact;
+  description?: { text: string; provenance: Provenance };
+  paymentOffer?: { quote: string; provenance: Provenance };
+  canonicalUrl: string | null;
+}
 interface DiscoveredRecord { discovery: NativeDiscovery; target: SourceTarget }
 
 class NativeMatchError extends Error {
@@ -104,39 +121,6 @@ function sameCardUrl(left: string, right: string): boolean {
   return a.origin === b.origin && a.pathname.replace(/\/$/u, "") === b.pathname.replace(/\/$/u, "") && a.search === b.search;
 }
 
-/** Read only a JSON object literal; publisher JavaScript is never evaluated. */
-function windowData($: CheerioAPI): NativeObject {
-  const scripts = $("script").toArray();
-  if (scripts.length > 256) throw new Error("Krisha: превышен предел script-элементов.");
-  let result: NativeObject | undefined;
-  for (const script of scripts) {
-    const source = $(script).text();
-    const assignments = /(?:^|[;\r\n])\s*window\.data\s*=\s*/gu;
-    for (const match of source.matchAll(assignments)) {
-      if (result) throw new Error("Krisha: неоднозначное присваивание window.data.");
-      const start = match.index + match[0].length;
-      if (source[start] !== "{") throw new Error("Krisha: window.data должен содержать JSON, а не исполняемое выражение.");
-      let depth = 0;
-      let quoted = false;
-      let escaped = false;
-      let end = start;
-      for (; end < source.length; end += 1) {
-        const character = source[end];
-        if (quoted) {
-          if (escaped) escaped = false;
-          else if (character === "\\") escaped = true;
-          else if (character === '"') quoted = false;
-        } else if (character === '"') quoted = true;
-        else if (character === "{") depth += 1;
-        else if (character === "}" && --depth === 0) { end += 1; break; }
-      }
-      if (depth !== 0 || quoted || end === start || source.slice(end).trimStart() && !source.slice(end).trimStart().startsWith(";")) throw new Error("Krisha: незавершенный или не-JSON объект window.data.");
-      result = object(JSON.parse(source.slice(start, end)));
-    }
-  }
-  if (!result) throw new Error("Krisha: нативный window.data не найден; отсутствие структуры не является пустой выдачей.");
-  return result;
-}
 
 function searchCard(document: FetchedDocument, city: NativeCity, complex: NativeComplex): { url: string; provenance: Provenance[] } {
   const $ = load(decodeText(document.body));
@@ -165,6 +149,77 @@ function searchCard(document: FetchedDocument, city: NativeCity, complex: Native
   ] };
 }
 
+function structuralFacts($: CheerioAPI, sourceUrl: string): { parameters: NativeParameter[]; completion?: DomFact } {
+  const parameters: NativeParameter[] = [];
+  const root = $(PARAMETER_ROOT);
+  if (root.length === 1) {
+    const blocks = root.find("dl.complex-parameters__block").toArray();
+    if (blocks.length > 100) throw new Error("Krisha: превышен предел параметров карточки.");
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const node of blocks) {
+      const block = $(node);
+      const titles = block.children("dt[data-name]");
+      const values = block.children("dd.complex-parameters__block-text");
+      const key = titles.attr("data-name");
+      if (!key || !Object.hasOwn(PARAMETER_KEYS, key)) continue;
+      if (seen.has(key)) duplicates.add(key);
+      seen.add(key);
+      const label = text(titles.text());
+      const value = text(values.text());
+      if (titles.length !== 1 || values.length !== 1 || !label || !value || !titles.next().is(values)) continue;
+      const locator = `${PARAMETER_ROOT} dl.complex-parameters__block dt[data-name="${key}"]`;
+      parameters.push({ key, label, value, provenance: [
+        { sourceUrl, locator: `html:${locator}`, quote: label },
+        { sourceUrl, locator: `html:${locator} + dd.complex-parameters__block-text`, quote: value },
+      ] });
+    }
+    for (let index = parameters.length - 1; index >= 0; index -= 1) if (duplicates.has(parameters[index]!.key)) parameters.splice(index, 1);
+  }
+  const sidebar = $(SIDEBAR_ROOT);
+  if (sidebar.length !== 1) return { parameters };
+  const blocks = sidebar.find(".complex__sidebar-info").toArray();
+  if (blocks.length > 100) throw new Error("Krisha: превышен предел полей боковой панели.");
+  const deadlines = blocks.filter(node => text($(node).children(".complex__sidebar-info-label").find(".complex__sidebar-info-title").text()) === "Срок сдачи");
+  if (deadlines.length !== 1) return { parameters };
+  const block = $(deadlines[0]!);
+  const titles = block.children(".complex__sidebar-info-label").find(".complex__sidebar-info-title");
+  const values = block.children(".complex__sidebar-info-text");
+  const label = text(titles.text());
+  const value = text(values.text());
+  if (titles.length !== 1 || values.length !== 1 || !label || !value) return { parameters };
+  const locator = `${SIDEBAR_ROOT} .complex__sidebar-info:nth-child(${block.index() + 1})`;
+  return { parameters, completion: { label, value, provenance: [
+    { sourceUrl, locator: `html:${locator} .complex__sidebar-info-title`, quote: label },
+    { sourceUrl, locator: `html:${locator} .complex__sidebar-info-text`, quote: value },
+  ] } };
+}
+
+/** Only observed numeric native fields; bounds cite their actual rows, not rendered templates or adverts. */
+function layoutSummary(complex: NativeObject, sourceUrl: string) {
+  if (!Array.isArray(complex.layouts) || !complex.layouts.length) return undefined;
+  const rows = complex.layouts;
+  const range = (key: "square" | "rooms" | "price", unit: string) => {
+    const values = rows.flatMap((entry: unknown, index: number) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+      const value = object(entry)[key];
+      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || key === "rooms" && !Number.isSafeInteger(value)) return [];
+      return [{ value, index }];
+    });
+    if (!values.length) return undefined;
+    const minimum = values.reduce((left, right) => left.value <= right.value ? left : right);
+    const maximum = values.reduce((left, right) => left.value >= right.value ? left : right);
+    return { min: minimum.value, max: maximum.value, unit, sampleCount: values.length,
+      provenance: (minimum.index === maximum.index ? [minimum] : [minimum, maximum]).map(entry => ({
+        sourceUrl, locator: `json:window.data.complex.layouts[${entry.index}].${key}`, quote: String(entry.value),
+      })) };
+  };
+  const square = range("square", "m2");
+  const rooms = range("rooms", "room");
+  const price = range("price", "KZT");
+  return square || rooms || price ? { sourceRowCount: rows.length, ...(square ? { square } : {}), ...(rooms ? { rooms } : {}), ...(price ? { price } : {}) } : undefined;
+}
+
 function parseCard(document: FetchedDocument): NativeCard {
   const $ = load(decodeText(document.body));
   const complex = object(windowData($).complex);
@@ -184,7 +239,25 @@ function parseCard(document: FetchedDocument): NativeCard {
   if (items.length > 100) throw new Error("Krisha: превышен предел реквизитов документов.");
   const canonical = $("link[rel='canonical']");
   if (canonical.length > 1 || canonical.length && !canonical.attr("href")) throw new Error("Krisha: неоднозначный canonical карточки.");
+  // Only this card's own description, not nearby/secondary listings or arbitrary native JSON.
+  const descriptions = $(DESCRIPTION_ROOT);
+  let description: NativeCard["description"];
+  let paymentOffer: NativeCard["paymentOffer"];
+  if (descriptions.length === 1) {
+    const visible = descriptions.clone();
+    visible.find("script,style,noscript,template,[hidden],[aria-hidden='true']").remove();
+    visible.find("p,li,h1,h2,h3,h4,br").before("\n");
+    const value = text(visible.text());
+    if (value) {
+      description = { text: value, provenance: { sourceUrl: document.url, locator: `html:${DESCRIPTION_ROOT}`, quote: value } };
+      // The native publication and sales flags must explicitly admit a current offer.
+      const offer = complex.isPublished === true && complex.isSalesCompleted === false ? findDirectPaymentOffer(value) : undefined;
+      if (offer) paymentOffer = { quote: offer.quote, provenance: { sourceUrl: document.url,
+        locator: `html:${DESCRIPTION_ROOT}/text:offset:${offer.start}-${offer.end}`, quote: offer.quote } };
+    }
+  }
   return { complex, documents: { title, text: text(blocks.find(".complex-docs__text").text()), items: items.map(item => normalizeText($(item).text())).filter(Boolean) },
+    ...structuralFacts($, document.url), ...(description ? { description } : {}), ...(paymentOffer ? { paymentOffer } : {}),
     canonicalUrl: canonical.length ? cardUrl(canonical.attr("href")!, document.url) : null };
 }
 
@@ -323,7 +396,7 @@ export const krishaProjectsAdapter: SourceAdapter = {
       provenance.push(entry);
       return entry;
     };
-    for (const key of ["id", "name", "region", "address", "stateText", "priceSquareFrom"] as const) if (complex[key] !== undefined && complex[key] !== null) field(key, complex[key]);
+    for (const key of ["id", "name", "region", "address", "stateText", "priceSquareFrom", "isPublished", "isSalesCompleted"] as const) if (complex[key] !== undefined && complex[key] !== null) field(key, complex[key]);
     const map = complex.map && typeof complex.map === "object" && !Array.isArray(complex.map) ? complex.map as NativeObject : {};
     const latitude = typeof map.lat === "number" ? map.lat : NaN;
     const longitude = typeof map.lon === "number" ? map.lon : NaN;
@@ -335,32 +408,51 @@ export const krishaProjectsAdapter: SourceAdapter = {
       values.forEach((quote, index) => documentsProvenance.push({ sourceUrl: document.url, locator: `html:.complex-docs ${selector}:${index}`, quote }));
     }
     provenance.push(...documentsProvenance);
+    const layouts = layoutSummary(complex, document.url);
+    provenance.push(...card.parameters.flatMap(parameter => parameter.provenance), ...(card.completion?.provenance ?? []),
+      ...(layouts?.square?.provenance ?? []), ...(layouts?.rooms?.provenance ?? []), ...(layouts?.price?.provenance ?? []),
+      ...(card.paymentOffer ? [card.paymentOffer.provenance] : []));
+    // The shared parser recognizes a quarter substring; require a single complete source quarter before using it.
+    const completionDate = card.completion && /^(?:IV|III|II|I|[1-4])\s*(?:квартал|кв\.?|тоқсан)\s*\d{4}\s*(?:г\.?|года|год|жыл)?$/iu.test(card.completion.value) ? parseSourceDate(card.completion.value) : null;
+    const dates: NormalizedSourceRecord["dates"] = completionDate && card.completion ? [
+      { kind: "planned_completion", ...completionDate, provenance: card.completion.provenance[1]! },
+    ] : [];
     const imageCandidates = gallery(complex, document.url);
     const price = typeof complex.priceSquareFrom === "number" && Number.isFinite(complex.priceSquareFrom) && complex.priceSquareFrom >= 0 ? complex.priceSquareFrom : null;
     const textLines = [`Наименование по Krisha: ${name}`, `Город по Krisha: ${region}`,
       ...(address ? [`Адрес по Krisha: ${address}`] : []), ...(state ? [`Статус строительства по Krisha: ${state}`] : []),
       ...(price !== null ? [`Заявленная Krisha минимальная цена за м²: ${price} ₸/м²`] : []),
       ...(validPoint ? [`Точка по Krisha (не кадастровый участок): ${longitude}, ${latitude}`] : []),
-      ...(card.documents.title ? [`Отметка Krisha о документах (не самостоятельная юридическая проверка): ${card.documents.title}`] : []),
-      ...card.documents.items.map(item => `Реквизиты по Krisha (не самостоятельная юридическая проверка): ${item}`)];
+      ...card.parameters.map(parameter => `${parameter.label} по Krisha: ${parameter.value}`),
+      ...(card.completion ? [`${card.completion.label} по Krisha: ${card.completion.value}`] : []),
+      ...(layouts?.square ? [`Площадь планировок по Krisha: ${layouts.square.min}–${layouts.square.max} м²`] : []),
+      ...(layouts?.rooms ? [`Комнат в планировках по Krisha: ${layouts.rooms.min}–${layouts.rooms.max}`] : []),
+      ...(layouts?.price ? [`Цены планировок по Krisha: ${layouts.price.min}–${layouts.price.max} ₸`] : []),
+      ...(card.documents.title ? [`Отметка Krisha о документах: ${card.documents.title}`] : []),
+      ...card.documents.items.map(item => `Реквизиты по Krisha: ${item}`),
+      ...(card.paymentOffer ? [card.paymentOffer.quote] : [])];
     const factualText = textLines.join("\n");
-    const sourceReported = { ...complex, documents: card.documents };
+    const sourceReported = { ...complex, documents: card.documents, ...(card.parameters.length ? { parameters: card.parameters } : {}), ...(card.completion ? { completion: card.completion } : {}),
+      ...(card.description ? { advertisingDescription: card.description } : {}) };
     const factual = { nativeId: complex.id, name, region, address, stateText: state, priceSquareFrom: price,
       point: validPoint ? { longitude, latitude, accuracy: "source_reported", kind: "project_point" } : null,
-      documents: { sourceBadge: card.documents.title, sourceItems: card.documents.items, independentLegalVerification: false } };
-    const publication = publicFactualProjection({ sourceUrl: document.url, text: factualText, dates: [], participants: [], fields: factual });
+      ...(card.parameters.length ? { parameters: card.parameters } : {}), ...(card.completion ? { completion: card.completion } : {}),
+      ...(layouts ? { layouts } : {}),
+      ...(card.paymentOffer ? { paymentOffer: card.paymentOffer } : {}),
+      documents: { sourceBadge: card.documents.title, sourceItems: card.documents.items } };
+    const publication = publicFactualProjection({ sourceUrl: document.url, text: factualText, dates, participants: [], fields: factual });
     object(publication.publicProjection).provenance = provenance.filter(entry => entry.sourceUrl === document.url && !entry.locator.includes("complex-docs__text"));
     return { sourceId: "krisha-projects", externalId: nativeId(complex.id), url: fetched.record.url, title: name, kind: "project", fetchedAt: document.fetchedAt,
       ...contentHashes(document.body, sourceReported, { ...factual, photos: complex.photos, layoutsPhotos: complex.layoutsPhotos ?? null, layouts: complex.layouts ?? null }),
-      parserVersion: "krisha-projects-native-1", text: factualText,
-      pages: [{ number: 1, text: factualText, fragments: [{ text: factualText, start: 0, end: factualText.length, locator: "json:window.data.complex;html:.complex-docs" }] }],
-      extractionStatus: "ready", dates: [], participants: [], geometries, imageCandidates, provenance,
+      parserVersion: "krisha-projects-native-3", text: factualText,
+      pages: [{ number: 1, text: factualText, fragments: [{ text: factualText, start: 0, end: factualText.length, locator: `json:window.data.complex;html:.complex-docs;html:${PARAMETER_ROOT};html:${SIDEBAR_ROOT}` }] }],
+      extractionStatus: "ready", dates, participants: [], geometries, imageCandidates, provenance,
       project: { name, address, stage, externalCityId: nativeId(discovery.city.id), parts: [] },
       identity: { status: target.projectId ? "matched" : "ambiguous", subject: target.projectId ? { type: "project", id: target.projectId } : null, method: "programmatic",
         evidence: provenance.filter(entry => discovery.provenance.includes(entry) || /\.complex\.(?:id|name|region)$/u.test(entry.locator)),
         reasons: ["Имя и город совпадают точно; нативный ID из каталога совпал с ID ссылки выдачи и загруженной карточки. URL получен из выдачи, не из целевого запроса.",
           ...(!target.projectId ? ["Внутренний projectId не задан; нативная карточка не связывается с произвольным внутренним объектом."] : [])] },
-      metadata: { sourceReported, nativeDiscovery: discovery, nativeIdentityVerified: true, sourceDomainStatus: "aggregator_not_official", independentLegalVerification: false,
+      metadata: { sourceReported, nativeDiscovery: discovery, nativeIdentityVerified: true, sourceDomainStatus: "aggregator_not_official",
         documentsProvenance, contentType: document.contentType, requestedUrl: document.requestedUrl, finalUrl: document.url,
         ...publication, rawPublicDisplay: false },
       warnings: ["Сведения и отметка документов Krisha не являются независимым подтверждением разрешений или законности строительства.",

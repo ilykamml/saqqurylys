@@ -2,6 +2,7 @@ import Link from "next/link";
 import { ViewTransition, type ReactNode } from "react";
 import type { Material } from "@saq/domain";
 import { date, dictionary, href, label, type Language } from "../lib/i18n";
+import { MATERIAL_CATEGORIES, materialCategory, materialCategoryTitle } from "../lib/material-category";
 
 export function Icon({ name, size = 18 }: { name: "search" | "grid" | "map" | "document" | "arrow" | "expand" | "chevron" | "close" | "sort"; size?: number }) {
   const paths: Record<string, ReactNode> = {
@@ -37,12 +38,20 @@ export function ProjectCover({ id, name, src, className = "", transition = true 
 
 export function SourceList({ materials, lang, versions }: { materials: Material[]; lang: Language; versions?: string[] }) {
   const t = dictionary(lang);
-  return materials.length ? <div className="source-list">{materials.map(material => {
+  if (!materials.length) return <p className="muted">{t.noEntries}</p>;
+  const entries = materials.map(material => {
     const version = material.versions.find(item => versions?.includes(item.sourceVersionId)) ?? material.versions.find(item => item.id === material.currentVersionId);
-    return <Link className="source-row" key={material.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, version ? { version: version.id } : {})}>
-      <Icon name="document" size={22} /><div><strong>{version?.title ?? material.title}</strong><small>{label(material.kind, lang)}{version?.publishedAt.value && <span> — {date(version.publishedAt.value, lang)}</span>}{!version?.publishedAt.value && version?.sourceCreatedAt.value && <span> — {date(version.sourceCreatedAt.value, lang)}</span>}</small></div><Icon name="arrow" size={18} />
-    </Link>;
-  })}</div> : <p className="muted">{t.noEntries}</p>;
+    return { material, version, category: materialCategory(material, version) };
+  });
+  return <div className="source-groups">{MATERIAL_CATEGORIES.map(category => {
+    const group = entries.filter(entry => entry.category === category);
+    if (!group.length) return null;
+    return <section key={category} data-material-category={category}><h3>{materialCategoryTitle(category, lang)}</h3><div className="source-list">{group.map(({ material, version }) =>
+      <Link className="source-row" key={material.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, version ? { version: version.id } : {})}>
+        <Icon name={category === "document" ? "document" : category === "observation" ? "map" : "arrow"} size={22} /><div><strong>{version?.title ?? material.title}</strong><small>{material.sourceName}{version?.publishedAt.value && <span> — {date(version.publishedAt.value, lang)}</span>}{!version?.publishedAt.value && version?.sourceCreatedAt.value && <span> — {date(version.sourceCreatedAt.value, lang)}</span>}</small></div><Icon name="arrow" size={18} />
+      </Link>
+    )}</div></section>;
+  })}</div>;
 }
 
 export function Score({ value, zone, unknownCount = 0, lang }: { value: number | null; zone?: string | null; unknownCount?: number; lang: Language }) {

@@ -91,7 +91,7 @@ export function createSources(): Source[] {
     schedule: { intervalHours: 24, analysisHour: 1, timezone: 'Asia/Almaty', concurrency: 1, minDelayMs: 1000, maxRequestsPerRun: 20 },
     config: { automatedCollection: !internal.has(id), aiUse: true, publicDisplay: false, publicFacts: true, searchable: !internal.has(id),
       collectionScope: companies.has(id) ? 'company' : 'project', targetRequirements: companies.has(id) ? 'bin' : 'project', maxTargetsPerRun: 5, ...structuredClone(settings[id] ?? {}) },
-    coverage: [{ regionId: 'oskemen', supported: true, externalIds: id.startsWith('homeportal') ? { cityId: 73 } : {}, note: 'Рабочая область поиска — Оскемен.' }],
+    coverage: [{ regionId: 'oskemen', supported: true, externalIds: id.startsWith('homeportal') ? { cityId: 73 } : id === 'khc-progress' ? { 'khc-progress': 40 } : {}, note: 'Рабочая область поиска — Оскемен.' }],
     recordsCount: 0, versionsCount: 0,
   }));
 }

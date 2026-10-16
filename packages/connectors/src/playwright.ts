@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
-import { chromium } from "playwright";
+import { chromium, type Route, type Request } from "playwright";
 import { load } from "cheerio";
+import { z } from "zod";
+import { parseCookie } from "undici";
 import { SafeHttpClient, SourceHttpError, validatePublicUrl } from "./http.js";
 import { sourceAccess } from "./common.js";
-import type { BrowserBridge, SourceAccess } from "./types.js";
+import type { BrowserBridge, BrowserCaptureResult, SourceAccess } from "./types.js";
 
 export interface PlaywrightBridgeOptions {
   executablePath?: string;
@@ -12,6 +14,8 @@ export interface PlaywrightBridgeOptions {
   resourceHosts?: string[];
   /** Exact approved page hosts for developer/official HTML rendering. No wildcard or personal session. */
   pageHosts?: string[];
+  /** Restrict this bridge to the approved Google HTTPS search page. */
+  googleSearch?: boolean;
   /** Deterministic OCR of the visible creative only; never a video/audio transcript. Requires local traineddata. */
   ocr?: boolean;
   ocrExecutablePath?: string;
@@ -84,6 +88,144 @@ export function parseGoogleCreativePayload(payload: string): { text: string; des
   return { text: [...new Set(text)].join("\n"), destinationUrls: [...new Set(destinations)] };
 }
 
+/** Runs in the source page, using visible cards and source-disclosed IDs rather than portal-specific CSS classes. */
+export function extractAdvertisingPage(isAdvertisement: boolean) {
+  const text = document.body.innerText;
+  const countryLabel = /^(?:(?:Страна(?:\/регион)?|Country(?:\/region)?|Где показано|Shown in|Местоположение|Location|Регион|Region|Ел)\s*[:：]?\s*)?(?:Казахстан|Kazakhstan|Қазақстан)\s*[▼⌄▾]?$/i;
+  const countryVerified = [...document.querySelectorAll<HTMLElement>("button, [role='button'], [role='combobox'], select, material-button, mat-select, region-filter, location-filter")]
+    .filter((element) => element.getClientRects().length > 0 && !element.closest("[role='listbox'], [role='menu'], [role='option']"))
+    .some((element) => {
+      const values = element instanceof HTMLSelectElement ? [...element.selectedOptions].map((option) => option.textContent ?? "") :
+        [element.innerText, element.getAttribute("aria-label") ?? "", ...[...element.querySelectorAll(".button-text")].map((child) => child.textContent ?? "")];
+      return values.some((value) => countryLabel.test(value.replace(/[\u200b-\u200d\ufeff]/g, "").replace(/\s+/g, " ").trim()));
+    });
+  const records: { id: string; url: string; text: string; advertiserId: string; advertiserName?: string; destinationUrls: string[];
+    firstShownAt?: string; lastShownAt?: string; provenance: { sourceUrl: string; locator: string; quote: string } }[] = [];
+  const challenge = /captcha|провер[а-я]*.{0,20}человек|verify.{0,20}human/i.test(text);
+  const authentication = /\/(?:login|checkpoint)(?:\/|$)/.test(location.pathname) || /(?:Log in|Sign in) to continue|Войдите, чтобы продолжить/i.test(text);
+  const consent = [...document.querySelectorAll<HTMLElement>("[role='dialog']")].some((element) => element.getClientRects().length > 0 &&
+    /cookies|файлы cookie|файлов cookie/i.test(element.innerText) &&
+    /(?:allow|accept|reject|decline|manage|choose|control)[^\n]{0,80}cookies|cookies[^\n]{0,80}(?:choices|settings|essential|necessary)|(?:разрешить|принять|отклонить|использовать|настроить)[^\n]{0,80}(?:cookie|файл)/i.test(element.innerText));
+  const candidates: { url: URL; anchor: HTMLAnchorElement | null; card?: HTMLElement }[] = [];
+  const libraryId = /^(?:Library ID|ID в Библиотеке|ID Библиотеки|Идентификатор библиотеки)\s*:\s*(\d{3,30})$/i;
+  const cardIds = /(?:Library ID|ID в Библиотеке|ID Библиотеки|Идентификатор библиотеки)\s*:\s*(\d{3,30})/gi;
+  if (isAdvertisement && !challenge && !authentication && !consent) {
+    const meta = /^(?:www\.)?facebook\.com$/.test(location.hostname) && location.pathname === "/ads/library/";
+    const metaUrl = meta ? new URL(location.href) : undefined;
+    const requestedMetaId = metaUrl?.searchParams.get("id");
+    const metaDetail = metaUrl?.searchParams.has("id") ?? false;
+    const googleDetail = location.hostname === "adstransparency.google.com" && /^\/advertiser\/[^/]+\/creative\/[^/]+\/?$/.test(location.pathname);
+    const detailPage = googleDetail || metaDetail;
+    if (googleDetail) candidates.push({ url: new URL(location.href), anchor: null });
+    // A creative URL is not identity evidence. Locate its disclosed ID in the visible card, preferring its own dialog over the retained listing.
+    if (meta) {
+      const cards = new Map<string, { card: HTMLElement; dialog: HTMLElement | null; ambiguous: boolean }>();
+      for (const label of document.querySelectorAll<HTMLElement>("span, div")) {
+        if (!label.getClientRects().length || label.closest("[hidden], [inert], [aria-hidden='true'], footer, nav, [role='navigation']")) continue;
+        const id = libraryId.exec(label.innerText.replace(/[\u200b-\u200d\ufeff]/g, "").trim())?.[1];
+        if (!id || metaDetail && id !== requestedMetaId || cards.size >= 100 && !cards.has(id)) continue;
+        let card = label;
+        for (let depth = 0; depth < 14 && card.parentElement; depth += 1) {
+          const parent = card.parentElement;
+          if (parent === document.body || parent.innerText.length > 18_000 ||
+            new Set([...parent.innerText.matchAll(cardIds)].map((match) => match[1])).size !== 1) break;
+          card = parent;
+          if (card.matches("article, [role='article'], [role='dialog']")) break;
+        }
+        if (!/(?:Started running|Начало показа|Показ начат)/i.test(card.innerText) || !card.querySelector("a[href]")) continue;
+        const dialog = card.closest<HTMLElement>("[role='dialog']");
+        const previous = cards.get(id);
+        if (!previous || dialog && !previous.dialog) cards.set(id, { card, dialog, ambiguous: false });
+        else if (previous.dialog && !dialog || previous.card.contains(card)) continue;
+        else if (card.contains(previous.card)) previous.card = card;
+        else previous.ambiguous = true;
+      }
+      for (const [id, { card, ambiguous }] of cards) {
+        if (!ambiguous) candidates.push({ url: new URL(`/ads/library/?id=${id}&country=KZ`, location.origin), anchor: null, card });
+      }
+    }
+    for (const anchor of document.querySelectorAll<HTMLAnchorElement>("a[href]")) {
+      if (meta || detailPage || !anchor.getClientRects().length) continue;
+      try { candidates.push({ url: new URL(anchor.href), anchor }); } catch { /* Non-URL href. */ }
+    }
+  }
+  const seen = new Set<string>();
+  for (const { url, anchor, card: disclosedCard } of candidates) {
+    const google = url.hostname === "adstransparency.google.com" ? url.pathname.match(/^\/advertiser\/([^/]+)\/creative\/([^/]+)\/?$/) : null;
+    const metaId = /^(?:www\.)?facebook\.com$/.test(url.hostname) && url.pathname === "/ads/library/" ? url.searchParams.get("id") : null;
+    if (!google && !metaId) continue;
+    const id = google?.[2] ?? metaId!;
+    if (seen.has(id)) continue;
+    let card: HTMLElement;
+    if (disclosedCard) card = disclosedCard;
+    else if (anchor) {
+      card = anchor;
+      for (let depth = 0; depth < 7 && card.parentElement; depth += 1) {
+        const parent = card.parentElement;
+        if (parent.innerText.length > 18_000) break;
+        const cardIds = new Set([...parent.querySelectorAll<HTMLAnchorElement>("a[href]")].flatMap((link) => {
+          const creative = link.hostname === "adstransparency.google.com" ? link.pathname.match(/^\/advertiser\/[^/]+\/creative\/([^/]+)\/?$/)?.[1] :
+            /^(?:www\.)?facebook\.com$/.test(link.hostname) && link.pathname === "/ads/library/" ? new URL(link.href).searchParams.get("id") : null;
+          return creative ? [creative] : [];
+        }));
+        if (cardIds.size > 1) break;
+        card = parent;
+        if (/(?:Library ID|ID в Библиотеке|Идентификатор библиотеки|Started running|First shown|Начало показа|Первый показ|Last shown|Последний показ)/i.test(card.innerText)) break;
+      }
+    } else {
+      card = document.querySelector<HTMLElement>("creative-details") ?? document.querySelector<HTMLElement>("creative-detail") ??
+        document.querySelector<HTMLElement>("[role='dialog']") ?? document.querySelector<HTMLElement>("main, [role='main']") ?? document.body;
+      // A generic library shell or error page at a creative URL is not a captured ad.
+      if (!/(?:Library ID|ID в Библиотеке|Идентификатор библиотеки|Started running|First shown|Начало показа|Первый показ|Last shown|Последний показ|Advertiser|Рекламодатель)/i.test(card.innerText)) continue;
+    }
+    if (metaId) {
+      const disclosedIds = new Set([...card.innerText.matchAll(cardIds)].map((match) => match[1]));
+      if (disclosedIds.size !== 1 || !disclosedIds.has(metaId)) continue;
+    }
+    const ignoredText = new Set([...card.querySelectorAll<HTMLElement>("material-icon, svg, footer, nav, [role='navigation']")]
+      .flatMap((element) => (element.innerText ?? "").split("\n").map((line) => line.trim()).filter(Boolean)));
+    const cardText = card.innerText.split("\n").filter((line) => !ignoredText.has(line.trim())).join("\n").trim();
+    if (!cardText) continue;
+    seen.add(id);
+    const cardLinks = [...card.querySelectorAll<HTMLAnchorElement>("a[href]")].filter((link) => link.getClientRects().length > 0 &&
+      !link.closest("[hidden], [inert], [aria-hidden='true'], footer, nav, [role='navigation']"));
+    const advertiser = cardLinks.find((link) => google ? link.hostname === "adstransparency.google.com" && link.pathname.replace(/\/$/, "") === `/advertiser/${google[1]}` :
+      /^(?:www\.)?facebook\.com$/.test(link.hostname) && !/^\/(?:ads|login|l\.php|share|sharer|help|privacy|policies)(?:\/|\.|$)/.test(link.pathname));
+    const advertiserUrl = advertiser ? new URL(advertiser.href) : undefined;
+    const advertiserName = advertiser?.innerText.trim() || (google ? card.querySelector(".advertiser-name, .advertiser-title")?.textContent?.trim() : undefined);
+    // Only a source-disclosed numeric Page ID is retained; a vanity slug is never promoted.
+    const metaPageIds = new Set<string>();
+    if (metaId) {
+      for (const link of cardLinks) {
+        if (!/^(?:www\.)?facebook\.com$/.test(link.hostname)) continue;
+        const pageId = !/^\/(?:ads|login|l\.php|share|sharer|help|privacy|policies)(?:\/|\.|$)/.test(link.pathname) ?
+          new URL(link.href).searchParams.get("id") ?? link.pathname.match(/^\/(\d+)\/?$/)?.[1] ?? link.pathname.match(/\/pages\/[^/]+\/(\d+)\/?$/)?.[1] :
+          link.pathname === "/ads/library/" ? new URL(link.href).searchParams.get("view_all_page_id") : undefined;
+        if (pageId && /^\d+$/.test(pageId)) metaPageIds.add(pageId);
+      }
+    }
+    const advertiserId = google?.[1] ?? (metaPageIds.size === 1 ? metaPageIds.values().next().value! : "");
+    const destinations = cardLinks.flatMap((link) => {
+      let destination = link.href;
+      if (/^(?:www\.|l\.)?facebook\.com$/.test(link.hostname) && link.pathname === "/l.php") destination = new URL(link.href).searchParams.get("u") ?? "";
+      try {
+        const target = new URL(destination);
+        return /^https?:$/.test(target.protocol) && !/^(?:(?:www|l)\.)?facebook\.com$/.test(target.hostname) &&
+          !/^(?:adstransparency|support|accounts)\.google\.com$/.test(target.hostname) ? [target.toString()] : [];
+      } catch { return []; }
+    });
+    const firstShownAt = cardText.match(/(?:Started running on|First shown|Начало показа рекламы|Начало показа|Первый показ|Показ начат)\s*:?\s*([^\n]{4,80})/i)?.[1]?.trim();
+    const lastShownAt = cardText.match(/(?:Last shown|Последний показ)\s*:?\s*([^\n]{4,80})/i)?.[1]?.trim();
+    records.push({ id, url: url.toString(), text: cardText, advertiserId, ...(advertiserName ? { advertiserName } : {}),
+      destinationUrls: [...new Set(destinations)], ...(firstShownAt ? { firstShownAt } : {}), ...(lastShownAt ? { lastShownAt } : {}),
+      provenance: { sourceUrl: location.href, locator: disclosedCard ? `html:library-id:${id}` : anchor ? `html:a[href='${anchor.getAttribute("href")}']` : "html:creative-detail", quote: cardText } });
+    if (records.length >= 100) break;
+  }
+  return { countryVerified, records, readableText: text.trim(),
+    emptyResultsVerified: /(?:^|\n)\s*(?:No (?:ads|advertisers|results) (?:found|match[^\n]*)|No ads to show|Ничего не найдено|(?:Объявления|Рекламодатели) не найдены|По вашему запросу (?:ничего|объявлений) не найдено)\s*[.!]?\s*(?:\n|$)/i.test(text),
+    challenge, authentication, consent };
+}
+
 /** All browser requests are fulfilled by the bounded, DNS-pinned HTTP client; the browser has no direct source transport. */
 export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions = {}): BrowserBridge {
   const http = new SafeHttpClient();
@@ -91,21 +233,41 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
     securityPolicy: "public-network-only",
     async capture(input) {
       const advertisement = input.purpose === "advertisement";
-      const pageHosts = advertisement ? ["www.facebook.com", "facebook.com", "adstransparency.google.com"] : options.pageHosts;
+      const googleSearch = options.googleSearch === true;
+      const pageHosts = googleSearch ? ["www.google.com", "google.com"] :
+        advertisement ? ["www.facebook.com", "facebook.com", "adstransparency.google.com"] : options.pageHosts;
       if (!pageHosts?.length) return { finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
         access: sourceAccess("needs_configuration", "Для браузерной страницы нужны явно разрешенные pageHosts.") };
       const target = validatePublicUrl(input.url, pageHosts);
+      if (advertisement && target.protocol !== "https:") return { finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
+        access: sourceAccess("needs_configuration", "Рекламный браузер принимает только явно разрешенный HTTPS-источник.") };
+      if (googleSearch && (advertisement || target.origin !== "https://www.google.com" || target.pathname !== "/search")) return {
+        finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
+        access: sourceAccess("needs_configuration", "Браузер Google разрешён только для обычной HTTPS-страницы поиска www.google.com/search.") };
       const googleDetail = advertisement && target.hostname === "adstransparency.google.com" && /\/creative\/[^/]+\/?$/.test(target.pathname);
+      if (input.advertiserQuery !== undefined && (!advertisement || googleSearch || target.origin !== "https://adstransparency.google.com" ||
+        target.pathname !== "/" || target.searchParams.getAll("region").length !== 1 || target.searchParams.get("region") !== "KZ" ||
+        !input.advertiserQuery.trim() || input.advertiserQuery.length > 200 || /[\u0000-\u001f]/.test(input.advertiserQuery))) {
+        return { finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
+          access: sourceAccess("needs_configuration", "Поиск рекламодателя принимает ограниченное имя и только главную страницу Google с region=KZ.") };
+      }
       const hosts = [...new Set([target.hostname, ...pageHosts, ...(advertisement ? [
         "static.xx.fbcdn.net", "scontent.xx.fbcdn.net", "www.gstatic.com", "fonts.gstatic.com", "fonts.googleapis.com", "www.google.com",
       ] : []), ...(options.resourceHosts ?? [])])];
       for (const host of hosts) validatePublicUrl(`https://${host}`);
       const timeout = AbortSignal.timeout(Math.min(60_000, input.timeoutMs));
-      const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
+      const lifetime = new AbortController();
+      const signal = AbortSignal.any([timeout, lifetime.signal, ...(input.signal ? [input.signal] : [])]);
       let browser;
+      const activeRoutes = new Set<Promise<void>>();
       let primaryAccess: SourceAccess | undefined;
+      let primaryAttemptAccess: SourceAccess | undefined;
+      const navigationAccess = new WeakMap<Request, SourceAccess>();
+      let latestPrimaryResponse: { url: string; access: SourceAccess } | undefined;
       let resourceAccess: SourceAccess | undefined;
       let closeOnAbort: (() => void) | undefined;
+      let advertiserSearch: BrowserCaptureResult["advertiserSearch"];
+      let advertiserSearchResponse: unknown;
       try {
         signal.throwIfAborted();
         browser = await chromium.launch({ headless: true, executablePath: options.executablePath, timeout: Math.min(30_000, input.timeoutMs),
@@ -118,169 +280,196 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
         let bytes = 0;
         let resourceLimit = false;
         const blockedHosts = new Set<string>();
-        await context.route("**/*", async (route) => {
+        const pendingNavigations: string[] = [];
+        let mainRedirects = 0;
+        const handleRoute = async (route: Route) => {
           const request = route.request();
           const type = request.resourceType();
           const method = request.method();
+          const primary = request.isNavigationRequest() && request.frame().parentFrame() === null;
           if (signal.aborted || !["document", "script", "stylesheet", "xhr", "fetch"].includes(type) && !(googleDetail && type === "image") || !["GET", "POST"].includes(method)) {
             await route.abort("blockedbyclient").catch(() => {});
             return;
           }
           try {
-            validatePublicUrl(request.url(), hosts);
+            const admittedUrl = validatePublicUrl(request.url(), hosts);
             requests += 1;
             if (requests > 64 || bytes >= 32 * 1024 * 1024) {
               resourceLimit = true;
               await route.abort("blockedbyclient").catch(() => {});
               return;
             }
-            const browserHeaders = request.headers();
+            const browserHeaders = advertisement ? await request.allHeaders() : request.headers();
             const headers: Record<string, string> = {};
             for (const key of ["accept", "accept-language", "content-type", "origin", "referer", "x-fb-friendly-name", "x-asbd-id", "x-fb-lsd", "x-requested-with"]) {
               if (browserHeaders[key]) headers[key] = browserHeaders[key]!;
             }
             const result = await http.request(request.url(), { method: method as "GET" | "POST", body: request.postDataBuffer() ?? undefined, headers,
-              allowedHosts: hosts, limits: { maxBytes: type === "document" ? input.maxBytes : type === "script" ? 8 * 1024 * 1024 : 4 * 1024 * 1024, timeoutMs: Math.min(20_000, input.timeoutMs), minIntervalMs: Math.max(250, options.minIntervalMs ?? 250) }, signal });
-            const primary = request.isNavigationRequest() && request.frame().parentFrame() === null;
-            if (primary) primaryAccess = result.access;
-            if (!result.document || result.access.status !== "available") {
-              if (["document", "script", "xhr", "fetch"].includes(type)) resourceAccess ??= { ...result.access,
-                message: `Ресурс ${new URL(request.url()).origin}${new URL(request.url()).pathname.slice(0, 300)}: ${result.access.message}` };
+              allowedHosts: hosts, ...(advertisement ? { browser: { origin: admittedUrl.origin, ...(browserHeaders.cookie ? { cookie: browserHeaders.cookie } : {}) } } : {}),
+              limits: { maxBytes: type === "document" ? input.maxBytes : type === "script" ? 8 * 1024 * 1024 : 4 * 1024 * 1024,
+                maxRedirects: primary ? Math.max(0, 3 - mainRedirects) : 3, timeoutMs: Math.min(20_000, input.timeoutMs), minIntervalMs: Math.max(250, options.minIntervalMs ?? 250) }, signal });
+            if (primary) {
+              primaryAttemptAccess = result.access;
+              navigationAccess.set(request, result.access);
+            } else if (result.access.status !== "available" && ["document", "script", "xhr", "fetch"].includes(type)) {
+              resourceAccess ??= { ...result.access,
+                message: `Ресурс ${admittedUrl.origin}${admittedUrl.pathname.slice(0, 300)}: ${result.access.message}` };
+            }
+            const redirectUrl = result.redirect?.url ?? (result.document?.url !== request.url() ? result.document?.url : undefined);
+            if (redirectUrl) {
+              // Playwright automatically continues native HTTP redirects without re-entering this route.
+              // Abort this step and admit a separate GET navigation instead; subresources never escape the mediator.
+              if (!primary || method === "POST" && ![301, 302, 303].includes(result.access.httpStatus ?? 0)) {
+                const access = sourceAccess("error", !primary ? "browser_resource_redirect: Перенаправление ресурса нельзя безопасно продолжить через текущий браузерный посредник." :
+                  "browser_redirect_method: Перенаправление с сохранением POST нельзя безопасно заменить отдельной GET-навигацией.", { httpStatus: result.access.httpStatus });
+                if (primary) primaryAttemptAccess = access; else resourceAccess ??= access;
+                await route.abort("blockedbyclient").catch(() => {});
+                return;
+              }
+              mainRedirects += 1;
+              if (mainRedirects > 3) throw new SourceHttpError("redirect_limit", "Source exceeded browser navigation redirect limit");
+              for (const header of result.redirect?.setCookieHeaders ?? []) {
+                const cookie = parseCookie(header);
+                if (!cookie) continue;
+                const domain = cookie.domain?.toLowerCase().replace(/^\./, "");
+                if (domain && domain !== admittedUrl.hostname && !admittedUrl.hostname.endsWith(`.${domain}`)) continue;
+                // Only the fixed advertising first-party roots may widen a host-only redirect cookie.
+                if (domain && domain !== admittedUrl.hostname && ![...pageHosts, "google.com"].includes(domain)) {
+                  throw new SourceHttpError("browser_redirect_cookie", "Redirect cookie requires an unadmitted parent-domain scope");
+                }
+                if (cookie.unparsed?.some((attribute) => /^partitioned(?:=|$)/i.test(attribute))) {
+                  throw new SourceHttpError("browser_redirect_cookie", "Partitioned redirect cookies require browser response handling not provided by this transport");
+                }
+                const path = cookie.path?.startsWith("/") ? cookie.path : admittedUrl.pathname.slice(0, admittedUrl.pathname.lastIndexOf("/")) || "/";
+                if (cookie.name.startsWith("__Secure-") && !cookie.secure ||
+                  cookie.name.startsWith("__Host-") && (!cookie.secure || cookie.domain !== undefined || path !== "/") ||
+                  cookie.sameSite === "None" && !cookie.secure) continue;
+                const expires = cookie.maxAge !== undefined ? cookie.maxAge <= 0 ? 0 : Date.now() / 1_000 + cookie.maxAge :
+                  cookie.expires === undefined ? undefined : cookie.expires instanceof Date ? cookie.expires.getTime() / 1_000 : cookie.expires / 1_000;
+                await context.addCookies([{ name: cookie.name, value: cookie.value, domain: domain ? `.${domain}` : admittedUrl.hostname, path,
+                  secure: cookie.secure ?? false, httpOnly: cookie.httpOnly ?? false, ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+                  ...(expires !== undefined && Number.isFinite(expires) ? { expires } : {}) }]);
+              }
+              pendingNavigations.push(validatePublicUrl(redirectUrl, hosts).toString());
+              await route.abort("aborted").catch(() => {});
+              return;
+            }
+            if (!result.document || result.access.status !== "available" && !advertisement) {
               await route.abort("failed").catch(() => {});
               return;
             }
             bytes += result.document.body.length;
-            if (result.document.url !== request.url()) {
-              await route.fulfill({ status: 302, headers: { location: result.document.url }, body: "" });
+            if (bytes > 32 * 1024 * 1024) {
+              resourceLimit = true;
+              await route.abort("blockedbyclient").catch(() => {});
               return;
             }
             const responseHeaders = { ...result.document.headers };
             for (const key of ["content-encoding", "content-length", "transfer-encoding", "connection", "set-cookie"]) delete responseHeaders[key];
+            if (advertisement && result.document.setCookieHeaders?.length) responseHeaders["set-cookie"] = result.document.setCookieHeaders.join("\n");
             await route.fulfill({ status: result.document.status, headers: responseHeaders, body: Buffer.from(result.document.body) });
           } catch (error) {
             // Unapproved third-party resources (including analytics) stay blocked. Only parsed cards with a verified country can be accepted by the adapter.
             if (error instanceof SourceHttpError && error.code === "unexpected_host" && ["document", "script", "xhr", "fetch", "image"].includes(type)) blockedHosts.add(new URL(request.url()).hostname);
-            if (!(error instanceof SourceHttpError && error.code === "unexpected_host") && ["document", "script", "xhr", "fetch"].includes(type)) {
-              resourceAccess ??= sourceAccess("needs_user_action", `Ресурс публичной страницы ${new URL(request.url()).hostname} недоступен в разрешенных пределах: ${error instanceof Error ? error.message : "ошибка запроса"}`);
+            if (["document", "script", "xhr", "fetch"].includes(type)) {
+              const access = sourceAccess("error", `browser_transport: Ресурс публичной страницы ${new URL(request.url()).hostname} недоступен в разрешенных пределах: ${error instanceof Error ? error.message : "ошибка запроса"}`);
+              if (primary) primaryAttemptAccess = access; else if (!(error instanceof SourceHttpError && error.code === "unexpected_host")) resourceAccess ??= access;
             }
             await route.abort("blockedbyclient").catch(() => {});
           }
+        };
+        await context.route("**/*", (route) => {
+          const pending = handleRoute(route);
+          activeRoutes.add(pending);
+          const release = () => { activeRoutes.delete(pending); };
+          void pending.then(release, release);
+          return pending;
         });
         await context.routeWebSocket("**/*", (socket) => socket.close());
         const page = await context.newPage();
         page.setDefaultTimeout(Math.min(15_000, input.timeoutMs));
+        page.on("response", (response) => {
+          const request = response.request();
+          if (!request.isNavigationRequest() || request.frame() !== page.mainFrame() || [301, 302, 303, 307, 308].includes(response.status())) return;
+          const access = navigationAccess.get(request);
+          if (access) latestPrimaryResponse = { url: response.url(), access };
+        });
+        page.on("framenavigated", (frame) => {
+          if (frame === page.mainFrame() && latestPrimaryResponse?.url === frame.url()) primaryAccess = latestPrimaryResponse.access;
+        });
         const pageErrors: string[] = [];
         page.on("pageerror", (error) => { if (pageErrors.length < 5) pageErrors.push(error.message.slice(0, 1_000)); });
-        await page.goto(target.toString(), { waitUntil: "domcontentloaded", timeout: Math.min(45_000, input.timeoutMs) });
-        await page.locator("body").waitFor();
-        // Wait only for the public page to settle. No consent, challenge, login, or search button is clicked.
-        await page.waitForLoadState("networkidle", { timeout: Math.min(8_000, input.timeoutMs) }).catch((error: unknown) => {
-          if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
-        });
-        await page.waitForTimeout(500);
+        const navigate = async (url?: string) => {
+          let next = url;
+          for (;;) {
+            signal.throwIfAborted();
+            if (next) {
+              try { await page.goto(next, { waitUntil: "domcontentloaded", timeout: Math.min(45_000, input.timeoutMs) }); }
+              catch (error) { if (!pendingNavigations.length) throw error; }
+            }
+            next = pendingNavigations.shift();
+            if (next) continue;
+            await page.locator("body").waitFor();
+            // Only ordinary source execution runs; no consent, challenge or login controls are activated.
+            await page.waitForLoadState("networkidle", { timeout: Math.min(8_000, input.timeoutMs) }).catch((error: unknown) => {
+              if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+            });
+            await page.waitForTimeout(500);
+            next = pendingNavigations.shift();
+            if (!next) return;
+          }
+        };
+        await navigate(target.toString());
+        const searchGate = input.advertiserQuery === undefined ? undefined : await page.evaluate(extractAdvertisingPage, false);
+        if (input.advertiserQuery !== undefined && (primaryAccess ?? primaryAttemptAccess)?.status === "available" &&
+          !searchGate?.challenge && !searchGate?.authentication && !searchGate?.consent) {
+          const query = input.advertiserQuery.trim();
+          const responsePromise = page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            if (url.origin !== target.origin || url.pathname !== "/anji/_/rpc/SearchService/SearchSuggestions" ||
+              response.request().method() !== "POST") return false;
+            try {
+              const payload: unknown = JSON.parse(new URLSearchParams(response.request().postData() ?? "").get("f.req") ?? "");
+              return !!payload && typeof payload === "object" && "1" in payload && payload["1"] === query;
+            } catch { return false; }
+          }, { timeout: Math.min(15_000, input.timeoutMs) }).then(response => ({ response }), error => ({ error }));
+          await page.getByPlaceholder(/имени рекламодателя|advertiser name|жарнама беруші/i).fill(query);
+          const outcome = await responsePromise;
+          if ("error" in outcome) throw outcome.error;
+          if (outcome.response.status() !== 200) throw new Error("Google не предоставил ответ поиска рекламодателей.");
+          const body = await outcome.response.body();
+          if (body.length > 128 * 1024) throw new Error("Ответ поиска рекламодателей превышает лимит.");
+          const payload = z.object({ "1": z.array(z.object({ "1": z.object({
+            "1": z.string().min(1).max(500), "2": z.string().regex(/^AR\d{1,30}$/), "3": z.string().regex(/^[A-Z]{2}$/),
+          }) })).max(10).optional() }).strict().parse(JSON.parse(body.toString("utf8")));
+          advertiserSearchResponse = payload;
+          const candidates = payload["1"] ?? [];
+          const selectedAdvertiserId = candidates[0]?.["1"]["2"];
+          advertiserSearch = { query, candidateCount: candidates.length, ...(selectedAdvertiserId ? { selectedAdvertiserId } : {}) };
+          // This is a search candidate, not a confirmed relationship with the target company.
+          if (selectedAdvertiserId) await navigate(`https://adstransparency.google.com/advertiser/${selectedAdvertiserId}?region=KZ`);
+        }
         if (advertisement) {
           await page.waitForFunction(() => {
             if (document.querySelector("creative-preview")?.textContent?.trim()) return true;
             if ([...document.querySelectorAll<HTMLAnchorElement>("a[href]")].some((link) =>
               link.hostname === "adstransparency.google.com" && /^\/advertiser\/[^/]+\/creative\//.test(link.pathname) ||
               /^(?:www\.)?facebook\.com$/.test(link.hostname) && link.pathname === "/ads/library/" && new URL(link.href).searchParams.has("id"))) return true;
-            return /No ads (?:found|to show)|Объявления не найдены|По вашему запросу ничего не найдено|First shown|Last shown|Первый показ|Последний показ|captcha|verify.{0,20}human/i.test(document.body.innerText);
+            const text = document.body.innerText;
+            return /Library ID|ID в Библиотеке|ID Библиотеки|Идентификатор библиотеки|Started running|Начало показа|Показ начат|First shown|Last shown|Первый показ|Последний показ|captcha|verify.{0,20}human/i.test(text) ||
+              /(?:^|\n)\s*(?:No (?:ads|advertisers|results) (?:found|match[^\n]*)|No ads to show|Ничего не найдено|(?:Объявления|Рекламодатели) не найдены|По вашему запросу (?:ничего|объявлений) не найдено)\s*[.!]?\s*(?:\n|$)/i.test(text);
           }, undefined, { timeout: Math.min(25_000, input.timeoutMs) }).catch((error: unknown) => {
             if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
           });
         }
+        if (pendingNavigations.length) await navigate();
         signal.throwIfAborted();
-        const captured = await page.evaluate((isAdvertisement) => {
-          const text = document.body.innerText;
-          const countryLabel = /^(?:(?:Страна(?:\/регион)?|Country(?:\/region)?|Где показано|Shown in|Местоположение|Location|Регион|Region|Ел)\s*[:：]?\s*)?(?:Казахстан|Kazakhstan|Қазақстан)\s*[▼⌄▾]?$/i;
-          const countryVerified = [...document.querySelectorAll<HTMLElement>("button, [role='button'], [role='combobox'], select, material-button, mat-select, region-filter, location-filter")]
-            .filter((element) => element.getClientRects().length > 0 && !element.closest("[role='listbox'], [role='menu'], [role='option']"))
-            .some((element) => {
-              const values = element instanceof HTMLSelectElement ? [...element.selectedOptions].map((option) => option.textContent ?? "") :
-                [element.innerText, element.getAttribute("aria-label") ?? "", ...[...element.querySelectorAll(".button-text")].map((child) => child.textContent ?? "")];
-              return values.some((value) => countryLabel.test(value.replace(/\s+/g, " ").trim()));
-            });
-          const records: { id: string; url: string; text: string; advertiserId: string; advertiserName?: string; destinationUrls: string[];
-            firstShownAt?: string; lastShownAt?: string; provenance: { sourceUrl: string; locator: string; quote: string } }[] = [];
-          const challenge = /captcha|провер[а-я]*.{0,20}человек|verify.{0,20}human/i.test(text);
-          const authentication = /\/(?:login|checkpoint)(?:\/|$)/.test(location.pathname) || /(?:Log in|Sign in) to continue|Войдите, чтобы продолжить/i.test(text);
-          const consent = [...document.querySelectorAll("[role='dialog']")].some((element) => /cookies|файлы cookie|файлов cookie/i.test(element.textContent ?? ""));
-          const links = [...document.querySelectorAll<HTMLAnchorElement>("a[href]")];
-          const candidates: { url: URL; anchor: HTMLAnchorElement | null }[] = [];
-          if (isAdvertisement && !challenge && !authentication && !consent) {
-            for (const anchor of links) {
-              try { candidates.push({ url: new URL(anchor.href), anchor }); } catch { /* Non-URL href. */ }
-            }
-            // Creative detail pages need not contain a link to themselves.
-            candidates.push({ url: new URL(location.href), anchor: null });
-          }
-          const seen = new Set<string>();
-          for (const { url, anchor } of candidates) {
-            const google = url.hostname === "adstransparency.google.com" ? url.pathname.match(/^\/advertiser\/([^/]+)\/creative\/([^/]+)\/?$/) : null;
-            const metaId = /^(?:www\.)?facebook\.com$/.test(url.hostname) && url.pathname === "/ads/library/" ? url.searchParams.get("id") : null;
-            if (!google && !metaId) continue;
-            const id = google?.[2] ?? metaId!;
-            if (seen.has(id)) continue;
-            let card: HTMLElement;
-            if (anchor) {
-              card = anchor;
-              for (let depth = 0; depth < 7 && card.parentElement; depth += 1) {
-                const parent = card.parentElement;
-                if (parent.innerText.length > 18_000) break;
-                const cardIds = new Set([...parent.querySelectorAll<HTMLAnchorElement>("a[href]")].flatMap((link) => {
-                  const creative = link.hostname === "adstransparency.google.com" ? link.pathname.match(/^\/advertiser\/[^/]+\/creative\/([^/]+)\/?$/)?.[1] :
-                    /^(?:www\.)?facebook\.com$/.test(link.hostname) && link.pathname === "/ads/library/" ? new URL(link.href).searchParams.get("id") : null;
-                  return creative ? [creative] : [];
-                }));
-                if (cardIds.size > 1) break;
-                card = parent;
-                if (/(?:Library ID|ID в Библиотеке|Идентификатор библиотеки|Started running|First shown|Начало показа|Первый показ|Last shown|Последний показ)/i.test(card.innerText)) break;
-              }
-            } else {
-              card = document.querySelector<HTMLElement>("creative-details") ?? document.querySelector<HTMLElement>("creative-detail") ??
-                document.querySelector<HTMLElement>("[role='dialog']") ?? document.querySelector<HTMLElement>("main, [role='main']") ?? document.body;
-              // A generic library shell or error page at a creative URL is not a captured ad.
-              if (!/(?:Library ID|ID в Библиотеке|Идентификатор библиотеки|Started running|First shown|Начало показа|Первый показ|Last shown|Последний показ|Advertiser|Рекламодатель)/i.test(card.innerText)) continue;
-            }
-            const ignoredText = new Set([...card.querySelectorAll<HTMLElement>("material-icon, svg, footer, nav, [role='navigation']")]
-              .flatMap((element) => (element.innerText ?? "").split("\n").map((line) => line.trim()).filter(Boolean)));
-            const cardText = card.innerText.split("\n").filter((line) => !ignoredText.has(line.trim())).join("\n").trim();
-            if (!cardText) continue;
-            seen.add(id);
-            const cardLinks = [...card.querySelectorAll<HTMLAnchorElement>("a[href]")].filter((link) => !link.closest("footer, nav, [role='navigation']"));
-            const advertiser = cardLinks.find((link) => google ? link.hostname === "adstransparency.google.com" && link.pathname.replace(/\/$/, "") === `/advertiser/${google[1]}` :
-              /^(?:www\.)?facebook\.com$/.test(link.hostname) && !/^\/(?:ads|login|l\.php|share|sharer|help|privacy|policies)(?:\/|\.|$)/.test(link.pathname));
-            const advertiserUrl = advertiser ? new URL(advertiser.href) : undefined;
-            const advertiserName = advertiser?.innerText.trim() || (google ? card.querySelector(".advertiser-name, .advertiser-title")?.textContent?.trim() : undefined);
-            // A vanity slug is not evidence of a Facebook Page ID.
-            const metaPageId = advertiserUrl?.searchParams.get("id") ?? advertiserUrl?.pathname.match(/\/pages\/[^/]+\/(\d+)\/?$/)?.[1] ??
-              cardLinks.map((link) => new URL(link.href).searchParams.get("view_all_page_id")).find((value) => value && /^\d+$/.test(value)) ?? "";
-            const advertiserId = google?.[1] ?? (/^\d+$/.test(metaPageId) ? metaPageId : "");
-            const destinations = cardLinks.flatMap((link) => {
-              let destination = link.href;
-              if (/^(?:www\.|l\.)?facebook\.com$/.test(link.hostname) && link.pathname === "/l.php") destination = new URL(link.href).searchParams.get("u") ?? "";
-              try {
-                const target = new URL(destination);
-                return /^https?:$/.test(target.protocol) && !/^(?:(?:www|l)\.)?facebook\.com$/.test(target.hostname) &&
-                  !/^(?:adstransparency|support|accounts)\.google\.com$/.test(target.hostname) ? [target.toString()] : [];
-              } catch { return []; }
-            });
-            const firstShownAt = cardText.match(/(?:Started running on|First shown|Начало показа рекламы|Начало показа|Первый показ)\s*:?\s*([^\n]{4,80})/i)?.[1]?.trim();
-            const lastShownAt = cardText.match(/(?:Last shown|Последний показ)\s*:?\s*([^\n]{4,80})/i)?.[1]?.trim();
-            records.push({ id, url: url.toString(), text: cardText, advertiserId, ...(advertiserName ? { advertiserName } : {}),
-              destinationUrls: [...new Set(destinations)], ...(firstShownAt ? { firstShownAt } : {}), ...(lastShownAt ? { lastShownAt } : {}),
-              provenance: { sourceUrl: location.href, locator: anchor ? `html:a[href='${anchor.getAttribute("href")}']` : "html:creative-detail", quote: cardText } });
-            if (records.length >= 100) break;
-          }
-          return { countryVerified, records, readableText: text.trim(),
-            emptyResultsVerified: /(?:^|\n)\s*(?:No (?:ads|results) (?:found|match[^\n]*)|No ads to show|Ничего не найдено|Объявления не найдены|По вашему запросу (?:ничего|объявлений) не найдено)\s*[.!]?\s*(?:\n|$)/i.test(text),
-            challenge, authentication, consent };
-        }, advertisement);
+        const captured = await page.evaluate(extractAdvertisingPage, advertisement);
         const frameSnapshots: { url: string; html: string; text: string; destinationUrls: string[] }[] = [];
         let visualSnapshot: { mediaType: string; base64: string; ocrText: string; languages: string } | undefined;
         let extractionAction: string | undefined;
         if (googleDetail && captured.records.length && !captured.challenge && !captured.authentication && !captured.consent &&
-          hosts.includes("displayads-formats.googleusercontent.com")) {
+          (hosts.includes("displayads-formats.googleusercontent.com") || hosts.includes("tpc.googlesyndication.com"))) {
           await page.waitForFunction(() => [...document.querySelectorAll<HTMLElement>("creative .creative-container:not(.hidden-in-dom)")].some((element) => element.getClientRects().length > 0),
             undefined, { timeout: Math.min(8_000, input.timeoutMs) }).catch((error: unknown) => {
             if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
@@ -343,7 +532,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
               record.provenance = { ...record.provenance, locator: `${record.provenance.locator}/frame-dom`, quote: record.text };
             }
           }
-          if (options.ocr && frameSnapshots.length) {
+          if (options.ocr) {
             try {
               const creative = page.locator("creative-details creative .creative-container:not(.hidden-in-dom):visible").first();
               const png = await creative.screenshot({ type: "png", animations: "disabled", timeout: 8_000 });
@@ -371,29 +560,40 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
           }
         }
         signal.throwIfAborted();
-        const html = `${await page.content()}${frameSnapshots.length || visualSnapshot ? `\n<script type="application/json" data-saq-captured-frames>${JSON.stringify({ frames: frameSnapshots, visual: visualSnapshot ?? null }).replace(/</g, "\\u003c")}</script>` : ""}`;
+        const html = `${await page.content()}${advertiserSearch ? `\n<script type="application/json" data-saq-advertiser-search>${JSON.stringify({ ...advertiserSearch, response: advertiserSearchResponse }).replace(/</g, "\\u003c")}</script>` : ""}${frameSnapshots.length || visualSnapshot ? `\n<script type="application/json" data-saq-captured-frames>${JSON.stringify({ frames: frameSnapshots, visual: visualSnapshot ?? null }).replace(/</g, "\\u003c")}</script>` : ""}`;
         if (Buffer.byteLength(html) > Math.min(8 * 1024 * 1024, input.maxBytes)) throw new Error("Browser HTML exceeds capture byte limit");
-        const access = captured.challenge ? sourceAccess("needs_user_action", "Источник запросил CAPTCHA или проверку человека; обход не выполняется.") :
-          captured.authentication ? sourceAccess("needs_authentication", "Источник запросил вход; личная сессия не подключается.") :
-          captured.consent ? sourceAccess("needs_user_action", "Источник запросил действие с условиями cookie; автоматическое согласие не выполняется.") :
-          primaryAccess?.status !== "available" ? primaryAccess ?? sourceAccess("error", "Статус основной страницы не подтвержден.") :
-          resourceAccess ?? (resourceLimit ? sourceAccess("needs_user_action", "Достигнут лимит браузерных ресурсов; выдача не считается полной.") :
+        const verifiedCards = advertisement && captured.countryVerified && captured.records.length > 0;
+        const currentPrimaryAccess = primaryAccess ?? primaryAttemptAccess;
+        const gateStatus = { httpStatus: currentPrimaryAccess?.httpStatus, ...(currentPrimaryAccess?.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: currentPrimaryAccess.retryAfterSeconds }) };
+        const access = captured.challenge ? sourceAccess("needs_user_action", "Источник запросил CAPTCHA или проверку человека; обход не выполняется.", gateStatus) :
+          captured.authentication ? sourceAccess("needs_authentication", "Источник запросил вход; личная сессия не подключается.", gateStatus) :
+          captured.consent ? sourceAccess("needs_user_action", "Источник запросил действие с условиями cookie; автоматическое согласие не выполняется.", gateStatus) :
+          currentPrimaryAccess?.status !== "available" ? currentPrimaryAccess ?? sourceAccess("error", "Статус основной страницы не подтвержден.") :
+          resourceAccess && !verifiedCards ? resourceAccess : resourceLimit && !verifiedCards ? sourceAccess("needs_user_action", "Достигнут лимит браузерных ресурсов; выдача не считается полной.") :
           advertisement && !captured.records.length && !captured.emptyResultsVerified && pageErrors.length ?
             sourceAccess("error", `Публичный рекламный интерфейс не выполнил код: ${pageErrors.join("; ")}`) :
           !captured.readableText && blockedHosts.size ? sourceAccess("needs_configuration", `Материал не прочитан; страница запросила неразрешенные script/API-узлы: ${[...blockedHosts].sort().join(", ")}. Их доступ не расширяется автоматически.`) :
-          sourceAccess("available", "Публичная страница прочитана ограниченным браузером. Сессия и защищенная история не подключены.", { httpStatus: primaryAccess.httpStatus,
-            ...((blockedHosts.size || extractionAction) ? { action: [extractionAction, blockedHosts.size ? `Не загружены неразрешенные узлы: ${[...blockedHosts].sort().join(", ")}. Разрешения не расширяются автоматически.` : ""].filter(Boolean).join(" ") } : {}) }));
+          sourceAccess("available", "Публичная страница прочитана ограниченным браузером. Личная сессия и защищенная история не подключены.", { httpStatus: currentPrimaryAccess.httpStatus,
+            ...((resourceAccess || resourceLimit || blockedHosts.size || extractionAction) ? { action: [
+              resourceAccess ? `Часть ресурсов недоступна (${resourceAccess.status}${resourceAccess.httpStatus ? `, HTTP ${resourceAccess.httpStatus}` : ""}): ${resourceAccess.message} Сохранены только фактически прочитанные карточки.` : "",
+              resourceLimit ? "Достигнут лимит браузерных ресурсов; сохраненные карточки не являются полной выдачей." : "", extractionAction,
+              blockedHosts.size ? `Не загружены неразрешенные узлы: ${[...blockedHosts].sort().join(", ")}. Разрешения не расширяются автоматически.` : "",
+            ].filter(Boolean).join(" ") } : {}) });
         const verifiedFilters: Record<string, string> = captured.countryVerified ? { country: "KZ" } : {};
-        return { finalUrl: page.url(), html, capturedAt: new Date().toISOString(), verifiedFilters, records: captured.records, emptyResultsVerified: captured.emptyResultsVerified, access };
+        return { finalUrl: page.url(), html, capturedAt: new Date().toISOString(), verifiedFilters, records: captured.records,
+          ...(advertiserSearch ? { advertiserSearch } : {}), emptyResultsVerified: captured.emptyResultsVerified, access };
       } catch (error) {
+        const failedAccess = primaryAttemptAccess?.status !== "available" ? primaryAttemptAccess : primaryAccess?.status !== "available" ? primaryAccess : undefined;
         return { finalUrl: target.toString(), html: "", capturedAt: new Date().toISOString(), verifiedFilters: {}, records: [],
-          access: primaryAccess && primaryAccess.status !== "available" ? primaryAccess :
+          access: failedAccess ??
             sourceAccess(/executable.*exist|browser.*install|ENOENT/i.test(String(error)) ? "needs_configuration" : signal.aborted ? "unavailable" : "error",
               `Браузерный доступ не выполнен: ${error instanceof Error ? error.message : "неизвестная ошибка"}`,
               { action: "Проверить отдельный Chromium и доступ источника. Личные профили не подключаются; для закрытых материалов использовать разрешенный импорт." }) };
       } finally {
         if (closeOnAbort) signal.removeEventListener("abort", closeOnAbort);
-        await browser?.close();
+        lifetime.abort();
+        try { await Promise.allSettled(activeRoutes); }
+        finally { await browser?.close(); }
       }
     },
   };

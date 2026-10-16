@@ -7,6 +7,7 @@ import { decodeText } from "../extraction.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "../entity-match.js";
 import { publicFactualProjection } from "./page.js";
 import { extractAdvertisementImageCandidates } from "../image-candidates.js";
+import { findDirectPaymentOffer } from "../../../analysis-contracts/src/offer-factors.js";
 import type { BrowserAdvertisement, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAdapter, SourceDate, SourceRecord } from "../types.js";
 
 const advertisementSchema: z.ZodType<BrowserAdvertisement> = z.object({
@@ -17,11 +18,16 @@ const advertisementSchema: z.ZodType<BrowserAdvertisement> = z.object({
     page: z.number().int().positive().optional(), bounds: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional() }),
 });
 const kzFiltersSchema = z.object({ country: z.literal("KZ") });
+const advertiserSearchSchema = z.object({ query: z.string().min(1).max(200), candidateCount: z.number().int().min(0).max(10),
+  selectedAdvertiserId: z.string().regex(/^AR\d{1,30}$/).optional() });
 const MONTH_ABBREVIATIONS: Record<string, string> = { янв: "января", февр: "февраля", мар: "марта", апр: "апреля", июн: "июня", июл: "июля", авг: "августа", сен: "сентября", сент: "сентября", окт: "октября", нояб: "ноября", дек: "декабря" };
+const ENGLISH_AD_MONTHS: Record<string, string> = { jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06", jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12" };
 
 function parseAdvertisingDate(value: string) {
-  const normalized = value.replace(/\s/gu, " ").replace(/(^|\s)([а-яё]+)\.(?=\s+\d{4})/giu,
-    (match: string, prefix: string, month: string) => MONTH_ABBREVIATIONS[month.toLowerCase()] ? `${prefix}${MONTH_ABBREVIATIONS[month.toLowerCase()]}` : match);
+  const normalized = value.replace(/\s/gu, " ").replace(/(^|\s)([а-яё]+)\.?(?=\s+\d{4})/giu,
+    (match: string, prefix: string, month: string) => MONTH_ABBREVIATIONS[month.toLowerCase()] ? `${prefix}${MONTH_ABBREVIATIONS[month.toLowerCase()]}` : match)
+    .replace(/^(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.? (\d{1,2}),? (\d{4})$/i,
+      (_match: string, month: string, day: string, year: string) => `${year}-${ENGLISH_AD_MONTHS[month.slice(0, 3).toLowerCase()]}-${day.padStart(2, "0")}`);
   return parseSourceDate(normalized);
 }
 
@@ -142,7 +148,29 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         failedDiscovery(sourceAccess("unsupported", "Meta Ads Library API неприменим к Google; открытый API KZ-рекламы Google не подтвержден.", { action: accessInstructions }), coverage);
       if (!context.browser) return failedDiscovery(sourceAccess("needs_configuration", "Не настроен отдельный разрешенный браузер.", { action: `Установить отдельный Chromium и подключить createPlaywrightBrowserBridge; для диагностической команды задать CONNECTOR_BROWSER=true. ${accessInstructions}` }), coverage);
       if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
+      if (!meta && !input.url && !input.domain && !input.advertiserId && !input.query?.trim() &&
+        input.externalIds?.domain === undefined && input.externalIds?.advertiserId === undefined &&
+        Array.isArray(context.settings?.targetDomains) && context.settings.targetDomains.length) {
+        try {
+          const domains = [...new Set(z.array(z.string()).max(200).parse(context.settings.targetDomains).map(advertiserDomain))].sort();
+          const scope = sha256(JSON.stringify({ projectId: input.target?.projectId ?? null, companyId: input.target?.companyId ?? null }));
+          const domainSet = sha256(JSON.stringify(domains));
+          let index = 0;
+          if (input.cursor) {
+            if (input.cursor.length > 512) throw new Error("Курсор сайтов превышает лимит.");
+            const cursor = z.object({ scope: z.string().length(64), domainSet: z.string().length(64), index: z.number().int().min(0).max(199) })
+              .strict().parse(JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8")));
+            if (cursor.scope !== scope) throw new Error("Курсор сайтов относится к другому ЖК или компании.");
+            if (cursor.domainSet === domainSet) index = cursor.index;
+          }
+          if (index >= domains.length) throw new Error("Курсор сайтов выходит за пределы подтверждённого списка.");
+          const result = await this.discover({ ...input, domain: domains[index], cursor: undefined }, context);
+          return { ...result, ...(result.access.status === "available" && index + 1 < domains.length ?
+            { nextCursor: Buffer.from(JSON.stringify({ scope, domainSet, index: index + 1 })).toString("base64url") } : {}) };
+        } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Ошибка подтверждённых сайтов."), coverage); }
+      }
       let url: URL;
+      let advertiserQuery: string | undefined;
       try {
         const selectedAdvertiser = input.advertiserId ?? (input.externalIds?.advertiserId !== undefined ? String(input.externalIds.advertiserId) : undefined);
         const domain = input.domain ?? (input.externalIds?.domain !== undefined ? String(input.externalIds.domain) : undefined);
@@ -157,10 +185,14 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         } else if (meta && input.query?.trim()) {
           url = new URL("https://www.facebook.com/ads/library/");
           url.search = new URLSearchParams({ active_status: "active", ad_type: "all", country: "KZ", q: input.query.trim(), search_type: "keyword_unordered" }).toString();
-        } else if (!meta && (domain || context.confirmedDomains?.length === 1)) {
+        } else if (!meta && (domain || !input.query?.trim() && context.confirmedDomains?.length === 1)) {
           url = new URL("https://adstransparency.google.com/");
           url.search = new URLSearchParams({ region: "KZ", domain: advertiserDomain(domain ?? context.confirmedDomains![0]!) }).toString();
-        } else return failedDiscovery(sourceAccess("needs_configuration", meta ? "Укажите поисковую фразу, подтвержденный ID рекламодателя или проверенный URL Meta." : "Укажите подтвержденный домен, ID рекламодателя или URL Google."), coverage);
+        } else if (!meta && (input.query?.trim() || input.target?.developerNames?.[0]?.trim() || input.target?.projectName?.trim())) {
+          advertiserQuery = (input.query ?? input.target?.developerNames?.[0] ?? input.target?.projectName)!.trim();
+          if (!advertiserQuery || advertiserQuery.length > 200 || /[\u0000-\u001f]/.test(advertiserQuery)) throw new Error("Нужно имя рекламодателя длиной до 200 символов.");
+          url = new URL("https://adstransparency.google.com/?region=KZ");
+        } else return failedDiscovery(sourceAccess("needs_configuration", meta ? "Укажите поисковую фразу, подтвержденный ID рекламодателя или проверенный URL Meta." : "Укажите название, подтвержденный домен, ID рекламодателя или URL Google."), coverage);
         countryUrl(url.toString());
         const urlAdvertiser = meta ? url.searchParams.get("view_all_page_id") : url.pathname.match(/^\/advertiser\/([^/]+)(?:\/|$)/)?.[1];
         const urlDomain = !meta ? url.searchParams.get("domain") : null;
@@ -169,14 +201,22 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           return failedDiscovery(sourceAccess("needs_configuration", "Домен поиска не подтвержден в confirmedDomains."), coverage);
         }
         if ((selectedAdvertiser && urlAdvertiser !== selectedAdvertiser) || (domain && advertiserDomain(urlDomain ?? "") !== advertiserDomain(domain)) || (meta && input.query !== undefined && url.searchParams.get("q") !== input.query.trim())) throw new Error("URL не совпадает с выбранным поиском, рекламодателем или доменом.");
-        if (meta ? !urlAdvertiser && !url.searchParams.get("q")?.trim() && !url.searchParams.get("id") : !urlAdvertiser && !urlDomain) {
+        if (meta ? !urlAdvertiser && !url.searchParams.get("q")?.trim() && !url.searchParams.get("id") : !urlAdvertiser && !urlDomain && !advertiserQuery) {
           return failedDiscovery(sourceAccess("needs_configuration", "Нужен конкретный поиск, домен или рекламодатель, а не общая страница библиотеки."), coverage);
         }
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Недопустимый рекламный URL."), coverage); }
       try {
-        const capture = await context.browser.capture({ url: url.toString(), purpose: "advertisement", maxBytes: 8 * 1024 * 1024, timeoutMs: 45_000, signal: context.signal });
-        if (capture.access.status !== "available") return failedDiscovery({ ...capture.access, action: capture.access.action ?? accessInstructions }, coverage);
+        const capture = await context.browser.capture({ url: url.toString(), purpose: "advertisement", maxBytes: 8 * 1024 * 1024, timeoutMs: 45_000, signal: context.signal,
+          ...(advertiserQuery ? { advertiserQuery } : {}) });
+        if (capture.access.status !== "available") return failedDiscovery({ ...capture.access,
+          message: `${meta ? "Meta Ads Library" : "Google Ads Transparency"}: ${capture.access.message} Автоматическая выдача KZ не прочитана; количество и принадлежность объявлений не установлены.`,
+          action: capture.access.action ?? accessInstructions }, coverage);
         const finalUrl = countryUrl(capture.finalUrl);
+        const advertiserSearch = advertiserQuery ? advertiserSearchSchema.parse(capture.advertiserSearch) : undefined;
+        if (advertiserSearch && (advertiserSearch.query !== advertiserQuery ||
+          (advertiserSearch.selectedAdvertiserId ? finalUrl.pathname !== `/advertiser/${advertiserSearch.selectedAdvertiserId}` && finalUrl.pathname !== `/advertiser/${advertiserSearch.selectedAdvertiserId}/` :
+            advertiserSearch.candidateCount !== 0 || finalUrl.pathname !== "/" || !capture.emptyResultsVerified) ||
+          advertiserSearch.candidateCount === 0 && !!advertiserSearch.selectedAdvertiserId)) throw new Error("Источник не подтвердил выбранный поиск рекламодателя.");
         for (const key of meta ? ["q", "view_all_page_id", "id"] : ["domain"]) {
           if (url.searchParams.has(key) && finalUrl.searchParams.get(key) !== url.searchParams.get(key)) throw new Error("Источник изменил выбранный поиск; выдача не подтверждена.");
         }
@@ -186,14 +226,15 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         if (!capture.records?.length && !capture.emptyResultsVerified) return failedDiscovery(sourceAccess("needs_user_action", "Страница открыта, но ни карточки, ни явное сообщение об отсутствии результатов не распознаны. Доступ к рекламной выдаче не подтвержден.", { action: accessInstructions }), coverage);
         const document: FetchedDocument = { body: new TextEncoder().encode(capture.html), url: capture.finalUrl, requestedUrl: url.toString(),
           contentType: "text/html", fetchedAt: capture.capturedAt, status: capture.access.httpStatus ?? 200, headers: {} };
-        const selectedAdvertiser = meta ? url.searchParams.get("view_all_page_id") : url.pathname.match(/^\/advertiser\/([^/]+)(?:\/|$)/)?.[1];
+        const selectedAdvertiser = meta ? url.searchParams.get("view_all_page_id") : finalUrl.pathname.match(/^\/advertiser\/([^/]+)(?:\/|$)/)?.[1];
         const advertisements = (capture.records ?? []).map(readAdvertisement);
         if (selectedAdvertiser && advertisements.some((advertisement) => advertisement.advertiserId !== selectedAdvertiser)) throw new Error("Карточки не подтверждают выбранного рекламодателя.");
         const selectedAd = meta ? url.searchParams.get("id") : url.pathname.match(/\/creative\/([^/]+)\/?$/)?.[1];
         if (selectedAd && advertisements.some((advertisement) => advertisement.id !== selectedAd)) throw new Error("Источник показал другую рекламную карточку.");
         const records = advertisements.slice(0, Math.max(1, Math.min(100, input.limit ?? 25))).map((advertisement): SourceRecord => {
-          return { externalId: advertisement.id, url: advertisement.url, kind: "advertisement", title: advertisement.text.slice(0, 120) || `${advertisement.advertiserName ?? "Рекламодатель"}, ${advertisement.id}`,
-            data: { advertisement, target: input.target, transport: "browser", captureLimitations: capture.access.action ?? null, verifiedFilters: capture.verifiedFilters }, document };
+          return { externalId: advertisement.id, url: advertisement.url, kind: "advertisement", title: `${meta ? "Meta Ads Library" : "Google Ads Transparency"} — объявление ${advertisement.id}`,
+            data: { advertisement, target: input.target, transport: "browser", captureLimitations: capture.access.action ?? null, verifiedFilters: capture.verifiedFilters,
+              ...(advertiserSearch ? { advertiserSearch } : {}) }, document };
         });
         if (!meta && !selectedAd && context.settings?.fetchCreativeDetails !== false) {
           for (let index = 0; index < records.length; index += 1) {
@@ -205,7 +246,11 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
             else record.data = { ...record.data, creativeDetailAccess: detail.access };
           }
         }
-        return { access: sourceAccess("available", records.length ? "Доступные карточки рекламы прочитаны." : "Источник явно сообщил об отсутствии результатов для выбранного поиска; отсутствие рекламы вне этой выдачи не установлено.", { checkedAt: capture.capturedAt }), records, coverage };
+        const resultCoverage = advertiserSearch ? { ...coverage, limitations: [...coverage.limitations,
+          `Поиск по имени проверяет только первый аккаунт из ${advertiserSearch.candidateCount} кандидатов; остальные аккаунты и принадлежность компании не подтверждены.`] } : coverage;
+        return { access: sourceAccess("available", records.length ? "Доступные карточки рекламы прочитаны." :
+          advertiserSearch && !advertiserSearch.selectedAdvertiserId ? "Источник явно сообщил, что рекламодатели по выбранному имени не найдены; отсутствие рекламы не установлено." :
+            "Источник явно сообщил об отсутствии результатов для выбранного поиска; отсутствие рекламы вне этой выдачи не установлено.", { checkedAt: capture.capturedAt }), records, coverage: resultCoverage };
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Ошибка браузерного доступа."), coverage); }
     },
     async fetch(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {
@@ -274,9 +319,12 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       dates.push(...extractedFacts.dates.filter((date) => !dates.some((existing) => existing.kind === date.kind && existing.value === date.value)));
       const format = text.match(/(?:^|\n)(?:Формат|Format)\s*:\s*([^\n]+)/i)?.[1] ?? null;
       const publicName = advertisement.advertiserName && /(?:Товарищество с ограниченной ответственностью|(?:^|[\s"«])(?:ТОО|ЖШС|НАО|АО|АҚ|LLP|JSC)(?:\s|["»]))/iu.test(advertisement.advertiserName) ? advertisement.advertiserName : null;
+      const paymentOffer = findDirectPaymentOffer(text);
       const publicFacts = publicFactualProjection({ sourceUrl: advertisement.url, text, dates, participants: extractedFacts.participants,
         fields: { creativeId: advertisement.id, advertiserId: advertisement.advertiserId, advertiserName: publicName, country: "KZ", format,
           identityVerification: identityConfirmed ? "confirmed_account" : "candidate",
+          ...(paymentOffer ? { paymentOffer: { quote: paymentOffer.quote, provenance: { sourceUrl: advertisement.url,
+            locator: `${advertisement.provenance.locator}/text:offset:${paymentOffer.start}-${paymentOffer.end}`, quote: paymentOffer.quote } } } : {}),
           destinations: advertisement.destinationUrls.map((value) => { const url = new URL(value); return `${url.origin}${url.pathname}`; }).filter((value) => !/(?:\d[\s()-]*){10,}/.test(value)) } });
       const frameText = advertisement.provenance.locator.includes("/frame-dom");
       const ocrText = advertisement.provenance.locator.includes("/ocr:tesseract");
@@ -288,21 +336,23 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         destinations: [...advertisement.destinationUrls].sort(), firstShownAt: advertisement.firstShownAt ?? null, lastShownAt: advertisement.lastShownAt ?? null,
         dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), ...(apiAd ? { apiFields: apiAd } : {}) };
       const target = sourceTargetFromRecord(fetched.record);
-      return { sourceId: id, externalId: advertisement.id, url: advertisement.url, title: fetched.record.title ?? advertisement.id,
-        kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "advertising-3", text,
+      return { sourceId: id, externalId: advertisement.id, url: advertisement.url, title: fetched.record.title ?? `${meta ? "Meta Ads Library" : "Google Ads Transparency"} — объявление ${advertisement.id}`,
+        kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "advertising-5", text,
         pages: [{ number: 1, text, fragments: text ? [{ text, start: 0, end: text.length, locator: advertisement.provenance.locator }] : [] }],
         extractionStatus: text && !metadataOnly ? "ready" : "partial", dates, participants: extractedFacts.participants, geometries: [], provenance: [advertisement.provenance],
         imageCandidates: apiAd ? [] : extractAdvertisementImageCandidates(decodeText(fetched.document.body), fetched.document.url, advertisement),
         ...(target ? { identity: matchSourceTarget(`${text}\n\n${advertisement.advertiserName ?? ""}`, target, advertisement.url, "publication") } : {}),
         metadata: { ...semantic, ...publicFacts, sourceUrl: fetched.document.url, adUrl: advertisement.url, format, identityVerification: identityConfirmed ? "confirmed_account" : "candidate", verifiedFilters: fetched.record.data?.verifiedFilters,
           target: target ?? null, transport: apiAd ? "meta-library-api" : "browser", destinationStatus: advertisement.destinationUrls.length ? "disclosed" : "not_disclosed",
+          ...(fetched.record.data?.advertiserSearch ? { advertiserSearch: advertiserSearchSchema.parse(fetched.record.data.advertiserSearch) } : {}),
           creativeTextStatus: metadataOnly ? "not_extracted" : ocrText ? "ocr_frame_text" : payloadText ? "preview_payload_text" : frameText ? "frame_dom_text" : "source_text",
           ...(!meta ? { videoTranscript: false } : {}), ...(ocrText ? { ocrEngine: "tesseract" } : {}), creativeDetailAccess: detailAccess.success ? detailAccess.data : null, captureLimitations,
           aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: context?.permissions?.publicDisplay === true, fullArchive: false },
-        warnings: [...coverage.limitations, ...(apiAd ? [META_API_LIMITATION] : []), ...(!identityConfirmed ? ["Рекламодатель не сопоставлен с подтвержденным ID; автоматическая привязка к компании или ЖК запрещена."] : []),
+        warnings: [...coverage.limitations, ...(apiAd ? [META_API_LIMITATION] : []), ...(!identityConfirmed ? ["ID рекламодателя не подтвержден: его имя и ID сами по себе не подтверждают связь с компанией или ЖК. Текстовая привязка материала проверяется отдельно."] : []),
           ...(metadataOnly ? ["Извлечены поля библиотеки; текст медийного креатива не получен. Для разрешенного Google preview нужны source-specific browser.resourceHosts: displayads-formats.googleusercontent.com и tpc.googlesyndication.com; дополнительные узлы не разрешаются автоматически."] : []),
           ...(ocrText ? ["OCR относится только к видимому кадру/постеру креатива; полное видео и звук не расшифрованы."] : []),
           ...(captureLimitations ? [captureLimitations] : []),
+          ...(fetched.record.data?.advertiserSearch ? ["Поиск по имени ограничен первым найденным аккаунтом и не устанавливает принадлежность остальных аккаунтов."] : []),
           ...(detailAccess.success ? [`Детальная карточка недоступна (${detailAccess.data.status}): ${detailAccess.data.message}`] : []),
           ...([advertisement.firstShownAt, advertisement.lastShownAt].some((value) => value && !parseAdvertisingDate(value)) ? ["Дата показа сохранена дословно, но не распознана; дата получения ее не заменяет."] : []),
           ...(!text ? ["Текст креатива недоступен; содержание изображения не выдумывается."] : [])] };

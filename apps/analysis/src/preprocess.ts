@@ -5,7 +5,7 @@ import type { AnalysisContext, AnalysisLimits, EvidenceCitation, EvidenceFragmen
 import { retrieveLegalChunks } from "./legal.js";
 import { TesseractOcrEngine } from "./ocr.js";
 import type { OcrEngine } from "./ocr.js";
-import { redactSensitiveText } from "./privacy.js";
+import { redactSensitiveText } from "../../../packages/analysis-contracts/src/validation.js";
 
 export async function preprocessDocument(input: ExtractDocumentInput & { materialId: string; sourceVersionId: string }, ocr: OcrEngine = new TesseractOcrEngine()): Promise<{ extraction: DocumentExtraction; evidence: EvidenceFragment[]; configurationIssue: string | null }> {
   const extraction = await extractDocument(input);
@@ -68,12 +68,8 @@ export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits
   const facts: PreparedFact[] = [];
   const warnings: string[] = [];
   const validSourceIds = new Set(context.sourceVersions.filter((version) => version.identityStatus === "verified").map((version) => version.id));
-  const previousSourceIds = new Set(context.previousReport?.source_versions ?? []);
-  const changedSourceIds = new Set(context.sourceVersions.filter((version) => !previousSourceIds.has(version.id)).map((version) => version.id));
-  // Aggregates reuse validated dependency findings; literal terms are only needed here for legal retrieval.
-  const preparationEvidence = materialInput || context.legalChunks.length
-    ? context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId) && (!changedSourceIds.size || changedSourceIds.has(fragment.sourceVersionId)))
-    : [];
+  const publicEvidence = context.evidence.filter(fragment => validSourceIds.has(fragment.sourceVersionId));
+  const preparationEvidence = materialInput || context.legalChunks.length ? publicEvidence : [];
   for (const fragment of preparationEvidence) {
     const parsed = extractStructuredFacts({ text: fragment.text, pages: [{ number: fragment.page ?? 1, text: fragment.text, fragments: [] }] });
     const cite = (quote: string): EvidenceCitation | null => {
@@ -101,28 +97,31 @@ export function prepareAnalysis(context: AnalysisContext, limits: AnalysisLimits
   const excerpts: EvidenceFragment[] = [];
   let characters = 0;
   const relevantIds = new Set(materialInput ? facts.map((fact) => fact.evidence.evidenceId) : []);
-  const ordered = materialInput ? [...preparationEvidence].sort((left, right) => Number(relevantIds.has(right.id)) - Number(relevantIds.has(left.id)) || left.id.localeCompare(right.id)) : [];
+  const ordered = [...publicEvidence].sort((left, right) => Number(relevantIds.has(right.id)) - Number(relevantIds.has(left.id)) || left.id.localeCompare(right.id));
+  const sourceCharacters = new Map<string, number>();
+  const sourceLimit = materialInput ? limits.maxMaterialCharacters : Math.floor(limits.maxMaterialCharacters / Math.max(1, new Set(publicEvidence.map(fragment => fragment.sourceVersionId)).size));
   for (const fragment of ordered) {
-    if (!validSourceIds.has(fragment.sourceVersionId)) continue;
-    const remaining = limits.maxMaterialCharacters - characters;
-    if (remaining <= 0) break;
-    const text = redactSensitiveText(fragment.text.slice(0, Math.min(remaining, 10_000)), context.scope.companyBins);
+    const used = sourceCharacters.get(fragment.sourceVersionId) ?? 0;
+    const remaining = Math.min(limits.maxMaterialCharacters - characters, sourceLimit - used);
+    if (remaining <= 0) continue;
+    const text = redactSensitiveText(fragment.text, context.scope.companyBins).slice(0, Math.min(remaining, 10_000));
     excerpts.push({ ...fragment, text }); characters += text.length;
+    sourceCharacters.set(fragment.sourceVersionId, used + text.length);
   }
-  if (materialInput && excerpts.reduce((sum, fragment) => sum + fragment.text.length, 0) < context.evidence.filter((fragment) => validSourceIds.has(fragment.sourceVersionId)).reduce((sum, fragment) => sum + fragment.text.length, 0)) warnings.push("В первоначальный контекст включены выбранные фрагменты. Остальные страницы доступны только через ограниченный инструмент чтения; полнота не предполагается.");
+  if (characters < publicEvidence.reduce((sum, fragment) => sum + fragment.text.length, 0)) warnings.push("В первоначальный контекст включены выбранные фрагменты. Остальные страницы доступны через read_material; вывод о полноте зависит от прочитанных страниц.");
   const readingContexts: PreparedAnalysis["readingContexts"] = [];
-  // Aggregate findings already carry citations. Public evidence and full originals stay in context for read_material.
+  // Aggregates receive source facts, bounded excerpts and dependency reports; full originals remain readable on demand.
   for (const reading of materialInput ? context.readingContexts : []) {
-    if (!validSourceIds.has(reading.sourceVersionId) || (changedSourceIds.size && !changedSourceIds.has(reading.sourceVersionId))) continue;
+    if (!validSourceIds.has(reading.sourceVersionId)) continue;
     const remaining = Math.max(0, limits.maxMaterialCharacters - characters);
-    const text = redactSensitiveText(reading.text.slice(0, remaining), context.scope.companyBins);
+    const text = redactSensitiveText(reading.text, context.scope.companyBins).slice(0, remaining);
     readingContexts.push({ ...reading, text, truncated: text.length < reading.text.length });
     characters += text.length;
   }
   if (readingContexts.some(reading => reading.truncated)) warnings.push("Часть закрытого текста чтения не вошла в начальный контекст. Продолжение доступно через read_material с purpose=private_reading; короткая публичная цитата не определяет полноту статьи.");
   if (context.sourceVersions.some((version) => version.identityStatus !== "verified")) warnings.push("Сведения с неподтвержденной привязкой к объекту нельзя использовать как установленный факт.");
   if (context.sourceVersions.some((version) => version.extractionStatus !== "ready")) warnings.push("Извлечение части материалов неполное. Непрочитанное условие нельзя объявлять отсутствующим.");
-  const dates = [...new Set(context.sourceVersions.filter((version) => !changedSourceIds.size || changedSourceIds.has(version.id)).flatMap((version) => version.eventAt ? [version.eventAt] : version.issuedAt ? [version.issuedAt] : []))];
+  const dates = [...new Set(context.sourceVersions.flatMap((version) => version.eventAt ? [version.eventAt] : version.issuedAt ? [version.issuedAt] : []))];
   const query = facts.slice(0, 50).map((fact) => fact.value).join(" ") || context.materials.map((material) => material.title).join(" ");
   const relevantLaw: PreparedAnalysis["relevantLaw"] = [];
   for (const at of dates.slice(0, 20)) {

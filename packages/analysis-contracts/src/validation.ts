@@ -1,5 +1,17 @@
 import { reportSchema } from "./schema.js";
-import type { AnalysisContext, AnalysisReport, AnalysisScope, EvidenceCitation, EvidenceFragment, Finding, LegalChunk, LegalCitation, Subject } from "./types.js";
+import type { AnalysisContext, AnalysisReport, AnalysisScope, ArticleQuotationSelection, EvidenceCitation, EvidenceFragment, Finding, LegalChunk, LegalCitation, SourceReadingContext, Subject } from "./types.js";
+
+/** Snapshot values are JSON; object key order is not part of their meaning. */
+function sameJsonValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left)) return Array.isArray(right) && left.length === right.length && left.every((value, index) => sameJsonValue(value, right[index]));
+  if (Array.isArray(right)) return false;
+  const leftObject = left as Record<string, unknown>;
+  const rightObject = right as Record<string, unknown>;
+  const keys = Object.keys(leftObject);
+  return keys.length === Object.keys(rightObject).length && keys.every(key => Object.hasOwn(rightObject, key) && sameJsonValue(leftObject[key], rightObject[key]));
+}
 
 export class ReportValidationError extends Error {
   constructor(readonly issues: string[]) { super(`Report rejected: ${issues.join("; ")}`); this.name = "ReportValidationError"; }
@@ -10,6 +22,17 @@ function scopeWithin(inner: AnalysisScope, outer: AnalysisScope): boolean {
 }
 function sameScope(left: AnalysisScope, right: AnalysisScope): boolean {
   return scopeWithin(left, right) && scopeWithin(right, left);
+}
+/** Shared by generation and publication: narrower identities never broaden a source's claims. */
+export function sourceScopeIssues(scope: AnalysisScope, source: AnalysisContext["sourceVersions"][number]): string[] {
+  const verified = source.scope.projectId === null && scope.projectId !== null && source.subjects.some(subject => subject.type === "project" && subject.id === scope.projectId)
+    ? { ...source.scope, projectId: scope.projectId } : source.scope;
+  const issues: string[] = [];
+  if (!scopeWithin(scope, verified)) issues.push("source does not support the asserted block or company scope");
+  if (source.scope.partIds.length && !scope.partIds.length) issues.push("block evidence generalized to the whole project");
+  if (source.scope.companyBins.length && !scope.companyBins.length) issues.push("legal-entity evidence generalized to the entire brand");
+  if (source.scope.projectId && scope.projectId === null) issues.push("project-specific evidence generalized to the entire company");
+  return issues;
 }
 /** Date precision stays a range: a year is not silently converted into an exact event timestamp. */
 export function dateRange(value: string): [number, number] | null {
@@ -44,6 +67,7 @@ export function validateLegalCitation(citation: LegalCitation, chunks: readonly 
 function validateFinding(finding: Finding, context: AnalysisContext, issues: string[]): void {
   const prefix = finding.id;
   if (!sameSubject(finding.subject, context.subject)) issues.push(`${prefix}: subject mismatch`);
+  if (isOperationalReportText(`${finding.title}\n${finding.explanation}`)) issues.push(`${prefix}: technical request status is not a substantive finding`);
   if (finding.scope.projectId !== null && !context.projects.some(project => project.id === finding.scope.projectId)) issues.push(`${prefix}: project identity is not verified for this scope`);
   const referencedProjectScope = context.subject.type !== "project" && context.scope.projectId === null && finding.scope.projectId !== null && context.materials.some((material) => (context.subject.type !== "material" || material.id === context.subject.id) && material.projectIds.includes(finding.scope.projectId!));
   if (!scopeWithin(finding.scope, referencedProjectScope ? { ...context.scope, projectId: finding.scope.projectId } : context.scope)) issues.push(`${prefix}: scope exceeds the verified subject`);
@@ -58,16 +82,7 @@ function validateFinding(finding: Finding, context: AnalysisContext, issues: str
     if (error) { issues.push(`${prefix}: ${error}`); continue; }
     const source = context.sourceVersions.find((entry) => entry.id === citation.sourceVersionId);
     if (!source || source.identityStatus !== "verified" || !source.subjects.some((subject) => sameSubject(subject, context.subject))) issues.push(`${prefix}: evidence identity is not verified for this subject`);
-    else {
-      const verifiedSourceScope = source.scope.projectId === null && finding.scope.projectId !== null && source.subjects.some((subject) => subject.type === "project" && subject.id === finding.scope.projectId)
-        ? { ...source.scope, projectId: finding.scope.projectId }
-        : source.scope;
-      if (!scopeWithin(finding.scope, verifiedSourceScope)) issues.push(`${prefix}: source does not support the asserted block or company scope`);
-    }
-    // A part-specific source may not be generalized to the whole project.
-    if (source?.scope.partIds.length && finding.scope.partIds.length === 0) issues.push(`${prefix}: block evidence generalized to the whole project`);
-    if (source?.scope.companyBins.length && finding.scope.companyBins.length === 0) issues.push(`${prefix}: legal-entity evidence generalized to the entire brand`);
-    if (source?.scope.projectId && finding.scope.projectId === null) issues.push(`${prefix}: project-specific evidence generalized to the entire company`);
+    if (source) for (const issue of sourceScopeIssues(finding.scope, source)) issues.push(`${prefix}: ${issue}`);
   }
   for (const citation of finding.legal) {
     const error = validateLegalCitation(citation, context.legalChunks);
@@ -76,9 +91,42 @@ function validateFinding(finding: Finding, context: AnalysisContext, issues: str
   }
   if (finding.legal_conclusion && (finding.legal.length === 0 || finding.evidence.length === 0 || !finding.event_at)) issues.push(`${prefix}: legal conclusion requires material evidence, event date and applicable legal text`);
 }
-function hasSensitiveData(value: string, companyBins: readonly string[]): boolean {
-  const numericIds = value.match(/(?<!\d)\d{12}(?!\d)/g) ?? [];
-  return numericIds.some((id) => !companyBins.includes(id)) || /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(value) || /(?:\+7|8)[ ()-]*\d{3}[ ()-]*\d{3}[ ()-]*\d{2}[ ()-]*\d{2}(?!\d)/.test(value);
+export function redactSensitiveText(text: string, companyBins: readonly string[]): string {
+  return text.replace(/(?<!\d)\d{12}(?!\d)/g, (value) => companyBins.includes(value) ? value : "█".repeat(value.length))
+    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, (value) => "█".repeat(value.length))
+    .replace(/(?:\+7|8)[ ()-]*\d{3}[ ()-]*\d{3}[ ()-]*\d{2}[ ()-]*\d{2}(?!\d)/g, (value) => "█".repeat(value.length));
+}
+/** Machine payloads and parser locators are never quotations from an article. */
+export function isTechnicalSourceText(text: string): boolean {
+  return /^\s*[\[{]/u.test(text) || /<\/?[a-z][\w:-]*(?:\s[^<>]*)?>/iu.test(text)
+    || /(?:^|\n)\s*(?:json:|html:|text:offset:|window\.\w+\s*=|(?:GET|POST)\s+https?:)/iu.test(text)
+    || /(?:^|\n)\s*["'][^"'\n]+["']\s*:/u.test(text);
+}
+
+/** Transport success describes collection, not a building, company or legal advantage. */
+export function isOperationalReportText(text: string): boolean {
+  return /\bHTTP(?:\/[\d.]+)?\s+2\d\d\b|(?:код|статус)\s+(?:ответа|запроса|API|HTTP|результата(?:\s+проверки)?)\s*[:=—-]?\s*[«"']?(?:2\d\d|0+|1(?!\d)|ok\b|success\b)|\b(?:code|status|success)\b\s*["']?\s*[:=]\s*["']?(?:2\d\d|0+|1(?!\d)|true\b|ok\b|success\b)|успешн[\p{L}]*\s+(?:(?:обработк|выполнен)[\p{L}]*\s+)?(?:API[- ]?)?(?:запрос|ответ)|запрос[\p{L}\s]{0,50}(?:успешно|выполнен\s+без\s+ошибок)/iu.test(text);
+}
+
+/** Exact UTF-16 lineage and privacy are checked against the full original, before any clipping. */
+export function articleQuotationSpan(selection: ArticleQuotationSelection, reading: SourceReadingContext, companyBins: readonly string[]): { start: number; end: number } {
+  if (!reading.quotationPolicy || selection.materialId !== reading.materialId || selection.materialVersionId !== reading.materialVersionId
+    || selection.sourceVersionId !== reading.sourceVersionId || selection.extractionVersion !== reading.extractionVersion || selection.contentHash !== reading.contentHash)
+    throw new Error("Article quotation does not match its permitted source reading/version");
+  const quote = selection.quote;
+  if (quote !== quote.trim() || quote.length < 20 || quote.length > reading.quotationPolicy.maxCharacters || (quote.match(/\p{L}+/gu)?.length ?? 0) < 3)
+    throw new Error("Article quotation must be a short supporting passage within the character limit");
+  const start = reading.text.indexOf(quote);
+  if (start < 0) throw new Error("Article quotation is not an exact match in the saved source reading");
+  const end = start + quote.length;
+  const paragraphStart = reading.text.lastIndexOf("\n\n", start);
+  const paragraphEnd = reading.text.indexOf("\n\n", end);
+  const paragraph = reading.text.slice(paragraphStart < 0 ? 0 : paragraphStart + 2, paragraphEnd < 0 ? reading.text.length : paragraphEnd);
+  if (isTechnicalSourceText(reading.text) || isTechnicalSourceText(paragraph) || isTechnicalSourceText(quote) || /https?:\/\/|█/iu.test(quote))
+    throw new Error("Technical structured data is not an article quotation");
+  if (redactSensitiveText(reading.text, companyBins).slice(start, end) !== quote || redactSensitiveText(quote, companyBins) !== quote)
+    throw new Error("Article quotation includes non-public personal data");
+  return { start, end };
 }
 
 /** All checks run before a single publication transaction. The model never authorizes publication itself. */
@@ -92,6 +140,20 @@ export function validateReport(value: unknown, context: AnalysisContext): Analys
   const sourceIds = context.sourceVersions.map((entry) => entry.id).sort();
   if (JSON.stringify([...report.source_versions].sort()) !== JSON.stringify(sourceIds)) issues.push("report input versions differ from the immutable snapshot");
   if (report.observation_cutoff_at !== context.observationCutoffAt) issues.push("observation cutoff differs from the trusted snapshot");
+  if (!sameJsonValue(report.source_facts ?? [], context.sourceFacts ?? [])) issues.push("source facts differ from the trusted machine snapshot");
+  for (const fact of report.source_facts ?? []) {
+    const source = context.sourceVersions.find(source => source.id === fact.sourceVersionId && source.materialId === fact.materialId);
+    if (!source || source.identityStatus !== "verified" || !sameScope(fact.scope, source.scope)) issues.push("source fact identity or scope differs from its selected version");
+    const identifiers = ["cadastralId", "locationData.cadastral_number"].includes(fact.key) && /^[\d: -]+$/u.test(fact.value)
+      ? [...context.scope.companyBins, fact.value] : context.scope.companyBins;
+    if ([fact.value, ...fact.evidence.map(citation => citation.quote)].some(text => redactSensitiveText(text, identifiers) !== text)) issues.push("public source fact exposes personal identifiers or contacts");
+    for (const citation of fact.evidence) {
+      const error = validateEvidenceCitation(citation, context.evidence);
+      const fragment = context.evidence.find(fragment => fragment.id === citation.evidenceId);
+      if (error) issues.push(`source fact ${fact.key}: ${error}`);
+      if (citation.sourceVersionId !== fact.sourceVersionId || fragment?.extractionVersion !== fact.extractionVersion) issues.push("source fact evidence differs from its selected extraction");
+    }
+  }
   const generated = dateRange(report.generated_at);
   const cutoff = dateRange(report.observation_cutoff_at);
   if (!generated || !cutoff || generated[1] < cutoff[0]) issues.push("invalid generated date or observation cutoff");
@@ -107,6 +169,7 @@ export function validateReport(value: unknown, context: AnalysisContext): Analys
   }
   for (const section of [report.summary, report.strengths, report.concerns, report.unknowns, report.contradictions, report.changes_since_previous, report.timeline]) {
     for (const item of section) for (const id of item.finding_ids) if (!findingIds.has(id)) issues.push(`section refers to nonexistent finding ${id}`);
+    for (const item of section) if (isOperationalReportText(item.text)) issues.push("technical request status is not a report conclusion or advantage");
   }
   for (const event of report.timeline) {
     if (event.event_at !== null && !dateRange(event.event_at)) issues.push("timeline contains invalid event date");
@@ -127,7 +190,12 @@ export function validateReport(value: unknown, context: AnalysisContext): Analys
     if (!dateRange(report.coverage.earliest_event_at)) issues.push("coverage contains an invalid earliest event date");
     publicTexts.push(report.coverage.earliest_event_at);
   }
-  if (publicTexts.some(text => hasSensitiveData(text, context.scope.companyBins))) issues.push("public report exposes personal identifiers or contacts");
+  // The source-fact checks above bind these typed public parcel numbers to the
+  // immutable, verified capture. They are not arbitrary 12-digit personal IDs.
+  const publicIdentifiers = [...context.scope.companyBins, ...(context.sourceFacts ?? [])
+    .filter(fact => ["cadastralId", "locationData.cadastral_number"].includes(fact.key) && /^[\d: -]+$/u.test(fact.value))
+    .map(fact => fact.value)];
+  if (publicTexts.some(text => redactSensitiveText(text, publicIdentifiers) !== text)) issues.push("public report exposes personal identifiers or contacts");
   // Only already-valid cited sources authorize reproduction; publication separately checks that evidence is public.
   const citedEvidenceIds = new Set(report.findings.flatMap(finding => finding.evidence.filter(citation => !validateEvidenceCitation(citation, context.evidence)).map(citation => citation.evidenceId)));
   const citedLegalIds = new Set(report.findings.flatMap(finding => finding.legal.filter(citation => !validateLegalCitation(citation, context.legalChunks)).map(citation => citation.chunkId)));

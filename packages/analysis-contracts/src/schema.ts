@@ -7,6 +7,23 @@ export const subjectSchema = z.object({ type: z.enum(["material", "project", "co
 export const scopeSchema = z.object({ projectId: id.nullable(), partIds: z.array(id).max(100), companyBins: z.array(z.string().regex(/^\d{12}$/)).max(100) }).strict();
 export const citationSchema = z.object({ evidenceId: id, sourceVersionId: id, quote: text, start: z.number().int().nonnegative(), end: z.number().int().positive() }).strict();
 export const legalCitationSchema = z.object({ chunkId: id, lawVersionId: id, quote: text, start: z.number().int().nonnegative(), end: z.number().int().positive(), applicableAt: date }).strict();
+export const sourceFactSchema = z.object({
+  key: id,
+  value: text,
+  unit: z.enum(["KZT", "KZT/m2", "%"]).optional(),
+  scale: z.string().max(20).optional(),
+  group: z.object({
+    kind: z.enum(["source", "record", "registration", "building", "project_point", "land_parcel", "building_footprint", "cadastral_quarter", "planning_element", "inferred_construction_zone"]),
+    index: z.number().int().nonnegative(),
+  }).strict(),
+  sourceId: id,
+  materialId: id,
+  materialVersionId: id,
+  sourceVersionId: id,
+  extractionVersion: id,
+  scope: scopeSchema,
+  evidence: z.array(citationSchema).min(1).max(40),
+}).strict();
 export const findingSchema = z.object({
   id,
   type: z.enum(["source_fact", "author_claim", "analysis_inference", "uncertainty"]),
@@ -23,8 +40,8 @@ export const findingSchema = z.object({
 export const statementSchema = z.object({ text, finding_ids: z.array(id).min(1).max(40) }).strict();
 export const narrativeSchema = z.object({
   // Generate definitions before sections that reference them.
-  findings: z.array(findingSchema).min(1).max(150),
-  summary: z.array(statementSchema).min(1).max(20),
+  findings: z.array(findingSchema).max(150),
+  summary: z.array(statementSchema).max(20),
   timeline: z.array(z.object({ event_at: date.nullable(), text, finding_ids: z.array(id).min(1).max(30), resolves_finding_id: id.nullable() }).strict()).max(200),
   strengths: z.array(statementSchema).max(50),
   concerns: z.array(statementSchema).max(50),
@@ -46,6 +63,7 @@ export const reportSchema = narrativeSchema.extend({
   language: z.enum(["ru", "kk"]),
   available_languages: z.array(z.enum(["ru", "kk"])).min(1).max(2),
   source_versions: z.array(id).max(500),
+  source_facts: z.array(sourceFactSchema).optional(),
   generated_at: date,
   observation_cutoff_at: date,
   rules_version: id,

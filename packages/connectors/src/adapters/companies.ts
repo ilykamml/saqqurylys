@@ -636,7 +636,6 @@ export const egovLegalAdapter: SourceAdapter = {
 
 const KGD_ORIGIN = "https://portal.kgd.gov.kz";
 const KGD_SERVICE = `${KGD_ORIGIN}/ru/pages/info-services/info-absence-tax-debt`;
-const KGD_SIGNUP = `${KGD_ORIGIN}/ru/pages/api-services/paid-amounts`;
 const kgdCoverage = coverage("Сведения КГД об отсутствии/наличии налоговой задолженности по БИН: агрегированные суммы, разбивка по ОГД и КБК, даты расчета источника.");
 const DEBT_TOTALS: [string, string][] = [
   ["totalArrear", "Агрегированная сумма задолженности"],
@@ -692,7 +691,7 @@ async function queryKgd(bin: string, context?: ConnectorContext): Promise<HttpRe
   const portalToken = context?.credentials?.apiKey;
   const personalAccountToken = context?.credentials?.bearerToken;
   if (!portalToken || !personalAccountToken) return { access: sourceAccess("needs_authentication", "Документированный API налоговой задолженности КГД требует X-Portal-Token и personalAccountToken (токен ЛС); данные долга не получены.", {
-    action: `Получить разрешенный X-Portal-Token у Администратора КГД МФ РК и токен ЛС: ${KGD_SIGNUP}. Вход/регистрация: ${KGD_ORIGIN}/ru/pages/login. Передать их приватно как credentials.apiKey и credentials.bearerToken соответственно.`,
+    action: `Открыть «Ссылка на API», затем «Создать обращение» и запросить X-Portal-Token и personalAccountToken: ${KGD_SERVICE}. Уточнить право получать сведения по БИН исследуемых компаний. Ключи настроить на сервере как credentials.apiKey и credentials.bearerToken; не отправлять в переписку.`,
   }) };
   const url = new URL("/services/isnaportalsync/public/tax-debt-info", KGD_ORIGIN);
   url.searchParams.set("taxpayerCode", bin);
@@ -702,7 +701,7 @@ async function queryKgd(bin: string, context?: ConnectorContext): Promise<HttpRe
   if (result.access.status !== "available" || !result.document) {
     // The official API documents 404 as access denied, not an absent company or zero debt.
     const status = result.access.httpStatus === 404 ? "forbidden" : result.access.httpStatus === 401 || result.access.httpStatus === 403 ? "needs_authentication" : result.access.status;
-    return { access: sourceAccess(status, "API КГД не предоставил сведения о задолженности; отсутствие долга не установлено.", { ...(result.access.httpStatus ? { httpStatus: result.access.httpStatus } : {}), ...(status === "needs_authentication" || status === "forbidden" ? { action: KGD_SIGNUP } : {}) }) };
+    return { access: sourceAccess(status, "API КГД не предоставил сведения о задолженности; отсутствие долга не установлено.", { ...(result.access.httpStatus ? { httpStatus: result.access.httpStatus } : {}), ...(status === "needs_authentication" || status === "forbidden" ? { action: KGD_SERVICE } : {}) }) };
   }
   const document = publicDocument(result.document, publicUrl);
   const gated = htmlAccess(document);
@@ -757,8 +756,6 @@ function gov4cEntry(document: FetchedDocument, expectedBin: string): CompanyEntr
   if (!name) throw new Error("Успешный ответ Gov4C не содержит наименование юридического лица.");
   return { externalId: expectedBin, bin: expectedBin, binFromQuery: true, name, role: "legal_entity", fields: [
     ...field("organizationKz", "Наименование на казахском языке", response.organizationKz),
-    ...field("resultCode", "Код результата проверки", response.resultCode),
-    ...field("resultMessage", "Результат проверки", response.resultMessage),
   ] };
 }
 async function queryGov4c(bin: string, context?: ConnectorContext): Promise<HttpResult> {
@@ -803,10 +800,11 @@ export const gov4cLegalAdapter: SourceAdapter = {
     const entry = gov4cEntry(fetched.document, recordBin(fetched.record));
     if (!entry) throw new Error("Gov4C не подтвердил юридическое лицо по выбранному БИН.");
     const normalized = normalizeCompany("gov4c-legal", fetched, entry, `${GOV4C_ORIGIN}${GOV4C_LEGAL_PATH} — официальный сервис Правительства для граждан, успешная точная проверка БИН и возвращенные наименования ЮЛ; не сведения о дате или статусе регистрации.`);
+    normalized.parserVersion = "gov4c-legal-2";
     normalized.metadata.identityBasis = "exact_official_bin_lookup";
     normalized.metadata.returnedBinPresent = false;
     if (normalized.identity?.status === "matched") {
-      normalized.identity.evidence = normalized.provenance.filter((item) => item.locator === "request:query:bin" || item.locator.endsWith(":field:name") || item.locator.endsWith(":field:resultCode"));
+      normalized.identity.evidence = normalized.provenance.filter((item) => item.locator === "request:query:bin" || item.locator.endsWith(":field:name"));
     }
     return normalized;
   },

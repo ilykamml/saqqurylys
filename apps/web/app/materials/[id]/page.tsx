@@ -1,12 +1,51 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getCompany, getMaterial, getProject, getReport } from "@saq/db";
+import { getCompany, getMaterial, getProject, getReport, listAcceptedProjectImages, type AcceptedProjectImage } from "@saq/db";
 import { Badge, Metadata, Panel, Timeline } from "@saq/ui";
 import { StoredReport } from "../../../components/stored-report";
 import { SourceReader } from "../../../components/source-reader";
-import { BackLink } from "../../../components/document-ui";
+import { MaterialReturnLink } from "../../../components/material-return-link";
 import { date, dictionary, href, label, language, one, type SearchValues } from "../../../lib/i18n";
-import { externalUrl, loadMaterials, materialContextViews, materialReport, sourcedDate, timelineViews } from "../../../lib/present";
+import { externalUrl, loadMaterials, materialContextViews, materialReport, timelineViews } from "../../../lib/present";
+import { isDocumentMedia, isStructuredMaterial, mapStructuredMaterialFields } from "../../../lib/structured-material";
+import { redactSensitiveText } from "../../../../../packages/analysis-contracts/src/validation";
+
+function saleListingMetadata(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const listing = value as Record<string, unknown>;
+  const sourceUrl = typeof listing.sourceUrl === "string" ? externalUrl(listing.sourceUrl) : null;
+  if (!sourceUrl) return null;
+  const price = listing.price && typeof listing.price === "object" ? listing.price as Record<string, unknown> : null;
+  return {
+    sourceUrl,
+    price: price && typeof price.amount === "number" && Number.isFinite(price.amount) && price.amount > 0
+      && typeof price.currency === "string" && /^[A-Z]{3}$/.test(price.currency)
+      ? { amount: price.amount, currency: price.currency } : null,
+    description: typeof listing.description === "string" && listing.description.trim() ? listing.description : null,
+  };
+}
+
+function legacySaleListing(value: string | null): boolean {
+  if (!value) return false;
+  const url = new URL(value);
+  return ["krisha.kz", "www.krisha.kz"].includes(url.hostname) && /^\/a\/show\/\d+\/?$/.test(url.pathname);
+}
+
+async function listingImages(projectIds: string[], sourceUrls: string[]): Promise<AcceptedProjectImage[]> {
+  const images = new Map<string, AcceptedProjectImage>();
+  for (const projectId of projectIds) {
+    let page = 1;
+    for (;;) {
+      const result = await listAcceptedProjectImages(projectId, { page, pageSize: 100 });
+      for (const image of result.items) {
+        if (image.publication === "public" && image.imageUrl && image.origins.some(origin => origin.sourceUrl && sourceUrls.includes(origin.sourceUrl))) images.set(image.id, image);
+      }
+      if (result.page * result.pageSize >= result.total) break;
+      page++;
+    }
+  }
+  return [...images.values()];
+}
 
 export default async function MaterialPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
@@ -20,45 +59,65 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const materials = await loadMaterials([material.id], selectedReport?.id);
   const related = (await Promise.all(material.links.map(async link => {
     const subject = link.subject.type === "project" ? await getProject(link.subject.id) : link.subject.type === "company" ? await getCompany(link.subject.id) : await getMaterial(link.subject.id);
-    if (link.subject.type === "project" && (!subject || !("identityStatus" in subject) || subject.identityStatus !== "confirmed")) return null;
-    const name = subject && "name" in subject ? subject.name : subject && "title" in subject ? subject.title : link.subject.id;
-    return { link, name };
+    if (!subject) return null;
+    if (link.subject.type === "project" && (!("identityStatus" in subject) || subject.identityStatus !== "confirmed")) return null;
+    const name = "name" in subject ? subject.name : "title" in subject ? subject.title : null;
+    if (!name) return null;
+    const scope = "parts" in subject ? subject.parts.filter(part => link.partIds.includes(part.id)).map(part => part.name).join(", ") : "";
+    return { link, name, scope };
   }))).filter(item => item !== null);
-  const original = externalUrl(material.url);
+  const attribution = version?.fragments.find(fragment => fragment.public && fragment.attribution)?.attribution;
+  const original = externalUrl(attribution?.sourceUrl ?? material.url);
   const publicText = material.rights === "public";
-  const isNews = material.kind === "news";
+  const saleListing = saleListingMetadata(version?.metadata?.saleListing);
+  const isListing = Boolean(saleListing) || legacySaleListing(original);
+  const isDocument = Boolean(version && isDocumentMedia(version));
+  const isStructured = Boolean(version && isStructuredMaterial(material, version));
+  const structuredGroups = publicText && version && isStructured ? mapStructuredMaterialFields(material, version, lang) : [];
+  const isPublication = !isDocument && !isStructured;
   const publicFragments = publicText ? version?.fragments.filter(fragment => fragment.public) ?? [] : [];
-  const hasPublicNewsText = publicText && Boolean(version && (publicFragments.some(fragment => fragment.text.trim()) || version.text.trim()));
-  const displayDate = (value: NonNullable<typeof version>["publishedAt"]) => isNews
-    ? `${date(value.value, lang)}${value.end ? ` — ${date(value.end, lang)}` : ""}`
-    : sourcedDate(value, lang);
+  const hasPublicPublicationText = publicText && Boolean(version && (publicFragments.some(fragment => fragment.text.trim()) || version.text.trim()));
+  const description = publicText ? saleListing?.description : null;
+  const images = isListing && !material.synthetic && material.dataset === "production"
+    ? await listingImages([...new Set(related.filter(item => item.link.confirmed && item.link.subject.type === "project").map(item => item.link.subject.id))], [original, saleListing?.sourceUrl].filter((url): url is string => Boolean(url)))
+    : [];
+  const displayDate = (value: NonNullable<typeof version>["publishedAt"]) => `${date(value.value, lang)}${value.end ? ` — ${date(value.end, lang)}` : ""}`;
+  const dateSources = [...new Set([version?.publishedAt, version?.sourceCreatedAt].flatMap(value => value?.value ? [...value.provenance.matchAll(/https?:\/\/[^\s,<>"]+/g)].map(match => externalUrl(match[0])).filter((url): url is string => Boolean(url)) : []))].filter(url => url !== original);
   const contexts = materialContextViews(material, version?.id, lang);
   const reportHref = contextReport ? href(`/reports/${encodeURIComponent(contextReport.id)}`, lang) : undefined;
   const projection = version?.metadata?.publicProjection;
   const rawAuthors = projection && typeof projection === "object" && "authors" in projection ? projection.authors : version?.metadata?.authors;
-  const authors = Array.isArray(rawAuthors) ? rawAuthors.filter((author): author is string => typeof author === "string" && Boolean(author.trim())) : [];
-  const author = authors.length ? authors.join(", ") : version?.id === material.currentVersionId ? material.author : null;
+  const authors = (attribution?.authors ?? (Array.isArray(rawAuthors) ? rawAuthors : [])).filter((author): author is string => typeof author === "string" && Boolean(author.trim()) && redactSensitiveText(author, []) === author && !/https?:\/\/|[<>█]/iu.test(author));
+  const fallbackAuthor = version?.id === material.currentVersionId ? material.author : null;
+  const author = authors.length ? authors.join(", ") : fallbackAuthor && redactSensitiveText(fallbackAuthor, []) === fallbackAuthor && !/https?:\/\/|[<>█]/iu.test(fallbackAuthor) ? fallbackAuthor : null;
   const metadata = [
+    ...(saleListing?.price ? [{ label: lang === "kz" ? "Бағасы" : "Цена", value: `${new Intl.NumberFormat(lang === "kz" ? "kk-KZ" : "ru-KZ").format(saleListing.price.amount)} ${saleListing.price.currency}` }] : []),
     ...(author ? [{ label: t.actor, value: author }] : []),
     ...(version?.publishedAt.value ? [{ label: t.publicationDate, value: displayDate(version.publishedAt) }] : []),
     ...(version?.sourceCreatedAt.value ? [{ label: t.issuedDate, value: displayDate(version.sourceCreatedAt) }] : []),
     ...(version ? [{ label: t.fetchedDate, value: date(version.fetchedAt, lang) }, { label: t.extraction, value: label(version.extractionStatus, lang) }] : []),
     ...(material.language === "kk" || material.language === "ru" ? [{ label: t.reportLanguage, value: material.language === "kk" ? "Қазақша" : "Русский" }] : []),
   ];
-  const fileHref = !isNews && version?.publicFileAvailable === true ? href(`/api/materials/${encodeURIComponent(material.id)}/file`, lang, { version: version.id }) : null;
+  const fileHref = isDocument && version?.publicFileAvailable === true ? href(`/api/materials/${encodeURIComponent(material.id)}/file`, lang, { version: version.id }) : null;
   return <main id="main" className="source-page" lang={lang === "kz" ? "kk" : "ru"}>
-    <BackLink to={reportHref ?? href("/", lang)}>{reportHref ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт") : t.catalogue}</BackLink>
-    <div className="page-heading source-heading"><div><h1>{version?.title ?? material.title}</h1><div className="page-meta"><span>{material.sourceName}</span><span>{label(material.kind, lang)}</span>{version && <span>{t.version} {version.version}</span>}{material.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div><div className="actions">{fileHref && <a className="button secondary" href={fileHref}>{lang === "kz" ? "Түпнұсқаны жүктеу" : "Скачать оригинал"}</a>}{original && <a className="button secondary" href={original} target="_blank" rel="noreferrer">{t.original} ↗</a>}</div></div>
-    {material.versions.length > 1 && <nav className="part-switch" aria-label={t.versions}>{material.versions.map(item => <Link key={item.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: item.id, ...(contextReport?.inputVersionIds.includes(item.sourceVersionId) ? { report: contextReport.id } : {}) })} aria-current={item.id === version?.id ? "page" : undefined}>{t.version} {item.version} — {date(item.fetchedAt, lang)}</Link>)}</nav>}
-    {isNews ? <div className={hasPublicNewsText ? "source-layout" : undefined}>
-      {hasPublicNewsText && <figure className="evidence">
-        {publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>}
-        <figcaption>{original ? <a href={original} target="_blank" rel="noreferrer">{material.sourceName} ↗</a> : material.sourceName}</figcaption>
-      </figure>}
-      <aside className="source-aside"><Metadata rows={metadata} />{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside>
+    <MaterialReturnLink fallback={reportHref ?? href("/", lang)} lang={lang}>{reportHref ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт") : t.catalogue}</MaterialReturnLink>
+    <div className="page-heading source-heading"><div><h1>{attribution?.title ?? version?.title ?? material.title}</h1><div className="page-meta"><span>{isListing ? `${lang === "kz" ? "Жинау көзі" : "Источник сбора"}: ${material.sourceName}` : attribution?.publisher ?? material.sourceName}</span><span>{isListing ? (lang === "kz" ? "Хабарландыру" : "Объявление") : label(material.kind, lang)}</span>{version && <span>{t.version} {version.version}</span>}{material.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div><div className="actions">{fileHref && <a className="button secondary" href={fileHref}>{lang === "kz" ? "Түпнұсқаны жүктеу" : "Скачать оригинал"}</a>}{original && <a className="button secondary" href={original} target="_blank" rel="noreferrer">{t.original} ↗</a>}</div></div>
+    {material.versions.length > 1 && <nav className="part-switch" aria-label={t.versions}>{material.versions.map(item => <Link replace key={item.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: item.id, ...(contextReport?.inputVersionIds.includes(item.sourceVersionId) ? { report: contextReport.id } : {}) })} aria-current={item.id === version?.id ? "page" : undefined}>{t.version} {item.version} — {date(item.fetchedAt, lang)}</Link>)}</nav>}
+    {isStructured ? <div className="source-layout"><div>
+      {publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
+      {structuredGroups.length ? structuredGroups.map((group, index) => <section key={`${group.title}-${index}`}><h2>{group.title}</h2>{group.notice && <p role="status">{group.notice}</p>}{group.rows.length > 0 && <Metadata rows={group.rows} />}</section>) : <p className="muted">{publicText ? (lang === "kz" ? "Бұл форматта танылған жария өрістер әзірге жоқ." : "Для этого формата пока нет распознанных публичных полей.") : t.originalRestricted}</p>}
+      {original && <p><a href={original} target="_blank" rel="noreferrer">{material.sourceName} ↗</a></p>}
+    </div><aside className="source-aside"><Metadata rows={metadata} />{dateSources.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{lang === "kz" ? "Күн туралы дереккөз" : "Источник сведений о дате"} ↗</a></p>)}{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside></div> : isPublication ? <div className={hasPublicPublicationText || description || images.length ? "source-layout" : undefined}>
+      {(hasPublicPublicationText || description || images.length > 0) && <div className="evidence">
+        {images.map(image => <figure key={image.id}><img src={image.imageUrl!} alt={version?.title ?? material.title} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} />{image.origins.filter(origin => origin.sourceUrl && [original, saleListing?.sourceUrl].includes(origin.sourceUrl)).map((origin, index) => <figcaption key={`${origin.sourceId}-${index}`}><a href={origin.sourceUrl!} target="_blank" rel="noreferrer">{origin.sourceName} ↗</a></figcaption>)}</figure>)}
+        {description && <p style={{ whiteSpace: "pre-wrap" }}>{description}</p>}
+        {hasPublicPublicationText && (description ? <details><summary>{lang === "kz" ? "Жариялауға рұқсат етілген мәтін" : "Разрешённый к публикации текст"}</summary>{publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>}</details> : publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>)}
+        {(hasPublicPublicationText || description) && <p>{original ? <a href={original} target="_blank" rel="noreferrer">{attribution?.publisher ?? material.sourceName} ↗</a> : attribution?.publisher ?? material.sourceName}</p>}
+      </div>}
+      <aside className="source-aside"><Metadata rows={metadata} />{dateSources.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{lang === "kz" ? "Күн туралы дереккөз" : "Источник сведений о дате"} ↗</a></p>)}{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside>
     </div> : publicText && version && (publicFragments.length || version.text) ? <SourceReader key={version.id} fragments={publicFragments} fullText={version.text} terms={version.terms} metadata={metadata} reportHref={reportHref} lang={lang} /> : <div className="source-layout"><div className="empty-state"><h2>{publicText ? t.noText : t.originalRestricted}</h2>{!fileHref && !original && <p>{t.originalMissing}</p>}</div><aside className="source-aside"><Metadata rows={metadata} />{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside></div>}
     {contexts.map(context => <Panel key={context.title} title={context.title}><Metadata rows={context.rows} />{context.note && <p className="muted">{context.note}</p>}</Panel>)}
-    {!!related.length && <Panel title={t.related}>{related.map(({ link, name }) => <article className="finding" key={link.id}><h3><Link href={href(`/${link.subject.type === "company" ? "companies" : link.subject.type === "material" ? "materials" : "projects"}/${encodeURIComponent(link.subject.id)}`, lang)}>{name} →</Link></h3><p>{link.basis}</p><Metadata rows={[{ label: t.scope, value: link.partIds.join(", ") || t.project }, { label: t.state, value: label(link.confirmed ? "confirmed" : "unverified", lang) }, { label: t.period, value: `${link.validFrom ?? t.notEstablished} — ${link.validTo ?? t.notEstablished}` }]} /></article>)}</Panel>}
+    {!!related.length && <Panel title={t.related}>{related.map(({ link, name, scope }) => <article className="finding" key={link.id}><h3><Link href={href(`/${link.subject.type === "company" ? "companies" : link.subject.type === "material" ? "materials" : "projects"}/${encodeURIComponent(link.subject.id)}`, lang)}>{name} →</Link></h3><Metadata rows={[...(scope ? [{ label: t.scope, value: scope }] : []), { label: t.state, value: label(link.confirmed ? "confirmed" : "unverified", lang) }, ...(link.validFrom || link.validTo ? [{ label: t.period, value: `${link.validFrom ? date(link.validFrom, lang) : t.notEstablished} — ${link.validTo ? date(link.validTo, lang) : t.notEstablished}` }] : [])]} /></article>)}</Panel>}
     {(material.originalPublicationId || material.repostIds.length > 0) && <Panel title={t.attribution}>{material.originalPublicationId && <p>{t.original}: <Link href={href(`/materials/${encodeURIComponent(material.originalPublicationId)}`, lang)}>{material.originalPublicationId}</Link></p>}{material.repostIds.length > 0 && <ul>{material.repostIds.map(repost => <li key={repost}><Link href={href(`/materials/${encodeURIComponent(repost)}`, lang)}>{repost}</Link></li>)}</ul>}</Panel>}
     {!!material.timeline.length && <Panel title={t.timeline}><Timeline items={timelineViews(material.timeline, lang)} labels={t} /></Panel>}{selectedReport && <StoredReport state={material.report} selected={selectedReport} materials={materials} lang={lang} />}
   </main>;

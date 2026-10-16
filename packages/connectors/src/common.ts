@@ -1,9 +1,11 @@
 import { DEFAULT_HTTP_LIMITS, defaultHttpClient } from "./http.js";
 import { canonicalUrl, contentHashes, normalizeText } from "./hash.js";
 import { decodeText, extractDocument, extractHtml } from "./extraction.js";
-import { extractStructuredFacts, parseSourceDate } from "./facts.js";
+import { extractStructuredFacts } from "./facts.js";
+import { extractHtmlSourceDates } from "./source-dates.js";
 import { extractHtmlImageCandidates } from "./image-candidates.js";
 import { MAX_DOCUMENT_BYTES } from "./documents.js";
+import { extractSocialProfiles } from "./social-profiles.js";
 import type { AdapterCapabilities, ConnectorContext, DiscoveryResult, FetchResult, MaterialKind, NormalizedSourceRecord, SourceAccess, SourceCoverage } from "./types.js";
 
 export function sourceAccess(status: SourceAccess["status"], message: string, extra: Partial<SourceAccess> = {}): SourceAccess {
@@ -36,29 +38,42 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
   const document = fetched.document;
   const htmlSource = document.contentType.includes("html") ? decodeText(document.body) : undefined;
   const html = htmlSource !== undefined ? extractHtml(htmlSource, document.url) : undefined;
+  const socialProfiles = html ? extractSocialProfiles(html.links, document.url) : [];
+  const socialFacts = socialProfiles.length ? { socialProfiles } : {};
   const extraction = html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: document.filename,
     sourceUrl: document.url, signal: context?.signal, ...(kind === "document" ? { documentMaxBytes: MAX_DOCUMENT_BYTES } : {}) });
   const facts = extractStructuredFacts({ text: extraction.text, sourceUrl: document.url, pages: extraction.pages });
-  for (const [field, kind] of Object.entries({ "article:published_time": "published_at", "article:modified_time": "source_modified_at", date: "published_at", datePublished: "published_at", dateModified: "source_modified_at" })) {
-    const raw = html?.metadata[field];
-    const parsed = raw ? parseSourceDate(raw) : null;
-    if (parsed) facts.dates.push({ ...parsed, kind, provenance: { sourceUrl: document.url, locator: `html:meta:${field}`, quote: raw! } });
+  if (htmlSource !== undefined) {
+    facts.dates = [...extractHtmlSourceDates(htmlSource, document.url),
+      ...facts.dates.map(date => date.kind === "published_at" ? { ...date, kind: "mentioned_at" } : date)];
   }
-  const title = html?.title || fetched.record.title || document.filename || fetched.record.externalId;
+  let urlFilename: string | undefined;
+  if (!html) {
+    try {
+      const basename = decodeURIComponent(new URL(document.url).pathname.split("/").at(-1) ?? "").normalize("NFC");
+      if (/^[^\\/\\\u0000-\u001f\u007f]{1,180}\.[a-z0-9]{1,10}$/iu.test(basename)) urlFilename = basename;
+    } catch { /* A malformed URL escape is not a human-readable file name. */ }
+  }
+  const filename = document.filename ?? urlFilename;
+  const title = html?.title || filename || fetched.record.title || fetched.record.externalId;
   const paragraphs = extraction.pages.flatMap((page) => page.fragments.map((fragment) => normalizeText(fragment.text)));
   const significant = html ? { title, blocks: paragraphs.sort(), publishedDates: facts.dates.filter((date) => date.kind === "published_at").map(({ value, precision }) => ({ value, precision })),
+    ...(socialProfiles.length ? { socialProfiles: socialProfiles.map(({ platform, url }) => ({ platform, url })).sort((a, b) => a.url.localeCompare(b.url)) } : {}),
     documents: html.links.filter((link) => /\.pdf(?:$|[?#])/i.test(link.url))
     .map((link) => ({ url: canonicalUrl(link.url), text: link.text })).sort((a, b) => a.url.localeCompare(b.url)) } :
     { title, text: normalizeText(extraction.text).replace(/\s+/g, " "), status: extraction.status };
   return { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(fetched.record.url), title, kind,
-    fetchedAt: document.fetchedAt, ...contentHashes(document.body, { text: extraction.text, dates: facts.dates, participants: facts.participants }, significant),
-    parserVersion: extraction.parserVersion, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
+    fetchedAt: document.fetchedAt, ...contentHashes(document.body, { text: extraction.text, dates: facts.dates, participants: facts.participants, ...socialFacts }, significant),
+    parserVersion: `${extraction.parserVersion}${html ? "/source-dates-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
     dates: facts.dates, participants: facts.participants, geometries: [],
     imageCandidates: htmlSource !== undefined ? extractHtmlImageCandidates(htmlSource, document.url, { placement: kind === "project" ? "project_gallery" : kind === "advertisement" ? "advertisement" : kind === "news" ? "article" : "unknown" }) : [],
     provenance: [{ sourceUrl: document.url, locator: document.contentType.includes("html") ? "html:main" : "document" }],
-    metadata: { contentType: document.contentType, filename: document.filename ?? null, finalUrl: document.url, requestedUrl: document.requestedUrl,
+    metadata: { contentType: document.contentType, filename: filename ?? null,
+      ...(filename ? { filenameProvenance: { sourceUrl: document.url, locator: document.filename ? "http:header:content-disposition" : "url:pathname",
+        quote: document.filename ? document.headers["content-disposition"] ?? document.filename : new URL(document.url).pathname } } : {}),
+      finalUrl: document.url, requestedUrl: document.requestedUrl,
       responseContentType: document.headers["content-type"] ?? document.contentType,
-      language: extraction.language, needsOcrPages: extraction.needsOcrPages, ...(html ? { links: html.links, htmlMetadata: html.metadata } : {}) },
+      language: extraction.language, needsOcrPages: extraction.needsOcrPages, ...(html ? { links: html.links, htmlMetadata: html.metadata, ...socialFacts } : {}) },
     warnings: extraction.warnings };
 }
 

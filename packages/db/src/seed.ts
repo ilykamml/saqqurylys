@@ -9,8 +9,8 @@ import { getConfig } from '../../config/src/index.js';
 export async function seed(options:{demo?:boolean;demoFile?:boolean}={}):Promise<void>{
   if(options.demoFile){
     if(!getConfig().demoMode)throw new Error('--demo-file требует явный DEMO_MODE=true');
-    await mutateState(state=>{Object.assign(state,demoState());});
-    console.info('Созданы автономные учебные данные: 8 проектов, 12 публикаций и отдельные документы.');
+    await mutateState(state=>{Object.assign(state,demoState({cardsOnly:true}));});
+    console.info('Созданы 8 вымышленных карточек Оскемена с условными точками карты. Отчёты, риски, сигналы и публикации не создавались.');
     return;
   }
   await mutateState(state=>{
@@ -35,7 +35,7 @@ export async function seed(options:{demo?:boolean;demoFile?:boolean}={}):Promise
   },{dataset:'production',forceDatabase:true});
   if(options.demo){
     await mutateState(state=>{
-      const fixtures=demoState();
+      const fixtures=demoState({cardsOnly:true});
       for(const key of ['companies','projects','materials','records','sourceVersions','signals','reportArchive'] as const){
         const existing=new Set(state[key].map(item=>item.id));
         (state[key] as {id:string}[]).push(...fixtures[key].filter(item=>!existing.has(item.id)));

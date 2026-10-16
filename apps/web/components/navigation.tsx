@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect } from "react";
 import { usePathname, useSearchParams } from "next/navigation";
 import { dictionary, href, language } from "../lib/i18n";
+import { trackMaterialEntry } from "./material-return-link";
 
 export function Navigation({ staff, adminHost }: { staff: { name: string; csrf: string } | null; adminHost: boolean }) {
   const pathname = usePathname();
@@ -11,6 +12,10 @@ export function Navigation({ staff, adminHost }: { staff: { name: string; csrf: 
   const lang = language(search.get("lang") ?? undefined);
   const t = dictionary(lang);
   useEffect(() => { document.documentElement.lang = lang === "kz" ? "kk" : "ru"; }, [lang]);
+  useEffect(() => {
+    document.addEventListener("click", trackMaterialEntry, true);
+    return () => document.removeEventListener("click", trackMaterialEntry, true);
+  }, []);
   const admin = adminHost && pathname.startsWith("/admin");
   const links = admin
     ? [{ path: "/admin/jobs", title: lang === "kz" ? "Агент жұмысы" : "Работа агента" }, { path: "/admin/objects", title: lang === "kz" ? "Тапсырмалар" : "Поручения" }]

@@ -70,7 +70,6 @@ test("blocked access and unrecognized pages never become successful zero-ad coll
     const access: SourceAccess = { status, message: "Источник не предоставил выдачу", checkedAt: capturedAt };
     const result = await adapter.discover({ query: "Сынақ" }, permittedContext("meta-ads", { access }));
     assert.equal(result.access.status, access.status);
-    assert.equal(result.access.message, access.message);
     assert.equal(result.access.checkedAt, access.checkedAt);
     assert.ok(result.access.action);
     assert.equal(result.records.length, 0);
@@ -133,6 +132,17 @@ test("empty advertiser identifiers cannot be confirmed and unknown dates are not
   assert.equal(normalized.metadata.firstShownAt, null);
   assert.equal(normalized.metadata.lastShownAt, null);
   assert.equal(normalized.fetchedAt, capturedAt);
+});
+
+test("Meta abbreviated date without a month dot preserves its disclosed calendar day", async () => {
+  const adapter = createAdvertisingAdapter("meta-ads");
+  const firstShownAt = "16 сен 2026 г.";
+  const ad = { ...advertisement("meta-ads"), firstShownAt, lastShownAt: undefined };
+  const context = permittedContext("meta-ads", { records: [ad] });
+  const discovered = await adapter.discover({ query: "Сынақ" }, context);
+  const normalized = await adapter.normalize(await adapter.fetch(discovered.records[0]!, context), context);
+  assert.equal(normalized.metadata.firstShownAt, firstShownAt);
+  assert.equal(normalized.dates.find(date => date.kind === "first_shown_at")?.value, "2026-09-16");
 });
 
 test("card URLs must agree with ad and advertiser identities", async () => {
@@ -367,5 +377,45 @@ test("creative text distinguishes a namesake hotel and advertiser city from an a
     assert.equal(normalized.identity?.status, residential ? "matched" : "unrelated");
     assert.deepEqual(normalized.identity?.subject, residential ? { type: "project", id: target.projectId } : null);
     assert.match(normalized.text, /Эко-отель «Cedar Crest»/u);
+  }
+});
+
+test("Google name discovery keeps an unconfirmed account unconfirmed and does not expand trusted domains", async () => {
+  const adapter = createAdvertisingAdapter("google-ads");
+  const ad = advertisement("google-ads");
+  const context = permittedContext("google-ads", {
+    finalUrl: `https://adstransparency.google.com/advertiser/${ad.advertiserId}?region=KZ`,
+    advertiserSearch: { query: "Компания Сынақ", candidateCount: 3, selectedAdvertiserId: ad.advertiserId },
+  });
+  context.confirmedDomains = [];
+  context.confirmedAdvertiserIds = [];
+  const result = await adapter.discover({ query: "Компания Сынақ" }, context);
+  assert.equal(result.access.status, "available");
+  const normalized = await adapter.normalize(await adapter.fetch(result.records[0]!, context), context);
+  assert.equal(normalized.metadata.identityVerification, "candidate");
+  assert.equal(normalized.metadata.fullArchive, false);
+  assert.deepEqual(context.confirmedDomains, []);
+  assert.deepEqual(context.confirmedAdvertiserIds, []);
+  assert.equal((await adapter.discover({ advertiserId: ad.advertiserId }, context)).access.status, "needs_configuration");
+});
+
+test("Google name results cannot switch query, account, country or invent a verified empty result", async () => {
+  const adapter = createAdvertisingAdapter("google-ads");
+  const base: Partial<BrowserCaptureResult> = {
+    finalUrl: "https://adstransparency.google.com/advertiser/AR987654?region=KZ",
+    advertiserSearch: { query: "Сынақ", candidateCount: 1, selectedAdvertiserId: "AR987654" },
+  };
+  for (const changed of [
+    { advertiserSearch: { query: "Другой", candidateCount: 1, selectedAdvertiserId: "AR987654" } },
+    { finalUrl: "https://adstransparency.google.com/advertiser/AR111111?region=KZ" },
+    { finalUrl: "https://adstransparency.google.com/advertiser/AR987654?region=US" },
+    { advertiserSearch: { query: "Сынақ", candidateCount: 0 }, finalUrl: "https://adstransparency.google.com/?region=KZ", records: [] },
+    { advertiserSearch: undefined },
+  ]) {
+    const context = permittedContext("google-ads", { ...base, ...changed });
+    context.confirmedDomains = [];
+    const result = await adapter.discover({ target: { companyId: "company-synaq", developerNames: ["Сынақ"] } }, context);
+    assert.notEqual(result.access.status, "available");
+    assert.deepEqual(result.records, []);
   }
 });

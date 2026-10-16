@@ -67,6 +67,13 @@ function telegramSelection(input: DiscoveryInput, context?: ConnectorContext) {
   if (channel && supplied && channel.toLowerCase() !== supplied.channel.toLowerCase()) throw new Error("URL и externalIds.channel задают разные каналы.");
   let channels: string[] = channel ? [channel] : Array.isArray(configured) ? configured : [];
   if (channel && Array.isArray(configured) && configured.length && !configured.some((value: string) => value.toLowerCase() === channel.toLowerCase())) throw new Error("Канал не входит в настроенный список channels.");
+  if (!channels.length && Array.isArray(context?.settings?.linkedSocialProfiles)) {
+    const linked = context.settings.linkedSocialProfiles.flatMap(value => {
+      if (!value || typeof value !== "object" || value.platform !== "telegram" || typeof value.url !== "string") return [];
+      try { return [publicChannelUrl(value.url).channel]; } catch { return []; }
+    });
+    channels = [...new Set(linked)].slice(0, 5);
+  }
   const automatic = !channels.length;
   const target = sourceTargetFromRecord({ externalId: "query", url: "https://t.me/", data: { target: input.target } });
   if (input.target !== undefined && !target) throw new Error("Нужен корректный целевой ЖК.");

@@ -40,7 +40,9 @@ export function extractHtml(html: string, sourceUrl = "https://source.invalid/",
     try {
       const url = new URL($(node).attr("href")!, sourceUrl);
       if ((url.protocol === "https:" || url.protocol === "http:") && links.length < 1_000) {
-        links.push({ url: url.toString(), text: normalizeText($(node).text() || $(node).attr("title") || ""), locator: `html:a:${index}` });
+        const label = $(node).clone();
+        label.find("script, style, noscript, template, svg, [hidden], [aria-hidden='true']").remove();
+        links.push({ url: url.toString(), text: normalizeText(label.text() || $(node).attr("title") || ""), locator: `html:a:${index}` });
       }
     } catch { /* An invalid link does not invalidate the readable document. */ }
   });

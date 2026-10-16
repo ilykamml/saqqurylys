@@ -122,6 +122,54 @@ test("exact source house can identify the project but never implies its present 
   assert.equal(normalized.metadata.permitStatus, undefined);
 });
 
+test("an explicit object address inherits the sole named project's city only inside its original paragraph", async () => {
+  const identity = 'Дольщики ЖК «Park Line» в городе Усть-Каменогорск направили совместное обращение о возврате денег за квартиры. Обращение подписали 14 человек.';
+  for (const address of [TARGET.address!, `г. Усть-Каменогорск, ${TARGET.address}`]) {
+    const paragraph = `${identity} Адрес объекта: ${address}.`;
+    const f = fixture([[row(74003, `<p>Управление информирует о рассмотрении обращения.</p><p>${paragraph}</p>`)]]);
+    const found = await govPublicationsAdapter.discover({ target: TARGET }, f.context);
+    assert.equal(found.records.length, 1);
+    const normalized = await govPublicationsAdapter.normalize(await govPublicationsAdapter.fetch(found.records[0]!));
+    assert.ok(normalized.identity?.status === "matched");
+    assert.deepEqual(normalized.identity.subject, { type: "project", id: TARGET.projectId! });
+    assert.ok(normalized.text.includes(paragraph), "The captured publisher paragraph is not rewritten to repeat a city");
+    const proof = normalized.identity.evidence.find(evidence => evidence.quote?.includes("Адрес объекта:"));
+    assert.ok(proof?.quote, "The exact house must have its own source-backed proof");
+    if (address === TARGET.address) assert.ok(proof.quote.includes(identity), "Anaphoric proof retains the actual named antecedent and its city");
+    const range = /^text:offset:(\d+)-(\d+)$/u.exec(proof.locator);
+    assert.ok(range);
+    assert.equal(`${normalized.title}\n\n${normalized.text}`.slice(Number(range[1]), Number(range[2])), proof.quote);
+  }
+});
+
+test("an object-address reference cannot borrow another project's city, paragraph or conflicting address", async () => {
+  const identity = 'Дольщики ЖК «Park Line» в городе Усть-Каменогорск направили совместное обращение о возврате денег за квартиры. Обращение подписали 14 человек.';
+  const address = `Адрес объекта: ${TARGET.address}.`;
+  const cases = [
+    { name: "another project in the same paragraph", body: `<p>${identity} Рассмотрено также обращение ЖК «Other Park». ${address}</p>` },
+    { name: "another project owns the address paragraph", body: `<p>${identity}</p><p>ЖК «Other Park» направил обращение. ${address}</p>` },
+    { name: "the same project in another city", body: `<p>${identity.replace("Усть-Каменогорск", "Алматы")} ${address}</p>` },
+    { name: "a competing city in a later sentence", body: `<p>${identity} В Алматы рассматривается это обращение. ${address}</p>` },
+    { name: "an unconfigured competing locality", body: `<p>${identity} В селе Кедровое находится объект. ${address}</p>` },
+    { name: "an address in a different paragraph", body: `<p>${identity}</p><p>${address}</p>` },
+    { name: "a conflicting street/address statement", body: `<p>${identity} Ранее указан адрес: ул. Чужая, 99. ${address}</p>` },
+    { name: "a conflicting bare house on the same street", body: `<p>${identity} Ранее указывалась Есенберлина 86. ${address}</p>` },
+    { name: "two competing object-address references", body: `<p>${identity} Адрес объекта: Есенберлина 86. ${address}</p>` },
+    { name: "a different house suffix", body: `<p>${identity} Адрес объекта: Есенберлина 56а.</p>` },
+    { name: "a different compound house number", body: `<p>${identity} Адрес объекта: Есенберлина 56/1.</p>` },
+  ];
+  for (const scenario of cases) {
+    const f = fixture([[row(74004, scenario.body)]]);
+    const found = await govPublicationsAdapter.discover({ target: TARGET }, f.context);
+    assert.equal(found.access.status, "available", scenario.name);
+    for (const record of found.records) {
+      const normalized = await govPublicationsAdapter.normalize(await govPublicationsAdapter.fetch(record));
+      assert.notEqual(normalized.identity?.status, "matched", scenario.name);
+      assert.equal(normalized.identity?.subject, null, scenario.name);
+    }
+  }
+});
+
 test("a different house and an unrelated same-name project are excluded, not given target identifiers", async () => {
   const f = fixture([[row(75001, '<p>ЖК «Park Line», г. Усть-Каменогорск, Есенберлина 86.</p>'),
     row(75002, '<p>ЖК «Park Line», г. Астана, застройщик «Other Developer».</p>')], []]);

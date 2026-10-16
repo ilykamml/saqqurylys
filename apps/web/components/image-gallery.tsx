@@ -17,6 +17,7 @@ export function ImageGallery({ projectId, name, initial, lang }: { projectId: st
   const image = useRef<HTMLImageElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const direction = useRef<"left" | "right">("right");
+  const animateSelection = useRef(false);
   const publicImages = data.items.filter(item => item.publication === "public" && item.imageUrl);
   const sourceImages = data.items.filter(item => item.publication !== "public" || !item.imageUrl);
   const selected = publicImages[index] ?? publicImages[0];
@@ -30,8 +31,17 @@ export function ImageGallery({ projectId, name, initial, lang }: { projectId: st
 
   function choose(next: number) {
     if (!publicImages.length) return;
+    const nextIndex = (next + publicImages.length) % publicImages.length;
+    if (nextIndex === index) return;
     direction.current = next < index ? "left" : "right";
-    setIndex((next + publicImages.length) % publicImages.length);
+    animateSelection.current = true;
+    setIndex(nextIndex);
+  }
+  function imageLoaded(element: HTMLImageElement) {
+    const isModalImage = element !== image.current;
+    if (!animateSelection.current || isModalImage !== Boolean(dialog.current?.open)) return;
+    animateSelection.current = false;
+    moveIn(element, direction.current);
   }
   function open() {
     const modal = dialog.current;
@@ -55,17 +65,20 @@ export function ImageGallery({ projectId, name, initial, lang }: { projectId: st
   }
   const arrows = publicImages.length > 1 && <div className="gallery-arrows"><button type="button" className="icon-button" aria-label={lang === "kz" ? "Алдыңғы сурет" : "Предыдущее изображение"} onClick={() => choose(index - 1)}>‹</button><button type="button" className="icon-button" aria-label={lang === "kz" ? "Келесі сурет" : "Следующее изображение"} onClick={() => choose(index + 1)}>›</button></div>;
   const caption = selected && <div className="gallery-caption"><span>{categoryLabels[selected.category] ?? "Изображение"}</span>{origin?.sourceUrl && <a href={origin.sourceUrl} target="_blank" rel="noreferrer">{origin.sourceName} ↗</a>}{origin?.observedAt && <time dateTime={origin.observedAt}>{lang === "kz" ? "Табылды" : "Найдено"} {date(origin.observedAt, lang)}</time>}</div>;
-  const thumbnails = (all: boolean) => <div className="gallery-thumbnails" aria-label={lang === "kz" ? "Суретті таңдау" : "Выбор изображения"}>{(all ? publicImages : publicImages.slice(0, 5)).map((item, position) => <button type="button" key={item.id} aria-label={`${lang === "kz" ? "Сурет" : "Изображение"} ${position + 1}`} aria-current={index === position ? "true" : undefined} onClick={() => choose(position)}><img src={item.imageUrl!} alt="" loading="lazy" /></button>)}{!all && publicImages.length > 5 && <button type="button" className="gallery-all" onClick={open}>{lang === "kz" ? "Барлық суреттер" : "Все изображения"}<br />+{publicImages.length - 5}</button>}{all && canLoad && <button className="gallery-all" type="button" disabled={loading} onClick={loadMore}>{loading ? "Загрузка" : "Загрузить ещё"}</button>}</div>;
+  const thumbnails = (all: boolean) => {
+    const start = all ? Math.min(Math.max(0, index - 2), Math.max(0, publicImages.length - 5)) : 0;
+    return <div className="gallery-thumbnails" aria-label={lang === "kz" ? "Суретті таңдау" : "Выбор изображения"}>{publicImages.slice(start, start + 5).map((item, position) => <button type="button" key={item.id} aria-label={`${lang === "kz" ? "Сурет" : "Изображение"} ${start + position + 1}`} aria-current={index === start + position ? "true" : undefined} onClick={() => choose(start + position)}><img src={item.imageUrl!} alt="" loading="lazy" /></button>)}{!all && publicImages.length > 5 && <button type="button" className="gallery-all" onClick={open}>{lang === "kz" ? "Барлық суреттер" : "Все изображения"}<br />+{publicImages.length - 5}</button>}{all && canLoad && <button className="gallery-all" type="button" disabled={loading} onClick={loadMore}>{loading ? "Загрузка" : "Загрузить ещё"}</button>}</div>;
+  };
 
   return <div className="gallery">
     <div className="gallery-stage" ref={stage} onKeyDown={event => { if (event.key === "ArrowLeft") { event.preventDefault(); choose(index - 1); } if (event.key === "ArrowRight") { event.preventDefault(); choose(index + 1); } }}>
-      {selected ? <ViewTransition name={`project-cover-${projectId.replace(/[^a-zA-Z0-9_-]/g, "_")}`} default="none" share="project-morph"><img ref={image} className="gallery-image" src={selected.imageUrl!} alt={name} width={selected.width} height={selected.height} onLoad={() => moveIn(image.current, direction.current)} onError={() => setError("Изображение недоступно")} /></ViewTransition> : <ProjectCover id={projectId} name={name} />}
+      {selected ? <ViewTransition name={`project-cover-${projectId.replace(/[^a-zA-Z0-9_-]/g, "_")}`} default="none" share="project-morph"><img ref={image} className="gallery-image" src={selected.imageUrl!} alt={name} width={selected.width} height={selected.height} onLoad={event => imageLoaded(event.currentTarget)} onError={() => setError("Изображение недоступно")} /></ViewTransition> : <ProjectCover id={projectId} name={name} />}
       {selected && <><div className="gallery-overlay"><span className="gallery-count" aria-live="polite">{index + 1} {lang === "kz" ? "сурет, барлығы" : "из"} {publicImages.length}</span><button type="button" className="icon-button" aria-label={lang === "kz" ? "Суретті үлкейту" : "Открыть галерею"} onClick={open}><Icon name="expand" /></button></div>{arrows}</>}
     </div>
     {caption}{!!publicImages.length && thumbnails(false)}
     {!!sourceImages.length && <details className="map-geometry-details"><summary>{lang === "kz" ? "Дереккөздердегі суреттер" : "Изображения в источниках"} {sourceImages.length}</summary>{sourceImages.map(item => <p key={item.id}>{item.origins.map((source, position) => source.sourceUrl ? <a href={source.sourceUrl} target="_blank" rel="noreferrer" key={`${source.sourceId}-${position}`}>{source.sourceName} ↗</a> : <span key={`${source.sourceId}-${position}`}>{source.sourceName}</span>)}</p>)}</details>}
     {!publicImages.length && canLoad && <button className="text-button" type="button" disabled={loading} onClick={loadMore}>{loading ? "Загрузка" : "Другие изображения"} →</button>}
     {(error || initial.unavailable) && <p className="muted" role="status">{error || (lang === "kz" ? "Суреттер қолжетімсіз" : "Изображения недоступны")}</p>}
-    <dialog ref={dialog} className="gallery-dialog" aria-label={name} onKeyDown={event => { if (event.key === "ArrowLeft") { event.preventDefault(); choose(index - 1); } if (event.key === "ArrowRight") { event.preventDefault(); choose(index + 1); } }}><div className="gallery-dialog-heading"><h2>{name}</h2><button type="button" className="icon-button secondary" onClick={() => dialog.current?.close()} aria-label={lang === "kz" ? "Галереяны жабу" : "Закрыть галерею"}><Icon name="close" /></button></div><div className="gallery-stage">{selected && <img key={selected.id} className="gallery-image" src={selected.imageUrl!} alt={name} onLoad={event => moveIn(event.currentTarget, direction.current)} />}{arrows}</div>{caption}{thumbnails(true)}</dialog>
+    <dialog ref={dialog} className="gallery-dialog" aria-label={name} onKeyDown={event => { if (event.key === "ArrowLeft") { event.preventDefault(); choose(index - 1); } if (event.key === "ArrowRight") { event.preventDefault(); choose(index + 1); } }}><div className="gallery-dialog-heading"><h2>{name}</h2><button type="button" className="icon-button secondary" onClick={() => dialog.current?.close()} aria-label={lang === "kz" ? "Галереяны жабу" : "Закрыть галерею"}><Icon name="close" /></button></div><div className="gallery-stage">{selected && <img key={selected.id} className="gallery-image" src={selected.imageUrl!} alt={name} onLoad={event => imageLoaded(event.currentTarget)} />}{arrows}</div>{caption}{thumbnails(true)}</dialog>
   </div>;
 }

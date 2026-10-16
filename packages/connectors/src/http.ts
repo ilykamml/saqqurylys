@@ -5,6 +5,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
 import { Agent, request } from "undici";
 import { documentByteLimit } from "./documents.js";
+import { kazreestrTlsOptions } from "./kazreestr-tls.js";
 import type { FetchedDocument, HttpClient, HttpLimits, HttpRequestOptions, HttpResult, SourceAccess } from "./types.js";
 
 export const DEFAULT_HTTP_LIMITS: Required<HttpLimits> = {
@@ -69,6 +70,39 @@ export function parseRetryAfter(value: string | undefined, now = Date.now()): nu
   if (/^\d+$/.test(value.trim())) return Math.min(86_400, Number(value.trim()));
   const date = Date.parse(value);
   return Number.isFinite(date) ? Math.min(86_400, Math.max(0, Math.ceil((date - now) / 1_000))) : undefined;
+}
+
+/** RFC 6266/8187 filename* wins over the ASCII fallback; decode bytes before removing controls. */
+function responseFilename(disposition: string | undefined): string | undefined {
+  if (!disposition) return undefined;
+  let plain: string | undefined;
+  let extended: string | undefined;
+  for (const match of disposition.matchAll(/(?:^|;)\s*(filename\*?)\s*=\s*("(?:[^"\\]|\\.)*"|[^;]*)/giu)) {
+    const token = match[2]!.trim();
+    const raw = token.startsWith('"') && token.endsWith('"') ? token.slice(1, -1).replace(/\\(["\\])/gu, "$1") : token;
+    if (match[1]!.endsWith("*")) {
+      const encoded = /^(utf-8|iso-8859-1)'[^']*'(.*)$/iu.exec(raw);
+      if (!encoded || /%(?![a-f0-9]{2})/iu.test(encoded[2]!)) continue;
+      try {
+        const bytes = Uint8Array.from(encoded[2]!.match(/%[a-f0-9]{2}|[^%]/giu) ?? [], part => part.startsWith("%") ? Number.parseInt(part.slice(1), 16) : part.charCodeAt(0));
+        extended ??= new TextDecoder(encoded[1]!, { fatal: true }).decode(bytes);
+      } catch { /* An invalid extended value may use the independently supplied plain fallback. */ }
+    } else plain ??= raw;
+  }
+  let filename = extended ?? plain;
+  if (filename === undefined) return undefined;
+  if (extended === undefined) {
+    if (/%[a-f0-9]{2}/iu.test(filename)) {
+      try { filename = decodeURIComponent(filename); } catch { /* A literal or malformed percent escape is retained. */ }
+    }
+    // Node exposes legacy UTF-8 header octets as Latin-1. Genuine Latin-1 names do not pass fatal UTF-8.
+    if (/[\u0080-\u00ff]/u.test(filename) && [...filename].every(character => character.charCodeAt(0) <= 255)) {
+      try { filename = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(filename, "latin1")); }
+      catch { /* Already valid Latin-1, not reversible UTF-8 mojibake. */ }
+    }
+  }
+  filename = filename.split(/[\\/]/u).at(-1)!.normalize("NFC").replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, "").trim().slice(0, 180);
+  return filename && filename !== "." && filename !== ".." ? filename : undefined;
 }
 
 interface HostQueue { tail: Promise<void>; pending: number; startedAt: number; retryAt: number }
@@ -142,7 +176,8 @@ export class SafeHttpClient implements HttpClient {
         headers[key.toLowerCase()] = val;
       }
       if (options.json !== undefined) headers["content-type"] = "application/json";
-      const authentication = options.authentication;
+      if (options.browser && options.authentication) throw new SourceHttpError("unsafe_authentication", "Browser cookies cannot be combined with configured source credentials");
+      const authentication = options.browser ? { origin: options.browser.origin, headers: options.browser.cookie === undefined ? {} : { cookie: options.browser.cookie } } : options.authentication;
       const privateHeaders: Record<string, string> = {};
       if (authentication) {
         const origin = validatePublicUrl(authentication.origin, options.allowedHosts, limits.maxUrlLength);
@@ -169,7 +204,8 @@ export class SafeHttpClient implements HttpClient {
             throw new SourceHttpError("unsafe_dns", "Source DNS resolves to a non-public address");
           }
           const pinned = addresses[0]!;
-          agent = new Agent({ maxHeaderSize: 32 * 1024, connect: { timeout: Math.min(limits.timeoutMs, 15_000), lookup: (_name, lookupOptions, callback) => {
+          const sourceTls = !options.browser && redirects === 0 ? kazreestrTlsOptions(url, method) : undefined;
+          agent = new Agent({ maxHeaderSize: 32 * 1024, connect: { ...sourceTls, timeout: Math.min(limits.timeoutMs, 15_000), lookup: (_name, lookupOptions, callback) => {
             if (lookupOptions.all) callback(null, [{ address: pinned.address, family: pinned.family as 4 | 6 }]);
             else callback(null, pinned.address, pinned.family as 4 | 6);
           } } });
@@ -179,27 +215,37 @@ export class SafeHttpClient implements HttpClient {
           responseStatus = response.statusCode;
           const responseHeaders: Record<string, string> = {};
           for (const [key, val] of Object.entries(response.headers)) if (val !== undefined) responseHeaders[key] = Array.isArray(val) ? val.join(", ") : String(val);
+          const cookies = response.headers["set-cookie"];
+          const setCookieHeaders = cookies === undefined ? undefined : Array.isArray(cookies) ? cookies : [cookies];
           const checkedAt = new Date().toISOString();
           const retryAfterSeconds = parseRetryAfter(responseHeaders["retry-after"]);
           if (retryAfterSeconds !== undefined && (response.statusCode === 429 || response.statusCode === 503)) {
             this.hosts.get(host)!.retryAt = Date.now() + retryAfterSeconds * 1_000;
           }
+          let access: SourceAccess = { status: "available", message: "Source content received", checkedAt, httpStatus: response.statusCode };
           if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
             await response.body.dump({ limit: 1, signal });
+            if (sourceTls) throw new SourceHttpError("pinned_source_redirect", "The pinned Kazreestr CSV does not permit redirects");
             if (redirects >= limits.maxRedirects) throw new SourceHttpError("redirect_limit", "Source exceeded redirect limit");
             const location = responseHeaders.location;
             if (!location) throw new SourceHttpError("invalid_redirect", "Redirect has no Location header");
             const next = validatePublicUrl(new URL(location, url).toString(), options.allowedHosts, limits.maxUrlLength);
+            if (kazreestrTlsOptions(next, "GET")) throw new SourceHttpError("pinned_source_redirect", "Redirects cannot acquire the Kazreestr certificate exception");
             if (url.protocol === "https:" && next.protocol !== "https:") throw new SourceHttpError("insecure_redirect", "HTTPS downgrade redirects are not allowed");
+            if (options.browser) return { access: { ...access, message: "Browser redirect requires an independently admitted request" },
+              redirect: { url: next.toString(), ...(setCookieHeaders ? { setCookieHeaders } : {}) } };
             if ((response.statusCode === 301 || response.statusCode === 302 || response.statusCode === 303) && method === "POST") { method = "GET"; body = undefined; delete headers["content-type"]; }
             url = next;
             continue;
           }
           if (response.statusCode < 200 || response.statusCode >= 300) {
-            await response.body.dump({ limit: 1, signal });
             const statuses: Record<number, SourceAccess["status"]> = { 401: "needs_authentication", 403: "forbidden", 404: "not_found", 410: "not_found", 429: "rate_limited", 503: "unavailable" };
-            return { access: { status: statuses[response.statusCode] ?? "error", message: `Source returned HTTP ${response.statusCode}`, checkedAt,
-              httpStatus: response.statusCode, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) } };
+            access = { status: statuses[response.statusCode] ?? "error", message: `Source returned HTTP ${response.statusCode}`, checkedAt,
+              httpStatus: response.statusCode, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) };
+            if (!options.browser) {
+              await response.body.dump({ limit: 1, signal });
+              return { access };
+            }
           }
           const contentType = (responseHeaders["content-type"] ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase();
           if (options.acceptedMediaTypes?.length && !options.acceptedMediaTypes.includes(contentType)) {
@@ -243,11 +289,11 @@ export class SafeHttpClient implements HttpClient {
             }
           } finally { stream.destroy(); meter.destroy(); response.body.destroy(); }
           if (pdfResponse && pdfPrefixBytes < 5) throw new SourceHttpError("invalid_document", "PDF response has no PDF signature");
-          const filenameMatch = responseHeaders["content-disposition"]?.match(/filename\*?=(?:UTF-8''|["']?)([^;"'\r\n]+)/i);
-          const filename = filenameMatch?.[1]?.split(/[\\/]/).pop()?.slice(0, 180);
+          const filename = responseFilename(responseHeaders["content-disposition"]);
           const document: FetchedDocument = { body: Buffer.concat(chunks, size), url: url.toString(), requestedUrl, contentType: pdfResponse ? "application/pdf" : contentType,
-            fetchedAt: checkedAt, status: response.statusCode, headers: responseHeaders, ...(filename ? { filename } : {}) };
-          return { access: { status: "available", message: "Source content received", checkedAt, httpStatus: response.statusCode }, document };
+            fetchedAt: checkedAt, status: response.statusCode, headers: responseHeaders,
+            ...(options.browser && setCookieHeaders ? { setCookieHeaders } : {}), ...(filename ? { filename } : {}) };
+          return { access, document };
         } finally { if (agent) await agent.destroy(); release(); }
       }
     } catch (error) {

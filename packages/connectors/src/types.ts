@@ -1,3 +1,5 @@
+import type { PageReviewInput, PageReviewResult } from './page-review.js';
+
 export type AccessStatus =
   | "available" | "no_coverage" | "needs_configuration" | "needs_authentication"
   | "needs_user_action" | "permission_required" | "forbidden" | "rate_limited"
@@ -101,6 +103,8 @@ export interface HttpRequestOptions extends DocumentByteAllowance {
   body?: string | Uint8Array;
   headers?: Record<string, string>;
   authentication?: { origin: string; headers: Record<string, string> };
+  /** Fresh browser-owned cookies only: return bounded error documents and separately admitted redirect steps. */
+  browser?: { origin: string; cookie?: string };
   allowedHosts?: string[];
   acceptedMediaTypes?: string[];
   limits?: HttpLimits;
@@ -115,8 +119,15 @@ export interface FetchedDocument {
   fetchedAt: string;
   status: number;
   headers: Record<string, string>;
+  /** Original separate Set-Cookie fields for an opted-in browser response; never comma-split cookies. */
+  setCookieHeaders?: string[];
 }
-export interface HttpResult { access: SourceAccess; document?: FetchedDocument }
+export interface HttpResult {
+  access: SourceAccess;
+  document?: FetchedDocument;
+  /** Browser-only, validated next hop. The caller must admit a new request; never fulfill an automatic redirect. */
+  redirect?: { url: string; setCookieHeaders?: string[] };
+}
 export interface HttpClient {
   request(url: string, options?: HttpRequestOptions): Promise<HttpResult>;
 }
@@ -228,6 +239,8 @@ export interface BrowserCaptureInput {
   purpose: "advertisement" | "official_document";
   maxBytes: number;
   timeoutMs: number;
+  /** Public Google advertiser-name search; candidates never confirm account ownership. */
+  advertiserQuery?: string;
   signal?: AbortSignal;
 }
 export interface BrowserCaptureResult {
@@ -236,6 +249,7 @@ export interface BrowserCaptureResult {
   capturedAt: string;
   verifiedFilters: Record<string, string>;
   records?: BrowserAdvertisement[];
+  advertiserSearch?: { query: string; candidateCount: number; selectedAdvertiserId?: string };
   /** True only when the source explicitly shows an empty result state, not merely when no cards were parsed. */
   emptyResultsVerified?: boolean;
   access: SourceAccess;
@@ -256,6 +270,12 @@ export interface BrowserAdvertisement {
   lastShownAt?: string;
   provenance: Provenance;
 }
+/** URL discovery only: no generated prose or publisher facts cross this boundary. */
+export interface SearchUrlCandidatesResult {
+  access: SourceAccess;
+  completedSearch: boolean;
+  candidates: { url: string; locator: string; evidence: "url_citation" | "tool_source" }[];
+}
 export interface ConnectorContext {
   http?: HttpClient;
   signal?: AbortSignal;
@@ -265,6 +285,10 @@ export interface ConnectorContext {
     publicDisplay?: boolean;
   };
   browser?: BrowserBridge;
+  /** Optional paid fallback, called once only after direct search finds no candidates. */
+  searchUrlCandidates?: (input: { query: string; signal?: AbortSignal }) => Promise<SearchUrlCandidatesResult>;
+  /** Reviews captured page data only; cannot browse or invent destination URLs. */
+  selectPageLinks?: (input: PageReviewInput) => Promise<PageReviewResult>;
   confirmedAdvertiserIds?: string[];
   confirmedDomains?: string[];
   settings?: Readonly<Record<string, unknown>>;

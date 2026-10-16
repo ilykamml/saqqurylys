@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { MaterialVersion } from "@saq/domain";
+import { createDemoData } from "../../../packages/domain/src/demo";
+import { date } from "./i18n";
+import { isDocumentMedia, isStructuredMaterial, mapStructuredMaterialFields } from "./structured-material";
+
+function version(overrides: Partial<MaterialVersion>): MaterialVersion {
+  return { ...createDemoData().materials[0]!.versions[0]!, contentType: "text/plain; charset=utf-8", extractionVersion: "homeportal-json-2:public-facts-1:test", metadata: { publicTextOnly: true }, ...overrides };
+}
+
+for (const lang of ["ru", "kz"] as const) {
+  test(`known Homeportal facts become labelled building sections without changing evidence (${lang})`, () => {
+    const source = version({ text: [
+      'ЖК "Проверка"', 'basicData.name: ЖК "Проверка"', "basicData.address: Тестовый адрес",
+      "basicData.warranty_number: KZ-TEST", "objectData.no_of_floors: 7", "objectData.unknown_internal_key: PRIVATE",
+      "apartmentData[0].spot_number: Здание 1", "apartmentData[0].no_of_apartments: 69", "apartmentData[1].no_of_apartments: 20",
+      "issued_at: 17.08.2026", "planned_completion: 30.01.2027",
+    ].join("\n") });
+    const original = JSON.stringify(source);
+    const groups = mapStructuredMaterialFields({ sourceId: "homeportal-detail" }, source, lang);
+    const rows = groups.flatMap(group => group.rows);
+    assert.equal(groups.length, 3);
+    for (const value of ["7", "69", "20", "KZ-TEST", "Тестовый адрес", date("2026-08-17", lang), date("2027-01-30", lang)]) assert.ok(rows.some(row => row.value === value));
+    assert.equal(/basicData|objectData|apartmentData|unknown_internal_key|PRIVATE/.test(JSON.stringify(groups)), false);
+    assert.equal(JSON.stringify(source), original);
+  });
+
+  test(`conflicting registration rows remain separate and retain both source statuses (${lang})`, () => {
+    const source = version({ extractionVersion: "data-egov-gbd-ul-3:public-facts-1:test", text: "Запись ГБД ЮЛ aaaa:\nbin: 060540000988\ndatereg: 2006-05-02+06:00\nstatusru: Зарегистрирован\n\nЗапись ГБД ЮЛ bbbb:\nbin: 060540000988\ndatereg: 2007-05-02+06:00\nstatusru: Перерегистрирован" });
+    const groups = mapStructuredMaterialFields({ sourceId: "data-egov" }, source, lang);
+    assert.equal(groups.length, 2);
+    assert.ok(groups[0]!.rows.some(row => row.value === "Зарегистрирован"));
+    assert.ok(groups[1]!.rows.some(row => row.value === "Перерегистрирован"));
+    assert.ok(groups[0]!.rows.some(row => row.value === date("2006-05-02", lang)));
+    assert.equal(JSON.stringify(groups).includes("aaaa"), false);
+  });
+}
+
+test("JSON media and title-prefixed public factual projections show only recognized scalar facts", () => {
+  const source = version({ extractionVersion: "generic", text: 'Название источника\n{"name":"Объект","address":"Адрес","unknownSecret":"hidden","dates":[{"kind":"issued_at","value":"2026-08-17"}]}', metadata: { publicTextOnly: true } });
+  assert.equal(isStructuredMaterial({ sourceId: "official-page" }, source), true);
+  const rows = mapStructuredMaterialFields({ sourceId: "official-page" }, source, "ru").flatMap(group => group.rows);
+  assert.ok(rows.some(row => row.value === "Объект"));
+  assert.ok(rows.some(row => row.value === "Адрес"));
+  assert.equal(JSON.stringify(rows).includes("hidden"), false);
+  source.contentType = "application/json";
+  source.metadata = {};
+  assert.equal(isStructuredMaterial({ sourceId: "unknown-api" }, source), true);
+});
+
+test("CSV recognizes known columns, quoted commas and separate records without exposing unknown fields", () => {
+  const source = version({ contentType: "text/csv", extractionVersion: "csv", text: 'bin,name,unknown\n060540000988,"Название, первое",hidden\n060540000989,Второе,hidden-too' });
+  const groups = mapStructuredMaterialFields({ sourceId: "unknown-api" }, source, "ru");
+  assert.equal(groups.length, 2);
+  assert.ok(groups[0]!.rows.some(row => row.value === "Название, первое"));
+  assert.equal(JSON.stringify(groups).includes("hidden"), false);
+});
+
+test("malformed or quotation-only JSON reports a visible parse problem instead of crashing or exposing raw payload", () => {
+  for (const text of ['{"name":"unfinished', 'Источник\n[{"name":"excerpt"}']) {
+    const source = version({ contentType: "application/json", extractionVersion: "generic", text });
+    const groups = mapStructuredMaterialFields({ sourceId: "unknown-api" }, source, "ru");
+    assert.equal(groups.length, 1);
+    assert.ok(groups[0]!.notice);
+    assert.deepEqual(groups[0]!.rows, []);
+    assert.equal(JSON.stringify(groups).includes(text), false);
+  }
+});
+
+test("actual document media retain document reader eligibility while HTML and API projections do not", () => {
+  for (const contentType of ["application/pdf", "image/tiff", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"]) {
+    const source = version({ contentType });
+    assert.equal(isDocumentMedia(source), true);
+    assert.equal(isStructuredMaterial({ sourceId: "homeportal-detail" }, source), false);
+  }
+  assert.equal(isDocumentMedia(version({ contentType: "text/html" })), false);
+  assert.equal(isDocumentMedia(version({ contentType: "application/json" })), false);
+  assert.equal(isStructuredMaterial({ sourceId: "news" }, version({ extractionVersion: "html", text: "Обычный текст публикации", metadata: { publicTextOnly: true } })), false);
+});
+
+for (const lang of ["ru", "kz"] as const) {
+  test(`cadastral records stay separate and expose only published facts in the selected language (${lang})`, () => {
+    const source = version({ contentType: "application/json", text: JSON.stringify({ features: [
+      { layerRole: "land_parcel", cadastralId: "050850911463", address: "Адрес участка", purpose: "Назначение RU", purposeKk: "Мақсаты KZ", polygonAreaM2: 5041.583604, statedAreaM2: 5045, owner: "PRIVATE OWNER", geometry: { coordinates: [82.6, 49.9] } },
+      { layerRole: "cadastral_quarter", cadastralId: "05085091", address: "Адрес квартала" },
+      { layerRole: "internal-secret-layer", cadastralId: "PRIVATE IDENTIFIER", address: "PRIVATE ADDRESS" },
+    ] }) });
+    const original = JSON.stringify(source);
+    const groups = mapStructuredMaterialFields({ sourceId: "egkn" }, source, lang);
+    assert.equal(groups.length, 2);
+    assert.ok(groups[0]!.rows.some(row => row.value === "050850911463"));
+    assert.equal(groups[0]!.rows.some(row => row.value === "05085091"), false);
+    assert.ok(groups[1]!.rows.some(row => row.value === "05085091"));
+    const displayed = JSON.stringify(groups);
+    assert.ok(displayed.includes(lang === "kz" ? "Мақсаты KZ" : "Назначение RU"));
+    assert.equal(displayed.includes(lang === "kz" ? "Назначение RU" : "Мақсаты KZ"), false);
+    assert.doesNotMatch(displayed, /PRIVATE|coordinates|82\.6|5041\.583604/u);
+    assert.equal(JSON.stringify(source), original);
+  });
+}

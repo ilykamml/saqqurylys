@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getConfig } from '../../config/src/index.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
+import { canonicalUrl, normalizeText } from '../../connectors/src/hash.js';
+import { cityAliases, projectSearchName } from '../../connectors/src/entity-match.js';
 import type { Actor, Company, DurableJob, Material, Project, Source } from '../../domain/src/index.js';
 import { getPool, transaction } from './client.js';
 import { mayAnalyzeMaterialVersion, relevantMaterials } from './analysis-repository.js';
@@ -298,8 +300,121 @@ export function ensureResearchMaterialAnalysesInState(state: StoreState, root: D
   return analyses;
 }
 
+const nativeFamily = (sourceId: string): string | null => sourceId === 'krisha-projects' ? 'krisha'
+  : ['homeportal-search', 'homeportal-detail', 'homeportal-flagged'].includes(sourceId) ? 'homeportal' : null;
+const identityName = (value: string): string => projectSearchName(normalizeText(value)).normalize('NFKC').toLowerCase().replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+function nativeCardUrl(value: string | null): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(canonicalUrl(value));
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search) return null;
+    if (!(url.hostname === 'krisha.kz' && /^\/complex\/show\/[a-z0-9-]+\/[a-z0-9-]+\/?$/u.test(url.pathname)
+      || url.hostname === 'homeportal.kz' && /^\/(?:ru\/)?projects\/[1-9]\d*\/?$/u.test(url.pathname))) return null;
+    return `${url.origin}${url.pathname.replace(/\/?$/u, '/')}`;
+  } catch { return null; }
+}
+
+/** A preserved native capture, not an article's matching words or a remembered catalogue URL. */
+function currentResearchNativeIdentity(state: StoreState, project: Project, material: Material): { externalId: string; url: string; name: string } | null {
+  const version = material.versions.find(version => version.id === material.currentVersionId);
+  const source = state.sourceVersions.find(source => source.id === version?.sourceVersionId && source.status === 'available');
+  const record = state.records.find(record => record.id === source?.sourceRecordId && record.projectId === project.id);
+  const checks = sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
+  const check = checks.success ? checks.data[`project:${project.id}`] : undefined;
+  const url = nativeCardUrl(material.url);
+  if (!version || !source || !record || !url || source.sourceId !== material.sourceId || record.sourceId !== material.sourceId
+    || source.externalId !== record.externalId || source.rawHash !== version.rawHash || source.significantHash !== version.significantHash
+    || material.metadata.identityContentHash !== version.significantHash || check?.status !== 'matched' || check.method !== 'programmatic'
+    || check.subject?.type !== 'project' || check.subject.id !== project.id || nativeCardUrl(source.url) !== url || nativeCardUrl(record.url) !== url
+    || !material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id)) return null;
+  const metadata = version.metadata ?? {};
+  const facts = z.object({ id: z.union([z.string(), z.number()]).optional(), name: z.string().optional(), title: z.string().optional(), region: z.string().optional() }).safeParse(metadata.sourceReported);
+  if (!facts.success) return null;
+  const krisha = material.sourceId === 'krisha-projects';
+  if (krisha ? metadata.nativeIdentityVerified !== true || String(facts.data.id) !== record.externalId || !url.startsWith('https://krisha.kz/')
+    : !['homeportal-search', 'homeportal-detail'].includes(material.sourceId) || metadata.researchNativeIdentityConfirmed !== true
+      || !url.startsWith('https://homeportal.kz/') || !url.endsWith(`/projects/${record.externalId}/`)) return null;
+  const sourceCity = z.object({ name: z.string() }).safeParse(metadata.sourceCity);
+  const city = krisha ? facts.data.region : sourceCity.success ? sourceCity.data.name : undefined;
+  const name = krisha ? facts.data.name : facts.data.title;
+  if (!name || !city || identityName(name) !== identityName(version.title)
+    || !cityAliases(project.city).some(alias => identityName(alias) === identityName(city))) return null;
+  return { externalId: record.externalId, url, name };
+}
+
+/** Research aliases share the validated native object; their old company/role assertions do not. */
+function reconcileHistoricalResearchProjects(state: StoreState, root: DurableJob, canonical: Project, material: Material): void {
+  const native = currentResearchNativeIdentity(state, canonical, material);
+  if (!native || canonical.redirectedTo || canonical.synthetic) return;
+  const canonicalRecords = state.records.filter(record => record.projectId === canonical.id && nativeFamily(record.sourceId));
+  const canonicalUrls = new Set([...canonical.sourceUrls, native.url].map(nativeCardUrl).filter((url): url is string => !!url));
+  const names = new Set([canonical.name, ...canonical.formerNames, native.name].map(identityName));
+  const changed = new Set<string>();
+  for (const duplicate of state.projects) {
+    if (duplicate.id === canonical.id || !duplicate.id.startsWith('project-research-') || duplicate.redirectedTo || duplicate.synthetic
+      || duplicate.cityId !== canonical.cityId || !names.has(identityName(duplicate.name))
+      || !state.jobs.some(job => isResearchRequest(job) && job.subject?.type === 'project' && job.subject.id === duplicate.id)) continue;
+    const records = state.records.filter(record => record.projectId === duplicate.id && nativeFamily(record.sourceId));
+    if (!duplicate.sourceUrls.some(url => nativeCardUrl(url) === native.url)
+      && !records.some(record => nativeFamily(record.sourceId) === nativeFamily(material.sourceId) && record.externalId === native.externalId)) continue;
+    if (duplicate.address.trim() && identityName(duplicate.address) !== identityName(canonical.address)
+      || duplicate.cadastralNumbers?.some(number => !canonical.cadastralNumbers?.includes(number))
+      || duplicate.sourceUrls.some(url => { const card = nativeCardUrl(url); return card && !canonicalUrls.has(card); })
+      || records.some(record => !canonicalRecords.some(current => nativeFamily(current.sourceId) === nativeFamily(record.sourceId) && current.externalId === record.externalId))) continue;
+    duplicate.redirectedTo = canonical.id; duplicate.updatedAt = new Date().toISOString();
+    for (const linked of state.materials) {
+      const links = linked.links.filter(link => link.confirmed && link.subject.type === 'project' && link.subject.id === duplicate.id);
+      if (!links.length) continue;
+      const version = linked.versions.find(version => version.id === linked.currentVersionId);
+      const checks = sourceIdentityChecksSchema.safeParse(linked.metadata.identityChecks);
+      const prior = checks.success && linked.metadata.identityContentHash === version?.significantHash ? checks.data[`project:${duplicate.id}`] : undefined;
+      const actual = checks.success ? checks.data[`project:${canonical.id}`] : undefined;
+      const nativeProof = nativeFamily(linked.sourceId) ? currentResearchNativeIdentity(state, duplicate, linked) : null;
+      // An alias is not a new source verdict: generic captures need their own current canonical confirmation.
+      const canonicalMatched = actual?.status === 'matched' && actual.subject?.type === 'project' && actual.subject.id === canonical.id
+        && linked.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === canonical.id);
+      const supported = prior?.status === 'matched' && prior.subject?.type === 'project' && prior.subject.id === duplicate.id
+        && (canonicalMatched || !actual && nativeProof && canonicalUrls.has(nativeProof.url)
+          && canonicalRecords.some(record => nativeFamily(record.sourceId) === nativeFamily(linked.sourceId) && record.externalId === nativeProof.externalId));
+      for (const link of links) {
+        if (!supported) { link.confirmed = false; continue; }
+        if (linked.links.some(other => other !== link && other.confirmed && other.subject.type === 'project' && other.subject.id === canonical.id)) linked.links = linked.links.filter(other => other !== link);
+        else link.subject.id = canonical.id;
+      }
+      if (supported && checks.success && prior) {
+        const updated = { ...checks.data };
+        delete updated[`project:${duplicate.id}`];
+        updated[`project:${canonical.id}`] = actual ?? { ...prior, subject: { type: 'project', id: canonical.id } };
+        linked.metadata.identityChecks = updated;
+        if (!canonical.materialIds.includes(linked.id)) canonical.materialIds.push(linked.id);
+      }
+      for (const record of state.records) if (record.materialId === linked.id && record.projectId === duplicate.id) record.projectId = supported ? canonical.id : null;
+      changed.add(linked.id);
+    }
+    for (const candidate of state.identityQueue) if (candidate.projectId === duplicate.id || candidate.candidateProjectId === duplicate.id) candidate.status = 'resolved';
+  }
+  if (changed.size) ensureResearchMaterialAnalysesInState(state, root, [...changed]);
+}
+
 /** Record each real ingestion before the next source/record is attempted, not at the end of a sweep. */
 export async function recordResearchMaterial(requestId: string, sourceJobId: string, saved: IngestSourceResult): Promise<void> {
+  // Candidate scope is native-card lineage only. Name/city are checked again under the project locks.
+  const duplicates = saved.projectId ? await getPool().query<{ id: string }>(`
+    SELECT p.id FROM projects p JOIN projects canonical ON canonical.id=$1
+    JOIN materials m ON m.id=$2
+    JOIN source_records native ON native.material_id=m.id AND native.project_id=canonical.id AND native.source_id=m.source_id
+    WHERE p.dataset='production' AND p.city_id=canonical.city_id AND p.redirected_to IS NULL
+      AND p.id LIKE 'project-research-%' AND p.id<>canonical.id
+      AND m.source_id IN ('krisha-projects','homeportal-search','homeportal-detail')
+      AND EXISTS (SELECT 1 FROM jobs j WHERE j.subject_type='project' AND j.subject_id=p.id AND j.payload->'payload'->>'operation'='research-request')
+      AND (m.url=ANY(p.source_urls) OR EXISTS (
+        SELECT 1 FROM source_records r WHERE r.project_id=p.id AND r.external_id=native.external_id
+          AND (r.source_id=m.source_id OR r.source_id IN ('homeportal-search','homeportal-detail') AND m.source_id IN ('homeportal-search','homeportal-detail'))))
+      AND NOT EXISTS (
+        SELECT 1 FROM source_records r WHERE r.project_id=p.id AND r.source_id IN ('krisha-projects','homeportal-search','homeportal-detail','homeportal-flagged')
+          AND NOT EXISTS (SELECT 1 FROM source_records c WHERE c.project_id=canonical.id AND c.external_id=r.external_id
+            AND (c.source_id=r.source_id OR c.source_id IN ('homeportal-search','homeportal-detail','homeportal-flagged') AND r.source_id IN ('homeportal-search','homeportal-detail','homeportal-flagged'))))
+  `, [saved.projectId, saved.materialId]) : { rows: [] };
   await mutateState(state => {
     const root = state.jobs.find(job => job.id === requestId); const child = state.jobs.find(job => job.id === sourceJobId);
     const material = state.materials.find(material => material.id === saved.materialId);
@@ -332,6 +447,7 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
         project.parts.push({ id: `${project.id}-part-${createHash('sha256').update(part.name).digest('hex').slice(0, 16)}`, name: part.name, stage: project.stage, deadlines: [], bases: [], geometries: [] });
       }
     }
+    if (project && version?.sourceVersionId === saved.sourceVersionId) reconcileHistoricalResearchProjects(state, root, project, material);
     ensureResearchMaterialAnalysesInState(state, root, [material.id]);
-  }, { scope: { jobIds: [requestId, sourceJobId], materialIds: [saved.materialId], projectIds: saved.projectId ? [saved.projectId] : [] } });
+  }, { scope: { jobIds: [requestId, sourceJobId], materialIds: [saved.materialId], projectIds: saved.projectId ? [saved.projectId, ...duplicates.rows.map(row => row.id)] : [] } });
 }

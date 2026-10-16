@@ -17,6 +17,10 @@ RUN npm run build
 RUN npm run analysis:eve -- build
 RUN mkdir -p /app/storage /app/.eve/codex-proxy /app/apps/analysis/eve/.eve/.workflow-data \
     && chown -R node:node /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
 USER node
 EXPOSE 3000
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/bin/sh", "/app/scripts/container-entrypoint.sh"]
 CMD ["npm", "run", "start", "--", "--hostname", "0.0.0.0"]

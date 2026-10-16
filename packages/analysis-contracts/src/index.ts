@@ -3,3 +3,8 @@ export * from "./schema.js";
 export * from "./scoring.js";
 export * from "./validation.js";
 export * from "./offer-factors.js";
+export * from "./structured-facts.js";
+export * from "./legal-basis-factors.js";
+export * from "./collective-appeal-factors.js";
+export * from "./progress-factors.js";
+export * from "./overdue-factors.js";

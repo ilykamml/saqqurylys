@@ -36,6 +36,152 @@ test("literal paid advertising yields 35, unconfirmed links and quoted news yiel
   assert.deepEqual(negative.map((fact) => fact.factor), ["R3"]);
   assert.equal(scoreRisk(negative).score, 10);
 });
+test("public JSON preserves a real payment clause without scoring price-only booking or unrelated prose", () => {
+  const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
+  const fragment = reportFixture().context.evidence[0]!;
+  const text = JSON.stringify({ creativeId: "ad1", paymentOffer: { quote: 'Внесите первоначальный взнос 20% за квартиру «А».' }, destinations: ["https://example.test/" + "a".repeat(1_500)] });
+  const facts = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] });
+  assert.equal(scoreRisk(facts).score, 35);
+  for (const evidence of facts.find(fact => fact.factor === "R2")!.evidence) assert.equal(text.slice(evidence.start, evidence.end), evidence.quote);
+  for (const text of ["Забронируйте квартиру, цена 30 млн тенге.", "Первоначальный взнос 0%.", "Покупатель внес первоначальный взнос 20%.", JSON.stringify({ unrelated: "Внесите 100 000 тенге." })]) {
+    const facts = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] });
+    assert.equal(facts.some(fact => fact.factor === "R2"), false);
+  }
+  for (const text of ["Первоначальный взнос 20%.", "Депозит: 100 000 тенге.", "Бастапқы жарна 20%."]) {
+    const facts = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] });
+    assert.equal(facts.find(fact => fact.factor === "R2")?.evidence[0]?.quote, text);
+  }
+});
+test("payment instructions and priced bookings require a nonzero attached amount, not a nearby apartment price", () => {
+  const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
+  const fragment = reportFixture().context.evidence[0]!;
+  for (const text of [
+    "Бронь: 0 тенге.",
+    "Платная бронь квартиры — 0 ₸.",
+    "Платная бронь — 0млн тенге, цена квартиры 25млн тенге.",
+    "Бронь квартиры — 0 тыс. тенге, стоимость квартиры 25 млн тенге.",
+    "Внесите 0млрд тенге за бронь, цена квартиры 25 млн тенге.",
+    "Депозит: 0тыс тенге, цена квартиры 25 млн тенге.",
+    "Внесите депозит 0,00 тенге, цена квартиры 30 000 000 тенге.",
+    "Оплатите первоначальный взнос 0%.",
+    "Первоначальный взнос: 0%.",
+  ]) {
+    const facts = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] });
+    assert.deepEqual(facts.map(fact => fact.factor), ["R3"], text);
+    const structured = JSON.stringify({ paymentOffer: { quote: text } });
+    assert.equal(deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text: structured }] }).some(fact => fact.factor === "R2"), false, text);
+  }
+  for (const text of [
+    "Бронь: 100 000 тенге.",
+    "Платная бронь квартиры — 0,50 ₸.",
+    "Платная бронь — 0,1млн тенге.",
+    "Бронь квартиры — 100 тыс. тенге.",
+    "Внесите 0,1млн тенге за бронь.",
+    "Депозит: 100тыс тенге.",
+    "Рассрочка: внесите 120 000 тенге в качестве первого платежа.",
+    "Первоначальный взнос: 20%.",
+    "Бастапқы жарна: 15%.",
+  ]) {
+    const facts = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] });
+    const payment = facts.find(fact => fact.factor === "R2");
+    assert.ok(payment, text);
+    assert.equal(payment.evidence[0]!.quote, text);
+    assert.equal(text.slice(payment.evidence[0]!.start, payment.evidence[0]!.end), text);
+  }
+});
+
+test("affirmative conditional and minimum initial-payment offers retain literal evidence without admitting lookalikes", () => {
+  const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
+  const fragment = reportFixture().context.evidence[0]!;
+  const affirmative = [
+    "При первоначальном взносе от 50% можно зафиксировать квартиру и её стоимость, а оставшуюся сумму не оплачивать ежемесячно — после сдачи объекта оформить ипотеку на остаток платежа.",
+    "Минимальный первоначальный взнос от 20% , беспроцентная рассрочка от застройщика",
+    "Первоначальный взнос - 20%, после возведения каркаса 4 этажа - 30%, после возведения каркаса 8 этажа - 30%, и после возведения каркаса всего здания - 20%.",
+    "При первоначальном взносе от 30% можно приобрести квартиру в рассрочку.",
+    "Минимальная предоплата: 100 000 тенге.",
+  ];
+  const rejected = [
+    "При первоначальном взносе от 0% можно зафиксировать квартиру, цена квартиры 30 000 000 тенге.",
+    "Минимальный первоначальный взнос от 0,00%, цена квартиры 30 000 000 тенге.",
+    "При первоначальном взносе от 50% можно было зафиксировать квартиру в 2024 году.",
+    "При первоначальном взносе от 50% можно ли приобрести квартиру?",
+    "Если бы первоначальный взнос был 20%, можно было бы приобрести квартиру.",
+    "Покупатель при первоначальном взносе 20% приобрел квартиру.",
+    "Минимальный первоначальный взнос от 20% не требуется.",
+    "При первоначальном взносе от 50% можно зафиксировать квартиру, но не вносите деньги.",
+    "При первоначальном взносе от 50% можно зафиксировать квартиру, а первоначальный взнос не оплачивать ежемесячно.",
+    "При первоначальном взносе от 50% можно зафиксировать квартиру, а оставшуюся сумму не оплачивать ежемесячно — предупреждение о мошенниках.",
+    "При первоначальном взносе от 50% можно зафиксировать квартиру, а оставшуюся сумму не оплачивать ежемесячно, без оплаты брони.",
+    "Предупреждение: минимальный первоначальный взнос от 20%.",
+    "Пример: «Минимальный первоначальный взнос от 20%».",
+    "Ранее покупатель сообщил: «При первоначальном взносе от 50% можно зафиксировать квартиру».",
+    "Архивное предложение: «Выберите квартиру.\nМинимальный первоначальный взнос от 20%.»",
+  ];
+  for (const [offers, expected] of [[affirmative, true], [rejected, false]] as const) {
+    for (const offer of offers) for (const text of [offer, JSON.stringify({ paymentOffer: { quote: offer } })]) {
+      const factors = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] });
+      const payment = factors.find(factor => factor.factor === "R2");
+      assert.equal(Boolean(payment), expected, text);
+      if (payment) {
+        const citation = payment.evidence[0]!;
+        assert.equal(text.slice(citation.start, citation.end), citation.quote);
+        if (text === offer) assert.equal(citation.quote, offer);
+        assert.deepEqual(deriveVerifiedOfferFactors({ ...input, bindingVerified: false, fragments: [{ ...fragment, text }] }), []);
+        assert.deepEqual(deriveVerifiedOfferFactors({ ...input, materialKind: "news", fragments: [{ ...fragment, text }] }), []);
+        assert.equal(deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text: JSON.stringify({ unrelated: offer }) }] }).some(factor => factor.factor === "R2"), false);
+      }
+    }
+  }
+});
+
+test("explicitly closed offers are not current payment calls, while quotation styling and an old date alone do not negate one", () => {
+  const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
+  const fragment = reportFixture().context.evidence[0]!;
+  const historical = [
+    "Архивное предложение 2024 года: «Внесите 100 000 тенге за бронь».",
+    "В завершившейся акции 2024 года предлагалось: «Оплатите первоначальный взнос 20%».",
+    "Предложение действовало в 2024 году: «Перечислите 120 000 тенге за бронь».",
+  ];
+  for (const text of historical) {
+    assert.deepEqual(deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] }).map(fact => fact.factor), ["R3"], text);
+  }
+  const current = "Сейчас внесите первоначальный взнос 15%.";
+  for (const text of [
+    "Действующее предложение: «Внесите 100 000 тенге за бронь».",
+    "Проект основан в 2024 году, внесите первоначальный взнос 20%.",
+    ...historical.map(previous => `${previous} ${current}`),
+  ]) {
+    const payment = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] }).find(fact => fact.factor === "R2");
+    assert.ok(payment, text);
+    const quote = payment.evidence[0]!;
+    assert.equal(text.slice(quote.start, quote.end), quote.quote);
+    if (historical.some(previous => text.startsWith(previous))) assert.equal(quote.quote, current);
+  }
+});
+
+test("archived quoted blocks retain context across sentences and newlines without swallowing a current offer after closing", () => {
+  const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
+  const fragment = reportFixture().context.evidence[0]!;
+  const current = "Сейчас внесите первоначальный взнос 15%.";
+  for (const [opening, closing] of [["«", "»"], ["“", "”"], ['"', '"']]) {
+    for (const separator of [". ", ".\n", "\n"]) {
+      const historical = `Архивное предложение 2024 года: ${opening}Выберите квартиру${separator}Внесите 100 000 тенге за бронь${closing}`;
+      for (const text of [historical, JSON.stringify({ paymentOffer: { quote: historical } })]) {
+        const facts = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] });
+        assert.equal(facts.some(fact => fact.factor === "R2"), false, text);
+      }
+      for (const text of [`${historical}. ${current}`, `${historical} ${current}`]) {
+        const payment = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] }).find(fact => fact.factor === "R2");
+        assert.ok(payment, text);
+        const evidence = payment.evidence[0]!;
+        assert.equal(evidence.quote, current, text);
+        assert.equal(evidence.start, text.indexOf(current));
+        assert.equal(text.slice(evidence.start, evidence.end), evidence.quote);
+      }
+    }
+  }
+});
+
 test("60 or more without the R1 and R2 pair remains yellow, full sum is 100", () => {
   const others = [factor("R2"), factor("R3"), factor("R4", { verifiedCollective: true, participantCount: 3 }), factor("R5", { comparable: true, advertisedReadyPercent: 80, observedReadyPercent: 50, advertisedAt: "2026-10-01", observedAt: "2026-10-01", comparisonBasis: "Инжиниринговая оценка одного блока на одну дату" }), factor("R6", { delayDays: 120, materialityBasis: "Документированное отступление от исходного обязательства" })];
   assert.equal(scoreRisk(others).score, 65); assert.equal(scoreRisk(others).zone, "yellow");
@@ -45,6 +191,15 @@ test("an empty registry search and comments cannot establish R1 or R4", () => {
   assert.throws(() => scoreRisk([factor("R1", { registrySearchEmpty: true })]), /every applicable legal route/);
   assert.throws(() => scoreRisk([factor("R4", { commentCount: 10 })]), /verified collective appeal/);
   assert.throws(() => scoreRisk([factor("R5", { comparable: true, advertisedReadyPercent: 80, observedReadyPercent: 61 })]), /20 percentage points/);
+});
+
+test("an explicitly verified joint appeal needs no invented exact applicant count", () => {
+  const details = { verifiedCollective: true, minimumParticipantCount: 2, participantCountBasis: "explicit_collective_appeal" };
+  const assessment = scoreRisk([factor("R4", details)]);
+  assert.equal(assessment.factors.find(fact => fact.id === "R4")?.state, "confirmed");
+  assert.equal(assessment.score, 15);
+  assert.throws(() => scoreRisk([factor("R4", { verifiedCollective: true, minimumParticipantCount: 2 })]));
+  assert.throws(() => scoreRisk([factor("R4", { ...details, participantCount: 1 })]));
 });
 
 function reportFixture(): { report: AnalysisReport; context: AnalysisContext } {
@@ -69,6 +224,30 @@ test("a correct exact fragment publishes through validation; fabricated quotes d
   assert.equal(validateReport(report, context).findings[0]?.id, "f1");
   const bad = structuredClone(report); bad.findings[0]!.evidence[0]!.quote = "Внесите десять миллионов";
   assert.throws(() => validateReport(bad, context), /fabricated or mismatched evidence quote/);
+});
+
+test("source-fact snapshots ignore nested object key order but preserve nested values, types and array order", () => {
+  const { report, context } = reportFixture();
+  context.sourceFacts = [{
+    key: "payment_offer", value: sourceText, group: { kind: "source", index: 0 }, sourceId: "test-source",
+    materialId: "m1", materialVersionId: "m1-v1", sourceVersionId: "v1", extractionVersion: "parser-1", scope,
+    evidence: [citation, { ...citation, quote: sourceText.slice(0, 10), end: 10 }],
+  }];
+  report.source_facts = context.sourceFacts.map(fact => ({
+    ...fact, group: { index: fact.group.index, kind: fact.group.kind },
+    scope: { companyBins: [...fact.scope.companyBins], partIds: [...fact.scope.partIds], projectId: fact.scope.projectId },
+    evidence: fact.evidence.map(item => ({ end: item.end, start: item.start, quote: item.quote, sourceVersionId: item.sourceVersionId, evidenceId: item.evidenceId })),
+  }));
+  assert.deepEqual(validateReport(report, context).source_facts, report.source_facts);
+  const changedValue = structuredClone(report);
+  changedValue.source_facts![0]!.evidence[1]!.end = 9;
+  assert.throws(() => validateReport(changedValue, context), /source facts differ from the trusted machine snapshot/);
+  const changedType = structuredClone(report);
+  changedType.source_facts![0]!.group.index = "0" as unknown as number;
+  assert.throws(() => validateReport(changedType, context));
+  const changedOrder = structuredClone(report);
+  changedOrder.source_facts![0]!.evidence.reverse();
+  assert.throws(() => validateReport(changedOrder, context), /source facts differ from the trusted machine snapshot/);
 });
 test("summary and unresolved questions cannot cite findings absent from the same report", () => {
   const { report, context } = reportFixture();

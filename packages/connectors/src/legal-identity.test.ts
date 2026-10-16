@@ -26,6 +26,27 @@ test("legal-name keys equate quoted, unquoted and full legal forms without fuzzy
   for (const name of ["Cronus Stroy Group", "Cronus", "Кронус Строй"]) assert.notEqual(legalNameKey(name), legalNameKey(query), name);
 });
 
+test("abbreviated and translated legal forms find the registered company without selecting a longer neighboring name", async () => {
+  const rows: Record<string, string>[] = [registered, { bin: "190740008285", nameru: 'Товарищество с ограниченной ответственностью "Cronus Stroy Group"' }];
+  const terms = (value: string) => value.normalize("NFKC").toLocaleLowerCase("ru").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const http: HttpClient = { async request(url) {
+    const source = JSON.parse(new URL(url).searchParams.get("source")!);
+    const clauses: { match_phrase: Record<string, string> }[] = source.query.bool.should;
+    const matching = rows.filter(row => clauses.some(({ match_phrase }) => Object.entries(match_phrase).some(([field, phrase]) =>
+      ` ${terms(row[field] ?? "")} `.includes(` ${terms(phrase)} `))));
+    return { access: { status: "available", message: "Bounded phrase-index response", checkedAt: "2026-10-16T00:00:00Z" }, document: {
+      url, requestedUrl: url, body: new TextEncoder().encode(JSON.stringify(matching)), contentType: "application/json", status: 200,
+      headers: {}, fetchedAt: "2026-10-16T00:00:00Z",
+    } };
+  } };
+  for (const name of [query, "ТОО Cronus Stroy", registered.nameru, '"Cronus Stroy" ЖШС', "Cronus Stroy LLP"]) {
+    const discovered = await dataEgovAdapter.discover({ query: name }, { http, credentials: { apiKey: "private-fixture" } });
+    const records = await Promise.all(discovered.records.map(async record => dataEgovAdapter.normalize(await dataEgovAdapter.fetch(record))));
+    assert.equal(selectNamedRegistration(name, records)?.bin, registered.bin, name);
+    assert.equal(selectNamedRegistration("Cronus", records), null);
+  }
+});
+
 test("a complete unsaturated name response selects the sole exact legal identity, not a fuzzy neighbor", async () => {
   const records = await registrations([registered, { bin: "190740008285", nameru: 'ТОО "Cronus Stroy Group"' }]);
   assert.deepEqual(records.map(record => record.metadata.nameLookup), [{ query, returnedRows: 2 }, { query, returnedRows: 2 }]);

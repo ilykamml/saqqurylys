@@ -1,5 +1,54 @@
 import { RISK_CRITERIA } from "./scoring.js";
 import type { AnalysisScope, EvidenceCitation, EvidenceFragment, VerifiedRiskFact } from "./types.js";
+import { readStructuredFacts } from "./structured-facts.js";
+
+/** A quoted zero is not payment merely because the clause also says "paid" or uses an imperative. */
+function hasNonzeroPaymentAmount(text: string): boolean {
+  const amount = text.match(/(\d[\d\s.,]*)\s*(?:(?:тыс|млн|млрд)\.?\s*)?(?:₸|тенге|теңге|тг|kzt|%)/iu);
+  return !amount || Number(amount[1]!.replace(/\s/gu, "").replace(",", ".")) > 0;
+}
+
+/** Exact payment clauses only; a booking invitation next to an apartment price is not payment. */
+export function findDirectPaymentOffer(text: string): { quote: string; start: number; end: number } | undefined {
+  let archivedUntil = 0;
+  for (const match of text.matchAll(/[^\n]+?(?:(?:[;!?]|(?<!тыс|млн|млрд)\.)[»”"]?(?=\s|$)|\n|$)/giu)) {
+    const matchStart = match.index ?? 0;
+    const matchEnd = matchStart + match[0].length;
+    let clause = text.slice(Math.max(matchStart, archivedUntil), matchEnd).trim();
+    if (!clause) continue;
+    // Explicit inactive context follows its quoted block across sentence and line boundaries.
+    const inactive = clause.match(/(?:архивн\S*|завершивш\S*|завершенн\S*|истекш\S*)\s+(?:предложени\S*|акци\S*)|(?:предложени\S*|акци\S*)\s+(?:завершил\S*|истекл\S*|действовал\S*)/iu);
+    if (inactive) {
+      const opening = clause.slice(inactive.index).match(/[«“"]/u);
+      if (!opening) continue;
+      const openingAt = text.indexOf(clause, Math.max(matchStart, archivedUntil)) + inactive.index! + opening.index!;
+      const closing = opening[0] === "«" ? "»" : opening[0] === "“" ? "”" : '"';
+      const closingAt = text.indexOf(closing, openingAt + 1);
+      archivedUntil = closingAt < 0 ? text.length : closingAt + 1;
+      clause = text.slice(archivedUntil, Math.max(archivedUntil, matchEnd)).trim();
+      if (!clause) continue;
+    }
+    if (clause.length > 1_200) continue;
+    if (/бесплатн|предупрежд|остерег|запрещ|цитат|(?:написал|сообщил|пример)\S*\s/iu.test(clause)) continue;
+    const imperative = clause.match(/(?:^|[^\p{L}])(?:внесите|оплатите|перечислите|төлеңіз|аударыңыз|енгізіңіз)(?=$|[^\p{L}])/iu);
+    const monetary = /\d[\d\s.,]*(?:(?:тыс|млн|млрд)\.?\s*)?(?:₸|тенге|теңге|тг|kzt|%)|первоначальн\S*\s+взнос|предоплат|денежн\S*\s+(?:средств|перевод)|ақша|төлем|жарна/iu.test(clause);
+    const paidBooking = clause.match(/платн\S*\s+брон|ақылы\s+брон|брон\S*\s+(?:квартир\S*\s+)?(?:—|-|:)?\s*\d[\d\s.,]*(?:(?:тыс|млн|млрд)\.?\s*)?(?:₸|тенге|теңге|тг|kzt)/iu);
+    const paymentTerms = clause.match(/^(?:(?:при|минимальн\S*)\s+)?(?:первоначальн\S*\s+взнос\S*|предоплат\S*|депозит\S*|бастапқы\s+жарна|алғашқы\s+жарна)\s*[:—–-]?\s*(?:от\s+)?(\d[\d\s.,]*)\s*(?:(?:тыс|млн|млрд)\.?\s*)?(?:%|₸|тенге|теңге|тг|kzt)(?=$|[^\p{L}])/iu);
+    const affirmativeCondition = !/^при\s/iu.test(clause) || paymentTerms &&
+      /^\s+можно\s+(?:зафиксировать|приобрести|купить|забронировать|оформить)(?=\s|$)/iu.test(clause.slice(paymentTerms[0].length));
+    const explicitTerms = paymentTerms && affirmativeCondition && Number(paymentTerms[1]!.replace(/\s/gu, "").replace(",", ".")) > 0;
+    // Deferring the remaining balance is not a denial of an affirmative initial payment.
+    // All warning/quotation checks still see the complete clause; no other negation is removed.
+    const negationContext = explicitTerms ? clause.replace(/(?:оставш\S*\s+сумм\S*|остат\S*\s+платеж\S*)\s+не\s+оплачивать\s+ежемесячно/giu, "") : clause;
+    if (/(?:^|\s)(?:не|нет|без)(?=\s)/iu.test(negationContext)) continue;
+    const directPayment = imperative && monetary && hasNonzeroPaymentAmount(clause.slice(imperative.index));
+    const bookingPayment = paidBooking && hasNonzeroPaymentAmount(clause.slice(paidBooking.index));
+    if (!directPayment && !bookingPayment && !explicitTerms) continue;
+    const start = text.indexOf(clause, Math.max(matchStart, archivedUntil));
+    return { quote: clause, start, end: start + clause.length };
+  }
+  return undefined;
+}
 
 /** Recognizes only unambiguous first-party advertisement evidence. All other cases remain unknown, not refuted. */
 export function deriveVerifiedOfferFactors(input: { materialKind: string; projectStage: string; bindingVerified: boolean; scope: AnalysisScope; fragments: readonly EvidenceFragment[] }): VerifiedRiskFact[] {
@@ -8,24 +57,26 @@ export function deriveVerifiedOfferFactors(input: { materialKind: string; projec
   if (!first) return [];
   const result: VerifiedRiskFact[] = [];
   if (input.projectStage === "construction" || input.projectStage === "paused") {
-    const start = first.text.search(/\S/u);
-    const quote = first.text.slice(start, Math.min(first.text.length, start + 500));
+    const status = readStructuredFacts({ sourceId: "", contentType: "application/json", extractionVersion: first.extractionVersion, text: first.text })
+      .flatMap(section => section.rows).find(row => row.key === "stateText");
+    const statusStart = status ? first.text.indexOf(status.value) : -1;
+    const start = statusStart >= 0 ? statusStart : first.text.search(/\S/u);
+    const quote = statusStart >= 0 ? status!.value.slice(0, 500) : first.text.slice(start, Math.min(first.text.length, start + 500));
     result.push({ factor: "R3", state: "confirmed", criterion: RISK_CRITERIA.R3, verifiedBy: "deterministic", scope: input.scope, evidence: [{ evidenceId: first.id, sourceVersionId: first.sourceVersionId, quote, start, end: start + quote.length }], explanation: "Сохранена реклама жилья, привязанная к подтвержденному объекту на стадии строительства или приостановки.", details: { materialKind: input.materialKind, projectStage: input.projectStage } });
   }
   let offer: EvidenceCitation | undefined;
   for (const fragment of input.fragments) {
-    for (const match of fragment.text.matchAll(/[^\n]+?(?:[.!?](?=\s|$)|\n|$)/gu)) {
-      const clause = match[0].trim();
-      if (!clause || clause.length > 1_200) continue;
-      // Negation, warnings and attributed examples are not a verified direct offer.
-      if (/(?:^|\s)(?:не|нет|без)(?=\s)|бесплатн|предупрежд|остерег|запрещ|цитат|(?:написал|сообщил|пример)\S*\s/iu.test(clause)) continue;
-      const imperative = /(?:^|[^\p{L}])(?:внесите|оплатите|перечислите|забронируйте|төлеңіз|аударыңыз|енгізіңіз)(?=$|[^\p{L}])/iu.test(clause);
-      const monetary = /\d[\d\s.,]*(?:₸|тенге|теңге|тг|kzt|%)|первоначальн\S*\s+взнос|предоплат|денежн\S*\s+(?:средств|перевод)|ақша|төлем|жарна/iu.test(clause);
-      const paidBooking = /платн\S*\s+брон|ақылы\s+брон|брон\S*\s+(?:квартир\S*\s+)?(?:—|-|:)?\s*\d[\d\s.,]*(?:₸|тенге|теңге|тг|kzt)/iu.test(clause);
-      if (!(imperative && monetary) && !paidBooking) continue;
-      const start = (match.index ?? 0) + match[0].indexOf(clause);
-      offer = { evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote: clause, start, end: start + clause.length };
-      break;
+    const structured = readStructuredFacts({ sourceId: "", contentType: "application/json", extractionVersion: fragment.extractionVersion, text: fragment.text })
+      .flatMap(section => section.rows).find(row => row.key === "payment_offer" && findDirectPaymentOffer(row.value));
+    if (structured) {
+      const quote = structured.quotes.find(quote => fragment.text.includes(quote));
+      if (quote) {
+        const start = fragment.text.indexOf(quote);
+        offer = { evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start, end: start + quote.length };
+      }
+    } else if (!fragment.text.trimStart().startsWith("{") && !fragment.text.trimStart().startsWith("[")) {
+      const literal = findDirectPaymentOffer(fragment.text);
+      if (literal) offer = { evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, ...literal };
     }
     if (offer) break;
   }

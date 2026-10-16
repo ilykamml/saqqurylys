@@ -5,7 +5,7 @@ import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.j
 import { getAdapter } from '../../../packages/connectors/src/index.js';
 import type { ConnectorContext, DiscoveryInput, DocumentExtraction, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import { matchSourceTarget } from '../../../packages/connectors/src/entity-match.js';
-import { EXTRACTION_VERSION } from '../../../packages/connectors/src/extraction.js';
+import { decodeText, EXTRACTION_VERSION } from '../../../packages/connectors/src/extraction.js';
 import { isPdfDocument, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/src/documents.js';
 import { publicAttributedQuotation } from '../../../packages/connectors/src/quotations.js';
 import type { DurableJob, Source, Subject } from '../../../packages/domain/src/index.js';
@@ -14,16 +14,18 @@ import { resolveSourceIdentity } from '../../analysis/src/identity.js';
 import { ingestSourceRecord, RedirectedProjectError, recordSourceAccess, saveMaterialExtraction, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { readState, mutateState } from '../../../packages/db/src/state.js';
 import { COLLECTOR_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, setJobState } from '../../../packages/db/src/queue.js';
-import { closeDatabase } from '../../../packages/db/src/client.js';
+import { closeDatabase, isDatabaseConnectionError } from '../../../packages/db/src/client.js';
 import { readJob } from '../../../packages/db/src/reads.js';
+import { refreshDueOverdueProjects } from '../../../packages/db/src/overdue-facts.js';
 import { storage } from '../../../packages/db/src/storage.js';
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
-import { createConnectorContext } from './context.js';
+import { createConnectorContext, withTargetWebPresence } from './context.js';
 import { collectImageJob, enqueueImageCandidates, isImageCollectionJob, startImageWorker } from './images.js';
 import { prepareResearchNormalized, reconcileResearchRequests, runResearchCoordinator, runResearchSource, type ResearchIngestOptions } from './research-requests.js';
 import { isResearchRequest } from '../../../packages/db/src/research-requests.js';
+import { extractNamedProjectParticipants } from '../../../packages/connectors/src/adapters/project-page-facts.js';
 export type { AutomaticCollectionRequest, CollectionRequest } from './targets.js';
 
 
@@ -61,6 +63,9 @@ function applyPreprocessedDocument(normalized:NormalizedSourceRecord,extraction:
   normalized.parserVersion=genericParser?extraction.parserVersion:`${normalized.parserVersion}+${extraction.parserVersion}`;
   normalized.extractionStatus=genericParser?extraction.status:extraction.status==='needs_ocr'?'needs_ocr':'partial';
   normalized.warnings.push(...extraction.warnings,...(configurationIssue?[configurationIssue]:[]));
+  normalized.metadata.needsOcrPages=extraction.needsOcrPages;
+  const capture=normalized.metadata.documentCapture;
+  if(capture&&typeof capture==='object'&&!Array.isArray(capture))normalized.metadata.documentCapture={...capture,extractionStatus:normalized.extractionStatus};
 }
 
 /** An index-only refresh is not a publisher revision. Reparse the latest actual publisher bytes, even after a legacy downgrade. */
@@ -81,7 +86,7 @@ async function retainedPublisherFetch(source:Source,fetched:FetchResult,observat
 
 async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:ConnectorContext,record:SourceRecord,options:{regionId?:string|null;target?:SourceTarget;externalIds?:DiscoveryInput['externalIds'];materialId?:string;recordId?:string;immediateAnalysis?:boolean;jobId?:string;research?:ResearchIngestOptions;researchSaved?:(saved:IngestSourceResult)=>Promise<void>}):Promise<{access:SourceAccess;saved?:IngestSourceResult;attachments?:SourceRecord[];target?:SourceTarget}>{
   context.signal?.throwIfAborted();
-  const publisherIdentificationOnly=options.research&&record.data?.publisherIdentificationOnly===true;
+  const publisherIdentificationOnly=record.data?.publisherIdentificationOnly===true;
   if(publisherIdentificationOnly)options.target=undefined;
   const fetchRecord=targetRecord(record,options.target);
   if(options.externalIds)fetchRecord.data={...fetchRecord.data,externalIds:options.externalIds};
@@ -102,13 +107,15 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     }
   }
   let extraction:DocumentExtraction|undefined;let preprocessingIssue:string|null=null;
+  const scannedImage=!!fetched.document&&['image/png','image/jpeg','image/tiff'].includes(fetched.document.contentType.split(';')[0]!.trim().toLowerCase());
   // Structured parsers can mark a readable table partial because rows/columns are missing.
   // Generic OCR must not replace their row projection, locators or parser identity.
-  if(fetched.document?.contentType.includes('pdf')&&['needs_ocr','partial'].includes(normalized.extractionStatus)&&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim())){
+  if(fetched.document&&(scannedImage||fetched.document.contentType.includes('pdf')&&['needs_ocr','partial'].includes(normalized.extractionStatus)&&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim()))){
     const processed=await preprocessDocument({bytes:fetched.document.body,mediaType:fetched.document.contentType,filename:fetched.document.filename,sourceUrl:record.url,materialId:options.materialId||`pending-${record.externalId}`,sourceVersionId:`pending-${record.externalId}`,signal:context.signal,...(isPdfDocument(fetched.document)?{documentMaxBytes:MAX_DOCUMENT_BYTES}:{})});
     extraction=processed.extraction;preprocessingIssue=processed.configurationIssue;
     applyPreprocessedDocument(normalized,extraction,preprocessingIssue);
-    if(options.research)normalized.identity=undefined;
+    if(options.research||scannedImage)normalized.identity=normalized.text.trim()?undefined:
+      {status:'ambiguous',method:'programmatic',subject:null,evidence:[],reasons:['Оригинал вложения получен, но читаемый текст ещё недоступен; требуется извлечение или OCR.']};
   }
   const prepareResearch=async()=>{
     const research=options.research;if(!research||publisherIdentificationOnly)return;
@@ -117,8 +124,9 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
       // Reparse actual bytes for the canonical scope; pending-target facts are not simply relabelled.
       fetched.record=targetRecord(fetched.record,target);
       normalized=await adapter.normalize(fetched,context);
-      if(extraction&&['needs_ocr','partial'].includes(normalized.extractionStatus)&&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim())){
-        applyPreprocessedDocument(normalized,extraction,preprocessingIssue);normalized.identity=undefined;
+      if(extraction&&(scannedImage||['needs_ocr','partial'].includes(normalized.extractionStatus)&&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim()))){
+        applyPreprocessedDocument(normalized,extraction,preprocessingIssue);
+        normalized.identity=normalized.text.trim()?undefined:{status:'ambiguous',method:'programmatic',subject:null,evidence:[],reasons:['Оригинал вложения получен, но читаемый текст ещё недоступен; требуется извлечение или OCR.']};
       }
       options.target=target;
       options.target=await prepareResearchNormalized(normalized,{...research,target});
@@ -127,6 +135,7 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   };
   const persist=async(alreadySaved=false)=>{
     const save=async()=>{
+      if(options.research)await prepareResearch();
       // New unrelated pages stay unadmitted; existing keyed captures must still
       // withdraw obsolete automatic identity through the normal ingestion path.
       if(!alreadySaved&&options.target&&normalized.identity?.status==='unrelated'&&!normalized.metadata.retainedPublisherCapture){
@@ -145,7 +154,7 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
       if(!(error instanceof RedirectedProjectError)||!options.research||!options.target?.projectId||error.projectId!==options.target.projectId)throw error;
       const root=await readJob(options.research.requestId);
       if(typeof root?.payload.projectId!=='string'||root.payload.projectId===options.target.projectId)throw error;
-      await prepareResearch();return save();
+      return save();
     }
   };
   if(options.target){
@@ -167,7 +176,6 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   }
   context.signal?.throwIfAborted();
   if(options.jobId&&(await readJob(options.jobId))?.cancelRequested)throw new Error('Задание остановлено оператором');
-  if(options.research)await prepareResearch();
   const firstSaved=await persist();
   if(!firstSaved||options.target&&normalized.identity?.status==='unrelated')return {access:{...fetched.access,message:`${fetched.access.message} Полученная страница не относится к цели сбора; материал пропущен. ${normalized.identity?.reasons.join(' ')??''}`},target:options.target};
   let saved=firstSaved;
@@ -176,15 +184,30 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   const nativeCard=normalized.sourceId==='krisha-projects'||['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&!!normalized.project;
   if(options.research&&!nativeCard&&normalized.kind!=='geometry'&&normalized.identity?.status==='ambiguous'&&source.config.aiUse===true&&normalized.metadata.aiUsePermitted!==false&&normalized.metadata.articleTextAvailable!==false&&normalized.text.trim().length>=80&&normalized.identity.evidence.some(evidence=>!!evidence.quote?.trim()&&`${normalized.title}\n${normalized.text}`.includes(evidence.quote))){
     let decision:SourceIdentityMatch|undefined;
-    try{decision=await resolveSourceIdentity(normalized,options.target!,context.signal);}
-    catch(error){
-      const message=error instanceof Error?error.message:String(error);
-      await mutateState(state=>{const material=state.materials.find(material=>material.id===saved.materialId);if(material)material.metadata.identityResolutionError=message;},{scope:{materialIds:[saved.materialId]}});
-      if(options.jobId&&(await readJob(options.jobId))?.cancelRequested)throw error;
-    }
-    if(decision){
+    let decisionTarget:SourceTarget;
+    do{
+      decisionTarget=options.target!;decision=undefined;
+      try{decision=await resolveSourceIdentity(normalized,decisionTarget,context.signal);}
+      catch(error){
+        const message=error instanceof Error?error.message:String(error);
+        await mutateState(state=>{const material=state.materials.find(material=>material.id===saved.materialId);if(material)material.metadata.identityResolutionError=message;},{scope:{materialIds:[saved.materialId]}});
+        if(options.jobId&&(await readJob(options.jobId))?.cancelRequested)throw error;
+      }
+      if(!decision)break;
       normalized.identity=decision;normalized.metadata.identityResolutionError=null;
       await prepareResearch();
+      // A verdict belongs to the target it evaluated; only a changed scope needs fresh adjudication.
+    }while(JSON.stringify(decisionTarget)!==JSON.stringify(options.target)&&normalized.identity?.status==='ambiguous');
+    if(decision){
+      if(normalized.sourceId==='gov-publications'&&normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'&&fetched.document?.contentType.includes('html')){
+        const namedParticipants=extractNamedProjectParticipants({html:decodeText(fetched.document.body),sourceUrl:normalized.url,target:options.target!,identity:normalized.identity});
+        if(namedParticipants.length){
+          normalized.participants=namedParticipants;
+          normalized.metadata.namedParticipants=namedParticipants;
+          normalized.parserVersion+='/confirmed-participants-1';
+          normalized.normalizedHash=createHash('sha256').update(JSON.stringify({sourceNormalizationHash:normalized.normalizedHash,projectId:normalized.identity.subject.id,namedParticipants})).digest('hex');
+        }
+      }
       const authors=Array.isArray(normalized.metadata.authors)?normalized.metadata.authors.filter((author):author is string=>typeof author==='string'&&!!author.trim()):typeof normalized.metadata.author==='string'?[normalized.metadata.author]:[];
       if(normalized.identity?.status==='matched'&&fetched.document?.contentType.includes('html')&&authors.length&&source.config.publicQuotations===true&&(normalized.sourceId==='public-web-search'||normalized.kind==='news')){
         const projection=normalized.metadata.publicProjection;
@@ -220,7 +243,7 @@ export async function collectOnce(request:CollectionRequest,signal?:AbortSignal)
   if(regionId&&!region)throw new Error('Регион не найден');
   const coverage=source.coverage.find(c=>c.regionId===regionId);
   const limit=Math.max(1,Math.min(source.schedule.maxRequestsPerRun,input.limit??getConfig().collectorMaxRequests));
-  const context=createConnectorContext(source,signal);
+  const context=await withTargetWebPresence(createConnectorContext(source,signal),source,selected?.target);
   const discovery=discoveryDefaults(source,{region:region?{id:region.id,name:region.name,externalIds:{...region.externalIds,...coverage?.externalIds}}:undefined,externalIds:{...coverage?.externalIds,...input.externalIds},target:selected?.target,cursor:input.cursor,limit,url:input.url,query:input.query,domain:input.domain,advertiserId:input.advertiserId});
   const result=input.externalId&&input.url&&!['meta-ads','google-ads'].includes(source.adapterId)?{access:{status:'available' as const,message:'Запрошена конкретная запись',checkedAt:new Date().toISOString()},records:[{externalId:input.externalId,url:input.url}],nextCursor:undefined}:await adapter.discover(discovery,context);
   await recordSourceAccess(source.id,result.access);
@@ -254,7 +277,6 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   if(isImageCollectionJob(job))return collectImageJob(job,signal);
   await setJobState(job.id,{status:'running',stage:job.kind,progress:0,error:null});
   const adapter=getAdapter(source.adapterId);if(!adapter)throw new Error(`Адаптер ${source.adapterId} отсутствует`);
-  const context=createConnectorContext(source,signal);
   const input=collectionRequestSchema.parse({sourceId:source.id,regionId:job.regionId??undefined,
     target:job.payload.target,projectId:job.payload.target?undefined:job.payload.projectId??(job.subject?.type==='project'?job.subject.id:undefined),
     companyId:job.payload.target?undefined:job.payload.companyId??(job.subject?.type==='company'?job.subject.id:undefined),
@@ -265,6 +287,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     target=requestedTarget(input,await readState({collectionSubject:subject}))?.target;
   }
   if(target&&job.subject&&['project','company'].includes(job.subject.type)&&(job.subject.type==='project'?target.projectId:target.companyId)!==job.subject.id)throw new Error('Цель задания не соответствует предмету сбора');
+  const context=await withTargetWebPresence(createConnectorContext(source,signal),source,target);
   const subject=job.subject??(target?targetSubject(target):undefined);
   if(['discovery','history','nightly'].includes(job.kind)){
     const coverage=source.coverage.find(c=>c.regionId===job.regionId);
@@ -374,20 +397,33 @@ export async function enqueueCollection(request:AutomaticCollectionRequest,now=n
 
 export async function scheduleDueJobs(now=new Date()):Promise<number>{
   if(getConfig().demoMode)throw new Error('Планировщик реального сбора требует DEMO_MODE=false');
+  const calendarJobs=await refreshDueOverdueProjects(now);
   return mutateState(state=>{
     const count=state.jobs.length;
+    const origins=new Set<string>();
     for(const source of state.sources.filter(s=>s.enabled)){
+      const scope=collectionScope(source);
+      if(source.discoveryEnabled){
+        const origin=String(source.config.sharedOrigin??source.id);
+        if(origins.has(origin))continue;
+        origins.add(origin);
+      }
       const slot=collectionSlot(source,now);
-      if(source.config.lastScheduledSlot===slot)continue;
+      const subjectBatches=source.discoveryEnabled&&(scope==='project'||scope==='company');
+      if(!subjectBatches&&source.config.lastScheduledSlot===slot)continue;
       source.config.lastScheduledSlot=slot;
       if(source.discoveryEnabled){
-        const scope=collectionScope(source);
         if(scope==='project'||scope==='company'){
-          const targets=scheduledTargets(source,state);
+          const targets=scheduledTargets(source,state,now);
+          let nextRun=now.getTime();
+          for(const job of state.jobs)if(job.sourceId===source.id&&!job.cancelRequested&&['queued','running'].includes(job.status)){
+            nextRun=Math.max(nextRun,Date.parse(job.nextRunAt)+source.schedule.minDelayMs);
+          }
           for(const selected of targets){
             const cursors=source.config.discoveryCursors;
             const cursor=cursors&&typeof cursors==='object'&&!Array.isArray(cursors)?Reflect.get(cursors,`${selected.subject.type}:${selected.subject.id}`):undefined;
-            createJobInState(state,{kind:'discovery',key:targetJobKey(source,selected.subject,now),subject:selected.subject,sourceId:source.id,regionId:selected.regionId,payload:{target:selected.target,limit:source.schedule.maxRequestsPerRun,remaining:source.schedule.maxRequestsPerRun,...(typeof cursor==='string'?{cursor}:{})},nextRunAt:scheduledAt(source,`${selected.subject.type}:${selected.subject.id}`,now)});
+            createJobInState(state,{kind:'discovery',key:targetJobKey(source,selected.subject,now),subject:selected.subject,sourceId:source.id,regionId:selected.regionId,payload:{target:selected.target,limit:source.schedule.maxRequestsPerRun,remaining:source.schedule.maxRequestsPerRun,...(typeof cursor==='string'?{cursor}:{})},nextRunAt:new Date(nextRun).toISOString()});
+            nextRun+=source.schedule.minDelayMs;
           }
           if(targets.length)source.config.targetCursor=targets[targets.length-1]!.subject.id;
         }else if(scope==='global')createJobInState(state,{kind:'discovery',key:`scheduled-global-${source.id}-${slot}`,sourceId:source.id,payload:{limit:source.schedule.maxRequestsPerRun}});
@@ -403,30 +439,102 @@ export async function scheduleDueJobs(now=new Date()):Promise<number>{
         createJobInState(state,{kind:'fetch',key:`scheduled-record-${record.id}-${slot}`,sourceId:source.id,regionId,payload:{record:{externalId:record.externalId,url:record.url},recordId:record.id,projectId:record.projectId,materialId:record.materialId},nextRunAt:scheduledAt(source,record.id,now)});
       }
     }
-    return state.jobs.length-count;
+    return calendarJobs+state.jobs.length-count;
   },{scope:{schedulerAt:now.toISOString()}});
 }
 
 export async function startCollector():Promise<void>{
   if(getConfig().demoMode)throw new Error('Сборщик не запускается в DEMO_MODE. Для реальной очереди задайте DEMO_MODE=false.');
   const config=getConfig();
+  const shutdown=new AbortController();
   const connection=new Redis(requireRedisUrl(),{maxRetriesPerRequest:null});
   const worker=new Worker(COLLECTOR_QUEUE,async (queued,token)=>{
-    const stored=await readJob(String(queued.data.jobId));if(stored&&new Date(stored.nextRunAt).getTime()>Date.now()){await queued.moveToDelayed(new Date(stored.nextRunAt).getTime(),token);throw new DelayedError();}
+    const id=String(queued.data.jobId);
     const controller=new AbortController();
-    const poll=setInterval(()=>{void readJob(String(queued.data.jobId)).then(job=>{if(job?.cancelRequested)controller.abort(new Error('Задание остановлено оператором'));}).catch(error=>controller.abort(error));},3000);
-    try{return await runCollectionJob(String(queued.data.jobId),controller.signal);}
-    catch(error){const message=error instanceof Error?error.message:String(error);await setJobState(String(queued.data.jobId),{status:controller.signal.aborted?'cancelled':queued.attemptsMade+1<(queued.opts.attempts||1)?'queued':'failed',error:message});throw error;}
-    finally{clearInterval(poll);}
-  },{connection,concurrency:config.collectorConcurrency,limiter:{max:1,duration:250},lockDuration:120_000});
+    const signal=AbortSignal.any([shutdown.signal,controller.signal]);
+    let poll:NodeJS.Timeout|undefined;
+    let checking:Promise<void>|undefined;
+    try{
+      signal.throwIfAborted();
+      const stored=await readJob(id);
+      if(stored&&new Date(stored.nextRunAt).getTime()>Date.now()){await queued.moveToDelayed(new Date(stored.nextRunAt).getTime(),token);throw new DelayedError();}
+      poll=setInterval(()=>{
+        if(checking)return;
+        checking=readJob(id).then(job=>{if(job?.cancelRequested)controller.abort(new Error('Задание остановлено оператором'));})
+          .catch(error=>controller.abort(error)).finally(()=>{checking=undefined;});
+      },3000);
+      poll.unref();
+      return await runCollectionJob(id,signal);
+    }catch(error){
+      if(error instanceof DelayedError)throw error;
+      const current=await readJob(id);
+      if(current?.status==='completed')return current.result;
+      if(current?.cancelRequested||current?.status==='cancelled')return {cancelled:true};
+      const interrupted=signal.aborted||isDatabaseConnectionError(error);
+      await setJobState(id,{status:interrupted||queued.attemptsMade+1<(queued.opts.attempts||1)?'queued':'failed',error:error instanceof Error?error.message:String(error),
+        ...(interrupted?{nextRunAt:new Date(Date.now()+5000).toISOString()}:{})});
+      throw error;
+    }finally{clearInterval(poll);await checking;}
+  },{connection,autorun:false,concurrency:config.collectorConcurrency,limiter:{max:1,duration:250},lockDuration:120_000});
   worker.on('error',error=>console.error('Ошибка сборщика:',error.message));
   worker.on('failed',(job,error)=>console.error(`Ошибка задания ${job?.id||''}: ${error.message}`));
   const imageWorker=startImageWorker();
-  let stopping=false;
-  const stop=async()=>{if(stopping)return;stopping=true;clearInterval(tick);await Promise.all([worker.close(),imageWorker.close()]);await closeQueues();await connection.quit();await closeDatabase();};
-  let ticking=false;
-  const tick=setInterval(()=>{if(stopping||ticking)return;ticking=true;void reconcileResearchRequests().then(()=>scheduleDueJobs()).then(dispatchPendingJobs).catch(error=>console.error('Ошибка расписания:',error instanceof Error?error.message:error)).finally(()=>{ticking=false;});},5_000);
-  process.once('SIGTERM',()=>void stop());process.once('SIGINT',()=>void stop());
-  await reconcileResearchRequests();await scheduleDueJobs();await dispatchPendingJobs();
-  console.info('Сборщик запущен. Очередь и курсоры сохраняются в PostgreSQL и Redis.');
+  let started=false;
+  let tick:NodeJS.Timeout|undefined;
+  let ticking:Promise<void>|undefined;
+  let stopping:Promise<void>|undefined;
+  const refresh=async()=>{
+    shutdown.signal.throwIfAborted();
+    await reconcileResearchRequests();
+    shutdown.signal.throwIfAborted();
+    await scheduleDueJobs();
+    shutdown.signal.throwIfAborted();
+    await dispatchPendingJobs();
+  };
+  const reportStopFailure=(error:unknown)=>{
+    process.exitCode=1;
+    console.error('Не удалось остановить сборщик:',error instanceof Error?error.message:error);
+  };
+  const onSignal=()=>{void stop().catch(reportStopFailure);};
+  const stop=():Promise<void>=>{
+    if(stopping)return stopping;
+    clearInterval(tick);
+    shutdown.abort(new Error('Collector stopping'));
+    stopping=(async()=>{
+      const closingWorker=worker.close(!started);
+      const closingImages=imageWorker.close(!started);
+      if(!started||connection.status!=='ready')connection.disconnect();
+      const results=await Promise.allSettled([closingWorker,closingImages,closeQueues(),...(ticking?[ticking]:[])]);
+      connection.disconnect();
+      await closeDatabase();
+      process.off('SIGTERM',onSignal);process.off('SIGINT',onSignal);
+      const failures=results.filter(result=>result.status==='rejected').map(result=>result.reason);
+      if(failures.length)throw new AggregateError(failures,'Не удалось остановить сборщик');
+    })();
+    return stopping;
+  };
+  connection.on('close',()=>{if(shutdown.signal.aborted)connection.disconnect();});
+  process.once('SIGTERM',onSignal);process.once('SIGINT',onSignal);
+  try{
+    await Promise.all([worker.waitUntilReady(),imageWorker.waitUntilReady()]);
+    if(shutdown.signal.aborted){await stop();return;}
+    await refresh();
+    if(shutdown.signal.aborted){await stop();return;}
+    started=true;
+    for(const consumer of [worker,imageWorker])void consumer.run().catch(error=>{
+      process.exitCode=1;
+      console.error('Обработка очереди остановилась:',error instanceof Error?error.message:error);
+      void stop().catch(reportStopFailure);
+    });
+    tick=setInterval(()=>{
+      if(shutdown.signal.aborted||ticking)return;
+      ticking=refresh().catch(error=>console.error('Ошибка расписания:',error instanceof Error?error.message:error)).finally(()=>{ticking=undefined;});
+    },5000);
+    tick.unref();
+    console.info('Сборщик запущен. Очередь и курсоры сохраняются в PostgreSQL и Redis.');
+  }catch(error){
+    const interrupted=shutdown.signal.aborted;
+    try{await stop();}catch(cleanupError){reportStopFailure(cleanupError);}
+    if(!interrupted)throw error;
+  }
 }

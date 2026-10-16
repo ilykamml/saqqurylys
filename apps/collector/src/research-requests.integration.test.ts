@@ -12,7 +12,7 @@ import pg from 'pg';
 import { z } from 'zod';
 import { getConfig, requireDatabaseUrl } from '../../../packages/config/src/index.js';
 import type { DurableJob, Project, Source } from '../../../packages/domain/src/index.js';
-import type { DiscoveryInput, DiscoveryResult, FetchResult, NormalizedSourceRecord, SourceRecord } from '../../../packages/connectors/src/types.js';
+import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, HttpClient, NormalizedSourceRecord, SourceRecord } from '../../../packages/connectors/src/types.js';
 import { createDemoData, createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import type { ResearchProgress } from '../../../packages/db/src/research-requests.js';
@@ -152,6 +152,99 @@ test('admin research without a preexisting project persists first native materia
       payload.data.basicData.name = renamed;
     });
 
+    await t.test('news collection reparses an in-flight verdict after native redirect and does not reactivate an unlinked historical match', async raceTest => {
+      const newsSource = createSources().find(source => source.id === 'google-news')!;
+      newsSource.schedule.minDelayMs = 0;
+      newsSource.config = { ...newsSource.config, aiUse: false, publicDisplay: true };
+      await mutateState(state => { state.sources.push(newsSource); }, { scope: {} });
+      try {
+        const canonicalId = partial!.projectId!;
+        const canonical = (await readState({ projectIds: [canonicalId] })).projects.find(project => project.id === canonicalId)!;
+        const historicalId = `project-research-${randomUUID()}`;
+        await mutateState(state => {
+          state.projects.push({ ...structuredClone(canonical), id: historicalId, companyId: null, companyName: 'Компания не установлена', participants: [],
+            materialIds: [], sourceUrls: [], timeline: [], geometries: [], parts: [], redirectedTo: null,
+            report: { status: 'missing', report: null, history: [], lastError: null } });
+        }, { scope: {} });
+        const urls = ['first', 'second'].map(part => `https://example.org/news-native-race/${historicalId}/${part}`);
+        const html = urls.map((_url, index) => `<html><head><title>ЖК ${canonical.name}: сообщение ${index + 1}</title></head><body><article>
+          <h1>ЖК ${canonical.name} в Оскемене</h1><p>ЖК ${canonical.name} в Оскемене по адресу ул. Источниковая, 28.
+          Сохранённое сообщение ${index + 1} о строительстве жилого комплекса содержит собственный текст издателя, а не поисковый анонс.</p></article></body></html>`);
+        const http: HttpClient = { async request(url) {
+          const index = new URL(url).hostname === 'news.google.com';
+          const article = urls.indexOf(url);
+          assert.ok(index || article >= 0, 'Only the captured news index and two publisher articles may be fetched');
+          const body = index ? `<rss><channel>${urls.map((url, position) => `<item><title>ЖК ${canonical.name} в Оскемене ${position + 1}</title>
+            <link>${url}</link><guid>${url}</guid><source url="https://example.org">Тестовое городское издание</source></item>`).join('')}</channel></rss>` : html[article]!;
+          return { access: { status: 'available', message: 'Captured news index or publisher article', checkedAt: new Date().toISOString() },
+            document: { body: new TextEncoder().encode(body), url, requestedUrl: url, contentType: index ? 'application/xml' : 'text/html',
+              fetchedAt: new Date().toISOString(), status: 200, headers: {} } };
+        } };
+        const news = getAdapter(newsSource.adapterId)!;
+        const discover = news.discover.bind(news); const fetch = news.fetch.bind(news); const normalize = news.normalize.bind(news);
+        const historicalTarget = { projectId: historicalId, projectName: canonical.name, city: canonical.city, address: canonical.address };
+        const discovered = await discover({ target: historicalTarget, limit: 2 }, { http, settings: newsSource.config });
+        assert.equal(discovered.records.length, 2);
+        const previousFetch = await fetch(discovered.records[1]!, { http });
+        const previous = await normalize(previousFetch);
+        assert.equal(previous.identity?.status, 'matched');
+        previous.identity = { ...previous.identity!, method: 'model' };
+        const oldSaved = await ingestSourceRecord({ normalized: previous, document: previousFetch.document, projectId: historicalId, target: historicalTarget });
+        const canonicalTarget = projectTarget(canonical, []);
+        await ingestSourceRecord({ normalized: await normalize({ ...previousFetch, record: { ...previousFetch.record,
+          data: { ...previousFetch.record.data, target: canonicalTarget } } }), document: previousFetch.document, projectId: canonicalId, target: canonicalTarget });
+        await mutateState(state => {
+          state.projects.find(project => project.id === historicalId)!.redirectedTo = canonicalId;
+          const material = state.materials.find(material => material.id === oldSaved.materialId)!;
+          // Legacy fixture: the alias link was retired, but its current target-local verdict remains as history.
+          material.links = material.links.filter(link => link.subject.type !== 'project' || link.subject.id !== historicalId);
+        }, { scope: { projectIds: [historicalId], materialIds: [oldSaved.materialId] } });
+        const oldVersions = (await readState({ materialIds: [oldSaved.materialId] })).materials.find(material => material.id === oldSaved.materialId)!.versions;
+        const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: canonical.name, cityId: canonical.cityId });
+        const pendingId = (await readResearchRequest(request.id))!.projectId!;
+        await runCollectionJob(request.id);
+        const children = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rows.map(row => row.payload);
+        const newsJob = children.find(job => job.sourceId === newsSource.id)!;
+        const nativeJob = children.find(job => job.sourceId === 'homeportal-search')!;
+        const checkpoint = Promise.withResolvers<void>(); const resume = Promise.withResolvers<void>();
+        const normalizedTargets: string[] = []; let fetches = 0;
+        raceTest.mock.method(news, 'discover', (input: DiscoveryInput = {}) => discover(input, { http, settings: newsSource.config }));
+        raceTest.mock.method(news, 'fetch', (record: SourceRecord) => { fetches++; return fetch(record, { http }); });
+        raceTest.mock.method(news, 'normalize', async (fetched: FetchResult, context?: ConnectorContext) => {
+          const normalized = await normalize(fetched, context);
+          if (fetched.record.url === urls[1]) {
+            const target = z.object({ projectId: z.string() }).parse(fetched.record.data?.target);
+            normalizedTargets.push(target.projectId);
+            if (target.projectId === pendingId) { checkpoint.resolve(); await resume.promise; }
+          }
+          return normalized;
+        });
+        const collecting = runCollectionJob(newsJob.id);
+        await Promise.race([checkpoint.promise, collecting.then(() => { throw new Error('News collection finished before the intended in-flight verdict'); })]);
+        try {
+          assert.equal((await readResearchRequest(request.id))!.sources.find(source => source.id === newsSource.id)!.count, 1, 'The first news item is saved before the redirect');
+          await runCollectionJob(nativeJob.id);
+          assert.equal((await readResearchRequest(request.id))!.projectId, canonicalId);
+        } finally { resume.resolve(); await collecting; }
+        const detail = (await readResearchRequest(request.id))!;
+        const result = detail.sources.find(source => source.id === newsSource.id)!;
+        assert.equal(result.status, 'completed'); assert.equal(result.count, 2); assert.equal(result.error, undefined);
+        assert.ok(urls.every(url => detail.materials.some(material => material.url === url && material.association === 'confirmed')));
+        assert.deepEqual(normalizedTargets, [pendingId, canonicalId], 'The held verdict is discarded and the same publisher bytes are parsed against the canonical target');
+        assert.equal(fetches, 2, 'Canonical reconciliation neither refetches articles nor retries unrelated failures');
+        const current = (await readState({ materialIds: [oldSaved.materialId] })).materials.find(material => material.id === oldSaved.materialId)!;
+        assert.deepEqual(current.versions, oldVersions);
+        assert.equal(current.links.some(link => link.confirmed && link.subject.type === 'project' && [historicalId, pendingId].includes(link.subject.id)), false);
+        assert.ok(current.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === canonicalId));
+        const checks = z.record(z.string(), z.object({ status: z.string(), subject: z.object({ type: z.string(), id: z.string() }).nullable() })).parse(current.metadata.identityChecks);
+        assert.equal(checks[`project:${historicalId}`]!.subject?.id, historicalId, 'History is retained, never relabelled into a new canonical verdict');
+        assert.equal(checks[`project:${canonicalId}`]!.status, 'matched');
+      } finally {
+        await mutateState(state => { const source = state.sources.find(source => source.id === newsSource.id)!; source.enabled = false; source.discoveryEnabled = false; },
+          { scope: { sourceIds: [newsSource.id] } });
+      }
+    });
+
     await t.test('migration 007 installs keyless Krisha discovery in existing databases and preserves explicit source/coverage restrictions', async () => {
       const sql = await readFile(new URL('../../../packages/db/migrations/007_krisha_projects.sql', import.meta.url), 'utf8');
       await getPool().query(sql);
@@ -262,6 +355,125 @@ test('admin research without a preexisting project persists first native materia
         await runCollectionJob(repeatJob.id);
         assert.equal((await readResearchRequest(repeated.id))!.projectId, projectId, 'The observed native ID reuses the existing real object');
         assert.equal((await getPool().query('SELECT id FROM source_records WHERE source_id=$1 AND external_id=$2', [sourceId, String(complex.id)])).rowCount, 1);
+        await st.test('ordinary native confirmation retires historical research aliases without importing their unproved primary company', async () => {
+          // Storage-dependent imports intentionally occur after the disposable database/storage environment is selected.
+          const { analysisRepository } = await import('../../../packages/db/src/analysis-repository.js');
+          const { readCatalog } = await import('../../../packages/db/src/reads.js');
+          const govUrl = 'https://example.org/native-reconciliation/government-article';
+          const aliases = [0, 1].map(() => `project-research-${randomUUID()}`);
+          const independentId = `project-research-${randomUUID()}`;
+          const refused = ['address', 'native-id', 'external-identity', 'phase', 'catalogue', 'other-city'].map(kind => ({ kind, id: `project-research-${randomUUID()}` }));
+          const staleCompany = structuredClone(createDemoData().companies[0]!);
+          Object.assign(staleCompany, { id: `legacy-company-${randomUUID()}`, name: 'ТОО MUZTAUGROUP', projectIds: [aliases[0]!], projects: [], materialIds: [], dataset: 'production', synthetic: false });
+          staleCompany.report = { status: 'missing', report: null, history: [], lastError: null };
+          const staleEntity = staleCompany.legalEntities[0]!;
+          Object.assign(staleEntity, { id: `${staleCompany.id}-legal`, bin: '241240017409', name: staleCompany.name, dataset: 'production' });
+          staleCompany.legalEntities = [staleEntity];
+          staleCompany.relations = [{ legalEntityId: staleEntity.id, role: 'Юридическое лицо', validFrom: null, validTo: null, basis: 'Старая неподтвержденная гипотеза', evidenceIds: [], confirmed: true }];
+          await mutateState(state => {
+            const gov = createSources().find(source => source.id === 'gov-publications')!;
+            gov.enabled = false; gov.discoveryEnabled = false; gov.config.publicDisplay = true;
+            state.sources.push(gov); state.companies.push(staleCompany);
+            for (const item of [...aliases.map(id => ({ id, kind: 'alias' })), { id: independentId, kind: 'independent' }, ...refused]) {
+              const duplicate: Project = { ...structuredClone(project), id: item.id, address: '', point: null, parts: [], geometries: [], materialIds: [], timeline: [],
+                participants: [], companyId: null, companyName: 'Компания не установлена', sourceUrls: [cardUrl], report: { status: 'missing', report: null, history: [], lastError: null } };
+              if (item.kind === 'independent') duplicate.sourceUrls = [govUrl];
+              if (item.kind === 'address') duplicate.address = 'Совсем другая улица, 999';
+              if (item.kind === 'external-identity') duplicate.cadastralNumbers = ['05-085-999-999'];
+              if (item.kind === 'phase') duplicate.name += ' очередь 2';
+              if (item.kind === 'catalogue') duplicate.sourceUrls = ['https://krisha.kz/complex/search/'];
+              if (item.kind === 'other-city') { duplicate.cityId = 'oskemen'; duplicate.city = 'Оскемен'; }
+              if (item.id === aliases[0]) {
+                duplicate.companyId = staleCompany.id; duplicate.companyName = staleCompany.name;
+                duplicate.participants = [{ id: randomUUID(), legalEntityId: staleEntity.id, legalEntityName: staleEntity.name, bin: staleEntity.bin,
+                  role: 'developer', projectId: duplicate.id, partIds: [], validFrom: null, validTo: null, evidenceIds: [], basis: 'Старая гипотеза без доказательства роли', confirmed: true }];
+              }
+              state.projects.push(duplicate);
+              const oldRoot = createJobInState(state, { kind: 'discovery', key: `historical-${item.id}`, subject: { type: 'project', id: item.id },
+                payload: { operation: 'research-request', projectId: item.id } });
+              oldRoot.status = 'completed';
+              if (item.kind === 'native-id') state.records.push({ id: `historical-native-${item.id}`, sourceId: 'homeportal-search', externalId: '999905819',
+                url: 'https://homeportal.kz/ru/projects/999905819', projectId: item.id, materialId: null, firstSeenAt: oldRoot.createdAt,
+                lastSeenAt: oldRoot.createdAt, lastSuccessfulCheckAt: oldRoot.createdAt, metadata: {} });
+            }
+          }, { scope: {} });
+          const text = `В Караганде по ЖК «${nativeName}» упомянуто ТОО «Премиум Строй НС», БИН 000940006645.`;
+          const hash = createHash('sha256').update(text).digest('hex');
+          const provenance = { sourceUrl: govUrl, locator: 'article:paragraph:1', quote: text };
+          const govRecord: NormalizedSourceRecord = { sourceId: 'gov-publications', externalId: `historical-gov-${randomUUID()}`, url: govUrl, title: 'Сообщение о ЖК',
+            kind: 'news', fetchedAt: new Date().toISOString(), rawHash: hash, significantHash: hash, normalizedHash: hash, parserVersion: 'historical-alias-regression-1',
+            text, pages: [{ number: 1, text, fragments: [{ text, start: 0, end: text.length, locator: provenance.locator }] }], extractionStatus: 'ready',
+            dates: [], participants: [], geometries: [], provenance: [provenance], warnings: [],
+            identity: { status: 'matched', subject: { type: 'project', id: projectId }, method: 'programmatic', evidence: [provenance], reasons: ['ЖК и город названы источником'] },
+            metadata: { target: { projectId }, namedParticipants: [{ name: 'ТОО «Премиум Строй НС»', bin: '000940006645', role: 'mentioned', provenance }] } };
+          const govSaved = await ingestSourceRecord({ normalized: govRecord, projectId });
+          const ecoText = `Эко-отель «${nativeName}»: ТОО MUZTAUGROUP, БИН 241240017409. Это гостиница, а не жилой комплекс.`;
+          const ecoHash = createHash('sha256').update(ecoText).digest('hex');
+          const ecoUrl = 'https://example.org/native-reconciliation/eco-hotel';
+          const ecoProvenance = { sourceUrl: ecoUrl, locator: 'hotel:paragraph:1', quote: ecoText };
+          const ecoRecord: NormalizedSourceRecord = { ...govRecord, externalId: `historical-hotel-${randomUUID()}`, url: ecoUrl, title: `Эко-отель «${nativeName}»`,
+            text: ecoText, rawHash: ecoHash, significantHash: ecoHash, normalizedHash: ecoHash, provenance: [ecoProvenance],
+            pages: [{ number: 1, text: ecoText, fragments: [{ text: ecoText, start: 0, end: ecoText.length, locator: ecoProvenance.locator }] }],
+            identity: { status: 'matched', subject: { type: 'project', id: aliases[0]! }, method: 'model', evidence: [ecoProvenance],
+              reasons: ['Старое ошибочное положительное сопоставление одноимённой гостиницы'] }, metadata: { target: { projectId: aliases[0]! } } };
+          const ecoSaved = await ingestSourceRecord({ normalized: ecoRecord, projectId: aliases[0]! });
+          await mutateState(state => {
+            state.materials.find(material => material.id === ecoSaved.materialId)!.links.push({ id: randomUUID(), subject: { type: 'company', id: staleCompany.id },
+              partIds: [], legalEntityId: staleEntity.id, validFrom: null, validTo: null, confirmed: true, basis: 'Юридическое лицо упомянуто в старой статье об отеле, не роль в ЖК' });
+          }, { scope: { materialIds: [ecoSaved.materialId] } });
+          const ecoBefore = (await readState({ materialIds: [ecoSaved.materialId] })).materials.find(material => material.id === ecoSaved.materialId)!;
+          assert.ok((await analysisRepository.readAnalysisContext({ type: 'material', id: ecoSaved.materialId })).projects.some(project => project.id === aliases[0]));
+          await mutateState(state => {
+            const article = state.materials.find(material => material.id === govSaved.materialId)!;
+            const checks = z.record(z.string(), z.unknown()).parse(article.metadata.identityChecks);
+            for (const id of [...aliases, independentId]) {
+              article.links.push({ id: randomUUID(), subject: { type: 'project', id }, partIds: [], legalEntityId: null, validFrom: null, validTo: null,
+                confirmed: true, basis: 'auto:source-identity:programmatic Историческая подтвержденная связь' });
+              checks[`project:${id}`] = { ...govRecord.identity!, subject: { type: 'project', id } };
+              state.projects.find(project => project.id === id)!.materialIds.push(article.id);
+            }
+            article.metadata.identityChecks = checks;
+          }, { scope: { materialIds: [govSaved.materialId], projectIds: [...aliases, independentId] } });
+          const contextBefore = await analysisRepository.readAnalysisContext({ type: 'material', id: govSaved.materialId });
+          assert.ok(aliases.every(id => contextBefore.projects.some(project => project.id === id)));
+          const untouchedBefore = (await readState({ projectIds: [independentId, ...refused.map(item => item.id)] })).projects;
+          const historyBefore = (await readState({ materialIds: [govSaved.materialId] })).materials.find(material => material.id === govSaved.materialId)!.versions;
+          origin.intercept({ path: new URL(cardUrl).pathname }).reply(200, firstHtml, { headers: { 'content-type': 'text/html' } });
+          const recollection = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: nativeName, cityId });
+          await runCollectionJob(recollection.id);
+          const recollectJob = (await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2", [sourceId, recollection.id])).rows[0]!;
+          await runCollectionJob(recollectJob.id);
+          assert.equal((await readResearchRequest(recollection.id))!.projectId, projectId);
+          const after = await readState({ projectIds: [projectId, ...aliases, independentId, ...refused.map(item => item.id)] });
+          assert.ok(aliases.every(id => after.projects.find(project => project.id === id)!.redirectedTo === projectId));
+          const active = await readCatalog({ cityId, q: nativeName, pageSize: 100 });
+          assert.ok(aliases.every(id => !active.items.some(project => project.id === id)), 'Retired aliases are no longer separate active catalogue projects');
+          assert.ok(active.items.some(project => project.id === independentId), 'A same-name project sharing only an article remains independent');
+          assert.deepEqual(after.projects.filter(project => untouchedBefore.some(before => before.id === project.id)), untouchedBefore);
+          const canonical = after.projects.find(project => project.id === projectId)!;
+          assert.equal(canonical.companyId, null);
+          assert.deepEqual(canonical.participants.filter(participant => participant.confirmed).map(participant => [participant.bin, participant.role]), [['000940006645', 'mentioned']]);
+          assert.equal(after.projects.find(project => project.id === aliases[0])!.companyId, staleCompany.id, 'The original legacy assertion is retained, not imported or erased');
+          assert.ok(after.companies.some(company => company.id === staleCompany.id));
+          const contextAfter = await analysisRepository.readAnalysisContext({ type: 'material', id: govSaved.materialId });
+          assert.deepEqual(contextAfter.projects.map(project => project.id).sort(), [projectId, independentId].sort());
+          assert.equal(contextAfter.scope.companyBins.includes('241240017409'), false);
+          assert.ok(contextAfter.scope.companyBins.includes('000940006645'));
+          assert.deepEqual(after.materials.find(material => material.id === govSaved.materialId)!.versions, historyBefore);
+          const ecoAfter = after.materials.find(material => material.id === ecoSaved.materialId)!;
+          assert.equal(ecoAfter.links.some(link => link.confirmed && link.subject.type === 'project'), false, 'A legacy-only positive verdict is not promoted to the canonical project');
+          assert.ok(ecoAfter.links.some(link => link.confirmed && link.subject.type === 'company' && link.subject.id === staleCompany.id), 'Original company evidence is retained without attributing its role to the ЖК');
+          assert.deepEqual(ecoAfter.versions, ecoBefore.versions);
+          const canonicalContext = await analysisRepository.readAnalysisContext({ type: 'project', id: projectId });
+          assert.equal(canonicalContext.materials.some(material => material.id === ecoSaved.materialId), false);
+          assert.equal(canonicalContext.scope.companyBins.includes('241240017409'), false);
+          await ingestSourceRecord({ normalized: { ...ecoRecord, metadata: { target: { projectId } },
+            identity: { status: 'unrelated', subject: null, method: 'programmatic', evidence: [ecoProvenance], reasons: ['Источник относится к отелю, не к ЖК'] } },
+          projectId, target: { projectId, projectName: nativeName, city: complex.region } });
+          const replayedEco = (await readState({ materialIds: [ecoSaved.materialId] })).materials.find(material => material.id === ecoSaved.materialId)!;
+          assert.equal(replayedEco.links.some(link => link.confirmed && link.subject.type === 'project'), false, 'An ordinary unrelated replay cannot reactivate a retired alias verdict');
+          assert.ok(replayedEco.links.some(link => link.confirmed && link.subject.type === 'company' && link.subject.id === staleCompany.id));
+        });
         const officialAddress = 'Официальный установленный адрес, 42';
         const officialPoint: [number, number] = [73.2, 49.9];
         const canonicalId = `krisha-canonical-${randomUUID()}`;
@@ -332,7 +544,7 @@ test('admin research without a preexisting project persists first native materia
       }
     });
 
-    await t.test('admin history resumes every bounded page instead of permanently dropping results after the first four', async st => {
+    await t.test('admin history resumes every bounded page after worker interruption without dropping stored results', async st => {
       await mutateState(state => { state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = false; }, { scope: { sourceIds: ['homeportal-search'] } });
       try {
         const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: 'Неподготовленный Архивный Берег' });
@@ -340,14 +552,29 @@ test('admin research without a preexisting project persists first native materia
         const child = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id='developer-page' AND payload->'payload'->>'researchRequestId'=$1", [request.id])).rows[0]!.payload;
         const page = getAdapter('developer-page')!;
         const cursors: (string | undefined)[] = [];
+        let interruptDiscovery: AbortController | undefined;
+        let interruptFetch: AbortController | undefined;
         st.mock.method(page, 'discover', async (input: DiscoveryInput = {}): Promise<DiscoveryResult> => {
           cursors.push(input.cursor);
+          const stopping = interruptDiscovery;
+          if (stopping) {
+            await Promise.resolve();
+            stopping.abort(new Error('Collector stopping during discovery'));
+            return { access: { status: 'error', message: 'Discovery transport swallowed the abort', checkedAt: new Date().toISOString() },
+              records: [], coverage: { complete: false, description: 'Interrupted archive page', limitations: [] } };
+          }
           const start = input.cursor === 'archive-page-3' ? 8 : input.cursor === 'archive-page-2' ? 4 : 0;
           return { access: { status: 'available', message: 'Captured archive page', checkedAt: new Date().toISOString() },
             records: Array.from({ length: start === 8 ? 2 : 4 }, (_, offset) => ({ externalId: `https://example.org/archive/${request.id}/${start + offset}`, url: `https://example.org/archive/${request.id}/${start + offset}`, kind: 'document' as const })),
             ...(start < 8 ? { nextCursor: start === 0 ? 'archive-page-2' : 'archive-page-3' } : {}), coverage: { complete: false, description: 'Captured archive history', limitations: [] } };
         });
         st.mock.method(page, 'fetch', async (record: SourceRecord): Promise<FetchResult> => {
+          const stopping = interruptFetch;
+          if (stopping) {
+            await Promise.resolve();
+            stopping.abort(new Error('Collector stopping during fetch'));
+            return { access: { status: 'error', message: 'Fetch transport swallowed the abort', checkedAt: new Date().toISOString() }, record };
+          }
           const index = Number(record.url.split('/').at(-1));
           return { access: { status: 'available', message: 'Captured archive article', checkedAt: new Date().toISOString() }, record,
             document: { body: new TextEncoder().encode(`<html><h1>Архивная публикация ${index}</h1><article>ЖК Неподготовленный Архивный Берег в Оскемене. Цена от ${500000 + index} тенге за м2.</article></html>`),
@@ -358,11 +585,30 @@ test('admin research without a preexisting project persists first native materia
         assert.equal(first?.materialCount, 4); assert.ok(first?.firstResultAt);
         assert.equal(first?.status, 'collecting'); assert.deepEqual(cursors, [undefined]);
         assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1', [child.id])).rows[0]!.status, 'queued');
+        const checkpoint = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1',[child.id])).rows[0]!.payload;
+        interruptDiscovery = new AbortController();
+        await assert.rejects(runCollectionJob(child.id, interruptDiscovery.signal), error => error === interruptDiscovery?.signal.reason);
+        interruptDiscovery = undefined;
+        const interrupted = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1',[child.id])).rows[0]!.payload;
+        assert.equal(interrupted.id,child.id); assert.equal(interrupted.status,'queued'); assert.equal(interrupted.cancelRequested,false);
+        assert.deepEqual(interrupted.result,checkpoint.result);
+        assert.equal((await readResearchRequest(request.id))?.materialCount,4);
+        assert.deepEqual(cursors,[undefined,'archive-page-2']);
+        interruptFetch = new AbortController();
+        await assert.rejects(runCollectionJob(child.id, interruptFetch.signal), error => error === interruptFetch?.signal.reason);
+        interruptFetch = undefined;
+        const interruptedFetch = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1',[child.id])).rows[0]!.payload;
+        assert.equal(interruptedFetch.id,child.id); assert.equal(interruptedFetch.status,'queued'); assert.equal(interruptedFetch.cancelRequested,false);
+        const pending = z.object({ pendingRecords: z.array(z.object({ record: z.object({ externalId: z.string() }) })), seenRecordIds: z.array(z.string()) }).parse(interruptedFetch.result);
+        assert.equal(pending.pendingRecords.length,4);
+        assert.equal(pending.pendingRecords[0]?.record.externalId,`https://example.org/archive/${request.id}/4`);
+        assert.equal(pending.seenRecordIds.includes(`https://example.org/archive/${request.id}/4`),false);
+        assert.equal((await readResearchRequest(request.id))?.materialCount,4);
         await runCollectionJob(child.id); // Fresh durable reads, as after a worker restart.
         assert.equal((await readResearchRequest(request.id))?.materialCount, 8);
         await runCollectionJob(child.id);
         const last = await readResearchRequest(request.id);
-        assert.deepEqual(cursors, [undefined, 'archive-page-2', 'archive-page-3']);
+        assert.deepEqual(cursors, [undefined, 'archive-page-2', 'archive-page-2', 'archive-page-3']);
         assert.equal(last?.materialCount, 10); assert.equal(last?.firstResultAt, first?.firstResultAt);
         assert.equal(last?.sources[0]?.status, 'completed'); assert.equal(last?.sources[0]?.count, 10);
         assert.equal((await getPool().query("SELECT id FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rowCount, 1);
@@ -543,6 +789,53 @@ test('admin research without a preexisting project persists first native materia
               state.sources.find(candidate => candidate.id === 'homeportal-search')!.discoveryEnabled = originalNative.discoveryEnabled;
             }, { scope: { sourceIds: [source.id, 'homeportal-search'] } });
           }
+        });
+        await st.test('a pass deadline does not consume an unfinished source record after saving earlier material', async caseTest => {
+          const name = 'Самостоятельный Берег 749';
+          const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name, cityId: 'oskemen' });
+          await runCollectionJob(request.id);
+          const child = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2 AND payload->'payload'->>'operation'='research-source'", [source.id, request.id])).rows[0]!.payload;
+          const urls = [`https://example.org/deadline/${request.id}/first`, `https://example.org/deadline/${request.id}/second`];
+          const now = new Date().toISOString();
+          const adapter = getAdapter(source.adapterId)!;
+          caseTest.mock.method(adapter, 'discover', async () => ({
+            access: { status: 'available' as const, message: 'Captured source page', checkedAt: now },
+            records: urls.map((url, index) => ({ externalId: `deadline-${index}`, url, kind: 'project' as const })),
+          }));
+          const { RESEARCH_LIMITS } = await import('./research-requests.js');
+          const setTimeoutBefore = globalThis.setTimeout;
+          let expirePass: (() => void) | undefined;
+          caseTest.mock.method(globalThis, 'setTimeout', (...args: Parameters<typeof setTimeout>) => {
+            if (args[1] === RESEARCH_LIMITS.sourceTimeoutMs) expirePass = () => Reflect.apply(args[0], undefined, args.slice(2));
+            return Reflect.apply(setTimeoutBefore, globalThis, args);
+          });
+          const { SafeHttpClient } = await import('../../../packages/connectors/src/index.js');
+          const calls: string[] = [];
+          let expired = false;
+          caseTest.mock.method(SafeHttpClient.prototype, 'request', async (url: string) => {
+            calls.push(url);
+            if (url === urls[1] && !expired) {
+              assert.ok(expirePass);
+              expired = true;
+              expirePass();
+              return { access: { status: 'error' as const, message: 'Captured request interrupted by pass deadline', checkedAt: now } };
+            }
+            assert.ok(urls.includes(url));
+            const html = `<title>${name}</title><main>${name} в Оскемене. Жилой комплекс, цена от 650000 тенге за м2.</main>`;
+            return { access: { status: 'available' as const, message: 'Captured source document', checkedAt: now },
+              document: { body: new TextEncoder().encode(html), url, requestedUrl: url, contentType: 'text/html', fetchedAt: now, status: 200, headers: {} } };
+          });
+          await runCollectionJob(child.id);
+          const paused = (await readState({ jobIds: [child.id] })).jobs[0]!;
+          const checkpoint = paused.result as { pendingRecords: { record: SourceRecord }[]; seenRecordIds: string[] };
+          assert.equal(paused.status, 'queued');
+          assert.deepEqual(checkpoint.pendingRecords.map(item => item.record.url), [urls[1]]);
+          assert.equal(checkpoint.seenRecordIds.includes('deadline-1'), false);
+          assert.deepEqual((await readResearchRequest(request.id))!.materials.map(material => material.url), [urls[0]]);
+          await runCollectionJob(child.id);
+          assert.deepEqual(calls, [urls[0], urls[1], urls[1]]);
+          assert.deepEqual(new Set((await readResearchRequest(request.id))!.materials.map(material => material.url)), new Set(urls));
+          assert.equal((await readState({ jobIds: [child.id] })).jobs[0]!.status, 'completed');
         });
         await st.test('company collection resumes when a non-native project page establishes the company after the first empty lookup', async caseTest => {
           const companySource = createSources().find(source => source.id === 'gov4c-legal')!;

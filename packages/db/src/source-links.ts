@@ -22,7 +22,10 @@ export function applySourceIdentity(state: StoreState, material: Material, norma
   const key = target?.projectId ? `project:${target.projectId}` : target?.companyId ? `company:${target.companyId}`
     : normalized.identity.subject ? `${normalized.identity.subject.type}:${normalized.identity.subject.id}` : 'source';
   checks[key] = normalized.identity;
-  const confirmed = new Map(Object.values(checks).flatMap(check => check.status === 'matched' && check.subject ? [[`${check.subject.type}:${check.subject.id}`, check] as const] : []));
+  // Retain historical verdicts, but a replay must not reactivate a retired research alias.
+  const confirmed = new Map(Object.values(checks).flatMap(check => check.status === 'matched' && check.subject
+    && (check.subject.type !== 'project' || !state.projects.some(project => project.id === check.subject?.id && project.redirectedTo))
+    ? [[`${check.subject.type}:${check.subject.id}`, check] as const] : []));
   const affected: Subject[] = [];
   material.links = material.links.filter(link => {
     if (!link.basis.startsWith(AUTOMATIC_BASIS) || link.subject.type !== 'material' && confirmed.has(`${link.subject.type}:${link.subject.id}`)) return true;

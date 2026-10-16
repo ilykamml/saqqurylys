@@ -9,6 +9,7 @@ import { mutateState, type StoreState } from './state.js';
 import { storage } from './storage.js';
 import { transaction } from './client.js';
 import { recordOfferFactsInState } from './offer-facts.js';
+import { refreshProjectOverdueFacts } from './overdue-facts.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { prepareSourcePublication } from './publication.js';
 import { applySourceIdentity, sourceIdentityChecksSchema } from './source-links.js';
@@ -68,7 +69,8 @@ function identifyProject(state:StoreState,input:IngestSourceInput,recordId:strin
   const now=new Date().toISOString();
   const id=`project-${createHash('sha256').update(`${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,32)}`;
   const identityConfirmed=!!normalized.project.address&&['homeportal-search','homeportal-detail'].includes(normalized.sourceId);
-  const project:Project={id,name:normalized.project.name,formerNames:[],address:normalized.project.address||'Адрес не установлен',regionId:area.id,cityId:city.id,city:city.name,stage:normalized.project.stage==='suspended'?'paused':normalized.project.stage,companyId:null,companyName:'Компания не установлена',score:null,zone:null,unknownCount:6,highlights:['Новая находка источника. Отчет еще не подготовлен.'],reportAt:null,updateStatus:'missing',point:null,basisKinds:['unknown'],dataAvailability:'missing',synthetic:false,dataset:state.dataset,description:'Автоматически обнаруженная запись с сохраненным происхождением.',parts:normalized.project.parts.map((part,index)=>({id:`${id}-part-${createHash('sha256').update(part.externalId||part.name||String(index)).digest('hex').slice(0,16)}`,name:part.name,stage:normalized.project!.stage==='suspended'?'paused':normalized.project!.stage,deadlines:[],bases:[],geometries:[]})),participants:[],geometries:[],deadlines:[],bases:[],materialIds:[],timeline:[],report:{status:'missing',lastError:null,report:null,history:[]},risk:null,sourceUrls:[normalized.url],identityStatus:identityConfirmed?'confirmed':'needs_review',redirectedTo:null,createdAt:now,updatedAt:now};
+  const stage:Project['stage']=identityConfirmed?(normalized.project.stage==='suspended'?'paused':normalized.project.stage):'unknown';
+  const project:Project={id,name:normalized.project.name,formerNames:[],address:normalized.project.address||'Адрес не установлен',regionId:area.id,cityId:city.id,city:city.name,stage,companyId:null,companyName:'Компания не установлена',score:null,zone:null,unknownCount:6,highlights:['Новая находка источника. Отчет еще не подготовлен.'],reportAt:null,updateStatus:'missing',point:null,basisKinds:['unknown'],dataAvailability:'missing',synthetic:false,dataset:state.dataset,description:'Автоматически обнаруженная запись с сохраненным происхождением.',parts:normalized.project.parts.map((part,index)=>({id:`${id}-part-${createHash('sha256').update(part.externalId||part.name||String(index)).digest('hex').slice(0,16)}`,name:part.name,stage,deadlines:[],bases:[],geometries:[]})),participants:[],geometries:[],deadlines:[],bases:[],materialIds:[],timeline:[],report:{status:'missing',lastError:null,report:null,history:[]},risk:null,sourceUrls:[normalized.url],identityStatus:identityConfirmed?'confirmed':'needs_review',redirectedTo:null,createdAt:now,updatedAt:now};
   state.projects.push(project);
   if(!identityConfirmed)state.identityQueue.push({id:randomUUID(),kind:'discovery',projectId:id,candidateProjectId:null,materialId:null,reason:'Новая находка: требуется подтвердить принадлежность и обязательные поля. Совпадение имени недостаточно.',status:'pending',createdAt:now});
   return project;
@@ -263,11 +265,12 @@ function invalidateUnsupportedNamedLinks(state: StoreState, refreshed: { materia
 
 export async function ingestSourceRecord(input:IngestSourceInput):Promise<IngestSourceResult>{
   if(getConfig().demoMode)throw new Error('Сбор реальных источников запрещен в DEMO_MODE. Укажите DEMO_MODE=false для производственной базы.');
-  const normalized=input.normalized;
+  const normalized={...input.normalized,metadata:{...input.normalized.metadata}};
   if(!/^[a-f0-9]{64}$/.test(normalized.rawHash)||!/^[a-f0-9]{64}$/.test(normalized.significantHash)||!/^[a-f0-9]{64}$/.test(normalized.normalizedHash))throw new Error('Адаптер должен вернуть SHA-256 исходного и значимого содержимого');
   const raw=input.document?.body||Buffer.from(normalized.text,'utf8');
   const original=raw.length?await storage.put(raw,'private',input.document&&normalized.kind==='document'?{documentMaxBytes:raw.length}:undefined):null;
-  return mutateState(async state=>{
+  const affectedProjectIds=new Set<string>();
+  const result=await mutateState(async state=>{
     const source=state.sources.find(s=>s.id===normalized.sourceId);if(!source)throw new Error(`Источник ${normalized.sourceId} отсутствует. Выполните db:seed.`);
     const recordId=input.recordId||state.records.find(r=>r.sourceId===normalized.sourceId&&r.externalId===normalized.externalId)?.id||`record-${createHash('sha256').update(`${state.dataset}:${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,40)}`;
     let record=state.records.find(r=>r.id===recordId);
@@ -296,7 +299,14 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       for(const job of state.jobs.filter(item=>item.kind==='analysis'&&item.subject?.type==='material'&&item.subject.id===previousMaterial.id&&!['completed','failed','cancelled'].includes(item.status))){job.cancelRequested=true;if(job.status!=='running')job.status='cancelled';}
     }
     const previousLinks=material.links;
+    for(const link of previousLinks)if(link.confirmed&&link.subject.type==='project')affectedProjectIds.add(link.subject.id);
     const currentCapture=material.versions.find(version=>version.id===material.currentVersionId);
+    // A direct refresh of identical bytes retains its previously captured incoming-link proof.
+    // Changed bytes require a fresh source-backed discovery rather than inherited domain trust.
+    if(normalized.metadata.websitePresence===undefined&&currentCapture?.rawHash===normalized.rawHash&&currentCapture.metadata?.websitePresence){
+      normalized.metadata.websitePresence=structuredClone(currentCapture.metadata.websitePresence);
+      material.metadata.websitePresence=normalized.metadata.websitePresence;
+    }
     if(['public-web-search','project-documents'].includes(source.adapterId)&&currentCapture?.rawHash===normalized.rawHash&&material.metadata.identityContentHash===currentCapture.significantHash){
       // Legacy public-web hashes included query scope. Identical original bytes retain verified decisions during the cutover.
       material.metadata.identityContentHash=normalized.significantHash;
@@ -306,6 +316,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(project&&!normalized.identity&&!material.links.some(l=>l.subject.type==='project'&&l.subject.id===project.id))material.links.push({id:randomUUID(),subject:{type:'project',id:project.id},partIds:[],legalEntityId:null,basis:`Точный внешний ID ${source.id}:${normalized.externalId}`,confirmed:project.identityStatus==='confirmed',validFrom:null,validTo:null});
     const confirmedProjectLinks=normalized.identity?material.links.filter(link=>link.confirmed&&link.subject.type==='project'):null;
     const recordProjectId=confirmedProjectLinks?confirmedProjectLinks.length===1?confirmedProjectLinks[0]!.subject.id:null:project?.id??record?.projectId??null;
+    for(const link of material.links)if(link.confirmed&&link.subject.type==='project')affectedProjectIds.add(link.subject.id);
     const observedAt=input.observation?.checkedAt??normalized.fetchedAt;
     const publisherFailed=!!input.observation&&input.observation.status!=='available';
     if(!record){record={id:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,projectId:recordProjectId,materialId:material.id,firstSeenAt:normalized.fetchedAt,lastSeenAt:observedAt,lastSuccessfulCheckAt:publisherFailed?null:normalized.fetchedAt,metadata:{}};state.records.push(record);}else{record.lastSeenAt=observedAt;if(!publisherFailed)record.lastSuccessfulCheckAt=normalized.fetchedAt;record.projectId=recordProjectId;record.materialId=material.id;}
@@ -333,6 +344,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     material.currentVersionId=versionId;material.title=normalized.title;
     }
     if(existingExtraction){material.currentVersionId=existingExtraction.id;material.title=existingExtraction.title;}
+    material.kind=normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind];
     if(project){
       const reported = normalized.metadata.sourceReported;
       if (normalized.project && ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId)
@@ -345,8 +357,8 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
         const aggregator=normalized.sourceId==='krisha-projects';
         if(!aggregator&&project.name!==normalized.project.name){project.formerNames=[...new Set([...project.formerNames,project.name])];project.name=normalized.project.name;}
         if(normalized.project.address&&(!aggregator||!project.address.trim()))project.address=normalized.project.address;
-        // The aggregator's construction status remains a sourced statement, not an official project stage.
-        if(!aggregator&&normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;
+        // Catalog claims remain source facts; only the native official project record changes its stage.
+        if(['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;
       }
       if(!project.materialIds.includes(material.id))project.materialIds.push(material.id);
       const scopedParticipants=scopedNamedParticipants(normalized,project.id);
@@ -383,10 +395,15 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
         project.geometries.push(geometry);if(geometry.kind==='project_point'&&(normalized.sourceId!=='krisha-projects'||!project.point))project.point=geometry.geojson.coordinates as [number,number];
       }
       for(const date of normalized.dates.filter(d=>['planned_completion','commissioning_act_date'].includes(d.kind))){
-        const prior=project.deadlines.filter(d=>d.kind!=='actual').at(-1);
-        if(project.deadlines.some(d=>d.date.value===date.value&&d.kind===(date.kind==='commissioning_act_date'?'actual':'project')))continue;
-        const deadline={id:randomUUID(),kind:date.kind==='commissioning_act_date'?'actual' as const:prior?'revised' as const:'project' as const,date:sourcedDate([date],[date.kind]),partIds:[],evidenceIds:evidence.filter(e=>e.text.includes(date.provenance.quote||date.value)).map(e=>e.id),supersedesId:date.kind==='commissioning_act_date'?null:prior?.id||null};
-        project.deadlines.push(deadline);
+        const assertion=sourcedDate([date],[date.kind]);
+        const partIds=[...new Set(material.links.filter(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id).flatMap(link=>link.partIds))].sort();
+        const kind=date.kind==='commissioning_act_date'?'actual' as const:'project' as const;
+        if(project.deadlines.some(deadline=>deadline.kind===kind&&deadline.date.value===assertion.value
+          &&deadline.date.precision===assertion.precision&&deadline.date.provenance===assertion.provenance
+          &&JSON.stringify([...deadline.partIds].sort())===JSON.stringify(partIds)))continue;
+        // Independent source statements do not establish an official revision or supersession.
+        project.deadlines.push({id:randomUUID(),kind,date:assertion,partIds,
+          evidenceIds:evidence.filter(fragment=>fragment.public&&fragment.text.includes(date.provenance.quote||date.value)).map(fragment=>fragment.id),supersedesId:null});
       }
       project.updatedAt=new Date().toISOString();
       if(!project.timeline.some(e=>e.id===sourceVersionId))project.timeline.push({id:sourceVersionId,title:material.title,description:'',eventDate:sourcedDate(normalized.dates,['event_at','issued_at']),publishedAt:sourcedDate(normalized.dates,['published_at']).value,observedAt:normalized.fetchedAt,kind:material.kind==='document'?'document':'publication',status:'',materialIds:[material.id],evidenceIds:evidence.map(e=>e.id),legalEntityId:null,partIds:[],resolvesEventId:null});
@@ -400,6 +417,8 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     source.recordsCount+=newRecord?1:0;source.versionsCount+=existing?0:1;
     return {sourceVersionId,materialId:material.id,projectId:recordProjectId,changed:!existing,extractionChanged:true,analysisJobId:job?.id||null};
   },{scope:{record:{sourceId:normalized.sourceId,externalId:normalized.externalId,recordId:input.recordId||undefined,projectId:input.projectId??input.target?.projectId,materialId:input.materialId},companyIds:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='company'?[normalized.identity.subject.id]:[],bins:normalized.participants.flatMap(participant=>participant.bin?[participant.bin]:[]),jobIds:input.research?[input.research.requestId,input.research.sourceJobId]:[],namedCompanyProofs:true}});
+  for(const projectId of affectedProjectIds)await refreshProjectOverdueFacts(projectId);
+  return result;
 }
 
 /** Registry identity and the project's role claim are separate preserved assertions. */
@@ -515,7 +534,7 @@ export async function recordSourceAccess(sourceId:string,access:SourceAccess,opt
 export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
   return mutateState(async state=>{
     const material=state.materials.find(m=>m.id===input.materialId);if(!material)throw new Error('Материал извлечения не найден');
-    const previous=material.versions.filter(v=>v.sourceVersionId===input.sourceVersionId).at(-1);if(!previous)throw new Error('Исходная версия извлечения не найдена');
+    const previous=material.versions.filter(v=>v.sourceVersionId===input.sourceVersionId&&!v.metadata?.publicQuotation).at(-1);if(!previous)throw new Error('Исходная версия извлечения не найдена');
     const extraction=input.extraction;
     const projected=previous.metadata?.publicTextOnly===true;
     const source=state.sources.find(item=>item.id===material.sourceId);

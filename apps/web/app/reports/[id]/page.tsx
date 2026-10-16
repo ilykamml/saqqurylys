@@ -12,12 +12,16 @@ export default async function ReportPage({ params, searchParams }: { params: Pro
   const report = await getReport(id); if (!report) notFound();
   const [materials, subject] = await Promise.all([getMaterialsForReport(report.id), report.subject.type === "company" ? getCompany(report.subject.id) : report.subject.type === "material" ? getMaterial(report.subject.id) : getProject(report.subject.id)]);
   const subjectPath = report.subject.type === "company" ? "companies" : report.subject.type === "material" ? "materials" : "projects";
-  const subjectName = subject && "name" in subject ? subject.name : subject && "title" in subject ? subject.title : report.subject.id;
+  const subjectName = subject && "name" in subject ? subject.name : subject && "title" in subject ? subject.title : t.report;
+  const linkedProjectIds = subject && "links" in subject ? [...new Set(subject.links.filter(link => link.confirmed && link.subject.type === "project").map(link => link.subject.id))] : subject && "projectIds" in subject ? subject.projectIds : [];
+  const scopeProjects = report.body.projectSnapshot ? [report.body.projectSnapshot] : subject && "parts" in subject ? [subject] : report.body.scope.partIds.length ? await Promise.all(linkedProjectIds.map(id => getProject(id))) : [];
+  const parts = scopeProjects.flatMap(project => project?.identityStatus === "confirmed" && !project.redirectedTo ? project.parts : []);
+  const partNames = report.body.scope.partIds.map(id => parts.find(part => part.id === id)?.name ?? t.notEstablished);
   return <main id="main" className="report-page" lang={lang === "kz" ? "kk" : "ru"}>
     <BackLink to={href(`/${subjectPath}/${encodeURIComponent(report.subject.id)}`, lang)}>{subjectName}</BackLink>
-    <div className="page-heading"><div><p className="eyebrow brand-color">{lang === "kz" ? "Толық есеп" : "Подробный отчёт"}</p><h1>{subjectName}</h1><div className="page-meta"><span>{date(report.publishedAt, lang)}, {t.version.toLocaleLowerCase("ru")} {report.version}</span><span>{report.body.scope.partIds.join(", ") || (lang === "kz" ? "Барлық блоктар" : "Все блоки")}</span></div></div><PrintButton label={lang === "kz" ? "Басып шығару және PDF" : "Печать и PDF"} /></div>
+    <div className="page-heading"><div><p className="eyebrow brand-color">{lang === "kz" ? "Толық есеп" : "Подробный отчёт"}</p><h1>{subjectName}</h1><div className="page-meta"><span>{date(report.publishedAt, lang)}, {t.version.toLocaleLowerCase("ru")} {report.version}</span><span>{partNames.join(", ") || (lang === "kz" ? "Барлық блоктар" : "Все блоки")}</span></div></div><PrintButton label={lang === "kz" ? "Басып шығару және PDF" : "Печать и PDF"} /></div>
     {((lang === "kz" && report.body.language !== "kk") || (lang === "ru" && report.body.language === "kk")) && <p className="muted">{report.body.language === "kk" ? "Отчёт опубликован на казахском языке" : "Есеп орыс тілінде жарияланған"}</p>}
     <ReportDocument report={report} materials={materials} lang={lang} />
-    <details className="panel"><summary>{lang === "kz" ? "Есеп деректемелері" : "Реквизиты отчёта"}</summary><Metadata rows={[{ label: t.prepared, value: date(report.generatedAt, lang) }, { label: t.published, value: date(report.publishedAt, lang) }, { label: t.cutoff, value: date(report.observationCutoffAt, lang) }, { label: t.reportLanguage, value: report.body.language === "kk" ? "Қазақша" : "Русский" }, { label: t.version, value: report.id }]} /></details>
+    <details className="panel"><summary>{lang === "kz" ? "Есеп деректемелері" : "Реквизиты отчёта"}</summary><Metadata rows={[{ label: t.prepared, value: date(report.generatedAt, lang) }, { label: t.published, value: date(report.publishedAt, lang) }, { label: t.cutoff, value: date(report.observationCutoffAt, lang) }, { label: t.reportLanguage, value: report.body.language === "kk" ? "Қазақша" : "Русский" }, { label: t.version, value: report.version }]} /></details>
   </main>;
 }

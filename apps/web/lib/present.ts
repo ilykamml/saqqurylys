@@ -3,13 +3,15 @@ import { getMaterial, getMaterialsForReport, getProject, getReport } from "@saq/
 import type { Geometry, Material, Project, ProjectSummary, ReportVersion, SourcedDate, TimelineEvent } from "@saq/domain";
 import type { CatalogueItemView, EvidenceView, FindingView, MapGeometryView, ReportView, TimelineView } from "@saq/ui";
 import { date, dictionary, href, label, type Language } from "./i18n";
+import { isStructuredMaterial } from "./structured-material";
+import { MAX_ARTICLE_QUOTATION_CHARACTERS } from "../../../packages/analysis-contracts/src/types";
 
 export function externalUrl(value: string | null | undefined): string | null {
   if (!value) return null;
   try { const url = new URL(value); return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : null; }
   catch { return null; }
 }
-export function sourcedDate(value: SourcedDate | null | undefined, lang: Language, includeProvenance = true): string {
+export function sourcedDate(value: SourcedDate | null | undefined, lang: Language, includeProvenance = false): string {
   if (!value) return dictionary(lang).notEstablished;
   const formatted = value.end ? `${date(value.value, lang)} — ${date(value.end, lang)}` : date(value.value, lang);
   return includeProvenance && value.provenance ? `${formatted} (${value.provenance})` : formatted;
@@ -29,12 +31,18 @@ export async function loadMaterials(ids: string[], reportId?: string): Promise<M
   return combined.filter((item, index) => combined.findIndex(other => other.id === item.id) === index);
 }
 export function evidenceViews(materials: Material[], lang: Language, reportId?: string): EvidenceView[] {
-  return materials.flatMap(material => material.rights === "public" ? material.versions.flatMap(version => version.fragments.filter(fragment => fragment.public).map(fragment => ({
-    id: fragment.id, quote: fragment.text, title: version.title || material.title,
-    locator: version.contentType.split(";")[0].trim() === "application/pdf" && fragment.page ? `${dictionary(lang).page} ${fragment.page}` : material.kind === "news" || version.metadata?.publicTextOnly === true ? (lang === "kz" ? "Жарияланымнан дәйексөз" : "Цитата из публикации") : (lang === "kz" ? "Дереккөзден үзінді" : "Фрагмент источника"),
-    version: `${dictionary(lang).version} ${version.version}`,
-    href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, ...(reportId ? { report: reportId } : {}) })}#fragment-${encodeURIComponent(fragment.id)}`,
-  }))) : []);
+  return materials.flatMap(material => material.rights === "public" ? material.versions.flatMap(version => {
+    const structured = isStructuredMaterial(material, version);
+    return version.fragments.filter(fragment => fragment.public).map(fragment => ({
+      id: fragment.id, quote: structured || fragment.text.length > MAX_ARTICLE_QUOTATION_CHARACTERS ? "" : fragment.text, title: fragment.attribution?.title || version.title || material.title,
+      publisher: fragment.attribution?.publisher ?? material.sourceName,
+      sourceUrl: externalUrl(fragment.attribution?.sourceUrl ?? material.url) ?? undefined,
+      authors: fragment.attribution?.authors,
+      locator: structured ? (lang === "kz" ? "Дереккөз мәліметтері" : "Сведения из источника") : version.contentType.split(";")[0].trim() === "application/pdf" && fragment.page ? `${dictionary(lang).page} ${fragment.page}` : material.kind === "news" || version.metadata?.publicTextOnly === true ? (lang === "kz" ? "Жарияланымнан дәйексөз" : "Цитата из публикации") : (lang === "kz" ? "Дереккөзден үзінді" : "Фрагмент источника"),
+      version: `${dictionary(lang).version} ${version.version}`,
+      href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, ...(reportId ? { report: reportId } : {}) })}#fragment-${encodeURIComponent(fragment.id)}`,
+    }));
+  }) : []);
 }
 export function timelineViews(events: TimelineEvent[], lang: Language): TimelineView[] {
   const t = dictionary(lang);
@@ -65,7 +73,19 @@ export async function reportView(report: ReportVersion, materials: Material[], l
   const scopedIds = partId ? new Set(scopedFindings.map(finding => finding.id)) : null;
   // Scope statements before merging overlapping links, so another part's text cannot enter a shared group.
   const unknowns = scopedIds ? report.body.unknowns.filter(statement => statement.finding_ids.some(id => scopedIds.has(id))) : report.body.unknowns;
-  const findings: FindingView[] = scopedFindings.map(finding => ({ id: finding.id, kind: label(finding.kind, lang), text: finding.text, explanation: finding.explanation, scope: scope(finding), date: sourcedDate(finding.eventDate, lang, false), evidence: finding.evidenceIds.flatMap(id => evidence.filter(item => item.id === id)), laws: finding.lawReferences.map(law => {
+  const findings: FindingView[] = scopedFindings.map(finding => ({ id: finding.id, kind: label(finding.kind, lang), text: finding.text, explanation: finding.explanation, scope: scope(finding), date: sourcedDate(finding.eventDate, lang, false), evidence: finding.evidenceIds.flatMap(id => {
+    const item = evidence.find(item => item.id === id);
+    if (!item) return [];
+    const selected = finding.evidenceCitations?.filter(citation => citation.evidenceId === id);
+    if (!selected?.length) return [item];
+    const material = materials.find(material => material.versions.some(version => version.fragments.some(fragment => fragment.id === id)));
+    const version = material?.versions.find(version => version.fragments.some(fragment => fragment.id === id));
+    const fragment = version?.fragments.find(fragment => fragment.id === id);
+    return selected.map(citation => ({ ...item, quote: material && version && fragment && !isStructuredMaterial(material, version)
+      && citation.sourceVersionId === fragment.sourceVersionId && Number.isSafeInteger(citation.start) && Number.isSafeInteger(citation.end)
+      && citation.start >= 0 && citation.end > citation.start && citation.end <= fragment.text.length
+      && citation.quote.length <= MAX_ARTICLE_QUOTATION_CHARACTERS && fragment.text.slice(citation.start, citation.end) === citation.quote ? citation.quote : "" }));
+  }), laws: finding.lawReferences.map(law => {
     const material = materials.find(item => item.versions.some(version => version.id === law.lawVersionId || version.sourceVersionId === law.lawVersionId));
     const version = material?.versions.find(item => item.id === law.lawVersionId || item.sourceVersionId === law.lawVersionId);
     return { label: version ? `${version.title || material?.title}, ${dictionary(lang).version} ${version.version}` : dictionary(lang).applicableLaw, quote: law.quote, href: material && version ? href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id }) : href(`/laws/${encodeURIComponent(law.chunkId ?? law.lawVersionId)}`, lang) };
@@ -90,7 +110,7 @@ export async function reportView(report: ReportVersion, materials: Material[], l
 export async function materialReport(material: Material, sourceVersionId: string): Promise<ReportVersion | null> {
   const selected = material.versions.find(version => version.sourceVersionId === sourceVersionId);
   if (!selected) return null;
-  const newerVersions = material.versions.filter(version => version.version > selected.version).map(version => version.sourceVersionId);
+  const newerVersions = material.versions.filter(version => version.version > selected.version && version.sourceVersionId !== sourceVersionId && !version.fragments.some(fragment => fragment.origin === "article_quotation")).map(version => version.sourceVersionId);
   const matches = (report: ReportVersion | null): report is ReportVersion => report !== null && report.inputVersionIds.includes(sourceVersionId) && !newerVersions.some(id => report.inputVersionIds.includes(id));
   if (matches(material.report.report)) return material.report.report;
   const history = await Promise.all(material.report.history.filter(item => item.id !== material.report.report?.id).map(item => getReport(item.id)));
@@ -122,30 +142,26 @@ export function materialContextViews(material: Material, versionId: string | und
   }
   if (material.kind === "official_notice") {
     const procedure = metadata.procedure && typeof metadata.procedure === "object" && !Array.isArray(metadata.procedure) ? metadata.procedure as Record<string, unknown> : {};
-    views.push({
-      title: lang === "kz" ? "Мемлекеттік рәсім" : "Государственная процедура",
-      rows: [
-        { label: lang === "kz" ? "Орган немесе тапсырыс беруші" : "Орган или заказчик", value: field(procedure, "authority") },
-        { label: lang === "kz" ? "Рәсім түрі" : "Вид процедуры", value: field(procedure, "procedure") },
-        { label: lang === "kz" ? "Құжаттағы жоба атауы" : "Проектное наименование в документе", value: field(procedure, "projectName") },
-        { label: lang === "kz" ? "Жер телімі" : "Участок", value: field(procedure, "parcel") },
-        { label: t.outcome, value: field(procedure, "result") },
-      ],
-    });
+    const rows = [
+      ...(typeof procedure.authority === "string" && procedure.authority.trim() ? [{ label: lang === "kz" ? "Орган немесе тапсырыс беруші" : "Орган или заказчик", value: procedure.authority }] : []),
+      ...(typeof procedure.procedure === "string" && procedure.procedure.trim() ? [{ label: lang === "kz" ? "Рәсім түрі" : "Вид процедуры", value: procedure.procedure }] : []),
+      ...(typeof procedure.projectName === "string" && procedure.projectName.trim() ? [{ label: lang === "kz" ? "Құжаттағы жоба атауы" : "Проектное наименование в документе", value: procedure.projectName }] : []),
+      ...(typeof procedure.parcel === "string" && procedure.parcel.trim() ? [{ label: lang === "kz" ? "Жер телімі" : "Участок", value: procedure.parcel }] : []),
+      ...(typeof procedure.result === "string" && procedure.result.trim() ? [{ label: t.outcome, value: procedure.result }] : []),
+    ];
+    if (rows.length) views.push({ title: lang === "kz" ? "Мемлекеттік рәсім" : "Государственная процедура", rows });
   }
   if (["advertisement", "telegram"].includes(material.kind)) {
     const publication = metadata.publication && typeof metadata.publication === "object" && !Array.isArray(metadata.publication) ? metadata.publication as Record<string, unknown> : {};
-    views.push({
-      title: lang === "kz" ? "Жарияланым туралы мәліметтер" : "Сведения о публикации",
-      rows: [
-        { label: lang === "kz" ? "Арна немесе аккаунт" : "Канал или аккаунт", value: field(publication, "account") },
-        { label: lang === "kz" ? "Сыртқы жазба ID" : "Внешний ID публикации", value: field(publication, "externalId") },
-        { label: t.materialType, value: label(field(publication, "messageType"), lang) },
-        { label: lang === "kz" ? "Алғаш көрсетілгені" : "Первый показ в источнике", value: date(typeof publication.firstShownAt === "string" ? publication.firstShownAt : null, lang) },
-        { label: lang === "kz" ? "Соңғы көрсетілгені" : "Последний показ в источнике", value: date(typeof publication.lastShownAt === "string" ? publication.lastShownAt : null, lang) },
-        { label: lang === "kz" ? "Белсенділігі бақыланған күн" : "Наблюдение активного показа", value: date(typeof publication.activeObservedAt === "string" ? publication.activeObservedAt : null, lang) },
-      ],
-    });
+    const rows = [
+      ...(typeof publication.account === "string" && publication.account.trim() ? [{ label: lang === "kz" ? "Арна немесе аккаунт" : "Канал или аккаунт", value: publication.account }] : []),
+      ...(typeof publication.externalId === "string" && publication.externalId.trim() ? [{ label: lang === "kz" ? "Сыртқы жазба ID" : "Внешний ID публикации", value: publication.externalId }] : []),
+      ...(typeof publication.messageType === "string" && publication.messageType.trim() ? [{ label: t.materialType, value: label(publication.messageType, lang) }] : []),
+      ...(typeof publication.firstShownAt === "string" && publication.firstShownAt ? [{ label: lang === "kz" ? "Алғаш көрсетілгені" : "Первый показ в источнике", value: date(publication.firstShownAt, lang) }] : []),
+      ...(typeof publication.lastShownAt === "string" && publication.lastShownAt ? [{ label: lang === "kz" ? "Соңғы көрсетілгені" : "Последний показ в источнике", value: date(publication.lastShownAt, lang) }] : []),
+      ...(typeof publication.activeObservedAt === "string" && publication.activeObservedAt ? [{ label: lang === "kz" ? "Белсенділігі бақыланған күн" : "Наблюдение активного показа", value: date(publication.activeObservedAt, lang) }] : []),
+    ];
+    if (rows.length) views.push({ title: lang === "kz" ? "Жарияланым туралы мәліметтер" : "Сведения о публикации", rows });
   }
   return views;
 }

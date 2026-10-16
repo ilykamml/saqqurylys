@@ -24,23 +24,25 @@ function queryWithoutTab(url: URL): string {
   return query.toString();
 }
 
-export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang }: {
+export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, projectHref }: {
   tabs: ProjectTab[];
   initialTab: string;
   parts: { href: string; label: string; current: boolean }[];
   scopeLabel: string;
   lang: Language;
+  projectHref: string;
 }) {
   const fallback = tabs.find(tab => tab.id === initialTab)?.id ?? "overview";
   const [active, setActive] = useState<ProjectTabId>(fallback);
   const [targetHash, setTargetHash] = useState("");
-  const buttons = useRef<(HTMLButtonElement | null)[]>([]);
+  const buttons = useRef<(HTMLAnchorElement | null)[]>([]);
   const tabList = useRef<HTMLDivElement>(null);
   const indicator = useRef<HTMLSpanElement>(null);
   const indicatorAnimation = useRef<Animation | undefined>(undefined);
   const previous = useRef<ProjectTabId>(fallback);
   const content = useRef<HTMLDivElement>(null);
   const partHref = parts.find(part => part.current)?.href;
+  const queryJoin = projectHref.includes("?") ? "&" : "?";
 
   function reserveViewport() {
     const element = content.current;
@@ -134,8 +136,9 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang }
     if (url.href !== window.location.href) window.history.pushState(null, "", url);
   }
 
-  function onKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+  function onKeyDown(event: KeyboardEvent<HTMLAnchorElement>, index: number) {
     let next: number;
+    if (event.key === " ") { event.preventDefault(); select(tabs[index]!.id); return; }
     if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
     else if (event.key === "ArrowLeft") next = (index + tabs.length - 1) % tabs.length;
     else if (event.key === "Home") next = 0;
@@ -161,7 +164,7 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang }
 
   return <div className="project-content-tabs" onClickCapture={onLinkClick}>
     <div ref={tabList} className="detail-nav project-tab-list" role="tablist" aria-label={lang === "kz" ? "Жоба бөлімдері" : "Разделы проекта"}>
-      {tabs.map((tab, index) => <button key={tab.id} ref={element => { buttons.current[index] = element; }} id={`project-tab-${tab.id}`} type="button" role="tab" data-label={tab.label} aria-selected={active === tab.id} aria-controls={`project-panel-${tab.id}`} tabIndex={active === tab.id ? 0 : -1} onClick={() => select(tab.id)} onKeyDown={event => onKeyDown(event, index)}><span>{tab.label}</span></button>)}
+      {tabs.map((tab, index) => <a key={tab.id} ref={element => { buttons.current[index] = element; }} id={`project-tab-${tab.id}`} href={tab.id === "overview" ? projectHref : `${projectHref}${queryJoin}tab=${tab.id}`} role="tab" data-label={tab.label} aria-selected={active === tab.id} aria-controls={`project-panel-${tab.id}`} tabIndex={active === tab.id ? 0 : -1} onClick={event => { if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); select(tab.id); }} onKeyDown={event => onKeyDown(event, index)}><span>{tab.label}</span></a>)}
       <span ref={indicator} className="project-tab-indicator" aria-hidden="true" />
     </div>
     {!!parts.length && <nav className="part-switch" aria-label={scopeLabel}><span>{lang === "kz" ? "Мәліметтер" : "Показать сведения"}</span>{parts.map(part => {

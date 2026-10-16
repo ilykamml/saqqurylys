@@ -21,8 +21,8 @@ export function emptyState(dataset: Dataset): StoreState {
   return { dataset, regions: [], sources: [], projects: [], companies: [], materials: [], sourceVersions: [], jobs: [], signals: [], audit: [], identityQueue: [], records: [], observations: [], runs: [], reportArchive: [], analysisBodies: {}, lawChunks: [], riskFacts: [] };
 }
 
-export function demoState(): StoreState {
-  const data = createDemoData();
+export function demoState(options: { cardsOnly?: boolean } = {}): StoreState {
+  const data = createDemoData(options);
   const state: StoreState = { ...emptyState('demo'), ...data };
   for (const version of state.sourceVersions) {
     if (!state.records.some(record => record.id === version.sourceRecordId)) state.records.push({ id: version.sourceRecordId, sourceId: version.sourceId, externalId: version.externalId, url: version.url, projectId: state.materials.find(m => m.versions.some(v => v.sourceVersionId === version.id))?.links.find(l => l.subject.type === 'project')?.subject.id || null, materialId: state.materials.find(m => m.versions.some(v => v.sourceVersionId === version.id))?.id || null, firstSeenAt: version.fetchedAt, lastSeenAt: version.fetchedAt, lastSuccessfulCheckAt: version.fetchedAt, metadata: {} });
@@ -85,7 +85,8 @@ async function persistPostgres(client: pg.PoolClient, state: StoreState, previou
   for (const m of changedMaterials) {
     const before = previous.materials.find(p => p.id === m.id);
     for (const v of immutable(m.versions, before?.versions || [])) {
-      await client.query('INSERT INTO material_versions(id,material_id,source_version_id,version,extraction_version,extraction_status,content_hash,text_content,created_at,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING', [v.id,m.id,v.sourceVersionId,v.version,v.extractionVersion,v.extractionStatus,v.significantHash,v.text,v.createdAt,JSON.stringify(v)]);
+      // Only a repeated immutable id is idempotent; another unique-key collision must fail before fragments.
+      await client.query('INSERT INTO material_versions(id,material_id,source_version_id,version,extraction_version,extraction_status,content_hash,text_content,created_at,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(id) DO NOTHING', [v.id,m.id,v.sourceVersionId,v.version,v.extractionVersion,v.extractionStatus,v.significantHash,v.text,v.createdAt,JSON.stringify(v)]);
       for (const e of v.fragments) await client.query('INSERT INTO evidence_fragments(id,material_id,material_version_id,source_version_id,extraction_version,page,locator,text_content,bbox,public) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING', [e.id,m.id,v.id,e.sourceVersionId,e.extractionVersion,e.page,e.locator,e.text,e.bbox || null,e.public]);
     }
     const live = m.links.map(l => l.id);
@@ -96,7 +97,7 @@ async function persistPostgres(client: pg.PoolClient, state: StoreState, previou
     const bases = [...new Map([...p.bases,...p.parts.flatMap(part => part.bases)].map(b => [b.id,b])).values()];
     for (const b of bases) await client.query('INSERT INTO legal_bases(id,project_id,kind,status,part_ids,valid_from,valid_to,material_id,evidence_ids,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,status=excluded.status,part_ids=excluded.part_ids,valid_from=excluded.valid_from,valid_to=excluded.valid_to,evidence_ids=excluded.evidence_ids,payload=excluded.payload', [b.id,p.id,b.kind,b.status,b.partIds,b.validFrom,b.validTo,b.materialId,b.evidenceIds,JSON.stringify(b)]);
     const deadlines = [...new Map([...p.deadlines,...p.parts.flatMap(part => part.deadlines)].map(d => [d.id,d])).values()];
-    for (const d of deadlines) await client.query('INSERT INTO deadlines(id,project_id,kind,date_value,date_precision,date_provenance,timezone,part_ids,evidence_ids,supersedes_id,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,part_ids=excluded.part_ids,payload=excluded.payload', [d.id,p.id,d.kind,d.date.value,d.date.precision,d.date.provenance,d.date.timezone || null,d.partIds,d.evidenceIds,d.supersedesId,JSON.stringify(d)]);
+    for (const d of deadlines) await client.query('INSERT INTO deadlines(id,project_id,kind,date_value,date_precision,date_provenance,timezone,part_ids,evidence_ids,supersedes_id,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,kind=excluded.kind,date_value=excluded.date_value,date_precision=excluded.date_precision,date_provenance=excluded.date_provenance,timezone=excluded.timezone,part_ids=excluded.part_ids,evidence_ids=excluded.evidence_ids,supersedes_id=excluded.supersedes_id,payload=excluded.payload', [d.id,p.id,d.kind,d.date.value,d.date.precision,d.date.provenance,d.date.timezone || null,d.partIds,d.evidenceIds,d.supersedesId,JSON.stringify(d)]);
     for (const entry of [...p.geometries.map(g => ({g,partId:null})),...p.parts.flatMap(part => part.geometries.map(g => ({g,partId:part.id})))]) {
       const {g,partId} = entry;
       await client.query('INSERT INTO geometries(id,project_id,part_id,semantic_kind,geom,original_crs,source_id,source_version_id,accuracy,relation,method,original,payload) VALUES($1,$2,$3,$4,ST_SetSRID(ST_GeomFromGeoJSON($5),4326),$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,part_id=excluded.part_id,geom=excluded.geom,payload=excluded.payload', [g.id,p.id,partId,g.kind,JSON.stringify(g.geojson),g.sourceCrs,g.sourceId,g.sourceVersionId || null,g.accuracy,g.relation,g.method,JSON.stringify(g.original || null),JSON.stringify(g)]);
@@ -142,7 +143,7 @@ async function persistPostgres(client: pg.PoolClient, state: StoreState, previou
 
 async function readDemo(): Promise<StoreState> {
   try { const state=JSON.parse(await readFile(join(getConfig().storageDir,'demo-state.json'),'utf8')) as StoreState;projectStateReports(state);return state; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return demoState(); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return demoState({ cardsOnly: true }); }
 }
 
 export async function readState(scope?:StateScope): Promise<StoreState> {

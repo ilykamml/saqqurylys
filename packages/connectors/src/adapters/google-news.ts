@@ -1,15 +1,17 @@
-import { load } from "cheerio";
+import { load, type CheerioAPI } from "cheerio";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, sourceAccess, sourceCoverage } from "../common.js";
 import { cityAliases, matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
 import { decodeText, detectLanguage, extractHtml } from "../extraction.js";
 import { extractStructuredFacts, parseSourceDate } from "../facts.js";
+import { extractHtmlSourceDates } from "../source-dates.js";
 import { canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
-import { extractHtmlImageCandidates } from "../image-candidates.js";
+import { createImageCandidate, extractHtmlImageCandidates } from "../image-candidates.js";
 import { publicAttributedQuotation } from "../quotations.js";
-import type { ConnectorContext, DiscoveryInput, DiscoveryResult, DocumentExtraction, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceIdentityMatch, SourceRecord, SourceTarget } from "../types.js";
+import type { ConnectorContext, DiscoveryInput, DiscoveryResult, DocumentExtraction, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceIdentityMatch, SourceImageCandidate, SourceRecord, SourceTarget } from "../types.js";
+import { windowData } from "./krisha-data.js";
 
-const VERSION = "programmatic-news-2";
+const VERSION = "programmatic-news-4";
 const SIGNUP = "https://serpapi.com/users/sign_up";
 const RSS_TERMS = "Google News RSS permits personal, non-commercial feed-reader use only; other uses require an appropriate grant. Publisher rights are separate.";
 const ARTICLE_TYPES = ["text/html", "application/xhtml+xml", "text/plain"];
@@ -44,10 +46,14 @@ interface ArticleExtraction {
   extraction: DocumentExtraction;
   title: string;
   authors: string[];
-  publishedRaw: string | null;
-  publishedLocator: string;
+  sourceDates: SourceDate[];
   canonical: string;
   provenance: Provenance[];
+  saleListing?: SaleListingExtraction;
+}
+interface SaleListingExtraction {
+  metadata: { sourceUrl: string; price?: { amount: number; currency: string }; description?: string; provenance: Provenance[] };
+  imageCandidates: SourceImageCandidate[];
 }
 
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
@@ -324,15 +330,66 @@ async function publisherDocument(item: NewsItem, context?: ConnectorContext): Pr
   return { result: await request(publisherUrl), method: "google_public_article_rpc" };
 }
 
+/** A native sale advert is positive listing evidence; article price mentions are not. */
+function extractSaleListing($: CheerioAPI, document: FetchedDocument): SaleListingExtraction | undefined {
+  const url = new URL(document.url);
+  const id = /^(?:\/a\/show\/)(\d+)\/?$/.exec(url.pathname)?.[1];
+  if (!["krisha.kz", "www.krisha.kz"].includes(url.hostname) || !id) return;
+  let data: Record<string, unknown>;
+  try { data = windowData($); } catch { return; } // Optional native data is never executed or guessed.
+  const advert = data.advert;
+  if (!object(advert) || String(advert.id) !== id || advert.sectionAlias !== "prodazha" || !text(advert.categoryAlias)) return;
+  const sourceUrl = document.url;
+  const provenance: Provenance[] = [
+    { sourceUrl, locator: "json:window.data.advert.id", quote: String(advert.id) },
+    { sourceUrl, locator: "json:window.data.advert.sectionAlias", quote: advert.sectionAlias },
+    { sourceUrl, locator: "json:window.data.advert.categoryAlias", quote: String(advert.categoryAlias) },
+  ];
+  const metadata: SaleListingExtraction["metadata"] = { sourceUrl, provenance };
+  const priceText = text($(".offer__price").first().text());
+  const priceMatch = /^(\d[\d\s]*(?:[.,]\d{1,2})?)\s*(₸|KZT|тенге|USD|\$|EUR|€|RUB|₽)$/iu.exec(priceText);
+  if (priceMatch) {
+    const amount = Number(priceMatch[1]!.replace(/\s/g, "").replace(",", "."));
+    const symbol = priceMatch[2]!.toUpperCase();
+    const currency = ["₸", "KZT", "ТЕНГЕ"].includes(symbol) ? "KZT" : ["$", "USD"].includes(symbol) ? "USD" : ["€", "EUR"].includes(symbol) ? "EUR" : "RUB";
+    // Both independently captured fields must agree; no per-m² amount or nearby recommendation price.
+    if (Number.isFinite(amount) && amount > 0 && advert.hasPrice === true && advert.price === amount) {
+      metadata.price = { amount, currency };
+      provenance.push({ sourceUrl, locator: "json:window.data.advert.price", quote: String(advert.price) },
+        { sourceUrl, locator: "html:.offer__price:0", quote: priceText });
+    }
+  }
+  const description = text($(".offer__description .js-description").first().text());
+  if (description) {
+    metadata.description = description;
+    provenance.push({ sourceUrl, locator: "html:.offer__description .js-description:0", quote: description });
+  }
+  const imageCandidates: SourceImageCandidate[] = [];
+  const seen = new Set<string>();
+  for (const [index, value] of (Array.isArray(advert.photos) ? advert.photos.slice(0, 100) : []).entries()) {
+    if (!object(value)) continue;
+    const width = typeof value.w === "number" && Number.isFinite(value.w) && value.w > 0 && value.w <= 100_000 ? value.w : undefined;
+    const height = typeof value.h === "number" && Number.isFinite(value.h) && value.h > 0 && value.h <= 100_000 ? value.h : undefined;
+    const candidate = createImageCandidate(value.src, sourceUrl, { placement: "advertisement",
+      ...(text(value.alt) ? { alt: text(value.alt) } : {}), ...(text(value.title) ? { caption: text(value.title) } : {}),
+      ...(width ? { width } : {}), ...(height ? { height } : {}),
+      provenance: { sourceUrl, locator: `json:window.data.advert.photos[${index}].src`, quote: typeof value.src === "string" ? value.src : undefined } });
+    // Keep interiors AND exteriors for the existing visual relevance/type gate, never pre-approve a project cover.
+    if (candidate && !seen.has(candidate.url)) { imageCandidates.push(candidate); seen.add(candidate.url); }
+  }
+  return { metadata, imageCandidates };
+}
+
 function extractArticle(document: FetchedDocument): ArticleExtraction {
   const sourceUrl = document.url;
   if (document.contentType === "text/plain") {
     const value = normalizeText(decodeText(document.body));
     return { extraction: { status: value ? "ready" : "partial", text: value, pages: [{ number: 1, text: value, fragments: value ? [{ text: value, start: 0, end: value.length, locator: "text:0" }] : [] }],
-      needsOcrPages: [], language: detectLanguage(value), parserVersion: VERSION, warnings: [] }, title: "", authors: [], publishedRaw: null, publishedLocator: "text:0", canonical: canonicalUrl(sourceUrl),
+      needsOcrPages: [], language: detectLanguage(value), parserVersion: VERSION, warnings: [] }, title: "", authors: [], sourceDates: [], canonical: canonicalUrl(sourceUrl),
       provenance: value ? [{ sourceUrl, locator: "text:0", quote: value }] : [] };
   }
   const $ = load(decodeText(document.body));
+  const saleListing = extractSaleListing($, document);
   const declaredCanonical = safeUrl($("link[rel='canonical']").first().attr("href"), sourceUrl);
   const publisherHost = (url: string) => new URL(url).hostname.replace(/^(?:www|amp)\./, "");
   const canonical = declaredCanonical && publisherHost(declaredCanonical) === publisherHost(sourceUrl) ? declaredCanonical : canonicalUrl(sourceUrl);
@@ -342,9 +399,7 @@ function extractArticle(document: FetchedDocument): ArticleExtraction {
     const author = text($(node).attr("content") ?? $(node).text());
     if (author && !/^https?:/.test(author)) authors.add(author);
   }
-  let publishedRaw = text($("meta[property='article:published_time']").attr("content")) || text($("meta[itemprop='datePublished']").attr("content")) || text($("time[datetime]").first().attr("datetime")) || null;
-  let publishedLocator = $("meta[property='article:published_time']").attr("content") ? "html:meta:article:published_time" :
-    $("meta[itemprop='datePublished']").attr("content") ? "html:meta:itemprop:datePublished" : "html:time:0:datetime";
+  const sourceDates = extractHtmlSourceDates($, sourceUrl);
   const structuredBodies: { text: string; locator: string }[] = [];
   const visit = (value: unknown, path: string, depth: number) => {
     if (depth > 8) return;
@@ -353,7 +408,6 @@ function extractArticle(document: FetchedDocument): ArticleExtraction {
     const types = Array.isArray(value["@type"]) ? value["@type"] : [value["@type"]];
     if (types.some((type: unknown) => typeof type === "string" && /^(?:NewsArticle|Article|ReportageNewsArticle|BlogPosting)$/.test(type))) {
       if (!title) title = text(value.headline);
-      if (!publishedRaw && text(value.datePublished)) { publishedRaw = text(value.datePublished); publishedLocator = `${path}.datePublished`; }
       const authorRows = Array.isArray(value.author) ? value.author : [value.author];
       for (const author of authorRows) { const name = typeof author === "string" ? text(author) : object(author) ? text(author.name) : ""; if (name) authors.add(name); }
       if (typeof value.articleBody === "string" && value.articleBody.trim()) structuredBodies.push({ text: normalizeText(value.articleBody), locator: `${path}.articleBody` });
@@ -366,7 +420,7 @@ function extractArticle(document: FetchedDocument): ArticleExtraction {
     const body = structuredBody;
     const extraction: DocumentExtraction = { status: "ready", text: body.text, pages: [{ number: 1, text: body.text, fragments: [{ text: body.text, start: 0, end: body.text.length, locator: body.locator }] }],
       needsOcrPages: [], language: detectLanguage(body.text), parserVersion: VERSION, warnings: [] };
-    return { extraction, title, authors: [...authors], publishedRaw, publishedLocator, canonical, provenance: [{ sourceUrl, locator: body.locator, quote: body.text }] };
+    return { extraction, title, authors: [...authors], sourceDates, canonical, saleListing, provenance: [{ sourceUrl, locator: body.locator, quote: body.text }] };
   }
   $("script, style, nav, header, footer, aside, form, [hidden], [aria-hidden='true'], .related, .related-news, .recommendations, .share, .share-buttons, .social-share, .socials, .comments, .comments_box, .subscribe, .subscription, .cookie-banner").remove();
   const selectors = ["[itemprop='articleBody']", ".article__body", ".article-body", ".article-text", ".article-content", ".article_content", ".news-text", ".news-content", ".newscont .text", ".entry-content", ".post-content", ".content_text", "article", "main"];
@@ -379,9 +433,28 @@ function extractArticle(document: FetchedDocument): ArticleExtraction {
     }
     if (best) break; // Prefer explicit article-body markup over a larger page/main containing unrelated cards.
   }
-  if (!best) return { extraction: { status: "partial", text: "", pages: [], needsOcrPages: [], language: "unknown", parserVersion: VERSION, warnings: ["Publisher HTML exposed no identifiable article body; index text remains separate."] }, title, authors: [...authors], publishedRaw, publishedLocator, canonical, provenance: [] };
+  if (!best) return { extraction: { status: "partial", text: "", pages: [], needsOcrPages: [], language: "unknown", parserVersion: VERSION, warnings: ["Publisher HTML exposed no identifiable article body; index text remains separate."] }, title, authors: [...authors], sourceDates, canonical, saleListing, provenance: [] };
   const extracted: { extraction: DocumentExtraction; locator: string } = best;
-  return { extraction: { ...extracted.extraction, parserVersion: VERSION }, title, authors: [...authors], publishedRaw, publishedLocator, canonical,
+  if (saleListing) {
+    // A listing's location/project fields are one source record, not unrelated article paragraphs.
+    // Keep its title/address beside them so a different building is not hidden by a name/city match.
+    const detailsNode = $(".offer__short-description").first().get(0);
+    const details = detailsNode ? extractHtml($.html(detailsNode), sourceUrl, 100_000).text.replace(/\s+/gu, " ") : "";
+    const page = extracted.extraction.pages.at(-1);
+    if (details && page) {
+      const fields = [{ text: text($("h1").first().text()), locator: "html:h1:0" },
+        { text: details, locator: "html:.offer__short-description:0" }].filter(field => field.text);
+      const appendix = fields.map(field => field.text).join("\n");
+      let start = page.text.length + 2;
+      page.text += `\n\n${appendix}`;
+      extracted.extraction.text += `\n\n${appendix}`;
+      for (const field of fields) {
+        page.fragments.push({ ...field, start, end: start + field.text.length });
+        start += field.text.length + 1;
+      }
+    }
+  }
+  return { extraction: { ...extracted.extraction, parserVersion: VERSION }, title, authors: [...authors], sourceDates, canonical, saleListing,
     provenance: extracted.extraction.pages.flatMap((page) => page.fragments.map((fragment) => ({ sourceUrl, locator: `${extracted.locator}:${fragment.locator}`, quote: fragment.text, page: page.number }))) };
 }
 
@@ -439,9 +512,8 @@ async function normalizeNews(sourceId: string, fetched: FetchResult): Promise<No
   const factEvidence = identity?.status === "matched" ? identity.evidence.filter((entry) => entry.quote && entry.sourceUrl === sourceUrl) : [];
   const facts = target ? extractStructuredFacts({ text: factEvidence.map((entry) => entry.quote).join("\n\n"), sourceUrl,
     pages: factEvidence.map((entry) => ({ number: 1, text: entry.quote!, fragments: [{ text: entry.quote!, start: 0, end: entry.quote!.length, locator: entry.locator }] })) }) : allFacts;
-  const dates = facts.dates;
-  for (const date of [{ raw: item.publishedRaw, kind: item.dateKind === "published_at" ? "index_published_at" : item.dateKind, sourceUrl: item.indexUrl, locator: `${item.indexLocator}:${item.dateKind}` },
-    ...(article?.publishedRaw ? [{ raw: article.publishedRaw, kind: "published_at", sourceUrl: document.url, locator: article.publishedLocator }] : [])]) {
+  const dates = [...(article?.sourceDates ?? []), ...facts.dates.map(date => date.kind === "published_at" ? { ...date, kind: "mentioned_at" } : date)];
+  for (const date of [{ raw: item.publishedRaw, kind: item.dateKind === "published_at" ? "index_published_at" : item.dateKind, sourceUrl: item.indexUrl, locator: `${item.indexLocator}:${item.dateKind}` }]) {
     if (!date.raw) continue;
     const compact = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(date.raw);
     const parsed = parseSourceDate(compact ? `${compact[1]}-${compact[2]}-${compact[3]}T${compact[4]}:${compact[5]}:${compact[6]}Z` : date.raw) ?? (Number.isFinite(Date.parse(date.raw)) ? { value: new Date(date.raw).toISOString(), precision: "instant" as const, timeZone: "UTC" } : null);
@@ -450,16 +522,26 @@ async function normalizeNews(sourceId: string, fetched: FetchResult): Promise<No
   const title = article?.title || item.title;
   const contentFingerprint = hasArticle ? sha256(normalizeText(value).replace(/\s+/g, " ")) : null;
   const storyTitle = item.publisher && item.title.endsWith(` - ${item.publisher}`) ? item.title.slice(0, -item.publisher.length - 3) : item.title;
-  const publicProjection = hasArticle && target && identity?.status === "matched" && article!.authors.length
+  const saleListing = article?.saleListing;
+  const saleFactsPermitted = !!saleListing && retained?.metadata.publicFactsPermitted !== false;
+  const saleFactsBasis = saleListing ? `${document.url} — independently captured sale listing: source URL and advertised price/currency only; factual information, Article 6(4): https://adilet.zan.kz/rus/docs/Z960000006_. No description, images or original HTML republication grant.` : null;
+  const publicProjection = !saleListing && hasArticle && target && identity?.status === "matched" && article!.authors.length
     ? publicAttributedQuotation({ text: value, target, sourceUrl: document.url, title, authors: article!.authors,
       evidence: identity.subject?.type === "project" ? identity.evidence : undefined }) : undefined;
-  const publication = publicProjection ?? (!target ? retained?.metadata.publicProjection : undefined);
-  return { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(url), title, kind: "news", fetchedAt: document.fetchedAt,
-    ...contentHashes(document.body, { text: value, title, dates, publisher: item.publisher, url }, { text: value, title, publisher: item.publisher, url }),
+  const publication = saleListing ? saleFactsPermitted ? {
+    kind: "facts", sourceUrl: saleListing.metadata.sourceUrl, basis: saleFactsBasis,
+    text: JSON.stringify({ sourceUrl: saleListing.metadata.sourceUrl, ...(saleListing.metadata.price ? { price: saleListing.metadata.price } : {}) }),
+    provenance: saleListing.metadata.provenance.filter(entry => entry.locator === "json:window.data.advert.price" || entry.locator === "html:.offer__price:0"),
+  } : undefined : publicProjection ?? (!target ? retained?.metadata.publicProjection : undefined);
+  const saleSemantic = saleListing ? { saleListing: saleListing.metadata, saleListingImages: saleListing.imageCandidates.map(image => image.url) } : {};
+  return { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(url), title, kind: saleListing ? "advertisement" : "news", fetchedAt: document.fetchedAt,
+    ...contentHashes(document.body, { text: value, title, dates, publisher: item.publisher, url, ...saleSemantic }, { text: value, title, publisher: item.publisher, url, ...saleSemantic }),
     parserVersion: VERSION, text: value, pages, extractionStatus: hasArticle ? article!.extraction.status : "partial", dates, participants: facts.participants,
     geometries: [], provenance, ...(identity ? { identity } : {}),
-    imageCandidates: payload.transport === "publisher" && document.contentType.includes("html") ? extractHtmlImageCandidates(decodeText(document.body), document.url) : [],
+    imageCandidates: article?.saleListing?.imageCandidates ?? (payload.transport === "publisher" && document.contentType.includes("html") ? extractHtmlImageCandidates(decodeText(document.body), document.url) : []),
     metadata: { provider: item.provider, portal: item.publisher, publisher: item.publisher, publisherUrl: item.publisherUrl, publisherArticleUrl: payload.transport === "publisher" ? document.url : null,
+      ...(saleListing ? { saleListing: saleListing.metadata, publicFactsPermitted: saleFactsPermitted, publicFactsBasis: saleFactsBasis, rawPublicDisplay: false }
+        : hasArticle ? { saleListing: null, publicFactsPermitted: false, publicFactsBasis: null } : {}),
       googleNewsUrl: new URL(item.link).hostname === "news.google.com" ? item.link : null, indexUrl: item.indexUrl, indexLocator: item.indexLocator, query: item.query,
       indexTitle: item.title, indexDescription: item.description, indexPublishedRaw: item.publishedRaw, dateKind: item.dateKind,
       authors: [...new Set([...item.authors, ...(article?.authors ?? [])])], indexAuthors: item.authors, publisherAuthors: article?.authors ?? [],
@@ -475,7 +557,7 @@ async function normalizeNews(sourceId: string, fetched: FetchResult): Promise<No
       language: hasArticle ? article!.extraction.language : item.language ?? detectLanguage(indexText), sourceCountry: item.sourceCountry,
       copyright: item.copyright, publisherRights: "not_confirmed", publicDisplayPermission: false, aiUsePermission: false,
       factScope: target ? "matched_identity_evidence_only" : "unscoped_source", unscopedMentionedDates: allFacts.dates, unscopedMentionedParticipants: allFacts.participants,
-      ...(companyIdentity ? { companyIdentity } : {}), ...(publication ? { publicProjection: publication } : {}) },
+      ...(companyIdentity ? { companyIdentity } : {}), ...(publication ? { publicProjection: publication } : saleListing ? { publicProjection: null } : {}) },
     warnings: [...(article?.extraction.warnings ?? []),
       ...(publisherAccess.status !== "available" ? [`Publisher ${publisherAccess.status}: ${publisherAccess.message}`] : []),
       ...(retained ? [`Reused publisher capture from ${document.fetchedAt}; no fresh publisher article was downloaded.`] : [])] };

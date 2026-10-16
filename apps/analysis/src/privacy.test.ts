@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateEvidenceCitation } from "../../../packages/analysis-contracts/src/validation.js";
+import { redactSensitiveText, validateEvidenceCitation } from "../../../packages/analysis-contracts/src/validation.js";
 import type { EvidenceFragment } from "../../../packages/analysis-contracts/src/types.js";
-import { publicEvidenceLines, redactSensitiveText } from "./privacy.js";
+import { publicEvidenceLines } from "./privacy.js";
 
 function fragment(text: string): EvidenceFragment {
   return { id: "public-evidence", materialId: "material", sourceVersionId: "source-version", text, page: 1, locator: "json", extractionVersion: "native-json-1" };
@@ -45,4 +45,20 @@ test("a wholly redacted fragment provides no fabricated original quotation", () 
   const lines = publicEvidenceLines(source, redactSensitiveText(source.text, []), []);
   assert.equal(lines.some(line => line.citation !== null), false);
   assert.equal(JSON.stringify(lines).includes(source.text), false);
+});
+
+test("public page continuation beyond the initial excerpt keeps exact UTF-16 offsets and redaction", () => {
+  const source = fragment("Начальная часть длинного документа. ".repeat(500) + "ИИН 990101123456; назначение участка — жилой комплекс.\r\nПлощадь 5045 м².");
+  const start = source.text.indexOf("ИИН");
+  assert.ok(start > 12_000);
+  const text = redactSensitiveText(source.text, []).slice(start);
+  const lines = publicEvidenceLines(source, text, [], Number.POSITIVE_INFINITY, start);
+  const citations = lines.flatMap(line => line.citation ? [line.citation] : []);
+  assert.ok(citations.some(citation => citation.quote.includes("назначение участка — жилой комплекс")));
+  assert.ok(citations.some(citation => citation.quote === "Площадь 5045 м²."));
+  for (const citation of citations) {
+    assert.ok(citation.start >= start);
+    assert.equal(validateEvidenceCitation(citation, [source]), null);
+  }
+  assert.equal(JSON.stringify(lines).includes("990101123456"), false);
 });

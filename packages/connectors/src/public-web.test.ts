@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { publicWebSearchAdapter, projectDocumentsAdapter } from "./adapters/public-web.js";
 import type { ProjectPageFact } from "./adapters/project-page-facts.js";
 import { MAX_DOCUMENT_BYTES } from "./documents.js";
-import type { ConnectorContext, HttpClient, HttpRequestOptions, HttpResult, Provenance, SourceTarget } from "./types.js";
+import { createPageAdapter } from "./adapters/page.js";
+import { sha256 } from "./hash.js";
+import type { BrowserBridge, ConnectorContext, HttpClient, HttpRequestOptions, HttpResult, Provenance, SourceTarget } from "./types.js";
 import { prepareSourcePublication } from "../../db/src/publication.js";
 import { createSources } from "../../domain/src/sources.js";
 import { createConnectorContext } from "../../../apps/collector/src/context.js";
@@ -99,6 +101,142 @@ function cmsProjectPage(options: { layoutHtml?: string; developerUrl?: string; a
         ${options.developerUrl ? `<a href="${options.developerUrl}">О застройщике</a>` : ""}</div>
     </div>`;
 }
+
+// Reduced organic structure and opaque redirect shape observed in real Google
+// search; fixtures intentionally change publisher text/Location independently.
+const googleOpaqueHref = "/goto?url=CAESVAHrOzAVGUqQim2kGHgPs6m5CYnYdnhiTyTACRpprrpow6sOKt--fGI1zgBDiYxe2SAFbx727Xf_8CavA-xxLfuDGe9TiM3ecFhvlvTMhIXFk0HHCA";
+function capturedGoogle(html: string, access: HttpResult["access"] = availableAccess): BrowserBridge {
+  return { securityPolicy: "public-network-only", async capture(input) {
+    return { finalUrl: input.url, html, capturedAt: fetchedAt, verifiedFilters: {}, access };
+  } };
+}
+
+test("opaque Google organic links resolve the acquired destination, preserve failures and feed the existing developer/file pipeline", async () => {
+  const corporateUrl = "https://corporate.example.org/";
+  const share = "https://drive.google.com/file/d/AbCdEfGhIjKlMnOpQrStUvWxYz012345/view?usp=sharing";
+  const exported = "https://drive.google.com/uc?export=download&id=AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+  const goto = `https://www.google.com${googleOpaqueHref}`;
+  const rendered = `<title>Google Search</title><main id="search"><div id="rso"><div class="MjjYud"><div class="tF2Cxc">
+    <div class="yuRUbf"><div class="b8lM7"><a class="zReHs" href="${googleOpaqueHref}"><h3>Cedar Meadow | Astana</h3>
+      <cite>https://displayed-only.example.org/not-the-page</cite></a></div></div><div class="VwiC3b">${projectText}</div>
+    </div></div></div></main>`;
+  for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+    const landing = received(projectUrl, cmsProjectPage({ developerUrl: corporateUrl }));
+    landing.document!.requestedUrl = goto;
+    const { http, requests } = fixture({ duckduckgo: () => ({ access: { status: "rate_limited", message: "HTTP 429", httpStatus: 429, checkedAt: fetchedAt, retryAfterSeconds: 120 } }),
+      pages: { [goto]: landing, [corporateUrl]: { body: `<title>Company</title><main><h1>О компании</h1><p>ТОО «Northern Habitat».</p><a href="${share}">Презентация о компании</a></main>` },
+        [exported]: { body: pdf("Corporate portfolio, not a project permit."), type: "application/octet-stream" } } });
+    const context: ConnectorContext = { http, browser: capturedGoogle(rendered), permissions: { automatedCollection: true }, settings: { maxQueries: 1 } };
+    const discovered = await adapter.discover({ target, limit: 40 }, context);
+    assert.equal(discovered.access.status, "available");
+    assert.deepEqual(discovered.records.map(record => record.url), [projectUrl, corporateUrl, share]);
+    assert.equal(requests.filter(request => request.url === goto).length, 1);
+    assert.equal(requests.some(request => request.url === projectUrl || request.url.includes("displayed-only")), false,
+      "The actual redirect body is reused; neither cite synthesis nor a second publisher acquisition occurs");
+    assert.equal(requests.filter(request => request.url === corporateUrl).length, 1);
+    const parent = discovered.records.find(record => record.url === projectUrl)!;
+    assert.equal(parent.document, landing.document);
+    const attempts = parent.data!.searchAttempts as { provider: string; access: HttpResult["access"] }[];
+    assert.deepEqual(attempts.map(attempt => attempt.provider), ["duckduckgo-lite", "bing-rss", "seznam", "google-web"]);
+    assert.equal(attempts[0]!.access.retryAfterSeconds, 120);
+    const normalized = await adapter.normalize(await adapter.fetch(parent, context), context);
+    assert.equal(normalized.identity?.status, "matched");
+    assert.equal(normalized.metadata.textOrigin, "fetched_document");
+    assert.equal(normalized.metadata.indexSnippetsAreEvidence, false);
+    const refs = normalized.metadata.searchReferences as { provider: string; discoveredHref: string; destinationResolution: string; title: string; description: string }[];
+    assert.equal(refs[0]!.provider, "google-web"); assert.equal(refs[0]!.discoveredHref, googleOpaqueHref);
+    assert.equal(refs[0]!.destinationResolution, "http-redirect"); assert.equal(refs[0]!.description, projectText);
+    const candidate = discovered.records.find(record => record.url === share)!;
+    assert.equal(candidate.document, undefined, "A published brochure link is still only a candidate until the file transport runs");
+    const document = await adapter.fetch(candidate, context);
+    assert.equal(document.access.status, "available"); assert.equal(document.document?.contentType, "application/pdf");
+    assert.equal(requests.filter(request => request.url === exported).length, 1);
+    const brochure = await adapter.normalize(document, context);
+    assert.match(brochure.text, /Corporate portfolio/u); assert.notEqual(brochure.identity?.status, "matched");
+    assert.equal(brochure.metadata.discoveredOn, corporateUrl); assert.equal(brochure.metadata.rawPublicDisplay, false);
+  }
+});
+
+test("Google titles and snippets cannot confer identity on a mismatching acquired redirect landing", async () => {
+  const goto = `https://www.google.com${googleOpaqueHref}`;
+  const { http, requests } = fixture({ pages: { [goto]: received(projectUrl, "<title>Other House | Almaty</title><main>Other House in Алматы. Разрешение 09.09.2025.</main>") } });
+  const context: ConnectorContext = { http, browser: capturedGoogle(`<main id="search"><div id="rso"><div class="MjjYud">
+    <a href="${googleOpaqueHref}"><h3>Cedar Meadow | Astana</h3></a><div class="VwiC3b">${projectText} Разрешение 02.10.2026.</div>
+    </div></div></main>`), permissions: { automatedCollection: true }, settings: { maxQueries: 1 } };
+  const discovery = await publicWebSearchAdapter.discover({ target }, context);
+  assert.equal(discovery.records.length, 1);
+  const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(discovery.records[0]!, context), context);
+  assert.equal(normalized.identity?.status, "unrelated"); assert.equal(normalized.identity?.subject, null);
+  assert.equal(normalized.dates.length, 0); assert.equal(normalized.metadata.publicProjection, undefined);
+  assert.doesNotMatch(normalized.text, /Cedar Meadow|Сауран|02\.10\.2026/u);
+  assert.equal(requests.filter(request => request.url === projectUrl).length, 0);
+});
+
+test("Google organic extraction ignores ads, trackers, account prompts and unsafe links rather than inferring a cite URL", async () => {
+  const decoded = "https://publisher.example.org/project?id=42";
+  const { http, requests } = fixture({});
+  const context: ConnectorContext = { http, browser: capturedGoogle(`<main id="search"><div id="rso">
+    <div id="tads"><a href="https://sponsored.example.org/"><h3>Paid project</h3></a></div>
+    <div class="MjjYud"><a href="/aclk?adurl=https://ad.example.org/"><h3>Ad click</h3></a></div>
+    <div class="MjjYud"><a href="https://accounts.google.com/ServiceLogin"><h3>Sign in</h3></a></div>
+    <div class="MjjYud"><a href="javascript:alert(1)"><h3>Script</h3></a></div>
+    <div class="MjjYud"><a href="http://127.0.0.1/secret"><h3>Private address</h3></a></div>
+    <div class="MjjYud"><a href="https://googleadservices.com/pagead/aclk"><h3>Tracker</h3></a></div>
+    <div class="MjjYud"><a href="/url?q=${encodeURIComponent(decoded)}"><h3>Actual heading</h3><cite>https://cite-only.example.org/fake</cite></a>
+      <div class="VwiC3b">Actual snippet.</div></div>
+    </div></main>`), permissions: { automatedCollection: true }, settings: { maxQueries: 1 } };
+  const discovery = await publicWebSearchAdapter.discover({ query: "arbitrary project" }, context);
+  assert.equal(discovery.access.status, "available");
+  assert.deepEqual(discovery.records.map(record => record.url), [decoded]);
+  assert.equal(discovery.records[0]!.document, undefined);
+  assert.equal(requests.some(request => !["lite.duckduckgo.com", "www.bing.com", "search.seznam.cz"].includes(new URL(request.url).hostname)), false);
+  const search = discovery.records[0]!.data!.webSearch as { references: { title: string; description: string }[] };
+  assert.equal(search.references[0]!.title, "Actual heading"); assert.equal(search.references[0]!.description, "Actual snippet.");
+});
+
+test("unresolved opaque Google links remain unavailable even when a convincing cite is displayed, without retrying the provider", async () => {
+  const goto = `https://www.google.com${googleOpaqueHref}`;
+  const { http, requests } = fixture({ pages: { [goto]: received(goto, "<title>Google Search</title><main>JavaScript shell only</main>") } });
+  let captures = 0;
+  const browser = capturedGoogle(`<main id="search"><div id="rso"><div class="MjjYud">
+    <a href="${googleOpaqueHref}"><h3>Cedar Meadow | Astana</h3><cite>${projectUrl}</cite></a><div class="VwiC3b">${projectText}</div>
+    </div></div></main>`);
+  const context: ConnectorContext = { http, browser: { ...browser, async capture(input) { captures += 1; return browser.capture(input); } },
+    permissions: { automatedCollection: true }, settings: { maxQueries: 2 } };
+  const discovery = await publicWebSearchAdapter.discover({ target }, context);
+  assert.equal(discovery.access.status, "needs_user_action"); assert.deepEqual(discovery.records, []);
+  assert.equal(discovery.coverage.complete, false); assert.match(discovery.access.message, /неполон/iu);
+  assert.equal(captures, 1); assert.equal(requests.filter(request => request.url === goto).length, 1);
+  assert.equal(requests.some(request => request.url === projectUrl), false);
+});
+
+test("Google CAPTCHA, consent and unknown markup are unavailable; only a recognized empty state means no candidates", async () => {
+  for (const [html, status] of [
+    ['<title>Google</title><form id="captcha-form"><div>Our systems have detected unusual traffic from your computer network.</div></form>', "needs_user_action"],
+    ['<title>Google</title><form action="https://consent.google.com/save"><p>Before you continue to Google, cookies</p></form>', "needs_user_action"],
+    ["<title>Google Search</title><main>JavaScript required; no recognized headings.</main>", "error"],
+    ['<main id="search"><div id="topstuff">Your search - project - did not match any documents.</div></main>', "no_coverage"],
+  ] as const) {
+    const { http } = fixture({});
+    const discovery = await projectDocumentsAdapter.discover({ target }, { http, browser: capturedGoogle(html),
+      permissions: { automatedCollection: true }, settings: { maxQueries: 1 } });
+    assert.equal(discovery.access.status, status, html); assert.deepEqual(discovery.records, []);
+    assert.equal(discovery.coverage.complete, false); assert.match(discovery.access.message, /отсутствие.*не установлено/iu);
+  }
+});
+
+test("a rate-limited Google capture remains an incomplete failure and is never retried within discovery", async () => {
+  const { http, requests } = fixture({});
+  const blocked = capturedGoogle("", { status: "rate_limited", message: "Source returned HTTP 429", httpStatus: 429, retryAfterSeconds: 120, checkedAt: fetchedAt });
+  let captures = 0;
+  const discovery = await publicWebSearchAdapter.discover({ target }, { http,
+    browser: { ...blocked, async capture(input) { captures += 1; return blocked.capture(input); } },
+    permissions: { automatedCollection: true }, settings: { maxQueries: 2 } });
+  assert.equal(discovery.access.status, "rate_limited"); assert.equal(discovery.access.retryAfterSeconds, 120);
+  assert.equal(captures, 1); assert.deepEqual(discovery.records, []); assert.equal(discovery.coverage.complete, false);
+  assert.ok(discovery.coverage.limitations.some(value => value.includes("google-web: rate_limited")));
+  assert.equal(requests.some(request => new URL(request.url).hostname.endsWith("google.com")), false);
+});
 
 test("public web deduplicates arbitrary project URLs while retaining actual Lite discovery provenance, not index documents", async () => {
   const { http, requests } = fixture({ duckduckgo: () => lite([
@@ -533,7 +671,7 @@ test("unqualified handover time is source_date, and only explicit publication/mo
   assert.equal(normalized.dates.some(date => date.value === "2028-12-01" && date.kind === "published_at"), false);
   assert.ok(normalized.dates.some(date => date.value === "2026-10-02" && date.kind === "published_at"));
   assert.ok(normalized.dates.some(date => date.value === "2026-10-03" && date.kind === "published_at"));
-  assert.ok(normalized.dates.some(date => date.value === "2026-10-04" && date.kind === "updated_at"));
+  assert.ok(normalized.dates.some(date => date.value === "2026-10-04" && date.kind === "source_modified_at"));
   assert.equal(normalized.dates.some(date => date.value === "2026-10-04" && date.kind === "published_at"), false);
 });
 
@@ -596,7 +734,7 @@ test("consumer publishes a useful verified attributed quotation instead of only 
   assert.ok(requests.some(request => request.url === projectUrl), "The quotation comes from the fetched publisher, not the search response");
   assert.equal(normalized.identity?.status, "matched");
   assert.deepEqual(normalized.participants, []);
-  assert.ok(normalized.dates.some(date => date.kind === "updated_at" && date.value === "2022-05-12"));
+  assert.ok(normalized.dates.some(date => date.kind === "source_modified_at" && date.value === "2022-05-12"));
   assert.equal(normalized.metadata.publicFactsPermitted, false, "A date-only factual branch must not suppress the useful quotation");
   // Assertions validate the adapter-produced projection before its fields are used.
   const projection = normalized.metadata.publicProjection as { kind: string; text: string; sourceUrl: string; title: string; authors: string[];
@@ -1174,4 +1312,319 @@ test("public web and document discovery cannot reclassify a namesake hotel as th
       assert.deepEqual(fetched.document!.body, original);
     }
   }
+});
+
+test("native URL discovery is optional, explicitly disabled by source settings, and never reports complete empty coverage", async () => {
+  const source = createSources().find(item => item.id === "public-web-search")!;
+  assert.equal(typeof createConnectorContext(source).searchUrlCandidates, "function");
+  for (const denied of [{ nativeWebSearch: false }, { aiUse: false }, { automatedCollection: false }]) {
+    const disabled = { ...source, config: { ...source.config, ...denied } };
+    assert.equal(createConnectorContext(disabled).searchUrlCandidates, undefined);
+  }
+  const { http } = fixture({});
+  const result = await publicWebSearchAdapter.discover({ target }, { http, settings: { maxQueries: 1 } });
+  assert.equal(result.access.status, "no_coverage");
+  assert.equal(result.coverage.complete, false);
+  assert.ok(result.coverage.limitations.some(message => message.includes("native-web-search: needs_configuration")));
+});
+
+test("effective no-AI permission overrides an already configured native callback without changing undefined permission semantics", async () => {
+  for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+    for (const aiUse of [false, undefined, true]) {
+      const source = createSources().find(item => item.id === adapter.id)!;
+      const { http, requests } = fixture({});
+      let nativeCalls = 0;
+      const sourceContext: ConnectorContext = { ...createConnectorContext(source), http, browser: undefined,
+        settings: { maxQueries: 1, maxLandingPages: 0 },
+        async searchUrlCandidates() {
+          nativeCalls += 1;
+          return { access: availableAccess, completedSearch: true,
+            candidates: [{ url: projectUrl, locator: "native:annotation:0", evidence: "url_citation" }] };
+        } };
+      const previewOverride = { ...sourceContext, permissions: { ...sourceContext.permissions, aiUse } };
+      const result = await adapter.discover({ target }, previewOverride);
+      assert.ok(requests.length > 0, "Direct deterministic search remains allowed");
+      assert.equal(nativeCalls, aiUse === false ? 0 : 1);
+      assert.equal(result.access.status, aiUse === false ? "no_coverage" : "available");
+      assert.deepEqual(result.records.map(record => record.url), aiUse === false ? [] : [projectUrl]);
+      assert.equal(result.coverage.complete, false);
+      if (aiUse === false) assert.ok(result.coverage.limitations.some(message => message.includes("native-web-search: permission_required")));
+    }
+  }
+});
+
+test("native fallback runs once after direct providers and URL candidates still require real fetched publisher identity", async () => {
+  const unrelated = "https://publisher.example.org/other-house";
+  const blocked = "https://publisher.example.org/unavailable";
+  const { http, requests } = fixture({ pages: {
+    [projectUrl]: { body: `<title>Cedar Meadow | Astana</title><main>${projectText}</main>` },
+    [unrelated]: { body: "<title>Other House | Almaty</title><main>Other House in Алматы. Разрешение 09.09.2025.</main>" },
+    [blocked]: { access: { status: "forbidden", message: "HTTP 403", checkedAt: fetchedAt, httpStatus: 403 } },
+  } });
+  const controller = new AbortController();
+  let calls = 0;
+  const context: ConnectorContext = { http, signal: controller.signal, settings: { maxQueries: 2, maxLandingPages: 3 },
+    async searchUrlCandidates(input) {
+      calls += 1;
+      assert.equal(input.signal, controller.signal);
+      assert.ok(requests.some(request => new URL(request.url).hostname === "search.seznam.cz"), "Direct chain runs first");
+      return { access: availableAccess, completedSearch: true, candidates: [
+        ...[projectUrl, unrelated, blocked, "http://127.0.0.1/private", "https://user:secret@example.org/", "file:///tmp/private", "https://example.org:8317/"].map(url => ({
+          url, locator: "native:output:1:content:0:annotations:0", evidence: "url_citation" as const,
+        })),
+      ] };
+    } };
+  const discovered = await publicWebSearchAdapter.discover({ target }, context);
+  assert.equal(calls, 1);
+  assert.deepEqual(discovered.records.map(record => record.url), [projectUrl, unrelated, blocked]);
+  for (const record of discovered.records) {
+    const fetched = await publicWebSearchAdapter.fetch(record, context);
+    assert.equal(requests.filter(request => request.url === record.url).length, 1, "Native discovery cannot substitute prose for a publisher request");
+    if (record.url === blocked) {
+      assert.equal(fetched.access.status, "forbidden");
+      await assert.rejects(publicWebSearchAdapter.normalize(fetched, context), /Cannot normalize/u);
+      continue;
+    }
+    const normalized = await publicWebSearchAdapter.normalize(fetched, context);
+    assert.equal(normalized.identity?.status, record.url === projectUrl ? "matched" : "unrelated");
+    assert.equal(normalized.metadata.textOrigin, "fetched_document");
+    assert.equal(normalized.metadata.indexSnippetsAreEvidence, false);
+    assert.equal(normalized.metadata.indexUrl, null);
+    assert.ok((normalized.metadata.searchReferences as { provider: string; title: string; description: string }[])
+      .every(ref => ref.provider === "native-web-search" && ref.title === "" && ref.description === ""));
+    if (record.url === unrelated) { assert.equal(normalized.identity?.subject, null); assert.equal(normalized.dates.length, 0); }
+  }
+  assert.equal(requests.some(request => /127\.0\.0\.1|8317|secret/u.test(request.url)), false);
+});
+
+test("native fallback cannot bypass actual search completion, domain restriction, cancellation or unavailable states", async () => {
+  for (const mode of ["fabricated", "domain", "unconfigured", "error", "abort"] as const) {
+    const { http } = fixture({});
+    const controller = new AbortController();
+    let calls = 0;
+    const result = await publicWebSearchAdapter.discover({ target, ...(mode === "domain" ? { domain: "other.example.org" } : {}) }, {
+      http, signal: controller.signal, settings: { maxQueries: 1 },
+      async searchUrlCandidates() {
+        calls += 1;
+        if (mode === "error") throw new Error("private-endpoint-and-secret-must-not-leak");
+        if (mode === "abort") controller.abort();
+        return { access: mode === "unconfigured" ? { ...availableAccess, status: "needs_configuration", message: "Gateway key is missing" } : availableAccess,
+          completedSearch: mode !== "fabricated", candidates: [{ url: projectUrl, locator: "native:annotation:0", evidence: "url_citation" }] };
+      },
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.access.status, mode === "domain" ? "no_coverage" : mode === "unconfigured" ? "needs_configuration" : mode === "abort" ? "unavailable" : "error");
+    assert.deepEqual(result.records, []);
+    assert.equal(result.coverage.complete, false);
+    assert.doesNotMatch(JSON.stringify(result), /private-endpoint-and-secret/u);
+  }
+});
+
+test("direct candidates and a caller-aborted discovery do not purchase native model search", async () => {
+  for (const abort of [false, true]) {
+    const { http, requests } = fixture({ duckduckgo: () => lite([{ url: projectUrl, title: "Cedar Meadow in Astana", description: projectText }]) });
+    const controller = new AbortController();
+    if (abort) controller.abort();
+    const result = await publicWebSearchAdapter.discover({ target }, { http, signal: controller.signal, settings: { maxQueries: 1 },
+      async searchUrlCandidates() { assert.fail("Native search must not run"); } });
+    assert.equal(result.access.status, abort ? "unavailable" : "available");
+    if (abort) assert.equal(requests.length, 0);
+  }
+});
+
+test("a same-name index result without target location does not suppress reserved website search", async () => {
+  const namesake = "https://example.org/california/cedar-meadow";
+  const { http } = fixture({
+    seznam: () => seznam([{ url: namesake, title: "Cedar Meadow", description: "California landscape" }]),
+    pages: { [projectUrl]: { body: `<title>Cedar Meadow | Astana</title><main>${projectText}</main>` } },
+  });
+  let calls = 0;
+  const context: ConnectorContext = { http, settings: { maxQueries: 1, maxLandingPages: 1 },
+    async searchUrlCandidates() {
+      calls++;
+      return { access: availableAccess, completedSearch: true, candidates: [{ url: projectUrl, locator: "native:annotation:0", evidence: "url_citation" }] };
+    } };
+  const found = await publicWebSearchAdapter.discover({ target, limit: 1 }, context);
+  assert.equal(calls, 1);
+  assert.equal(found.records[0]!.url, projectUrl);
+  const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records[0]!, context), context);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.deepEqual(normalized.identity?.subject, { type: "project", id: target.projectId });
+});
+
+test("dedicated project links cross unrelated roots and sequentially reach all attachment types without portfolio recursion", async () => {
+  const ownSite = "https://cedar-residence.example.org/";
+  const documentIndex = `${ownSite}documents`;
+  const foreign = `${ownSite}projects/other`;
+  const files = ["permit.pdf", "presentation.txt", "contract.rtf", "plan.docx", "specification.odt", "prices.csv", "presentation.pptx"];
+  const originHtml = cmsProjectPage({ layoutHtml: `<a href="${ownSite}">Перейти на сайт ЖК</a>` });
+  const ownHtml = cmsProjectPage({ layoutHtml: `<a href="/documents">Документы проекта</a><a href="${foreign}">Другой проект</a>` });
+  for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+    const { http, requests } = fixture({ pages: {
+      [projectUrl]: { body: originHtml }, [ownSite]: { body: ownHtml },
+      [documentIndex]: { body: `<title>Документы</title><main>${projectText}${files.map(name => `<a href="/files/${name}">${name}</a>`).join("")}
+        <a href="/scans/certificate.png" download>Скан сертификата</a><object type="application/msword" data="/files/opaque-word" title="Договор"></object></main>` },
+    } });
+    let active = 0;
+    let peak = 0;
+    const context: ConnectorContext = { http: { async request(url, options) {
+      active++; peak = Math.max(peak, active);
+      try { return await http.request(url, options); } finally { active--; }
+    } }, settings: { maxLinkedPages: 4, maxLinkDepth: 3 } };
+    const discovered = await adapter.discover({ url: projectUrl, target, limit: 40 }, context);
+    assert.equal(discovered.access.status, "available");
+    assert.deepEqual(requests.map(request => request.url), [projectUrl, ownSite, documentIndex]);
+    assert.equal(peak, 1);
+    assert.equal(discovered.records.some(record => record.url === foreign), false);
+    for (const file of [...files.map(name => `${ownSite}files/${name}`), `${ownSite}scans/certificate.png`, `${ownSite}files/opaque-word`]) {
+      const attachment = discovered.records.find(record => record.url === file);
+      assert.equal(attachment?.kind, "document");
+      assert.equal(attachment?.document, undefined, "A link is not a downloaded file");
+      const chain = attachment?.data?.discoveryChain;
+      assert.ok(Array.isArray(chain));
+      assert.equal(chain.length, 3);
+    }
+    const ownRecord = discovered.records.find(record => record.url === ownSite)!;
+    const normalized = await adapter.normalize(await adapter.fetch(ownRecord, context), context);
+    const proof = normalized.metadata.websitePresence as { provenance: Provenance; originRawHash: string; selfIdentification: { rawHash: string; sourceUrl: string; identity: unknown } };
+    assert.equal(normalized.kind, "project");
+    assert.equal(proof.provenance.sourceUrl, projectUrl);
+    assert.equal(proof.provenance.quote, "Перейти на сайт ЖК");
+    assert.equal(proof.originRawHash, sha256(originHtml));
+    assert.equal(proof.selfIdentification.sourceUrl, ownSite);
+    assert.equal(proof.selfIdentification.rawHash, normalized.rawHash);
+    assert.deepEqual(proof.selfIdentification.identity, normalized.identity);
+    const indexRecord = discovered.records.find(record => record.url === documentIndex)!;
+    const index = await adapter.normalize(await adapter.fetch(indexRecord, context), context);
+    assert.equal(index.kind, "project");
+    const indexCapture = index.metadata.documentCapture;
+    assert.ok(indexCapture && typeof indexCapture === "object" && "status" in indexCapture);
+    assert.equal(indexCapture.status, "html_candidate");
+  }
+});
+
+test("cross-root continuation honors the linked-page cap and independently rejects unrelated website identity", async () => {
+  const site = "https://cedar-project.example.org/";
+  const docs = `${site}documents`;
+  for (const foreign of [false, true]) {
+    const { http, requests } = fixture({ pages: {
+      [projectUrl]: { body: cmsProjectPage({ layoutHtml: `<a href="${site}">Сайт ЖК</a>` }) },
+      [site]: { body: foreign ? "<title>Другой проект</title><main><h1>Другой проект</h1><p>Алматы, ул. Иная, 99.</p></main>" :
+        cmsProjectPage({ layoutHtml: '<a href="/documents">Документы</a>' }) },
+    } });
+    const context = { http, settings: { maxLinkedPages: 1 } };
+    const discovered = await publicWebSearchAdapter.discover({ url: projectUrl, target, limit: 40 }, context);
+    assert.deepEqual(requests.map(request => request.url), [projectUrl, site]);
+    assert.equal(requests.some(request => request.url === docs), false);
+    const record = discovered.records.find(record => record.url === site)!;
+    const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(record, context), context);
+    assert.equal(!!normalized.metadata.websitePresence, !foreign);
+    if (foreign) assert.equal(normalized.identity?.status, "unrelated");
+  }
+});
+
+test("page review selects arbitrary observed button text and cannot manufacture URLs or source facts", async () => {
+  const site = "https://cedar-reviewed.example.org/";
+  const invented = "https://invented.example.org/";
+  const rootHtml = cmsProjectPage({ layoutHtml: `<a href="${site}">Погрузиться в проект</a>` });
+  const { http, requests } = fixture({ pages: { [projectUrl]: { body: rootHtml }, [site]: { body: cmsProjectPage() } } });
+  let reviews = 0;
+  const context: ConnectorContext = { http, permissions: { automatedCollection: true, aiUse: true },
+    async selectPageLinks(input) {
+      reviews++;
+      assert.ok(input.text.length <= 48_000);
+      assert.ok(input.links.length <= 300);
+      assert.equal(input.rawHash, sha256(input.sourceUrl === projectUrl ? rootHtml : cmsProjectPage()));
+      const actual = input.links.find(link => link.url === site);
+      return { status: "reviewed", summary: "MODEL_SUMMARY_IS_NOT_SOURCE_FACT", facts: [{ quote: "invented fact" }, { quote: "Cedar Meadow" }],
+        links: actual ? [{ url: actual.url, locator: actual.locator, relation: "project" },
+          { url: invented, locator: actual.locator, relation: "document" },
+          { url: actual.url, locator: "html:a:999", relation: "developer" }] : [] };
+    } };
+  const discovered = await publicWebSearchAdapter.discover({ url: projectUrl, target, limit: 40 }, context);
+  assert.equal(discovered.access.status, "available");
+  assert.deepEqual(requests.map(request => request.url), [projectUrl, site]);
+  assert.equal(discovered.records.some(record => record.url === invented), false);
+  const root = discovered.records.find(record => record.url === projectUrl)!;
+  const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(root, context), context);
+  const review = normalized.metadata.pageReview as { sourceUrl: string; rawHash: string; facts: { quote: string }[]; links: unknown[]; summary: string };
+  assert.equal(review.sourceUrl, projectUrl);
+  assert.equal(review.rawHash, normalized.rawHash);
+  assert.deepEqual(review.facts, [{ quote: "Cedar Meadow" }]);
+  assert.equal(review.links.length, 1);
+  assert.equal(review.summary, "MODEL_SUMMARY_IS_NOT_SOURCE_FACT");
+  assert.doesNotMatch(JSON.stringify(normalized.metadata.publicProjection), /MODEL_SUMMARY_IS_NOT_SOURCE_FACT|invented fact/u);
+  const own = discovered.records.find(record => record.url === site)!;
+  const ownNormalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(own, context), context);
+  const ownPresence = ownNormalized.metadata.websitePresence;
+  assert.ok(ownPresence && typeof ownPresence === "object" && "selection" in ownPresence);
+  assert.equal(ownPresence.selection, "page_review");
+  assert.equal(reviews, 2, "Normalization reuses the same exact captured-page review");
+});
+
+test("unavailable page review does not block deterministic links or turn HTML into an obtained document", async () => {
+  const site = "https://cedar-fallback.example.org/";
+  const { http } = fixture({ pages: {
+    [projectUrl]: { body: cmsProjectPage({ layoutHtml: `<a href="${site}">Сайт ЖК</a>` }) }, [site]: { body: cmsProjectPage() },
+  } });
+  const context: ConnectorContext = { http, permissions: { automatedCollection: true, aiUse: true },
+    async selectPageLinks() { throw new Error("synthetic model failure"); } };
+  const result = await projectDocumentsAdapter.discover({ url: projectUrl, target, limit: 40 }, context);
+  assert.equal(result.access.status, "available");
+  assert.ok(result.records.some(record => record.url === site && record.document));
+  const normalized = await projectDocumentsAdapter.normalize(await projectDocumentsAdapter.fetch(result.records[0]!, context), context);
+  assert.equal(normalized.kind, "project");
+  const review = normalized.metadata.pageReview;
+  const capture = normalized.metadata.documentCapture;
+  assert.ok(review && typeof review === "object" && "status" in review);
+  assert.ok(capture && typeof capture === "object" && "status" in capture);
+  assert.equal(review.status, "unavailable");
+  assert.equal(capture.status, "html_candidate");
+});
+
+test("obtained attachment bytes are retained independently of supported extraction, without borrowing link identity", async () => {
+  for (const [extension, mediaType, body] of [
+    ["txt", "text/plain", projectText], ["md", "text/markdown", projectText], ["csv", "text/csv", projectText],
+    ["rtf", "application/rtf", "{\\rtf1 Original source bytes}"],
+    ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "PK\u0003\u0004original-word"],
+    ["odt", "application/vnd.oasis.opendocument.text", "PK\u0003\u0004original-odt"],
+    ["bin", "application/octet-stream", "PK\u0003\u0004opaque-original"],
+    ["png", "image/png", "\u0089PNG\r\noriginal-scan"],
+  ] as const) {
+    const url = `https://documents.example.org/original.${extension}`;
+    const { http, requests } = fixture({ pages: { [url]: { body, type: mediaType } } });
+    const record = { externalId: url, url, kind: "document" as const, data: { target, linkText: projectText, discoveredOn: projectUrl } };
+    const fetched = await projectDocumentsAdapter.fetch(record, { http });
+    assert.equal(fetched.access.status, "available");
+    assert.equal(new TextDecoder().decode(fetched.document!.body), body);
+    const normalized = await projectDocumentsAdapter.normalize(fetched, { http });
+    assert.equal(normalized.kind, "document");
+    const capture = normalized.metadata.documentCapture;
+    assert.ok(capture && typeof capture === "object" && "status" in capture);
+    assert.equal(capture.status, "obtained");
+    if (!["txt", "md", "csv"].includes(extension!)) {
+      assert.equal(normalized.extractionStatus, "unsupported");
+      assert.equal(normalized.identity?.status, "ambiguous");
+      assert.equal(normalized.text, "");
+      const changed = await projectDocumentsAdapter.normalize({ ...fetched, document: { ...fetched.document!, body: new TextEncoder().encode(`${body}-revision`) } }, { http });
+      assert.notEqual(changed.significantHash, normalized.significantHash, "An unreadable changed original still creates a source revision");
+    }
+    if (extension === "docx") assert.equal(requests[0]!.options?.documentMaxBytes, undefined, "Word bytes do not receive the PDF-only allowance");
+  }
+});
+
+test("current website seeds and extracted document identifiers are reused rather than manually configured", async () => {
+  const site = "https://cedar-known.example.org/";
+  const queries: string[] = [];
+  const { http, requests } = fixture({ duckduckgo(query) { queries.push(query); return lite(); }, pages: { [site]: { body: cmsProjectPage() } } });
+  const context: ConnectorContext = { http, settings: { maxQueries: 1, targetWebsiteUrls: [site], targetDomains: ["cedar-known.example.org"], targetDocumentIdentifiers: ["KZ12EXAMPLE987654"] } };
+  const searched = await projectDocumentsAdapter.discover({ target, limit: 40 }, context);
+  assert.ok(queries[0]?.includes("KZ12EXAMPLE987654"));
+  assert.ok(searched.records.some(record => record.url === site && record.document));
+  assert.equal(requests.filter(request => request.url === site).length, 1);
+  const developer = createPageAdapter({ id: "developer-page", name: "Developer page", domains: [], kind: "project" });
+  const discovered = await developer.discover({ target }, context);
+  assert.equal(discovered.access.status, "available");
+  assert.equal(discovered.records[0]?.url, site);
+  assert.equal((await developer.normalize(await developer.fetch(discovered.records[0]!, context), context)).identity?.status, "matched");
 });

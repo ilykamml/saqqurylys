@@ -300,6 +300,30 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.equal((await getMaterial(saved.materialId))!.report.history.length, 4);
     });
 
+    await t.test('an aggregate schedules missing material analysis now and resumes after its publication', async () => {
+      const pendingProject = await createProject(actor, { name: 'Искусственный объект очереди', address: 'Тестовая улица, 72', regionId: 'vko', cityId: 'oskemen', reason: 'Проверка автоматических зависимостей' });
+      const captured = await ingestSourceRecord({ normalized: document('official-page', 'pending-dependency', 'Подтверждённые сведения для автоматической сводки.'), projectId: pendingProject.id, immediateAnalysis: false });
+      assert.ok(captured.analysisJobId);
+      const parent = await mutateState(state => {
+        state.jobs.find(job => job.id === captured.analysisJobId)!.nextRunAt = '2099-01-01T00:00:00.000Z';
+        return createJobInState(state, { kind: 'analysis', key: `pending-project-${pendingProject.id}`, subject: { type: 'project', id: pendingProject.id } });
+      }, { scope: { subjects: [{ type: 'project', id: pendingProject.id }], expandSubjects: true } });
+      const before = invocations;
+      const waiting = await processAnalysisJob({ jobId: parent.id, subject: parent.subject!, sourceVersionIds: [], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
+      assert.equal(waiting.status, 'failed');
+      if (waiting.status !== 'failed') throw new Error('Expected dependency wait');
+      assert.equal(waiting.code, 'dependency_missing');
+      assert.equal(invocations, before, 'The aggregate must not invoke a model before its material is ready');
+      const prerequisite = (await getPool().query<{ payload: import('../../domain/src/index.js').DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [captured.analysisJobId])).rows[0]!.payload;
+      assert.equal(prerequisite.status, 'queued');
+      assert.ok(Date.parse(prerequisite.nextRunAt) <= Date.now(), 'An explicitly needed dependency must not wait for the next nightly window');
+      const materialResult = await processAnalysisJob({ jobId: prerequisite.id, subject: prerequisite.subject!, sourceVersionIds: prerequisite.inputVersionIds, rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
+      assert.equal(materialResult.status, 'published');
+      const resumed = (await getPool().query<{ payload: import('../../domain/src/index.js').DurableJob }>("SELECT payload FROM jobs WHERE subject_type='project' AND subject_id=$1 AND status='queued'", [pendingProject.id])).rows[0]!.payload;
+      const result = await processAnalysisJob({ jobId: resumed.id, subject: resumed.subject!, sourceVersionIds: [], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
+      assert.equal(result.status, 'published', JSON.stringify(result));
+    });
+
     await t.test('restoring published extractions reactivates cached material and project reports without new model calls', async () => {
       const selectedProject = await createProject(actor, { name: 'Тестовый выбор извлечения', address: 'Тестовая улица, 51', regionId: 'vko', cityId: 'oskemen', reason: 'Проверка выбора текущего извлечения одного оригинала' });
       const firstDocument = document('official-page', 'selected-extraction', 'Первый программный разбор одного искусственного оригинала.');
@@ -342,6 +366,10 @@ test('public aggregate analysis excludes private captures without changing sourc
       const pinned = await analysisRepository.readAnalysisContext(subject, [restored.sourceVersionId]);
       assert.deepEqual(pinned.evidence, selected.evidence);
       assert.equal(pinned.evidence[0]!.text, firstDocument.text);
+      const restoredAggregate = await analysisRepository.readAnalysisContext({ type: 'project', id: selectedProject.id });
+      assert.equal(restoredAggregate.materialReports.find(report => report.subject.id === first.materialId)?.findings[0]?.evidence[0]?.quote,
+        firstDocument.text,
+        'A restored extraction must reuse its matching published dependency before the material job runs');
       const result = await processAnalysisJob({ jobId: restored.analysisJobId, subject, sourceVersionIds: [restored.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(result.status, 'already_published', JSON.stringify(result));
       const after = (await getMaterial(first.materialId))!;

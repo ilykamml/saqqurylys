@@ -6,6 +6,7 @@ import { loadCollectionSubject, loadSchedulerTargets } from './scheduler-targets
 import { projectStateReports } from './report-projection.js';
 import { namedCompanyClaims } from './named-company-resolution.js';
 import { canonicalUrl } from '../../connectors/src/hash.js';
+import { sourceIdentityChecksSchema } from './source-links.js';
 
 export interface StateScope {
   collectionSubject?: Subject;
@@ -41,7 +42,7 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   if(scope.record)sourceIds=[...new Set([...sourceIds,scope.record.sourceId])];
   const sourceMaterialIds=[...(scope.materialIds||[]),...(scope.subjects||[]).filter(s=>s.type==='material').map(s=>s.id),...(scope.record?.materialId?[scope.record.materialId]:[])];
   if(write&&sourceMaterialIds.length){const rows=await client.query<{source_id:string}>('SELECT source_id FROM materials WHERE id=ANY($1::text[])',[sourceMaterialIds]);sourceIds=[...new Set([...sourceIds,...rows.rows.map(r=>r.source_id)])];}
-  if(scope.schedulerAt){const timestamp=new Date(scope.schedulerAt).getTime();sourceIds=state.sources.filter(s=>s.enabled&&s.config.lastScheduledSlot!==Math.floor(timestamp/(s.schedule.intervalHours*3600000))).map(s=>s.id);}
+  if(scope.schedulerAt){const timestamp=new Date(scope.schedulerAt).getTime();sourceIds=state.sources.filter(s=>s.enabled&&(s.discoveryEnabled&&['project','company'].includes(String(s.config.collectionScope))||s.config.lastScheduledSlot!==Math.floor(timestamp/(s.schedule.intervalHours*3600000)))).map(s=>s.id);}
   if(write&&sourceIds.length){const rows=await client.query('SELECT payload FROM sources WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE',[sourceIds]);for(const row of rows.rows){const index=state.sources.findIndex(s=>s.id===row.payload.id);state.sources[index]=row.payload;}}
   const subjects=scope.subjects||[];
   const projectIds=new Set([...(scope.projectIds||[]),...subjects.filter(s=>s.type==='project').map(s=>s.id)]);
@@ -58,7 +59,7 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
     const rows=await client.query<{payload:SourceRecordRow}>("SELECT jsonb_build_object('id',r.id,'sourceId',r.source_id,'externalId',r.external_id,'url',r.normalized_url,'projectId',r.project_id,'materialId',r.material_id,'firstSeenAt',r.first_seen_at,'lastSeenAt',r.last_seen_at,'lastSuccessfulCheckAt',r.last_successful_check_at,'metadata',jsonb_build_object('regionId',p.city_id)) AS payload FROM source_records r JOIN sources s ON s.id=r.source_id LEFT JOIN projects p ON p.id=r.project_id WHERE r.dataset='production' AND r.source_id=ANY($1::text[]) AND NOT s.discovery_enabled AND r.normalized_url ~ '^https?://'",[sourceIds]);
     state.records=rows.rows.map(r=>r.payload);
   }
-  if(scope.schedulerAt){await loadSchedulerTargets(client,state,sourceIds);return state;}
+  if(scope.schedulerAt){await loadSchedulerTargets(client,state,sourceIds,new Date(scope.schedulerAt));return state;}
   if(scope.collectionSubject){await loadCollectionSubject(client,state,scope.collectionSubject);return state;}
   if(scope.jobIds?.length||scope.runId||scope.runKey){
     const runs=await client.query<{payload:StoredAnalysisRun}>("SELECT payload FROM analysis_runs WHERE id=$1 OR idempotency_key=$2 OR stages->>'__contextIdempotencyKey'=$2 OR job_id=ANY($3::text[])",[scope.runId||null,scope.runKey||null,scope.jobIds||[]]);state.runs=runs.rows.map(r=>r.payload);
@@ -73,10 +74,22 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   const referencedLegalIds=new Set<string>();
   if(materialIds.size){
     const initial=await client.query<{payload:Material}>("SELECT payload FROM materials WHERE dataset='production' AND id=ANY($1::text[])",[[...materialIds]]);
-    for(const {payload:material} of initial.rows)for(const link of material.links){
-      if(link.legalEntityId)referencedLegalIds.add(link.legalEntityId);
-      if(link.subject.type==='project')projectIds.add(link.subject.id);
-      if(link.subject.type==='company'){companyIds.add(link.subject.id);if(link.confirmed)downstreamCompanyIds.add(link.subject.id);}
+    for(const {payload:material} of initial.rows){
+      for(const link of material.links){
+        if(link.legalEntityId)referencedLegalIds.add(link.legalEntityId);
+        if(link.subject.type==='project')projectIds.add(link.subject.id);
+        if(link.subject.type==='company'){companyIds.add(link.subject.id);if(link.confirmed)downstreamCompanyIds.add(link.subject.id);}
+      }
+      if(write&&scope.record){
+        // Ingestion also replays current target-local checks whose old links may have been retired.
+        const version=material.versions.find(version=>version.id===material.currentVersionId);
+        const checks=sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
+        if(version&&material.metadata.identityContentHash===version.significantHash&&checks.success)for(const check of Object.values(checks.data)){
+          if(check.status!=='matched'||!check.subject)continue;
+          if(check.subject.type==='project')projectIds.add(check.subject.id);
+          else companyIds.add(check.subject.id);
+        }
+      }
     }
   }
   const rootCompanyIds=scope.expandSubjects?subjects.filter(subject=>subject.type==='company').map(subject=>subject.id):[];
@@ -151,6 +164,11 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   if(scope.pendingJobs){const regionIds=scope.regionIds||[];const sourceIds=scope.sourceIds||[];const rows=await client.query<{payload:DurableJob}>("SELECT j.payload FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running','waiting') AND (($1::text[] <> '{}' AND j.region_id IN (WITH RECURSIVE tree AS (SELECT id FROM regions WHERE id=ANY($1::text[]) UNION ALL SELECT r.id FROM regions r JOIN tree ON r.parent_id=tree.id) SELECT id FROM tree)) OR j.source_id=ANY($2::text[]))",[regionIds,sourceIds]);state.jobs=[...new Map([...state.jobs,...rows.rows.map(r=>r.payload)].map(j=>[j.id,j])).values()];}
   const reportIds=[...new Set([
     ...[...state.projects,...state.companies,...state.materials].flatMap(e=>e.report?.report?[e.report.report.id]:[]),
+    // An older selected extraction may need its own published report, not the latest extraction's report.
+    ...state.materials.flatMap(material=>{
+      const latest=material.versions.findLast(version=>!version.metadata?.publicQuotation);
+      return latest&&material.currentVersionId!==latest.id?material.report.history.map(report=>report.id):[];
+    }),
     ...state.runs.flatMap(run=>run.reportId?[run.reportId]:[]),
   ])];
   if(reportIds.length||entitySubjects.length){

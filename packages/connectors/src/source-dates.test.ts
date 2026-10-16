@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { normalizeFetchedDocument } from "./common.js";
+import { createPageAdapter } from "./adapters/page.js";
+import { extractHtmlSourceDates } from "./source-dates.js";
+
+const sourceUrl = "https://publisher.example.com/news/project";
+const fetchedAt = "2026-10-16T19:00:00Z";
+
+function fetched(html: string) {
+  return { access: { status: "available" as const, message: "Public fixture", checkedAt: fetchedAt },
+    record: { externalId: "article", url: sourceUrl }, document: { url: sourceUrl, requestedUrl: sourceUrl, body: new TextEncoder().encode(html),
+      contentType: "text/html", fetchedAt, status: 200, headers: {} } };
+}
+
+test("publication metadata precedes JSON-LD, primary time and visible datelines without confusing modification", () => {
+  const dates = extractHtmlSourceDates(`<head><meta property="article:published_time" content="2024-10-17T11:00:00+05:00">
+    <meta property="article:modified_time" content="2024-10-18T12:00:00+05:00">
+    <script type="application/ld+json">{"@graph":[{"@type":"NewsArticle","url":"${sourceUrl}","datePublished":"2024-10-16"},
+      {"@type":"NewsArticle","url":"https://publisher.example.com/other","datePublished":"2026-10-16"}]}</script></head>
+    <body><article><h1>Project</h1><time datetime="2024-10-15">15 октября 2024</time><div class="article-date">14 октября 2024</div>
+    <p>Опубликовано 13.02.2023 в другом издании.</p></article></body>`, sourceUrl);
+  assert.deepEqual(dates[0], { kind: "published_at", value: "2024-10-17T06:00:00.000Z", precision: "instant", timeZone: "+05:00",
+    provenance: { sourceUrl, locator: "html:source-date:meta:0:article:published_time", quote: "2024-10-17T11:00:00+05:00" } });
+  assert.equal(dates.find(date => date.kind === "source_modified_at")?.value, "2024-10-18T07:00:00.000Z");
+  assert.ok(dates.some(date => date.value === "2024-10-16" && date.provenance.locator.includes("jsonld")));
+  assert.ok(dates.some(date => date.value === "2024-10-15" && date.provenance.locator.includes("time")));
+  assert.equal(dates.some(date => date.value === "2026-10-16" || date.value === "2023-02-13"), false);
+});
+
+test("visible compact datelines work across layouts and retain an unzoned clock only as source evidence", async () => {
+  for (const [className, literal, expected] of [
+    ["post_news__date", "Четверг, 17 Окт 2024, 11:00", "2024-10-17"],
+    ["entry-date", "Published: 21 October 2025 09:15", "2025-10-21"],
+    ["news_time", "Опубликовано: 16.10.2024 15:53", "2024-10-16"],
+  ]) {
+    const input = fetched(`<body><h1>Project</h1><div class="${className}">${literal}</div><article><p>Событие произошло 01.01.2020.</p></article></body>`);
+    const normalized = await normalizeFetchedDocument("synthetic", input, "news");
+    const date = normalized.dates.find(item => item.kind === "published_at")!;
+    assert.equal(date.value, expected);
+    assert.equal(date.precision, "day");
+    assert.equal(date.timeZone, null);
+    assert.equal(date.provenance.quote, literal);
+    assert.ok(date.provenance.locator.startsWith("html:source-date:visible:"));
+    const adapter = createPageAdapter({ id: "synthetic-page", name: "Synthetic page", domains: ["publisher.example.com"], kind: "news" });
+    assert.deepEqual((await adapter.normalize(input)).dates.find(item => item.kind === "published_at"), date, "Page fact scoping must retain the shared dateline");
+  }
+});
+
+test("narrative, related cards and invalid clocks cannot become a publication timestamp or fetch-time fallback", async () => {
+  const html = `<body><aside><time pubdate datetime="2026-10-16">Today</time></aside><h1>Project</h1>
+    <div class="article-date">31 февраля 2024, 10:00</div><div class="post-date">16.10.2024 25:53</div>
+    <article><p>Опубликовано 13.02.2025. Завершение 31.12.2027.</p><div class="meeting-date">01.01.2020</div></article>
+    <div class="related-news"><div class="article-date">16 октября 2026</div></div></body>`;
+  const normalized = await normalizeFetchedDocument("synthetic", fetched(html), "news");
+  assert.equal(normalized.dates.some(date => date.kind === "published_at"), false);
+  assert.ok(normalized.dates.some(date => date.kind === "mentioned_at" && date.value === "2025-02-13"));
+  assert.equal(normalized.dates.some(date => date.value === fetchedAt), false);
+});
+
+test("an explicit source UTC offset remains UTC and unzoned machine dates never become UTC by Date.parse", () => {
+  const explicit = extractHtmlSourceDates('<meta itemprop="datePublished" content="2024-10-16T15:53:40.762+00:00">', sourceUrl)[0]!;
+  assert.equal(explicit.value, "2024-10-16T15:53:40.762Z");
+  assert.equal(explicit.timeZone, "+00:00");
+  const local = extractHtmlSourceDates('<meta name="datePublished" content="2024-10-16T15:53:40">', sourceUrl)[0]!;
+  assert.equal(local.value, "2024-10-16");
+  assert.equal(local.precision, "day");
+  assert.equal(local.timeZone, null);
+  assert.equal(local.provenance.quote, "2024-10-16T15:53:40");
+});

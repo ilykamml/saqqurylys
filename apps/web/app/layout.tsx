@@ -6,13 +6,31 @@ import { DemoNotice, Footer } from "../components/chrome";
 import { ComparisonProvider } from "../components/comparison-selection";
 import { MotionRegion } from "../components/motion";
 import { currentStaff } from "../lib/auth";
-import { isAdminHost } from "../lib/host-policy";
+import { isAdminHost, webOrigins } from "../lib/host-policy";
+import { getConfig } from "@saq/config";
 import "maplibre-gl/dist/maplibre-gl.css";
 import "./globals.css";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-export const metadata: Metadata = { title: { default: "SAQ QURYLYS — сведения о строительстве", template: "%s — SAQ QURYLYS" }, description: "Документы, история и готовые доказательные отчеты о жилищном строительстве Казахстана.", icons: { icon: "/identity/favicon.ico" } };
+export async function generateMetadata(): Promise<Metadata> {
+  const icons = { icon: "/identity/favicon.ico" };
+  if (isAdminHost(await headers())) {
+    return { title: "SAQ QURYLYS — служебный раздел", robots: { index: false, follow: false }, icons };
+  }
+  const demo = getConfig().demoMode;
+  const title = demo ? "Демонстрационный каталог ЖК Оскемена — SAQ QURYLYS" : "SAQ QURYLYS — сведения о строительстве";
+  const description = demo
+    ? "Восемь вымышленных ЖК Оскемена на карте. Демонстрационные карточки, условные адреса и изображения, созданные ИИ. Это не сведения о реальных объектах."
+    : "Сведения, документы и история жилищного строительства Казахстана. Доступность данных и источники указаны в карточках объектов.";
+  const origin = webOrigins().public;
+  return {
+    metadataBase: origin, title: { default: title, template: "%s — SAQ QURYLYS" }, description,
+    alternates: { canonical: origin.href },
+    openGraph: { type: "website", siteName: "SAQ QURYLYS", locale: "ru_RU", title, description, url: origin.href },
+    icons,
+  };
+}
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const adminHost = isAdminHost(await headers());

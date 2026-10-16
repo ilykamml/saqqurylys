@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import * as maplibre from "maplibre-gl";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { FeatureCollection, Geometry as GeoJsonGeometry } from "geojson";
 import type { Map as MapLibreMap, Marker, StyleSpecification } from "maplibre-gl";
@@ -31,15 +30,16 @@ function coordinates(value: unknown, add: (coordinate: [number, number]) => void
   else value.forEach(child => coordinates(child, add));
 }
 
-export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborhood, neighborhoodCategory, selectedPlaceId, onPlaceSelect }: { items: ProjectMapItem[]; lang: Language; styleUrl?: string; catalogue?: boolean; neighborhood?: ProjectNeighborhood | null; neighborhoodCategory?: NeighborhoodCategory; selectedPlaceId?: string | null; onPlaceSelect?: (id: string) => void }) {
+export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, initialSelectedId, neighborhood, neighborhoodCategory, selectedPlaceId, onPlaceSelect }: { items: ProjectMapItem[]; lang: Language; styleUrl?: string; catalogue?: boolean; from?: string; initialSelectedId?: string; neighborhood?: ProjectNeighborhood | null; neighborhoodCategory?: NeighborhoodCategory; selectedPlaceId?: string | null; onPlaceSelect?: (id: string) => void }) {
   const container = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
+  const libraryRef = useRef<typeof import("maplibre-gl") | null>(null);
   const markerRefs = useRef<{ id: string; marker: Marker; body: HTMLSpanElement; animation: Animation | undefined }[]>([]);
   const placeMarkerRefs = useRef<{ id: string; category: NeighborhoodCategory; marker: Marker }[]>([]);
   const panel = useRef<HTMLElement>(null);
   const selectRef = useRef<(id: string) => void>(() => {});
   const placeSelectRef = useRef(onPlaceSelect);
-  const [selectedId, setSelectedId] = useState<string | null>(items.length === 1 ? items[0]!.id : null);
+  const [selectedId, setSelectedId] = useState<string | null>(items.some(item => item.id === initialSelectedId) ? initialSelectedId! : items.length === 1 ? items[0]!.id : null);
   const [unavailable, setUnavailable] = useState(false);
   const [tilesFailed, setTilesFailed] = useState(false);
   const [ready, setReady] = useState(false);
@@ -48,6 +48,29 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
   const noCoordinates = items.filter(item => !item.point && !item.geometries.length);
   selectRef.current = id => setSelectedId(id);
   placeSelectRef.current = onPlaceSelect;
+  const returnLocation = new URL(from ?? "/", "https://catalogue.invalid");
+  if (selectedId) returnLocation.searchParams.set("selected", selectedId);
+  else returnLocation.searchParams.delete("selected");
+  const projectHref = (id: string) => href(`/projects/${encodeURIComponent(id)}`, lang, catalogue && from ? { from: `${returnLocation.pathname}${returnLocation.search}` } : {});
+
+  useEffect(() => {
+    if (!catalogue) return;
+    const restore = () => {
+      const id = new URL(window.location.href).searchParams.get("selected");
+      setSelectedId(items.some(item => item.id === id) ? id : items.length === 1 ? items[0]!.id : null);
+    };
+    restore();
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, [catalogue, items, initialSelectedId]);
+
+  useEffect(() => {
+    if (!catalogue) return;
+    const location = new URL(window.location.href);
+    if (selectedId) location.searchParams.set("selected", selectedId);
+    else location.searchParams.delete("selected");
+    window.history.replaceState(window.history.state, "", location);
+  }, [catalogue, selectedId]);
 
   useEffect(() => {
     if (!container.current) return;
@@ -61,6 +84,10 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
     setReady(false); setUnavailable(false); setTilesFailed(false);
     const features: FeatureCollection = { type: "FeatureCollection", features: items.flatMap(item => item.geometries.map(geometry => ({ type: "Feature" as const, id: geometry.id, properties: { projectId: item.id, name: item.name, kind: geometry.kind, accuracy: geometry.accuracy, source: geometry.sourceId, relation: geometry.relation, color: geometryColors[geometry.kind] }, geometry: geometry.geojson as GeoJsonGeometry }))) };
     void (async () => {
+      // Optional map code must never block hydration of the page and its tabs.
+      const maplibre = await import("maplibre-gl");
+      if (disposed) return;
+      libraryRef.current = maplibre;
       let style: StyleSpecification;
       try {
         let response = await fetch(styleUrl || DEFAULT_MAP_STYLE, { signal: controller.signal });
@@ -164,6 +191,7 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
       placeMarkerRefs.current = [];
       map?.remove();
       mapRef.current = null;
+      libraryRef.current = null;
     };
   }, [items, lang, styleUrl, catalogue, neighborhood]);
 
@@ -209,7 +237,8 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !ready || !neighborhood) return;
+    const maplibre = libraryRef.current;
+    if (!map || !maplibre || !ready || !neighborhood) return;
     for (const item of placeMarkerRefs.current) {
       const element = item.marker.getElement();
       const visible = !neighborhoodCategory || item.category === neighborhoodCategory;
@@ -232,9 +261,9 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, neighborh
     <div className="map-frame"><div ref={container} className="map-canvas" aria-label={t.map} />{unavailable ? <p className="map-status" role="status">{t.mapUnavailable}</p> : tilesFailed ? <p className="map-status" role="status">{lang === "kz" ? "Карта негізі жүктелмеді. Нысандар тізімде қолжетімді." : "Подложка недоступна. Объекты остаются в списке."}</p> : null}</div>
     {catalogue ? <aside ref={panel} className="map-panel" aria-label={lang === "kz" ? "Таңдалған нысан" : "Выбранный объект"}>
       <div className="map-panel-top"><button type="button" className="text-button" onClick={() => setSelectedId(null)}>← {lang === "kz" ? "Барлық ЖК" : "Все ЖК"}</button>{selected && <button type="button" className="text-button" aria-label="Закрыть карточку" onClick={() => setSelectedId(null)}><Icon name="close" size={17} /></button>}</div>
-      {selected && <><Link href={href(`/projects/${encodeURIComponent(selected.id)}`, lang)} prefetch={true}><ProjectCover id={selected.id} name={selected.name} src={selected.image} /></Link><div className="map-project-heading"><h2><Link href={href(`/projects/${encodeURIComponent(selected.id)}`, lang)}>{selected.name}</Link></h2><Score value={selected.score ?? null} zone={selected.zone} unknownCount={selected.unknownCount} lang={lang} /></div><p>{selected.address}</p><div className="actions">{selected.companyId ? <Link href={href(`/companies/${encodeURIComponent(selected.companyId)}`, lang)}>{selected.company} →</Link> : <span>{selected.company}</span>}<CompareToggle id={selected.id} name={selected.name} lang={lang} compact /></div></>}
+      {selected && <><Link href={projectHref(selected.id)} prefetch={true}><ProjectCover id={selected.id} name={selected.name} src={selected.image} /></Link><div className="map-project-heading"><h2><Link href={projectHref(selected.id)}>{selected.name}</Link></h2><Score value={selected.score ?? null} zone={selected.zone} unknownCount={selected.unknownCount} lang={lang} /></div><p>{selected.address}</p><div className="actions">{selected.companyId ? <Link href={href(`/companies/${encodeURIComponent(selected.companyId)}`, lang)}>{selected.company} →</Link> : <span>{selected.company}</span>}<CompareToggle id={selected.id} name={selected.name} lang={lang} compact /></div></>}
       <div className="map-other"><h3>{selected ? (lang === "kz" ? "Басқа ЖК" : "Другие ЖК") : (lang === "kz" ? "Тұрғын үй кешендері" : "Жилые комплексы")}</h3>{items.filter(item => item.id !== selectedId).map(item => <button type="button" className="map-result" key={item.id} onClick={() => setSelectedId(item.id)}><ProjectCover id={item.id} name={item.name} src={item.image} transition={false} /><span><strong>{item.name}</strong><small>{item.address}</small>{item.score != null && <span>{item.score === 0 && (item.unknownCount ?? 0) >= 6 ? (lang === "kz" ? "Мәлімет жеткіліксіз" : "Недостаточно данных") : item.score}</span>}{!item.point && !item.geometries.length && <small>{t.noCoordinates}</small>}</span></button>)}{!items.length && <p className="muted">{t.noResults}</p>}</div>
       {!!noCoordinates.length && <p className="muted">{lang === "kz" ? "Координатсыз нысандар" : "Без координат"}: {noCoordinates.length}</p>}{geometryDetails}
-    </aside> : <>{geometryDetails}<div className="map-legend">{items.map(item => <Link key={item.id} href={href(`/projects/${encodeURIComponent(item.id)}`, lang)}>{item.name}</Link>)}</div></>}
+    </aside> : <>{geometryDetails}<div className="map-legend">{items.map(item => <Link key={item.id} href={projectHref(item.id)}>{item.name}</Link>)}</div></>}
   </section>;
 }

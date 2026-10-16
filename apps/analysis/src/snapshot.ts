@@ -4,10 +4,12 @@ import { join } from "node:path";
 import type { AnalysisLimits, AnalysisRequest, PreparedAnalysis } from "../../../packages/analysis-contracts/src/index.js";
 import { getConfig } from "../../../packages/config/src/index.js";
 import type { IdentityInput } from "./identity-contracts.js";
+import type { PageReviewInput } from './page-review-contracts.js';
 
 export type AnalysisSnapshot = { request: AnalysisRequest; prepared: PreparedAnalysis; limits: AnalysisLimits; createdAt: number; expiresAt: number };
 export type IdentitySnapshot = { identity: IdentityInput; limits: AnalysisLimits; createdAt: number; expiresAt: number };
-export type ExecutionSnapshot = AnalysisSnapshot | IdentitySnapshot;
+export type PageReviewSnapshot = { pageReview: Omit<PageReviewInput, 'signal'>; limits: AnalysisLimits; createdAt: number; expiresAt: number };
+export type ExecutionSnapshot = AnalysisSnapshot | IdentitySnapshot | PageReviewSnapshot;
 
 /** A snapshot is an immutable allowlist, never a model-selected filesystem path or DB query. */
 export async function storeSnapshot(snapshot: ExecutionSnapshot): Promise<string> {

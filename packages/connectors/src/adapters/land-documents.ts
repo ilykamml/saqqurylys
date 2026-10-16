@@ -6,7 +6,7 @@ import { decodeText, extractHtml } from "../extraction.js";
 import { parseSourceDate } from "../facts.js";
 import { canonicalJson, canonicalUrl, contentHashes, sha256 } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
-import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpRequestOptions, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceRecord } from "../types.js";
+import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpRequestOptions, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceRecord } from "../types.js";
 
 type LandSourceId = "gov-akimat" | "gosexpertiza" | "hearings" | "ecoportal" | "epsd";
 interface DocumentSource { id: LandSourceId; name: string; root: string; hosts: string[]; login: string }
@@ -21,8 +21,12 @@ const SOURCES: DocumentSource[] = [
 ];
 const DOCUMENT_TYPES = ["text/html", "application/xhtml+xml", "application/pdf", "text/plain", "application/octet-stream", "application/json"];
 const govDocumentSchema = z.object({
-  id: z.union([z.string(), z.number()]), projects: z.string().optional(), title: z.string(), content: z.string().optional(),
-  documentnumber: z.union([z.string(), z.number()]).optional(), created_date: z.string().optional(), updated_date: z.string().optional(),
+  id: z.union([z.string().regex(/^[1-9]\d*$/), z.number().int().positive().safe()]),
+  projects: z.union([z.string(), z.array(z.string())]).nullish().transform((value) =>
+    [...new Set((Array.isArray(value) ? value : [value ?? ""]).flatMap((item) => item.split(";")).map((item) => item.trim()).filter(Boolean))])
+    .pipe(z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/))),
+  title: z.string().min(1), content: z.string().nullish(),
+  documentnumber: z.union([z.string(), z.number()]).nullish(), created_date: z.string().nullish(), updated_date: z.string().nullish(),
   full_text: z.array(z.unknown()).nullish(), other_files: z.array(z.unknown()).nullish(),
 });
 const EXPERTISE_DATE_KINDS: Record<string, string> = {
@@ -113,6 +117,36 @@ function documentRequest(source: DocumentSource, context?: ConnectorContext): Ht
     ...(cookie ? { authentication: { origin: new URL(source.root).origin, headers: { cookie } } } : {}) };
 }
 
+interface GovDocumentSession { cookie?: string; requests: number }
+
+/** One public, origin-scoped session per discovery; never retained in records or adapter state. */
+async function govDocumentPage(url: string, source: DocumentSource, context?: ConnectorContext, session: GovDocumentSession = { requests: 0 }): Promise<HttpResult> {
+  const http = context?.http ?? defaultHttpClient;
+  const origin = new URL(source.root).origin;
+  if (!session.cookie) {
+    session.requests += 1;
+    const handshake = await http.request(`${origin}/api/v1/public/_/c/k6`, { method: "POST", json: {},
+      headers: { "content-type": "application/json" }, allowedHosts: source.hosts,
+      limits: { maxBytes: 64 * 1024, maxRedirects: 0 }, signal: context?.signal });
+    if (handshake.access.status !== "available" || !handshake.document) return { access: handshake.access };
+    if (handshake.document.status !== 204 || validatePublicUrl(handshake.document.url, source.hosts).origin !== origin) {
+      return { access: sourceAccess("needs_user_action", "Публичная инициализация gov.kz не подтверждена; обход ограничений не выполняется.") };
+    }
+    const cookie = /(?:^|,\s*)_gk6=([^;,\s]+)/.exec(handshake.document.headers["set-cookie"] ?? "")?.[1];
+    if (!cookie || cookie.length > 4_096 || /[\u0000-\u0020\u007f]/u.test(cookie)) {
+      return { access: sourceAccess("needs_user_action", "gov.kz не выдал ожидаемую публичную сессию _gk6.") };
+    }
+    session.cookie = cookie;
+  }
+  session.requests += 1;
+  const result = await http.request(url, { ...documentRequest(source, context), acceptedMediaTypes: ["application/json"],
+    headers: { "Accept-Language": "ru" }, authentication: { origin, headers: { cookie: `_gk6=${session.cookie}` } },
+    limits: { maxBytes: 16 * 1024 * 1024, maxRedirects: 0, timeoutMs: 30_000 } });
+  if (!result.document) return result;
+  const headers = Object.fromEntries(Object.entries(result.document.headers).filter(([name]) => name.toLowerCase() !== "set-cookie"));
+  return { ...result, document: { ...result.document, headers } };
+}
+
 function attachIdentity(normalized: NormalizedSourceRecord, record: SourceRecord, content?: { text: string; evidence: Provenance[] }, context: "record" | "publication" = "publication"): void {
   const target = sourceTargetFromRecord(record);
   if (!target) return;
@@ -140,12 +174,15 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
     "Авторские права и персональные данные вложений проверяются отдельно; доступность файла не означает разрешение его публичного показа.",
   ]);
 
-  async function readRecord(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {
+  async function readRecord(record: SourceRecord, context?: ConnectorContext, session: GovDocumentSession = { requests: 0 }): Promise<FetchResult> {
     try { validatePublicUrl(record.url, source.hosts); }
     catch (error) { return { record, access: sourceAccess("error", error instanceof Error ? error.message : "Недопустимый URL документа.") }; }
     const cached = record.document;
+    const nativeApi = source.id === "gov-akimat" && new URL(record.url).pathname.startsWith("/api/v1/public/content-manager/documents");
+    if (!cached && source.id === "gov-akimat" && !nativeApi) session.requests += 1;
     let result = cached ? { access: sourceAccess("available", "Документ прочитан при обнаружении.", { checkedAt: cached.fetchedAt }), document: cached } :
-      await (context?.http ?? defaultHttpClient).request(record.url, documentRequest(source, context));
+      nativeApi ? await govDocumentPage(record.url, source, context, session) :
+        await (context?.http ?? defaultHttpClient).request(record.url, documentRequest(source, context));
     if (result.access.status !== "available" || !result.document) return { ...result, record };
     const blocked = blockedHtml(result.document, source);
     if (blocked) return { access: blocked, record };
@@ -153,11 +190,23 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
       const id = new URL(record.url).pathname.match(/\/documents\/details\/(\d+)\/?$/)?.[1];
       if (id && !extractHtml(decodeText(result.document.body), result.document.url).text) {
         const apiUrl = new URL(`/api/v1/public/content-manager/documents/${id}`, source.root);
-        result = await (context?.http ?? defaultHttpClient).request(apiUrl.href, { ...documentRequest(source, context), headers: { "Accept-Language": "ru" } });
+        result = await govDocumentPage(apiUrl.href, source, context, session);
         if (result.access.status !== "available" || !result.document) return { ...result, record };
+        if (!result.document.contentType.includes("json")) {
+          return { record, access: sourceAccess("error", "GOV.KZ documents вернул ответ без JSON документа.") };
+        }
       }
     }
     const original = result.document;
+    if (source.id === "gov-akimat" && original.contentType.includes("json")) {
+      try {
+        const row = govDocumentSchema.parse(JSON.parse(decodeText(original.body)));
+        const id = new URL(record.url).pathname.match(/\/(?:details\/|documents\/)(\d+)\/?$/)?.[1];
+        if (id && String(row.id) !== id) throw new Error("GOV.KZ returned a different document ID");
+      } catch {
+        return { record, access: sourceAccess("error", "GOV.KZ documents вернул некорректную карточку документа или другой id.") };
+      }
+    }
     const signature = new TextDecoder("ascii").decode(original.body.subarray(0, 5));
     const document = original.contentType === "application/octet-stream" && signature === "%PDF-" ? { ...original, contentType: "application/pdf" } : original;
     if (document.contentType.includes("html")) {
@@ -167,14 +216,18 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
     return { ...result, document, record };
   }
 
-  async function expand(records: SourceRecord[], input: DiscoveryInput, context?: ConnectorContext): Promise<DiscoveryResult> {
+  async function expand(records: SourceRecord[], input: DiscoveryInput, context?: ConnectorContext, session: GovDocumentSession = { requests: 0 }): Promise<DiscoveryResult> {
     const limit = Math.min(5, Math.max(1, Math.trunc(input.limit ?? 5)));
     const output: SourceRecord[] = [];
     const seen = new Set<string>();
     const failures: SourceAccess[] = [];
+    let reservedAttachments = 0;
+    let budgetLimited = false;
     for (const candidate of records.slice(0, limit)) {
       if (output.length >= limit || seen.has(canonicalUrl(candidate.url))) continue;
-      const fetched = await readRecord(candidate, context);
+      // Reserve SPA + native detail acquisition, and keep one slot free so cached cards can be ingested this pass.
+      if (source.id === "gov-akimat" && session.requests + reservedAttachments + 2 >= 12) { budgetLimited = true; break; }
+      const fetched = await readRecord(candidate, context, session);
       if (fetched.access.status !== "available" || !fetched.document) { failures.push(fetched.access); continue; }
       const attachments = fetched.document.contentType.includes("json") && source.id === "gov-akimat" ? govLinks(fetched.document, source) : documentLinks(fetched.document, source);
       seen.add(canonicalUrl(candidate.url));
@@ -183,6 +236,9 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
       for (const link of attachments.links) {
         if (output.length >= limit) break;
         if (seen.has(canonicalUrl(link.url))) continue;
+        // Returned attachment records are fetched by the caller after discovery.
+        if (source.id === "gov-akimat" && session.requests + reservedAttachments + 1 > 12) { budgetLimited = true; break; }
+        if (source.id === "gov-akimat") reservedAttachments += 1;
         seen.add(canonicalUrl(link.url));
         output.push({ externalId: canonicalUrl(link.url), url: link.url, title: link.title || undefined, kind: "document",
           data: { target: input.target ?? null, cadastralNumber: input.externalIds?.cadastralNumber ?? context?.settings?.cadastralNumber ?? null,
@@ -191,7 +247,8 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
     }
     if (!output.length && failures.length) return failedDiscovery(failures[0]!, { ...coverage, limitations: [...coverage.limitations, ...failures.map((failure) => failure.message)] });
     return { access: sourceAccess("available", `Получено карточек и ссылок на документы: ${output.length}.`), records: output,
-      coverage: { ...coverage, limitations: [...coverage.limitations, ...failures.map((failure) => failure.message)] } };
+      coverage: { ...coverage, limitations: [...coverage.limitations, ...failures.map((failure) => failure.message),
+        ...(budgetLimited ? ["Достигнут бюджет acquisition GOV.KZ: часть карточек или приложений не проверена; поиск неполон."] : [])] } };
   }
 
   return {
@@ -223,41 +280,72 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
       const address = input.target?.address;
       const house = address ? /(\d+[а-яa-z]?(?:\/\d+[а-яa-z]?)?)\s*$/iu.exec(address) : null;
       const street = house && address ? address.slice(0, house.index).match(/[\p{L}]{3,}/gu)?.at(-1) : undefined;
-      const queries = input.query ? [input.query] : [input.target?.projectName, street ?? address, input.target?.developerNames?.[0], input.target?.bins?.[0]]
-        .filter((value): value is string => Boolean(value?.trim())).slice(0, 3);
+      const queryValues = source.id === "gov-akimat"
+        ? [input.target?.bins?.[0], input.target?.projectName, street ?? address, input.target?.developerNames?.[0]]
+        : [input.target?.projectName, street ?? address, input.target?.developerNames?.[0], input.target?.bins?.[0]];
+      const queries = input.query ? [input.query.trim()].filter(Boolean) :
+        [...new Set(queryValues.map((value) => value?.trim()).filter((value): value is string => Boolean(value)))].slice(0, 3);
       if (!queries.length) return failedDiscovery(sourceAccess("needs_configuration", "Передайте target с названием, адресом или БИН либо URL опубликованного документа."), coverage);
       const http = context?.http ?? defaultHttpClient;
       const candidates: SourceRecord[] = [];
       const limit = Math.min(5, Math.max(1, Math.trunc(input.limit ?? 5)));
       if (source.id === "gov-akimat") {
-        for (const query of queries) {
-          const url = new URL("/api/v2/search", source.root);
-          url.search = new URLSearchParams({ text: query, page: "1", size: String(limit), content_type: "documents" }).toString();
-          const project = context?.settings?.projects;
-          if (typeof project === "string" && project) url.searchParams.set("projects", project);
-          const result = await http.request(url.href, { ...documentRequest(source, context), acceptedMediaTypes: ["application/json"], headers: { "Accept-Language": "ru" } });
-          if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, coverage);
-          let rows: unknown;
-          try { rows = JSON.parse(decodeText(result.document.body)); }
-          catch { return failedDiscovery(sourceAccess("error", "GOV.KZ search вернул не JSON."), coverage); }
-          if (!Array.isArray(rows)) return failedDiscovery(sourceAccess("error", "GOV.KZ search не вернул массив результатов; ошибка API не является пустой выдачей."), coverage);
-          for (const row of rows.slice(0, limit)) {
-            if (!row || typeof row !== "object" || !("content_item" in row) || !row.content_item || typeof row.content_item !== "object") {
-              return failedDiscovery(sourceAccess("error", "GOV.KZ search вернул запись без читаемого content_item."), coverage);
-            }
-            const item = row.content_item;
-            const id = "id" in item ? item.id : "id" in row ? row.id : undefined;
-            if ((typeof id !== "string" && typeof id !== "number") || !/^\d+$/.test(String(id))) return failedDiscovery(sourceAccess("error", "GOV.KZ search не указал идентификатор документа."), coverage);
-            const slug = "projects" in item && typeof item.projects === "string" ? item.projects : typeof project === "string" ? project : undefined;
-            if (!slug || !/^[\w-]+$/.test(slug)) return failedDiscovery(sourceAccess("error", "GOV.KZ search не указал читаемый projects для документа."), coverage);
-            const documentUrl = new URL(`/org/${slug}/documents/details/${id}?lang=ru`, source.root).href;
-            candidates.push({ externalId: canonicalUrl(documentUrl), url: documentUrl, kind: "official_notice",
-              title: "title" in item && typeof item.title === "string" ? item.title : undefined,
-              data: { target: input.target ?? null, discoveredOn: url.href, query, cadastralNumber: input.externalIds?.cadastralNumber ?? context?.settings?.cadastralNumber ?? null } });
-          }
-          if (candidates.length >= limit) break;
+        const project = context?.settings?.projects;
+        if (project !== undefined && (typeof project !== "string" || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(project))) {
+          return failedDiscovery(sourceAccess("error", "projects должен быть точным идентификатором органа gov.kz."), coverage);
         }
-        return expand(candidates, input, context);
+        const seen = new Set<string>();
+        const session: GovDocumentSession = { requests: 0 };
+        const completedFilters = new Set<string>();
+        const limitations = [...coverage.limitations,
+          "Проверяются только целевые фильтры title/content, не более двух страниц по пять строк на фильтр и шести API-страниц всего; пустая выборка не доказывает отсутствие документов во всех органах или приложениях."];
+        let incomplete = false;
+        // First visit every title/content alternative before spending requests on second pages.
+        search: for (let page = 1; page <= 2; page += 1) {
+          for (const query of queries) {
+            for (const field of ["title", "content"] as const) {
+              const filter = `${field}:${query}`;
+              if (completedFilters.has(filter)) continue;
+              // Bootstrap + six targeted pages leave five of the collector's twelve requests for acquisition.
+              if (session.requests >= 7) { incomplete = true; break search; }
+              const url = new URL("/api/v1/public/content-manager/documents", source.root);
+              url.search = new URLSearchParams({ [field]: `contains:${query}`, page: String(page), size: "5", "sort-by": "created_date:DESC" }).toString();
+              if (typeof project === "string") url.searchParams.set("projects", project);
+              const result = await govDocumentPage(url.href, source, context, session);
+              if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, { ...coverage, limitations });
+              let rows: unknown;
+              try { rows = JSON.parse(decodeText(result.document.body)); }
+              catch { return failedDiscovery(sourceAccess("error", "GOV.KZ documents вернул не JSON."), { ...coverage, limitations }); }
+              if (!Array.isArray(rows) || rows.length > 5) {
+                return failedDiscovery(sourceAccess("error", "GOV.KZ documents не вернул ограниченный массив документов; ошибка API не является пустой выдачей."), { ...coverage, limitations });
+              }
+              for (const [index, value] of rows.entries()) {
+                const parsed = govDocumentSchema.safeParse(value);
+                if (!parsed.success || !parsed.data.projects.length || typeof project === "string" && !parsed.data.projects.includes(project)) {
+                  return failedDiscovery(sourceAccess("error", "GOV.KZ documents вернул запись без читаемых id/title/projects либо вне выбранного органа."), { ...coverage, limitations });
+                }
+                const row = parsed.data;
+                const id = String(row.id);
+                if (seen.has(id)) continue;
+                seen.add(id);
+                const slug = typeof project === "string" ? project : row.projects[0]!;
+                const documentUrl = new URL(`/org/${slug}/documents/details/${id}?lang=ru`, source.root).href;
+                candidates.push({ externalId: canonicalUrl(documentUrl), url: documentUrl, kind: "official_notice", title: row.title,
+                  data: { target: input.target ?? null, discoveredOn: url.href, query, discoveryLocator: `json:$[${index}]`,
+                    cadastralNumber: input.externalIds?.cadastralNumber ?? context?.settings?.cadastralNumber ?? null } });
+                if (candidates.length >= limit) { incomplete = true; break search; }
+              }
+              if (rows.length < 5) completedFilters.add(filter);
+              if (page === 2 && rows.length === 5) incomplete = true;
+            }
+          }
+        }
+        if (incomplete) limitations.push("Достигнут лимит карточек или страниц GOV.KZ; целевой поиск неполон, дальнейшие результаты не проверены.");
+        const expanded = await expand(candidates, input, context, session);
+        return { ...expanded, access: expanded.access.status === "available" ? sourceAccess("available", candidates.length
+          ? `Получено карточек и ссылок на документы: ${expanded.records.length}; поиск ограничен целевыми фильтрами.`
+          : "В проверенных целевых фильтрах GOV.KZ совпадений нет; отсутствие документов в других органах, полях или приложениях не установлено.") : expanded.access,
+          coverage: { ...coverage, limitations: [...limitations, ...expanded.coverage.limitations.filter((value) => !coverage.limitations.includes(value))] } };
       }
       if (source.id === "hearings" || source.id === "ecoportal") {
         for (const [index, query] of queries.entries()) {
@@ -374,7 +462,8 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
         const provenance: Provenance = { sourceUrl: fetched.document.url, locator: "json:$.content" };
         normalized.provenance = [provenance];
         const facts: Record<string, unknown> = { documentId: String(row.id) };
-        if (row.projects && /^[a-z\d-]{1,100}$/iu.test(row.projects)) facts.institutionCode = row.projects;
+        if (row.projects.length === 1) facts.institutionCode = row.projects[0];
+        else if (row.projects.length > 1) facts.institutionCodes = row.projects;
         const number = institutionalValue(typeof row.documentnumber === "number" ? String(row.documentnumber) : row.documentnumber);
         if (number) facts.documentNumber = number;
         for (const key of ["created_date", "updated_date"] as const) {

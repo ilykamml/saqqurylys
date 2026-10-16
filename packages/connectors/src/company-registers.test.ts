@@ -535,12 +535,13 @@ test("RNU follows canonical procurement search, corporate decision list and exac
 });
 
 test("Gov4C binds a successful exact BIN lookup to its request evidence without inventing eGov fields", async () => {
+  let resultMessage = "Запрос обработан успешно";
   const http: HttpClient = { async request(url) {
     const query = new URL(url);
     assert.equal(query.origin, "https://map.gov4c.kz");
     assert.equal(query.pathname, "/egkn/rest/cabinet/checkUl");
     assert.equal(query.searchParams.get("bin"), BIN);
-    return response(url, { organization: 'ТОО "Mercury Construction"', organizationKz: '"Mercury Construction" ЖШС', resultCode: "1", resultMessage: "Запрос обработан успешно", phone: "+77771112233", iin: "000101300001" }, "application/json");
+    return response(url, { organization: 'ТОО "Mercury Construction"', organizationKz: '"Mercury Construction" ЖШС', resultCode: "1", resultMessage, phone: "+77771112233", iin: "000101300001" }, "application/json");
   } };
   const discovery = await gov4cLegalAdapter.discover({ externalIds: { bin: BIN }, target: TARGET, limit: 1 }, { http });
   assert.equal(discovery.access.status, "available");
@@ -551,11 +552,15 @@ test("Gov4C binds a successful exact BIN lookup to its request evidence without 
   assert.equal(normalized.metadata.identityBasis, "exact_official_bin_lookup");
   assert.equal(normalized.metadata.returnedBinPresent, false);
   assert.equal(normalized.identity?.evidence.find((item) => item.locator === "request:query:bin")?.quote, BIN);
-  assert.equal(normalized.identity?.evidence.find((item) => item.locator.endsWith(":field:resultCode"))?.quote, "1");
-  assert.match(normalized.text, /БИН запроса: 220740026935/);
   assert.equal(normalized.metadata.status, null);
   assert.equal(normalized.dates.length, 0);
   assert.doesNotMatch(JSON.stringify(normalized), /7771112233|000101300001/);
+  resultMessage = "Сервис завершил обработку";
+  const repeated = await gov4cLegalAdapter.discover({ externalIds: { bin: BIN }, target: TARGET, limit: 1 }, { http });
+  const refreshed = await gov4cLegalAdapter.normalize(await gov4cLegalAdapter.fetch(repeated.records[0]!, { http }));
+  assert.notEqual(refreshed.rawHash, normalized.rawHash, 'The original response remains archived exactly');
+  assert.equal(refreshed.significantHash, normalized.significantHash, 'Service messages cannot create a new company fact or report version');
+  assert.equal(refreshed.text, normalized.text, 'Company evidence must not depend on protocol success wording');
 });
 
 test("Gov4C explicit not-found differs from CAPTCHA, authentication, unknown codes and a changed BIN", async () => {

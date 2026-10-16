@@ -329,6 +329,7 @@ export async function enrichInstitutionPhotos(places: readonly Institution[], co
       const name = GENERIC.test(place.name) ? place.category === "school" ? "школа" : "больница" : place.name.replace(/^[^«"]*[«"]/u, "").slice(0, 160);
       const query = `${cityAliases(city)[0] ?? city} "${address.street}" "${address.house}" ${name} официальный сайт`;
       for (const provider of PUBLIC_WEB_SEARCH_PROVIDERS) {
+        if (provider === "google-web") continue; // This optional photo collector intentionally has no browser permission/context.
         if (signal.aborted || requests >= MAX_REQUESTS) break;
         if (disabled.has(provider)) continue;
         const search = await searchIndex(provider, query, scoped);

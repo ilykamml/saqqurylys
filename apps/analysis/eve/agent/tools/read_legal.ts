@@ -8,7 +8,7 @@ export default defineTool({
   inputSchema: z.object({ query: z.string().min(1).max(500), applicableAt: z.string().min(4).max(40), expandChunkId: z.string().max(240).nullable() }).strict(),
   async execute(input, ctx) {
     const snapshot = await authenticatedSnapshot(ctx.session.auth.current?.attributes);
-    if ("identity" in snapshot) throw new Error("Identity matching has no legal-read tools");
+    if ("identity" in snapshot || "pageReview" in snapshot) throw new Error("This operation has no legal-read tools");
     chargeToolRead(snapshot, 0);
     const context = snapshot.prepared.context;
     const dates = context.sourceVersions.flatMap((version) => [version.eventAt, version.issuedAt].filter((date): date is string => date !== null));

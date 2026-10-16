@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { deriveVerifiedOfferFactors } from "../../analysis-contracts/src/offer-factors.js";
 import { krishaProjectsAdapter } from "./adapters/krisha-projects.js";
 import { sha256 } from "./hash.js";
-import type { HttpClient, HttpRequestOptions, HttpResult, SourceTarget } from "./types.js";
+import type { HttpClient, HttpRequestOptions, HttpResult, NormalizedSourceRecord, Provenance, SourceTarget } from "./types.js";
 
 const FETCHED_AT = "2026-10-16T10:00:00.000Z";
 const ORIGIN = "https://krisha.kz";
@@ -21,9 +22,9 @@ const URLS: Record<string, string> = {
 };
 
 // Reduced, authored fixtures of the observed public native shapes recorded in
-// .omp/research/muztau-residential-sources/search-protocol.json. Real IDs, names,
-// coordinates, document wording and sample URLs are retained; surrounding markup,
-// photo dimensions and unrelated advertising text are fixture content, not a saved page.
+// .omp/research/muztau-residential-sources/search-protocol.json and immutable
+// material-10f2a0ee144612e2c691d6ea52ffee9b (native fields and parameter/sidebar text).
+// Surrounding markup, photo dimensions and advertising text are fixture content.
 const NATIVE_CARDS: Record<string, Record<string, unknown>> = {
   "20173115": {
     id: 20173115, name: "Muztau", region: "Усть-Каменогорск", address: "Усть-Каменогорск, ул. Казыбек би, 1/3",
@@ -33,7 +34,14 @@ const NATIVE_CARDS: Record<string, Record<string, unknown>> = {
       { src: "https://krisha-photos.kcdn.online/complex/09/def594af4db5ae5a6da1b37d99523d3cfae529/photo.jpeg", w: 1500, h: 1000 },
     ],
     layoutsPhotos: [{ src: "https://krisha-photos.kcdn.online/webp/42/42313496-fef2-4d80-bb78-472a2b0cbe97/1-750x470.jpg", w: "750", h: "470" }],
-    layouts: [{ rooms: 1, square: 46.84, price: 19672800 }],
+    layouts: [
+      { rooms: 4, square: 143.57, price: 60299400 }, { rooms: 4, square: 114.8, price: 48216000 },
+      { rooms: 3, square: 113.16, price: 47527200 }, { rooms: 3, square: 98.49, price: 41365800 },
+      { rooms: 3, square: 98.35, price: 41307000 }, { rooms: 3, square: 98.13, price: 41214600 },
+      { rooms: 2, square: 73.94, price: 31054800 }, { rooms: 2, square: 58.68, price: 24645600 },
+      { rooms: 2, square: 55.84, price: 23452800 }, { rooms: 2, square: 52.31, price: 21970200 },
+      { rooms: 1, square: 46.84, price: 19672800 },
+    ],
     description: "ADVERTISING ONLY: buy today! Sales office +7 777 000 00 00. Literal }; braces and \\\"quotes\\\" stay inside JSON.",
   },
   "14255317": {
@@ -57,6 +65,33 @@ const DOCUMENTS: Record<string, DocumentsFixture> = {
   "14255317": { title: "Есть документы на ЖК", text: "У застройщика присутствуют разрешительные документы в сфере долевого участия и жилищном строительстве на базе местного исполнительного органа", items: ["Разрешение МИО: KZ25PDD00004205 от 07.10.2026"] },
   "14199791": { title: "Есть документы на ЖК", text: "ЖК уже сдан в эксплуатацию — у застройщика есть все нужные документы на строительство", items: [] },
 };
+interface ParameterFixture { key: string; label: string; value: string }
+const PARAMETERS: ParameterFixture[] = [
+  { key: "housingClass", label: "Класс жилья", value: "бизнес" },
+  { key: "count.of.floors", label: "Этажность", value: "9 этажей" },
+  { key: "ceilings.height", label: "Высота потолков", value: "3 м" },
+  { key: "home.type", label: "Тип дома", value: "кирпичный" },
+  { key: "facing.type", label: "Отделка", value: "предчистовая" },
+  { key: "count.of.apartments", label: "Количество квартир", value: "85" },
+  { key: "parking", label: "Паркинг", value: "подземный" },
+  { key: "heating", label: "Отопление", value: "центральное" },
+  { key: "lifts", label: "Лифт", value: "пассажирский" },
+];
+interface CardDomOptions { parameters?: ParameterFixture[]; completion?: string | null; extraHtml?: string; descriptionHtml?: string }
+interface ProjectedDomFact { key?: string; label: string; value: string; provenance: Provenance[] }
+interface ProjectedRange { min: number; max: number; unit: string; sampleCount: number; provenance: Provenance[] }
+interface ProjectedFacts {
+  parameters?: ProjectedDomFact[];
+  completion?: ProjectedDomFact;
+  layouts?: { sourceRowCount: number; square?: ProjectedRange; rooms?: ProjectedRange; price?: ProjectedRange };
+  documents: { sourceBadge: string | null; sourceItems: string[] };
+  paymentOffer?: { quote: string; provenance: Provenance };
+}
+function projectedFacts(normalized: NormalizedSourceRecord): ProjectedFacts {
+  const projection = normalized.metadata.publicProjection;
+  assert.ok(projection && typeof projection === "object" && "text" in projection && typeof projection.text === "string");
+  return JSON.parse(projection.text) as ProjectedFacts;
+}
 
 function received(url: string, body: string, contentType = "text/html"): HttpResult {
   return { access: { status: "available", message: "Received native response", checkedAt: FETCHED_AT, httpStatus: 200 }, document: {
@@ -76,12 +111,27 @@ function nativeSearch(entry = CATALOG[0]!, options: { city?: string; url?: strin
       <a class="complex-card__main-block" data-complex-id="${options.linkId ?? cardId}" href="${htmlAttribute(new URL(url).pathname)}" target="_blank"><h2>${entry.value}</h2></a>
     </div></div>`;
 }
-function nativeCard(value: Record<string, unknown>, url: string, docs: DocumentsFixture = DOCUMENTS[String(value.id)] ?? DOCUMENTS["20173115"]!): string {
+function parameterMarkup(parameters: ParameterFixture[]): string {
+  return `<div class="complex-parameters">${parameters.map(parameter => `<dl class="complex-parameters__block">
+    <dt class="complex-parameters__block-title" data-name="${htmlAttribute(parameter.key)}">${htmlAttribute(parameter.label)}</dt>
+    <dd class="complex-parameters__block-text">${htmlAttribute(parameter.value)}</dd></dl>`).join("")}</div>`;
+}
+function completionMarkup(value: string): string {
+  return `<div class="complex__sidebar-info" data-name="deadline"><div class="complex__sidebar-info-label">
+    <span class="complex__sidebar-info-title">Срок сдачи</span></div><p class="complex__sidebar-info-text">${htmlAttribute(value)}</p></div>`;
+}
+function nativeCard(value: Record<string, unknown>, url: string, docs: DocumentsFixture = DOCUMENTS[String(value.id)] ?? DOCUMENTS["20173115"]!, options: CardDomOptions = {}): string {
+  const parameters = options.parameters ?? (value.id === 20173115 ? PARAMETERS : []);
+  const completion = options.completion === undefined ? (value.id === 20173115 ? "II квартал 2026 г." : null) : options.completion;
   return `<html><head><link rel="canonical" href="${htmlAttribute(url)}"></head><body>
     <script>window.data = ${JSON.stringify({ complex: value, unrelated: { literal: "a } is not the end of the object; neither is an escaped \\\" quote" } })};
       globalThis.__krishaForeignCodeExecuted = true;</script>
     <div class="complex-docs"><div class="complex-docs__title">${docs.title}</div><div class="complex-docs__text">${docs.text}</div>
       <ul>${docs.items.map(item => `<li class="complex-docs__list-item">${item}</li>`).join("")}</ul></div>
+    <div class="offer__content">${parameterMarkup(parameters)}${options.descriptionHtml === undefined ? "" :
+      `<div class="offer__description"><div class="text"><div class="a-text complex-text">${options.descriptionHtml}</div></div></div>`}</div>
+    <div class="offer__sidebar"><div class="complex__short-description">${completion ? completionMarkup(completion) : ""}</div></div>
+    ${options.extraHtml ?? ""}
     <aside>Unrelated promotion and contact +7 777 000 00 00</aside></body></html>`;
 }
 
@@ -118,6 +168,14 @@ function fixture(options: FixtureOptions = {}) {
 }
 function target(entry = CATALOG[0]!): SourceTarget {
   return { projectId: `internal-project-${entry.id}`, projectName: `ЖК «${entry.value.toUpperCase()}»`, city: "Өскемен", address: "Официальный ранее установленный адрес, 7" };
+}
+async function normalizeCard(cardHtml: string): Promise<NormalizedSourceRecord> {
+  const protocol = fixture({ cardHtml });
+  const discovered = await krishaProjectsAdapter.discover({ target: target() }, { http: protocol.http });
+  assert.equal(discovered.access.status, "available");
+  const fetched = await krishaProjectsAdapter.fetch(discovered.records[0]!, { http: protocol.http });
+  assert.equal(fetched.access.status, "available");
+  return krishaProjectsAdapter.normalize(fetched);
 }
 
 test("Krisha discovers an ordinary name and city without a URL and follows native IDs, not a guessed slug", async () => {
@@ -183,11 +241,11 @@ test("Krisha discovers an ordinary name and city without a URL and follows nativ
   const facts = JSON.parse(projection.text) as Record<string, unknown>;
   assert.equal(facts.nativeId, 20173115);
   assert.equal(facts.priceSquareFrom, 420000);
-  assert.deepEqual(facts.documents, { sourceBadge: "Нет документов на ЖК", sourceItems: [], independentLegalVerification: false });
+  assert.deepEqual(facts.documents, { sourceBadge: "Нет документов на ЖК", sourceItems: [] });
   assert.equal(facts.description, undefined);
   assert.equal(facts.photos, undefined);
   assert.equal(normalized.metadata.rawPublicDisplay, false);
-  assert.equal(normalized.metadata.independentLegalVerification, false);
+  assert.equal(Object.hasOwn(normalized.metadata, "independentLegalVerification"), false);
   assert.doesNotMatch(normalized.text, /разрешени[ея]\s+не\s+выдан|незаконн/iu, "A source badge is not turned into an independent legal conclusion");
 });
 
@@ -232,9 +290,11 @@ test("observed Viva Park and Park Line shapes retain document attribution withou
     const reported = normalized.metadata.sourceReported as { documents: DocumentsFixture };
     assert.deepEqual(reported.documents, DOCUMENTS[id]);
     const projection = normalized.metadata.publicProjection as { text: string; provenance: { locator: string; quote?: string }[] };
-    const facts = JSON.parse(projection.text) as { documents: { sourceItems: string[]; independentLegalVerification: boolean } };
+    const facts = JSON.parse(projection.text) as ProjectedFacts;
     assert.deepEqual(facts.documents.sourceItems, DOCUMENTS[id]!.items);
-    assert.equal(facts.documents.independentLegalVerification, false);
+    assert.equal(facts.parameters, undefined);
+    assert.equal(facts.completion, undefined);
+    assert.equal(facts.layouts, undefined);
     assert.equal(projection.provenance.some(item => item.locator.includes("complex-docs__text")), false);
     assert.deepEqual(normalized.dates, [], "A displayed permit date is not silently promoted into an official permit event");
     assert.equal(normalized.metadata.officialPermit, undefined);
@@ -242,7 +302,7 @@ test("observed Viva Park and Park Line shapes retain document attribution withou
       assert.match(projection.text, /KZ25PDD00004205/u);
       assert.ok(normalized.provenance.some(item => item.locator.includes("complex-docs__list-item") && item.quote?.includes("07.10.2026")));
       assert.ok(projection.provenance.some(item => item.locator.includes("complex-docs__list-item") && item.quote?.includes("KZ25PDD00004205")), "Published document numbers retain their native DOM citation");
-      assert.match(normalized.text, /Реквизиты по Krisha \(не самостоятельная юридическая проверка\)/u);
+      assert.ok(normalized.text.includes(DOCUMENTS[id]!.items[0]!));
     } else {
       assert.match(reported.documents.text, /есть все нужные документы/u);
       assert.doesNotMatch(projection.text, /есть все нужные документы/u, "The publisher's legal assurance stays in sourceReported, not the factual projection");
@@ -419,4 +479,205 @@ test("hashes preserve native fact changes but ignore unrelated page boilerplate"
   assert.notEqual(first.normalizedHash, changedPrice.normalizedHash);
   assert.notEqual(first.significantHash, changedPrice.significantHash);
   assert.equal(protocol.requests.length, 4);
+});
+
+test("native MUZTAU structural facts retain their source labels, values and DOM citations with bounded layout ranges", async () => {
+  const normalized = await normalizeCard(nativeCard(NATIVE_CARDS["20173115"]!, URLS["20173115"]!));
+  const facts = projectedFacts(normalized);
+  assert.deepEqual(facts.parameters?.map(({ key, label, value }) => ({ key, label, value })), PARAMETERS);
+  for (const fact of facts.parameters ?? []) {
+    assert.deepEqual(fact.provenance.map(entry => entry.quote), [fact.label, fact.value]);
+    assert.ok(fact.provenance.every(entry => entry.sourceUrl === URLS["20173115"] && entry.locator.includes(".offer__content > .complex-parameters") && entry.locator.includes(`dt[data-name="${fact.key}"]`)));
+    assert.ok(normalized.text.includes(fact.label) && normalized.text.includes(fact.value));
+  }
+  assert.equal(facts.completion?.label, "Срок сдачи");
+  assert.equal(facts.completion?.value, "II квартал 2026 г.");
+  assert.deepEqual(normalized.dates.map(({ kind, value, precision, provenance }) => ({ kind, value, precision, quote: provenance.quote })), [
+    { kind: "planned_completion", value: "2026-Q2", precision: "quarter", quote: "II квартал 2026 г." },
+  ]);
+  assert.ok(normalized.dates[0]!.provenance.locator.includes(".offer__sidebar .complex__short-description"));
+  assert.equal(facts.layouts?.sourceRowCount, 11);
+  for (const [key, min, max, unit] of [["square", 46.84, 143.57, "m2"], ["rooms", 1, 4, "room"], ["price", 19672800, 60299400, "KZT"]] as const) {
+    const range: NonNullable<typeof facts.layouts>["square"] = facts.layouts?.[key];
+    assert.ok(range);
+    assert.deepEqual({ min: range.min, max: range.max, unit: range.unit, sampleCount: range.sampleCount }, { min, max, unit, sampleCount: 11 });
+    assert.equal(range.provenance.length, 2);
+    for (const citation of range.provenance) {
+      assert.ok(normalized.provenance.some(entry => entry.locator === citation.locator && entry.quote === citation.quote));
+      assert.ok(citation.locator.startsWith("json:window.data.complex.layouts[") && citation.locator.endsWith(`.${key}`));
+    }
+  }
+  assert.equal(Array.isArray(facts.layouts), false, "Only bounded numeric summaries are publishable, not the native layouts dump");
+  assert.deepEqual(normalized.participants, [], "An aggregator's developer mention is not an established company identity");
+  assert.equal(normalized.metadata.sourceDomainStatus, "aggregator_not_official");
+});
+
+test("missing and malformed DOM facts have no invented defaults and a floor range stays source text", async () => {
+  const absent = await normalizeCard(nativeCard({ ...NATIVE_CARDS["20173115"], layouts: undefined }, URLS["20173115"]!, undefined, { parameters: [], completion: null }));
+  const absentFacts = projectedFacts(absent);
+  assert.equal(absentFacts.parameters, undefined);
+  assert.equal(absentFacts.completion, undefined);
+  assert.equal(absentFacts.layouts, undefined);
+  assert.deepEqual(absent.dates, []);
+  const parameters: ParameterFixture[] = [
+    { key: "count.of.floors", label: "Этажность", value: "9–12 этажей" },
+    { key: "housingClass", label: "Класс жилья", value: "" },
+    { key: "ceilings.height", label: "", value: "3 м" },
+    { key: "home.type", label: "Тип дома", value: "кирпичный" },
+    { key: "home.type", label: "Тип дома", value: "монолитный" },
+    { key: "unsupported-field", label: "Посторонний текст", value: "999" },
+  ];
+  const malformed = await normalizeCard(nativeCard(NATIVE_CARDS["20173115"]!, URLS["20173115"]!, undefined, { parameters, completion: "II квартал 2026 г. — IV квартал 2027 г." }));
+  const facts = projectedFacts(malformed);
+  assert.deepEqual(facts.parameters?.map(({ key, label, value }) => ({ key, label, value })), [parameters[0]]);
+  assert.equal(facts.completion?.value, "II квартал 2026 г. — IV квартал 2027 г.");
+  assert.deepEqual(malformed.dates, [], "A range is not one guessed completion quarter");
+  const brokenPair = nativeCard(NATIVE_CARDS["20173115"]!, URLS["20173115"]!, undefined, { parameters: [], completion: null })
+    .replace('<div class="complex-parameters"></div>', `<div class="complex-parameters">
+      <dl class="complex-parameters__block"><dt data-name="parking">Паркинг</dt></dl>
+      <dl class="complex-parameters__block"><dt data-name="lifts">Лифт</dt><dd class="complex-parameters__block-text">пассажирский</dd><dd class="complex-parameters__block-text">грузовой</dd></dl></div>`);
+  assert.equal(projectedFacts(await normalizeCard(brokenPair)).parameters, undefined);
+});
+
+test("completion quarters remain raw when malformed or ambiguous sidebar blocks cannot identify one value", async t => {
+  for (const completion of ["II квартал2026г.", "III кв.2027", "после 2026 года", "V квартал 2026 г.", "II квартал 20260 г."]) await t.test(completion, async () => {
+    const normalized = await normalizeCard(nativeCard(NATIVE_CARDS["20173115"]!, URLS["20173115"]!, undefined, { completion }));
+    assert.equal(projectedFacts(normalized).completion?.value, completion);
+    assert.deepEqual(normalized.dates.map(date => [date.value, date.precision]), completion === "II квартал2026г." ? [["2026-Q2", "quarter"]] : completion === "III кв.2027" ? [["2027-Q3", "quarter"]] : []);
+  });
+  const duplicate = nativeCard(NATIVE_CARDS["20173115"]!, URLS["20173115"]!)
+    .replace(completionMarkup("II квартал 2026 г."), completionMarkup("II квартал 2026 г.") + completionMarkup("IV квартал 2027 г."));
+  const normalized = await normalizeCard(duplicate);
+  assert.equal(projectedFacts(normalized).completion, undefined);
+  assert.deepEqual(normalized.dates, []);
+});
+
+test("layout metrics use only actual finite positive numeric source fields, never strings or derived prices", async () => {
+  const layouts = [null, "46.84", [], {}, { square: "46.84", rooms: "1", price: "19672800", priceRange: "от 19 672 800 ₸" },
+    { square: -1, rooms: 1.5, price: 0 }, { square: 52.31 }, { rooms: 2 }, { price: 21970200 }];
+  const normalized = await normalizeCard(nativeCard({ ...NATIVE_CARDS["20173115"], layouts }, URLS["20173115"]!));
+  const facts = projectedFacts(normalized);
+  for (const [key, value] of [["square", 52.31], ["rooms", 2], ["price", 21970200]] as const) {
+    const range = facts.layouts?.[key];
+    assert.ok(range);
+    assert.deepEqual([range.min, range.max, range.sampleCount, range.provenance.length], [value, value, 1, 1]);
+  }
+  const noMetrics = await normalizeCard(nativeCard({ ...NATIVE_CARDS["20173115"], layouts: layouts.slice(0, 6) }, URLS["20173115"]!));
+  assert.equal(projectedFacts(noMetrics).layouts, undefined);
+});
+
+test("portfolio, nearby cards, sidebar lookalikes and secondary adverts cannot supply this project's native facts", async () => {
+  const unrelated = `<section class="portfolio"><h2>Другой ЖК</h2>${parameterMarkup([{ key: "count.of.floors", label: "Этажность", value: "99 этажей" }])}
+    <div class="complex__short-description">${completionMarkup("IV квартал 2035 г.")}</div></section>
+    <div class="complex-card">${parameterMarkup([{ key: "parking", label: "Паркинг", value: "чужой" }])}</div>`;
+  const native = { ...NATIVE_CARDS["20173115"], secondary: { sell: { adverts: [{ rooms: 20, square: 9999, price: 1, phone: "+7 777 000 00 00" }] } } };
+  const normalized = await normalizeCard(nativeCard(native, URLS["20173115"]!, undefined, { extraHtml: unrelated }));
+  const facts = projectedFacts(normalized);
+  assert.deepEqual(facts.parameters?.map(({ key, label, value }) => ({ key, label, value })), PARAMETERS);
+  assert.equal(facts.completion?.value, "II квартал 2026 г.");
+  assert.deepEqual([facts.layouts?.square?.min, facts.layouts?.square?.max], [46.84, 143.57]);
+  assert.doesNotMatch(normalized.text, /99 этажей|2035|чужой|9999|777 000/u);
+  const absent = await normalizeCard(nativeCard({ ...native, layouts: [] }, URLS["20173115"]!, undefined, { parameters: [], completion: null, extraHtml: unrelated }));
+  assert.equal(projectedFacts(absent).parameters, undefined);
+  assert.equal(projectedFacts(absent).completion, undefined);
+  assert.equal(projectedFacts(absent).layouts, undefined);
+});
+
+test("each source parameter, its source label, the completion quarter and interior layout edits affect both version hashes", async () => {
+  const original = NATIVE_CARDS["20173115"]!;
+  // This authored fixture defines only numeric layout metrics; it is not an unchecked source response.
+  const layouts = original.layouts as Record<string, number>[];
+  const first = await normalizeCard(nativeCard(original, URLS["20173115"]!));
+  const changes = [
+    ...PARAMETERS.map(parameter => nativeCard(original, URLS["20173115"]!, undefined, { parameters: PARAMETERS.map(value => value.key === parameter.key ? { ...value, value: `${value.value} (обновлено источником)` } : value) })),
+    nativeCard(original, URLS["20173115"]!, undefined, { parameters: PARAMETERS.map((value, index) => index ? value : { ...value, label: "Класс жилого комплекса" }) }),
+    nativeCard(original, URLS["20173115"]!, undefined, { completion: "III квартал 2026 г." }),
+    ...(["square", "rooms", "price"] as const).map(key => nativeCard({ ...original, layouts: layouts.map((value, index) => index === 4 ? { ...value, [key]: value[key]! + (key === "rooms" ? 1 : 0.1) } : value) }, URLS["20173115"]!)),
+  ];
+  for (const cardHtml of changes) {
+    const changed = await normalizeCard(cardHtml);
+    assert.notEqual(first.normalizedHash, changed.normalizedHash);
+    assert.notEqual(first.significantHash, changed.significantHash);
+  }
+  const unrelated = await normalizeCard(nativeCard(original, URLS["20173115"]!, undefined, { extraHtml: `<footer>${parameterMarkup([{ key: "heating", label: "Отопление", value: "чужое" }])}</footer>` }));
+  assert.notEqual(first.rawHash, unrelated.rawHash);
+  assert.equal(first.normalizedHash, unrelated.normalizedHash);
+  assert.equal(first.significantHash, unrelated.significantHash);
+});
+
+// Literal commercial sentence observed in the live native Easton DOM, not a seeded input.
+const NATIVE_PAYMENT_QUOTE = "При первоначальном взносе от 50% можно зафиксировать квартиру и её стоимость, а оставшуюся сумму не оплачивать ежемесячно — после сдачи объекта оформить ипотеку на остаток платежа.";
+function paymentFactors(normalized: NormalizedSourceRecord) {
+  const projection = normalized.metadata.publicProjection as { text: string };
+  // ingest.ts deliberately maps a native Krisha project record to an advertisement material.
+  return deriveVerifiedOfferFactors({ materialKind: "advertisement", projectStage: normalized.project!.stage,
+    bindingVerified: normalized.identity?.status === "matched", scope: { projectId: target().projectId!, partIds: [], companyBins: [] },
+    fragments: [{ id: "native-payment-fragment", materialId: "native-payment-material", sourceVersionId: normalized.rawHash,
+      text: projection.text, locator: "publicProjection", extractionVersion: normalized.parserVersion }] });
+}
+
+test("native current payment advertising survives factual projection with an exact owned-DOM citation", async () => {
+  const descriptionHtml = `<p>Прочий рекламный текст. Отдел продаж +7 777 000 00 00.</p><p>Способы покупок</p><p>${NATIVE_PAYMENT_QUOTE}</p>`;
+  const original = { ...NATIVE_CARDS["20173115"], isPublished: true, isSalesCompleted: false };
+  const html = nativeCard(original, URLS["20173115"]!, undefined, { descriptionHtml });
+  const normalized = await normalizeCard(html);
+  assert.equal(normalized.rawHash, sha256(new TextEncoder().encode(html)));
+  assert.equal(normalized.kind, "project", "Native project classification and image/ingest consumers remain unchanged");
+  assert.equal(normalized.project?.stage, "construction");
+  const offer = projectedFacts(normalized).paymentOffer;
+  assert.ok(offer);
+  assert.equal(offer.quote, NATIVE_PAYMENT_QUOTE);
+  assert.equal(offer.provenance.sourceUrl, URLS["20173115"]);
+  assert.match(offer.provenance.locator, /^html:\.offer__content > \.offer__description > \.text\/text:offset:\d+-\d+$/u);
+  const offsets = offer.provenance.locator.match(/offset:(\d+)-(\d+)$/u)!;
+  const reported = normalized.metadata.sourceReported;
+  assert.ok(reported && typeof reported === "object" && "advertisingDescription" in reported);
+  const description = reported.advertisingDescription;
+  assert.ok(description && typeof description === "object" && "text" in description && typeof description.text === "string");
+  assert.equal(description.text.slice(Number(offsets[1]), Number(offsets[2])), NATIVE_PAYMENT_QUOTE);
+  assert.ok(normalized.provenance.some(entry => entry.locator === offer.provenance.locator && entry.quote === NATIVE_PAYMENT_QUOTE));
+  const projection = normalized.metadata.publicProjection as { text: string; kind: string; provenance: Provenance[] };
+  assert.equal(projection.kind, "facts");
+  assert.equal(normalized.metadata.rawPublicDisplay, false);
+  assert.doesNotMatch(projection.text, /Прочий рекламный|Отдел продаж|777 000/u);
+  assert.ok(projection.provenance.every(entry => !entry.quote?.includes("Отдел продаж")));
+  const factors = paymentFactors(normalized);
+  assert.deepEqual(factors.map(factor => factor.factor).sort(), ["R2", "R3"]);
+  for (const citation of factors.find(factor => factor.factor === "R2")!.evidence) {
+    assert.equal(projection.text.slice(citation.start, citation.end), citation.quote);
+    assert.ok(citation.quote.includes(NATIVE_PAYMENT_QUOTE));
+    assert.equal(citation.sourceVersionId, normalized.rawHash);
+  }
+  const changed = await normalizeCard(nativeCard(original, URLS["20173115"]!, undefined,
+    { descriptionHtml: descriptionHtml.replace("от 50%", "от 30%") }));
+  assert.notEqual(normalized.normalizedHash, changed.normalizedHash);
+  assert.notEqual(normalized.significantHash, changed.significantHash);
+});
+
+test("native payment admission rejects inactive, zero, quoted and other-page offers without changing R3", async t => {
+  const active = { ...NATIVE_CARDS["20173115"], isPublished: true, isSalesCompleted: false };
+  const ownDescription = `<p>${NATIVE_PAYMENT_QUOTE}</p>`;
+  const otherDescription = `<div class="offer__description"><div class="text">${ownDescription}</div></div>`;
+  const scenarios: { label: string; card?: Record<string, unknown>; options: CardDomOptions }[] = [
+    { label: "unpublished card", card: { ...active, isPublished: false }, options: { descriptionHtml: ownDescription } },
+    { label: "completed sales", card: { ...active, isSalesCompleted: true }, options: { descriptionHtml: ownDescription } },
+    { label: "missing native publication flag", card: { ...active, isPublished: undefined }, options: { descriptionHtml: ownDescription } },
+    { label: "missing native sales flag", card: { ...active, isSalesCompleted: undefined }, options: { descriptionHtml: ownDescription } },
+    { label: "string flags are not booleans", card: { ...active, isPublished: "true", isSalesCompleted: "false" }, options: { descriptionHtml: ownDescription } },
+    { label: "zero initial payment beside an apartment price", options: { descriptionHtml: "<p>Минимальный первоначальный взнос от 0%, цена квартиры 30 000 000 тенге.</p>" } },
+    { label: "archived multiline quoted offer", options: { descriptionHtml: "<p>Архивное предложение: «Выберите квартиру.</p><p>Минимальный первоначальный взнос от 20%.»</p>" } },
+    { label: "warning", options: { descriptionHtml: `<p>Предупреждение: ${NATIVE_PAYMENT_QUOTE}</p>` } },
+    { label: "historical customer", options: { descriptionHtml: "<p>Покупатель внес первоначальный взнос 20% в 2024 году.</p>" } },
+    { label: "secondary or nearby description outside the owned content", options: { extraHtml: `<aside>${otherDescription}</aside><div class="complex-card">${otherDescription}</div>` } },
+    { label: "native JSON description is not the owned advertising DOM", card: { ...active, description: NATIVE_PAYMENT_QUOTE }, options: {} },
+    { label: "duplicate owned descriptions", options: { descriptionHtml: ownDescription,
+      extraHtml: `<div class="offer__content">${otherDescription}</div>` } },
+    { label: "script and hidden text are not visible advertising", options: { descriptionHtml: `<script>${NATIVE_PAYMENT_QUOTE}</script><p hidden>${NATIVE_PAYMENT_QUOTE}</p>` } },
+  ];
+  for (const scenario of scenarios) await t.test(scenario.label, async () => {
+    const normalized = await normalizeCard(nativeCard(scenario.card ?? active, URLS["20173115"]!, undefined, scenario.options));
+    assert.equal(normalized.kind, "project");
+    assert.equal(projectedFacts(normalized).paymentOffer, undefined);
+    assert.deepEqual(paymentFactors(normalized).map(factor => factor.factor), ["R3"]);
+  });
 });

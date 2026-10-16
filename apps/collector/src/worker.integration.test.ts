@@ -51,7 +51,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
     const { storage } = await import('../../../packages/db/src/storage.js');
     const { getAdapter, SafeHttpClient } = await import('../../../packages/connectors/src/index.js');
     const { collectOnce, enqueueCollection, runCollectionJob, scheduleDueJobs } = await import('./worker.js');
-    const { createConnectorContext } = await import('./context.js');
+    const { createConnectorContext, withTargetWebPresence } = await import('./context.js');
     const { analysisRepository } = await import('../../../packages/db/src/analysis-repository.js');
     const { createProject, getMaterial, getProject, getPublicMaterialFile } = await import('../../../packages/db/src/service.js');
     closeDatabase = closeDb; closeQueues = closeQueueConnections;
@@ -594,6 +594,91 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const revisedMaterial = revisedState.materials.find(material => material.id === materialId)!;
       assert.notEqual(revisedMaterial.versions.find(version => version.id === revisedMaterial.currentVersionId)!.sourceVersionId, sourceVersionId);
       for (const version of beforeChange) assert.deepEqual(revisedMaterial.versions.find(candidate => candidate.id === version.id), version);
+    });
+    await t.test('stored website trust is subject-scoped, current and revocable; linked social profiles remain candidates', async () => {
+      const { loadTargetWebPresence } = await import('../../../packages/db/src/web-presence.js');
+      const ownUrl = 'https://builder.example/projects/verified';
+      const unrelated = { projectId: 'unrelated-website-subject', developerNames: [] };
+      const capture = async (social: boolean) => {
+        const document = { url: ownUrl, requestedUrl: ownUrl, contentType: 'text/html', fetchedAt: new Date().toISOString(),
+          status: 200, headers: {}, body: Buffer.from(`<title>${target.projectName}</title><main><p>${target.projectName} в Оскемене, ул. Абая, 10.</p></main><footer>${social ? '<a href="https://t.me/verified_builder">Telegram</a>' : ''}</footer>`) };
+        const normalized = await pageAdapter.normalize({ record: { externalId: ownUrl, url: ownUrl, kind: 'project', data: { target } },
+          access: { status: 'available', message: 'Captured synthetic website', checkedAt: document.fetchedAt }, document },
+          { permissions: { automatedCollection: true, aiUse: false, publicDisplay: false } });
+        assert.equal(normalized.identity?.status, 'matched');
+        return ingestSourceRecord({ normalized, document, target, regionId: 'oskemen' });
+      };
+      const saved = await capture(true);
+      assert.deepEqual(await loadTargetWebPresence(target), { domains: [], socialProfiles: [], websiteUrls: [], documentIdentifiers: [] });
+      await mutateState(current => {
+        current.sources.find(source => source.id === 'developer-page')!.config.confirmedDomains = ['builder.example'];
+      }, { scope: { sourceIds: ['developer-page'] } });
+      const presence = await loadTargetWebPresence(target);
+      assert.deepEqual(presence.domains, ['builder.example']);
+      assert.deepEqual(presence.websiteUrls, [ownUrl]);
+      assert.deepEqual(presence.documentIdentifiers, []);
+      assert.deepEqual(presence.socialProfiles.map(profile => [profile.url, profile.status]), [['https://t.me/verified_builder', 'linked_candidate']]);
+      const source = (await readState({ sourceIds: ['developer-page'] })).sources.find(candidate => candidate.id === 'developer-page')!;
+      source.config = { ...source.config, domains: [], renderJavaScript: true };
+      const baseContext = createConnectorContext(source);
+      assert.equal(baseContext.browser, undefined, 'An unconfigured source does not get arbitrary browser navigation');
+      const enriched = await withTargetWebPresence(baseContext, source, target);
+      assert.equal(enriched.browser?.securityPolicy, 'public-network-only', 'Stored exact project hosts configure the dedicated page browser');
+      assert.deepEqual(enriched.settings?.targetWebsiteUrls, [ownUrl]);
+      assert.deepEqual(await loadTargetWebPresence(unrelated), { domains: [], socialProfiles: [], websiteUrls: [], documentIdentifiers: [] });
+      await capture(false);
+      assert.deepEqual(await loadTargetWebPresence(target), { domains: ['builder.example'], socialProfiles: [], websiteUrls: [ownUrl], documentIdentifiers: [] });
+      await mutateState(current => {
+        current.sources.find(source => source.id === 'developer-page')!.config.confirmedDomains = [];
+      }, { scope: { sourceIds: ['developer-page'] } });
+      assert.deepEqual(await loadTargetWebPresence(target), { domains: [], socialProfiles: [], websiteUrls: [], documentIdentifiers: [] });
+      await mutateState(current => {
+        current.sources.find(source => source.id === 'developer-page')!.config.confirmedDomains = ['builder.example'];
+        const material = current.materials.find(material => material.id === saved.materialId)!;
+        material.links = material.links.map(link => ({ ...link, confirmed: false }));
+      }, { scope: { sourceIds: ['developer-page'], materialIds: [saved.materialId] } });
+      assert.deepEqual(await loadTargetWebPresence(target), { domains: [], socialProfiles: [], websiteUrls: [], documentIdentifiers: [] });
+    });
+    await t.test('SQL scheduler repeats bounded batches within one slot, survives restart and preserves spacing and terminal roots', async () => {
+      const original = (await readState({ projectIds: [projectId] })).projects.find(project => project.id === projectId)!;
+      const targetIds: string[] = [];
+      for (let index = 0; index < 7; index++) {
+        const project = await createProject({ id: 'scheduler-regression', role: 'admin' }, {
+          name: `Планировщик Квартал ${index + 1}`, address: `ул. Плановая, ${index + 1}`, regionId: original.regionId, cityId: original.cityId,
+        });
+        targetIds.push(project.id);
+      }
+      await mutateState(current => {
+        for (const source of current.sources) source.enabled = source.id === 'developer-page';
+        const source = current.sources.find(source => source.id === 'developer-page')!;
+        source.discoveryEnabled = true;
+        source.schedule.minDelayMs = 2_000;
+        source.schedule.intervalHours = 24;
+        source.config = { ...source.config, collectionScope: 'project', targetIds, maxTargetsPerRun: 2, targetCursor: undefined, discoveryCursors: {} };
+      }, { scope: { sourceIds: ['developer-page', 'homeportal-detail', 'public-web-search', 'google-news'] } });
+      const now = new Date('2033-01-15T09:00:00.000Z');
+      assert.equal(await scheduleDueJobs(now), 2);
+      await closeDb();
+      assert.equal(await scheduleDueJobs(now), 2, 'Restart does not restore the old daily batch cap');
+      const firstRoots = await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id='developer-page' AND subject_id=ANY($1::text[]) ORDER BY next_run_at,id", [targetIds]);
+      const terminalIds = firstRoots.rows.slice(0, 2).map(row => row.payload.id);
+      await mutateState(current => {
+        const cancelled = current.jobs.find(job => job.id === terminalIds[0])!;
+        cancelled.status = 'cancelled'; cancelled.cancelRequested = true;
+        current.jobs.find(job => job.id === terminalIds[1])!.status = 'completed';
+      }, { scope: { jobIds: terminalIds } });
+      assert.equal(await scheduleDueJobs(now), 2);
+      assert.equal(await scheduleDueJobs(now), 1);
+      assert.equal(await scheduleDueJobs(now), 0);
+      const allRoots = await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id='developer-page' AND subject_id=ANY($1::text[]) ORDER BY next_run_at,id", [targetIds]);
+      assert.equal(allRoots.rowCount, 7);
+      assert.equal(new Set(allRoots.rows.map(row => row.payload.subject?.id)).size, 7);
+      const times = allRoots.rows.map(row => Date.parse(row.payload.nextRunAt));
+      assert.equal(times[0], now.getTime());
+      for (let index = 1; index < times.length; index++) assert.ok(times[index]! - times[index - 1]! >= 2_000);
+      assert.ok(times.at(-1)! < now.getTime() + 60_000, 'A bounded batch is not spread across the entire daily slot');
+      assert.equal(allRoots.rows.find(row => row.payload.id === terminalIds[0])!.payload.cancelRequested, true);
+      assert.equal(allRoots.rows.find(row => row.payload.id === terminalIds[1])!.payload.status, 'completed');
     });
   } finally {
     await closeQueues?.(); await closeDatabase?.();

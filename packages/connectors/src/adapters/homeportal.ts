@@ -22,6 +22,55 @@ function string(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? normalizeText(value) : typeof value === "number" && Number.isFinite(value) ? String(value) : null;
 }
 
+function rawString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : typeof value === "number" && Number.isFinite(value) ? String(value) : null;
+}
+
+/** The portal's route label and the identifier's document family are independent source facts. */
+function legalBasisMetadata(basic: Record<string, unknown>) {
+  const rawNumber = rawString(basic.warranty_number);
+  const rawAuthorityLabel = rawString(object(basic.authority).name);
+  const number = rawNumber?.trim() ?? "";
+  const label = rawAuthorityLabel?.trim() ?? "";
+  const documentKind = /^KZ\d{2}VWE\d{8}$/iu.test(number) ? "construction_notification" :
+    /^KZ\d{2}PDD\d{8}$/iu.test(number) ? "equity_fundraising_permit" : "unknown";
+  const sourceReportedRoute = /^(?:Гарантия(?:\s+АО)?(?:\s*[«"]?(?:КЖК|Казахстанская жилищная компания)[»"]?)?|КЖК|Кепілдік)$/iu.test(label) ? "khc_guarantee" :
+    /^Разрешение МИО$/iu.test(label) ? "mio_unspecified" : /^Участие БВУ$/iu.test(label) ? "bank_participation" : "unknown";
+  const bank = object(basic.name_of_stb);
+  return { documentKind, sourceReportedRoute, rawNumber, rawAuthorityLabel, rawIssueDate: rawString(basic.issue_date),
+    bankNameRu: rawString(bank.name_ru), bankNameKz: rawString(bank.name_kz) };
+}
+
+type HomeportalCompletionCard = {
+  /** basicData dates describe the object card; apartmentData labels do not establish per-part dates. */
+  scope: "object_card";
+  partNames: string[];
+  planned: { raw: string | null; value: string | null; precision: SourceDate["precision"] | null; provenance: Provenance };
+  actualCompletion: { state: "absent" | "present" | "unavailable"; raw: string | null; value: string | null; precision: SourceDate["precision"] | null; provenance: Provenance };
+};
+
+/** A card-wide deadline must consume the whole field; prose can describe different parts and dates. */
+function parseCardPlannedDate(raw: string) {
+  const parsed = parseSourceDate(raw);
+  if (parsed?.precision !== "quarter") return parsed;
+  const quarter = raw.trim().match(/^(?:IV|III|II|I|[1-4])\s*(?:(?:квартал|тоқсан)[\p{L}]*|кв\.?)\s*(\d{4})(?:\s*(?:года?|г\.?|жыл(?:ғы)?))?$/iu);
+  return quarter && Number(quarter[1]) > 0 ? parsed : null;
+}
+
+function completionCardMetadata(basic: Record<string, unknown>, partNames: string[], sourceUrl: string): HomeportalCompletionCard {
+  const plannedRaw = typeof basic.commissioning_date === "string" ? basic.commissioning_date : null;
+  const actualRaw = typeof basic.act_date === "string" ? basic.act_date : null;
+  const planned = plannedRaw ? parseCardPlannedDate(plannedRaw) : null;
+  const actual = actualRaw ? parseSourceDate(actualRaw) : null;
+  const explicitlyAbsent = Object.hasOwn(basic, "act_date") && (basic.act_date === null || typeof basic.act_date === "string" && !basic.act_date.trim());
+  return { scope: "object_card", partNames,
+    planned: { raw: plannedRaw, value: planned?.value ?? null, precision: planned?.precision ?? null,
+      provenance: { sourceUrl, locator: "json:$.data.basicData.commissioning_date", ...(Object.hasOwn(basic, "commissioning_date") ? { quote: plannedRaw ?? canonicalJson(basic.commissioning_date) } : {}) } },
+    actualCompletion: { state: explicitlyAbsent ? "absent" : actual ? "present" : "unavailable", raw: actualRaw,
+      value: actual?.value ?? null, precision: actual?.precision ?? null,
+      provenance: { sourceUrl, locator: "json:$.data.basicData.act_date", ...(Object.hasOwn(basic, "act_date") ? { quote: actualRaw ?? canonicalJson(basic.act_date) } : {}) } } };
+}
+
 function attachmentRecords(data: unknown, project: SourceRecord, sourceUrl: string): SourceRecord[] {
   if (!Array.isArray(data)) throw new Error("Homeportal report files response must contain a data array");
   const attachments: SourceRecord[] = [];
@@ -205,13 +254,16 @@ export class HomeportalAdapter implements SourceAdapter {
     }
     const title = string(basic.name ?? basic.residential_complex) ?? fetched.record.title ?? fetched.record.externalId;
     const fieldProvenance: Provenance[] = [];
-    const addField = (field: string, value: unknown) => {
-      const text = string(value);
+    const addField = (field: string, value: unknown, exact = false) => {
+      const text = exact ? rawString(value) : string(value);
       if (text !== null) fieldProvenance.push({ sourceUrl: fetched.document!.url,
         locator: flagged ? `json:$.data.objects[id=${fetched.record.externalId}].${field.replace(/^basicData\./, "")}` : `json:$.data.${field}`, quote: text });
     };
-    for (const field of ["name", "address", "warranty_number", "act_number", "act_registration_number"]) addField(`basicData.${field}`, basic[field]);
+    for (const field of ["name", "address", "warranty_number", "act_registration_number"]) addField(`basicData.${field}`, basic[field]);
+    addField("basicData.act_number", basic.act_number, true);
+    addField("basicData.commissioning_date", basic.commissioning_date, true);
     addField("basicData.authority.name", object(basic.authority).name);
+    for (const language of ["name_ru", "name_kz"]) addField(`basicData.name_of_stb.${language}`, object(basic.name_of_stb)[language], true);
     addField("locationData.cadastral_number", object(data.locationData).cadastral_number);
     for (const [field, value] of Object.entries(object(data.objectData))) {
       if (!/website|percent|is_orda/i.test(field)) addField(`objectData.${field}`, value);
@@ -223,8 +275,8 @@ export class HomeportalAdapter implements SourceAdapter {
     const dates: SourceDate[] = [];
     const dateFields: Record<string, string> = { issue_date: "issued_at", start_date: "source_reported_start", commissioning_date: "planned_completion", act_date: "commissioning_act_date", act_registration_date: "act_registered_at" };
     for (const [field, kind] of Object.entries(dateFields)) {
-      const raw = string(basic[field]);
-      const parsed = raw ? parseSourceDate(raw) : null;
+      const raw = field === "act_date" || field === "commissioning_date" ? rawString(basic[field]) : string(basic[field]);
+      const parsed = raw ? field === "commissioning_date" ? parseCardPlannedDate(raw) : parseSourceDate(raw) : null;
       if (parsed) dates.push({ ...parsed, kind, provenance: { sourceUrl: fetched.document!.url, locator: flagged ? `json:$.data.objects[id=${fetched.record.externalId}].${field}` : `json:$.data.basicData.${field}`, quote: raw! } });
     }
     const location = flagged ? basic : object(data.locationData);
@@ -236,8 +288,26 @@ export class HomeportalAdapter implements SourceAdapter {
     }] : [];
     const parts = (Array.isArray(data.apartmentData) ? data.apartmentData : []).map((part) => object(part)).filter((part) => string(part.spot_number)).map((part) => ({ name: string(part.spot_number)! }));
     const attachments = fetched.record.data?.attachments as SourceRecord[] | undefined;
-    const significant = { title, address: string(basic.address), authority: basic.authority ?? null, warrantyNumber: basic.warranty_number ?? null,
-      dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), participants: participants.map(({ name, bin, role }) => ({ name, bin, role })),
+    const legalBasis = legalBasisMetadata(basic);
+    const completionCard = flagged ? null : completionCardMetadata(basic, parts.map(part => part.name), fetched.document!.url);
+    const houses = object(data.objectData).no_of_houses;
+    // Native basicData acts have object-card scope, not per-part scope. Without an explicit all-parts
+    // attestation in this representation, a multi-house/multi-part card cannot establish whole-project completion.
+    const apartmentRows = data.apartmentData;
+    const wholeCard = (apartmentRows === undefined || apartmentRows === null || Array.isArray(apartmentRows) && apartmentRows.length <= 1) &&
+      (houses === undefined || houses === null || houses === "" || Number(houses) === 1);
+    let stage: "commissioned" | "unknown" = "unknown";
+    if (!flagged && fetched.document!.url === `${API}/objects-detail/${fetched.record.externalId}` &&
+        rawString(basic.act_number)?.trim() && completionCard?.actualCompletion.precision === "day" && wholeCard) {
+      const capturedDate = new Date(fetched.document!.fetchedAt);
+      if (Number.isFinite(capturedDate.getTime())) {
+        const capturedDay = new Intl.DateTimeFormat("en-CA",
+          { timeZone: "Asia/Almaty", year: "numeric", month: "2-digit", day: "2-digit" }).format(capturedDate);
+        if (completionCard.actualCompletion.value! <= capturedDay) stage = "commissioned";
+      }
+    }
+    const significant = { parser: "homeportal-json-4", title, address: string(basic.address), authority: basic.authority ?? null, warrantyNumber: basic.warranty_number ?? null,
+      legalBasis, completionCard, stage, dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), participants: participants.map(({ name, bin, role }) => ({ name, bin, role })),
       coordinates: geometries.map((geometry) => geometry.geometry), cadastralNumber: location.cadastral_number ?? null, parts,
       flagged, sourceRemark: data.remark ?? data.reason ?? data.description ?? null, constructionProgressUninterpreted: basic.construction_progress ?? null,
       objectData: data.objectData ?? null, apartmentData: data.apartmentData ?? null,
@@ -251,15 +321,15 @@ export class HomeportalAdapter implements SourceAdapter {
     const text = [title, ...factualFields].join("\n");
     const target = sourceTargetFromRecord(fetched.record);
     return { sourceId: this.id, externalId: fetched.record.externalId, url: fetched.record.url, title, kind: "project", fetchedAt: fetched.document!.fetchedAt,
-      ...contentHashes(fetched.document!.body, significant), parserVersion: "homeportal-json-2", text,
+      ...contentHashes(fetched.document!.body, significant), parserVersion: "homeportal-json-4", text,
       pages: [{ number: 1, text, fragments: [{ text, start: 0, end: text.length, locator: flagged ? `json:$.data.objects[id=${fetched.record.externalId}]` : "json:$.data" }] }],
       extractionStatus: "ready", dates, participants, geometries, provenance: [...fieldProvenance, ...participants.map((participant) => participant.provenance), ...dates.map((date) => date.provenance)],
       imageCandidates: flagged ? [] : extractHomeportalImageCandidates(data, fetched.document!.url),
       ...(target ? { identity: matchSourceTarget(text, target, fetched.document!.url) } : {}),
-      project: { name: title, address: string(basic.address), stage: "unknown", parts,
+      project: { name: title, address: string(basic.address), stage, parts,
         ...(object(basic.region).id !== undefined ? { externalRegionId: String(object(basic.region).id) } : {}),
         ...(object(basic.city).id !== undefined || fetched.record.data?.cityId ? { externalCityId: String(object(basic.city).id ?? fetched.record.data?.cityId) } : {}) },
-      metadata: { sourceReported: significant, sourceFlagged: flagged, flagIsNotLegalFinding: flagged, constructionProgressInterpretation: "not_established",
+      metadata: { sourceReported: significant, legalBasis, completionCard, sourceFlagged: flagged, flagIsNotLegalFinding: flagged, constructionProgressInterpretation: "not_established",
         sourceRegion: basic.region ?? null, sourceCity: basic.city ?? null, attachments: fetched.record.data?.attachments ?? [],
         attachmentsAccess: fetched.record.data?.attachmentsAccess ?? null,
         permitDocumentAccess: sourceAccess("no_coverage", "Карточка Homeportal сообщает номер основания; отдельный файл разрешения/гарантии в objects-detail не опубликован."),

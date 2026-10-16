@@ -6,11 +6,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import pg from 'pg';
 import { requireDatabaseUrl } from '../../config/src/index.js';
+import { ANALYSIS_VERSION, RULES_VERSION } from '../../analysis-contracts/src/types.js';
+import type { AnalysisRunner } from '../../analysis-contracts/src/types.js';
+import { articleReadingReference, resolveEvidenceSelections } from '../../../apps/analysis/src/evidence-references.js';
 import { extractDocument } from '../../connectors/src/extraction.js';
 import type { FetchedDocument, NormalizedSourceRecord } from '../../connectors/src/types.js';
 import type { Material } from '../../domain/src/index.js';
 import { createSources } from '../../domain/src/sources.js';
-import { recoveryLimits } from './test-support/recovery-fixture.js';
+import { recordedResult, recoveryLimits } from './test-support/recovery-fixture.js';
 
 async function article(externalId: string, revision: string): Promise<{ normalized: NormalizedSourceRecord; document: FetchedDocument; quotation: string }> {
   const quotation = 'Искусственная редакция сообщила об обсуждении проекта и запросила позицию участников.';
@@ -23,7 +26,10 @@ async function article(externalId: string, revision: string): Promise<{ normaliz
   const extraction = await extractDocument({ bytes: body, mediaType: 'text/html', sourceUrl: url });
   const hash = createHash('sha256').update(extraction.text).digest('hex');
   const normalized: NormalizedSourceRecord = { sourceId: 'google-news', externalId, url, title: `Искусственная статья ${revision}`, kind: 'news', fetchedAt, rawHash: createHash('sha256').update(body).digest('hex'), significantHash: hash, normalizedHash: hash, parserVersion: extraction.parserVersion, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status, dates: [], participants: [], geometries: [], provenance: [],
-    metadata: { aiUsePermitted: true, publicDisplayPermitted: false, rawPublicDisplay: false, publicFactsPermitted: false, eventAt: revision === 'А' ? '2026-09-01' : '2026-10-01', authors: [`Редакция ${revision}`], publicProjection: { kind: 'quotation', text: quotation, basis: 'Разрешенная короткая цитата искусственной статьи с указанием источника.' } }, warnings: [] };
+    metadata: { aiUsePermitted: true, publicDisplayPermitted: false, rawPublicDisplay: false, publicFactsPermitted: false, eventAt: revision === 'А' ? '2026-09-01' : '2026-10-01',
+      publisher: 'Искусственное тестовое издание', publisherArticleUrl: url, textOrigin: 'publisher_article', articleTextAvailable: true,
+      authors: [`Редакция ${revision}`], publicProjection: { kind: 'quotation', text: quotation, sourceUrl: url, title: `Искусственная статья ${revision}`, authors: [`Редакция ${revision}`],
+        basis: 'Разрешенная короткая цитата искусственной статьи с указанием источника.' } }, warnings: [] };
   return { normalized, quotation, document: { body, url, requestedUrl: url, contentType: 'text/html; charset=utf-8', fetchedAt, status: 200, headers: {} } };
 }
 
@@ -54,6 +60,7 @@ test('projected source keeps full private reading with immutable capture provena
     const { loadSourceReading } = await import('./analysis-input.js');
     const { getMaterial, getPublicMaterialFile } = await import('./service.js');
     const { prepareAnalysis } = await import('../../../apps/analysis/src/preprocess.js');
+    const { processAnalysisJob } = await import('../../../apps/analysis/src/pipeline.js');
     const { storage } = await import('./storage.js');
     closeDatabase = close;
     await migrate();
@@ -65,12 +72,24 @@ test('projected source keeps full private reading with immutable capture provena
     const firstArticle = await article('persisted-article', 'А');
     assert.ok(firstArticle.normalized.text.length >= 3530);
     assert.ok(firstArticle.quotation.length < firstArticle.normalized.text.length * 0.2);
+    // Public projection creates a separate owner, not a rewrite of this private extraction.
+    const privateArticle = { ...firstArticle, normalized: structuredClone(firstArticle.normalized) };
+    delete privateArticle.normalized.metadata.publicProjection;
+    const privateCapture = await ingestSourceRecord(privateArticle);
+    assert.equal((await ingestSourceRecord(privateArticle)).extractionChanged, false);
     const legacy = await ingestSourceRecord(firstArticle);
+    assert.notEqual(legacy.materialId, privateCapture.materialId);
+    assert.equal(legacy.sourceVersionId, privateCapture.sourceVersionId);
+    const recordId = `record-${createHash('sha256').update(`production:google-news:${firstArticle.normalized.externalId}`).digest('hex').slice(0, 40)}`;
+    assert.equal(privateCapture.materialId, `material-${createHash('sha256').update(recordId).digest('hex').slice(0, 32)}`);
+    assert.equal(legacy.materialId, `material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0, 32)}`);
+    assert.equal((await ingestSourceRecord(firstArticle)).extractionChanged, false);
     const subject = { type: 'material' as const, id: legacy.materialId };
     const legacyContext = await analysisRepository.readAnalysisContext(subject);
     assert.deepEqual(legacyContext.readingContexts, []);
     assert.deepEqual(legacyContext.evidence.map(fragment => fragment.text), [firstArticle.quotation]);
     const before = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload;
+    assert.equal(before.originalPublicationId, privateCapture.materialId);
     const originalVersion = structuredClone(before.versions[0]!);
     const sourceVersionBefore = (await getPool().query('SELECT payload FROM source_versions WHERE id=$1', [legacy.sourceVersionId])).rows;
     await mutateState(state => { state.sources.find(source => source.id === 'google-news')!.config.aiUse = true; }, { scope: { sourceIds: ['google-news'] } });
@@ -139,6 +158,104 @@ test('projected source keeps full private reading with immutable capture provena
       assert.equal(Buffer.from(await storage.get(current.storageKey!)).toString('utf8'), Buffer.from(firstArticle.document.body).toString('utf8'));
     });
 
+    await t.test('model-selected end-of-article quote persists before report citation without changing original capture or current version', async () => {
+      const selectedQuote = 'Основание сообщения — ответ вымышленного городского управления на редакционный запрос. Позицию подрядчика объясняет представитель ТОО «Подрядчик А».';
+      assert.ok(firstArticle.normalized.text.indexOf(selectedQuote) > 4_000);
+      assert.equal(firstArticle.quotation.includes(selectedQuote), false);
+      const before = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload;
+      const versionsBefore = structuredClone(before.versions);
+      let calls = 0;
+      let selectedEvidenceId = '';
+      const runner: AnalysisRunner = { id: 'recorded-article-quotation', version: 'recorded-article-quotation-1',
+        async run(_request, prepared, options) {
+          calls++;
+          const original = prepared.context.readingContexts[0]!;
+          const citations = await resolveEvidenceSelections([{ readingReference: articleReadingReference(original), quote: selectedQuote }], prepared.context, options.selectArticleQuotations);
+          selectedEvidenceId = citations[0]!.evidenceId;
+          const saved = await getPool().query('SELECT id,source_version_id,text_content,public FROM evidence_fragments WHERE id=$1', [selectedEvidenceId]);
+          assert.equal(saved.rows[0]!.text_content, selectedQuote);
+          assert.equal(saved.rows[0]!.source_version_id, original.sourceVersionId);
+          assert.equal(saved.rows[0]!.public, true);
+          const result = recordedResult(prepared);
+          result.narrative.findings[0]!.title = 'Тестовое издание приводит ответ городского управления и позицию подрядчика';
+          result.narrative.findings[0]!.explanation = 'В конце сохранённой статьи названы основание сообщения и участник.';
+          result.narrative.findings[0]!.evidence = citations;
+          return result;
+        } };
+      const request = { jobId: `selected-quote-${randomUUID()}`, subject, sourceVersionIds: [legacy.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION };
+      const result = await processAnalysisJob(request, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
+      assert.equal(result.status, 'published');
+      const after = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload;
+      assert.equal(after.currentVersionId, before.currentVersionId);
+      assert.deepEqual(after.versions.slice(0, versionsBefore.length), versionsBefore);
+      assert.equal(after.versions.length, versionsBefore.length + 1);
+      const selected = after.versions.at(-1)!;
+      assert.equal(selected.text, selectedQuote);
+      assert.equal(selected.storageKey, null);
+      assert.equal(selected.rawHash, firstArticle.normalized.rawHash);
+      assert.equal(selected.significantHash, firstArticle.normalized.significantHash);
+      const quotationLineage = selected.metadata?.publicQuotation;
+      assert.ok(quotationLineage && typeof quotationLineage === 'object' && 'contentHash' in quotationLineage);
+      assert.equal(quotationLineage.contentHash, reading.contentHash);
+      assert.equal(selected.fragments[0]!.origin, 'article_quotation');
+      assert.equal(selected.fragments[0]!.attribution!.publisher, 'Искусственное тестовое издание');
+      assert.equal(selected.fragments[0]!.attribution!.sourceUrl, firstArticle.normalized.url);
+      assert.deepEqual((await getPool().query('SELECT payload FROM source_versions WHERE id=$1', [legacy.sourceVersionId])).rows, sourceVersionBefore);
+      const fresh = await analysisRepository.readAnalysisContext(subject);
+      assert.deepEqual(fresh.sourceVersions, context.sourceVersions);
+      assert.equal(fresh.readingContexts[0]!.text, firstArticle.normalized.text);
+      assert.ok(fresh.evidence.some(fragment => fragment.id === selectedEvidenceId));
+      const api = (await getMaterial(legacy.materialId))!;
+      const publicVersion = api.versions.find(version => version.id === selected.id)!;
+      assert.equal(publicVersion.text, selectedQuote);
+      assert.equal(publicVersion.metadata?.publicQuotation, undefined);
+      assert.equal(publicVersion.fragments[0]!.attribution!.publisher, 'Искусственное тестовое издание');
+      assert.equal(Buffer.from((await getPublicMaterialFile(api.id, selected.id))!.bytes).toString('utf8'), selectedQuote);
+      for (const hidden of [firstArticle.normalized.text, 'person@example.test', '+7 777 123 45 67', '990101123456', 'private/']) assert.equal(JSON.stringify(api).includes(hidden), false);
+      const repeated = await processAnalysisJob({ ...request, jobId: `repeated-quote-${randomUUID()}` }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
+      assert.equal(repeated.status, 'already_published');
+      assert.equal(calls, 1);
+      if (result.status === 'published') {
+        const body = (await getPool().query('SELECT analysis_body FROM report_versions WHERE id=$1', [result.reportId])).rows[0]!.analysis_body;
+        assert.equal(body.findings[0].evidence[0].evidenceId, selectedEvidenceId);
+        assert.equal(body.findings[0].evidence[0].quote, selectedQuote);
+      }
+      const excessQuotes = firstArticle.normalized.text.split(/\n\s*\n/u).filter(paragraph => /^Эпизод [123]:/u.test(paragraph));
+      assert.equal(excessQuotes.length, 3);
+      const overBudget: AnalysisRunner = { id: 'recorded-article-quotation-budget', version: 'recorded-article-quotation-budget-1',
+        async run(_request, prepared, options) {
+          const original = prepared.context.readingContexts[0]!;
+          await resolveEvidenceSelections(excessQuotes.map(quote => ({ readingReference: articleReadingReference(original), quote })), prepared.context, options.selectArticleQuotations);
+          return recordedResult(prepared);
+        } };
+      const rejected = await processAnalysisJob({ ...request, jobId: `over-budget-quote-${randomUUID()}` }, { repository: analysisRepository, runner: overBudget, model: 'gpt-6-luna', limits: recoveryLimits });
+      assert.equal(rejected.status, 'failed');
+      const unchanged = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload;
+      assert.deepEqual(unchanged.versions, after.versions);
+      assert.equal(unchanged.currentVersionId, before.currentVersionId);
+    });
+
+    await t.test('listing reclassification refreshes existing material without leaking its private description', async () => {
+      const listing = await article('listing-reclassification', 'А');
+      const first = await ingestSourceRecord(listing);
+      listing.normalized.kind = 'advertisement';
+      listing.normalized.metadata.publicFactsPermitted = true;
+      listing.normalized.metadata.saleListing = { sourceUrl: listing.normalized.url, price: { amount: 48_000_000, currency: 'KZT' }, description: listing.normalized.text, provenance: [{ sourceUrl: listing.normalized.url, locator: 'article', quote: listing.normalized.text }] };
+      const refreshed = await ingestSourceRecord(listing);
+      assert.equal(refreshed.materialId, first.materialId);
+      assert.equal(refreshed.sourceVersionId, first.sourceVersionId);
+      let api = (await getMaterial(first.materialId))!;
+      assert.equal(api.kind, 'advertisement');
+      assert.deepEqual(api.metadata.saleListing, { sourceUrl: listing.normalized.url, price: { amount: 48_000_000, currency: 'KZT' }, provenance: [] });
+      listing.normalized.metadata.saleListing = { ...(listing.normalized.metadata.saleListing as object), description: listing.quotation };
+      await ingestSourceRecord(listing);
+      api = (await getMaterial(first.materialId))!;
+      assert.equal((api.metadata.saleListing as { description: string }).description, listing.quotation);
+      listing.normalized.metadata.publicFactsPermitted = false;
+      await ingestSourceRecord(listing);
+      assert.equal((await getMaterial(first.materialId))!.metadata.saleListing, undefined);
+    });
+
     await t.test('historical article reading and attribution never switch to the current capture', async () => {
       const nextArticle = await article('persisted-article', 'Б');
       const next = await ingestSourceRecord(nextArticle);
@@ -162,6 +279,7 @@ test('projected source keeps full private reading with immutable capture provena
       const selected = await analysisRepository.readAnalysisContext(subject, [legacy.sourceVersionId]);
       assert.equal(selected.readingContexts[0]!.extractionVersion, 'article-reextraction-2');
       assert.equal(selected.readingContexts[0]!.text, firstArticle.normalized.text);
+      assert.equal(selected.evidence.some(fragment => fragment.origin === 'article_quotation'), false);
       assert.equal((await getMaterial(internal.id))!.currentVersionId, newer.id);
       const reextractedPublic = (await getMaterial(internal.id))!.versions.find(version => version.id === updatedExtraction.materialVersionId)!;
       assert.equal(reextractedPublic.text, firstArticle.quotation);
@@ -200,6 +318,73 @@ test('projected source keeps full private reading with immutable capture provena
       assert.equal(observation.source_version_id, null);
       assert.equal(observation.raw_hash, null);
       assert.equal(observation.observed_at.toISOString(), checkedAt);
+    });
+
+    await t.test('a private replay on the public successor owns its extraction without collisions, duplicates or history leaks', async () => {
+      const materialIds = [privateCapture.materialId, legacy.materialId];
+      const before = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload;
+      const capturesBefore = (await getPool().query('SELECT id,payload FROM material_versions WHERE material_id=ANY($1::text[]) ORDER BY id', [materialIds])).rows;
+      const fragmentsBefore = (await getPool().query('SELECT * FROM evidence_fragments WHERE material_id=ANY($1::text[]) ORDER BY id', [materialIds])).rows;
+      const reportsBefore = (await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE subject_id=$1 ORDER BY id', [legacy.materialId])).rows;
+      assert.ok(reportsBefore.length > 0);
+      const checkedAt = new Date(Date.now() + 120_000).toISOString();
+      const replay = { ...privateArticle,
+        normalized: { ...privateArticle.normalized, metadata: { ...privateArticle.normalized.metadata, retainedPublisherCapture: { sourceVersionId: legacy.sourceVersionId } } },
+        observation: { status: 'forbidden' as const, checkedAt, httpStatus: 403, message: 'Publisher forbidden; retained bytes have no current public projection' } };
+      const results = await Promise.all([ingestSourceRecord(replay), ingestSourceRecord(replay)]);
+      for (const result of results) {
+        assert.equal(result.materialId, legacy.materialId);
+        assert.equal(result.sourceVersionId, legacy.sourceVersionId);
+        assert.equal(result.changed, false);
+        assert.equal(result.analysisJobId, null);
+      }
+      assert.deepEqual(results.map(result => result.extractionChanged).sort(), [false, true]);
+      const after = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload;
+      assert.deepEqual(after.versions.slice(0, before.versions.length), before.versions);
+      assert.equal(after.versions.length, before.versions.length + 1);
+      const current = after.versions.at(-1)!;
+      assert.equal(current.id, `${legacy.materialId}-v${before.versions.length + 1}`);
+      assert.equal(after.currentVersionId, current.id);
+      assert.equal(current.extractionVersion, privateArticle.normalized.parserVersion);
+      assert.equal(current.text, firstArticle.normalized.text);
+      assert.ok(current.fragments.length > 0);
+      assert.ok(current.fragments.every(fragment => !fragment.public && fragment.materialId === legacy.materialId));
+      const owners = (await getPool().query<{ id: string; material_id: string }>(
+        'SELECT id,material_id FROM material_versions WHERE source_version_id=$1 AND extraction_version=$2 ORDER BY material_id',
+        [legacy.sourceVersionId, privateArticle.normalized.parserVersion],
+      )).rows;
+      assert.deepEqual(owners.map(owner => owner.material_id).sort(), [...materialIds].sort());
+      assert.ok(owners.some(owner => owner.id === current.id));
+      const persistedFragments = (await getPool().query<{ id: string; text_content: string; public: boolean }>(
+        'SELECT id,text_content,public FROM evidence_fragments WHERE material_version_id=$1 ORDER BY id', [current.id],
+      )).rows;
+      assert.deepEqual(persistedFragments, current.fragments.map(fragment => ({ id: fragment.id, text_content: fragment.text, public: false })).sort((a, b) => a.id.localeCompare(b.id)));
+      assert.deepEqual((await getPool().query('SELECT id,payload FROM material_versions WHERE id=ANY($1::text[]) ORDER BY id', [capturesBefore.map(capture => capture.id)])).rows, capturesBefore);
+      assert.deepEqual((await getPool().query('SELECT * FROM evidence_fragments WHERE id=ANY($1::text[]) ORDER BY id', [fragmentsBefore.map(fragment => fragment.id)])).rows, fragmentsBefore);
+      assert.deepEqual((await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE subject_id=$1 ORDER BY id', [legacy.materialId])).rows, reportsBefore);
+      assert.deepEqual((await getPool().query('SELECT payload FROM source_versions WHERE id=$1', [legacy.sourceVersionId])).rows, sourceVersionBefore);
+      assert.deepEqual(after.report.history, before.report.history);
+      const api = (await getMaterial(legacy.materialId))!;
+      const privateVersion = api.versions.find(version => version.id === current.id)!;
+      assert.equal(privateVersion.text, '');
+      assert.deepEqual(privateVersion.fragments, []);
+      assert.equal(await getPublicMaterialFile(api.id, current.id), null);
+      const originalApi = (await getMaterial(privateCapture.materialId))!;
+      assert.ok(originalApi.versions.every(version => !version.text && !version.fragments.length));
+      assert.equal(await getPublicMaterialFile(originalApi.id), null);
+      const historicalApi = (await getMaterial(api.id, { versionId: originalVersion.id }))!;
+      assert.equal(historicalApi.selectedVersionId, originalVersion.id);
+      assert.deepEqual(historicalApi.versions.find(version => version.id === originalVersion.id)!.fragments.map(fragment => fragment.id), originalVersion.fragments.map(fragment => fragment.id));
+      assert.equal(Buffer.from((await getPublicMaterialFile(api.id, originalVersion.id))!.bytes).toString('utf8'), firstArticle.quotation);
+      const privateContext = await analysisRepository.readAnalysisContext(subject);
+      assert.deepEqual(privateContext.evidence, []);
+      assert.deepEqual(privateContext.readingContexts, []);
+      for (const hidden of [firstArticle.normalized.text, 'person@example.test', '+7 777 123 45 67', '990101123456', 'private/']) {
+        assert.equal(JSON.stringify([api, originalApi, historicalApi]).includes(hidden), false);
+      }
+      const repeated = await ingestSourceRecord(replay);
+      assert.equal(repeated.extractionChanged, false);
+      assert.deepEqual((await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload.versions, after.versions);
     });
 
     await t.test('capture denial and current source revocation block full reading before a model can receive it', async () => {

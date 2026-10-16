@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { compareProjects, DataError, getCatalog, getCompany, getMaterial, getProject, getRegions, getReport } from "@saq/db";
 import type { RiskFactor } from "@saq/domain";
+import { projectGallery } from "../../../../lib/gallery";
 
 export const dynamic = "force-dynamic";
 export async function GET(request: Request, context: { params: Promise<{ resource: string }> }) {
@@ -11,7 +12,14 @@ export async function GET(request: Request, context: { params: Promise<{ resourc
   let result: unknown;
   try {
     switch (resource) {
-      case "catalogue": result = await getCatalog({ q: query.get("q")?.slice(0, 200), regionId: query.get("regionId") ?? undefined, cityId: query.get("cityId") ?? undefined, stage: query.get("stage") ?? undefined, zone: query.get("zone") ?? undefined, basis: query.get("basis") ?? undefined, dataAvailability: query.get("dataAvailability") ?? undefined, reportStatus: query.get("reportStatus") ?? undefined, sort: query.get("sort") === "updated_asc" ? "updated_asc" : "updated_desc", factor: factor && /^R[1-6]$/.test(factor) ? factor as RiskFactor["code"] : undefined, includeHistory: query.get("includeHistory") === "true" || ["commissioned", "cancelled"].includes(query.get("stage") ?? ""), page: Math.max(1, Number(query.get("page")) || 1), pageSize: Math.min(50, Math.max(1, Number(query.get("pageSize")) || 12)) }); break;
+      case "catalogue": {
+        const catalogue = await getCatalog({ q: query.get("q")?.slice(0, 200), regionId: query.get("regionId") ?? undefined, cityId: query.get("cityId") ?? undefined, stage: query.get("stage") ?? undefined, zone: query.get("zone") ?? undefined, basis: query.get("basis") ?? undefined, dataAvailability: query.get("dataAvailability") ?? undefined, reportStatus: query.get("reportStatus") ?? undefined, sort: query.get("sort") === "updated_asc" ? "updated_asc" : "updated_desc", factor: factor && /^R[1-6]$/.test(factor) ? factor as RiskFactor["code"] : undefined, includeHistory: query.get("includeHistory") === "true" || ["commissioned", "cancelled"].includes(query.get("stage") ?? ""), page: Math.max(1, Number(query.get("page")) || 1), pageSize: Math.min(50, Math.max(1, Number(query.get("pageSize")) || 12)) });
+        result = query.get("withImages") === "true" ? { ...catalogue, items: await Promise.all(catalogue.items.map(async item => {
+          const cover = (await projectGallery(item, 8)).items.find(image => image.imageUrl);
+          return { ...item, coverImage: cover?.imageUrl ?? null, coverWidth: cover?.width, coverHeight: cover?.height };
+        })) } : catalogue;
+        break;
+      }
       case "projects": {
         const project = id ? await getProject(id) : null;
         result = project?.identityStatus === "confirmed" ? project : null;

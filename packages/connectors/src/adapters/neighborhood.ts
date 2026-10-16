@@ -385,20 +385,27 @@ export const neighborhoodAdapter: SourceAdapter = {
       const places = results.flatMap(result => result.candidates.map(candidate => ({ ...candidate.place, observedAt,
         ...(photos.has(candidate.place.id) ? { photo: photos.get(candidate.place.id)! } : {}) })))
         .sort((a, b) => (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity) || a.id.localeCompare(b.id));
+      // Partial positive facts remain usable; an empty capture is valid only when every dataset succeeded.
       const capture: NeighborhoodCapture = { schemaVersion: 1, relation: "project_surroundings", projectIdentityClaim: false, projectId: area.target.projectId!, city: area.city,
-        center: area.center, radiusMeters: area.radiusMeters, category, status: results.some(result => result.snapshot.status === "available" || result.candidates.length) ? "available" : "unavailable",
+        center: area.center, radiusMeters: area.radiusMeters, category, status: places.length || results.every(result => result.snapshot.status === "available") ? "available" : "unavailable",
         observedAt, places, datasets: results.map(result => result.snapshot), coverageComplete: false, limitations };
       const url = results[0]!.snapshot.versionCatalogueUrl;
-      const document: FetchedDocument = { url, requestedUrl: url, contentType: "application/json", fetchedAt: observedAt, status: 200, headers: {},
-        body: new TextEncoder().encode(JSON.stringify({ relation: "project_surroundings", category, responses: results.map(result => ({ datasetId: result.snapshot.datasetId, responses: result.raw, accessStatus: result.snapshot.accessStatus, message: result.snapshot.message })) })) };
+      const document: FetchedDocument | undefined = capture.status === "available" ? { url, requestedUrl: url, contentType: "application/json", fetchedAt: observedAt, status: 200, headers: {},
+        body: new TextEncoder().encode(JSON.stringify({ relation: "project_surroundings", category, responses: results.map(result => ({ datasetId: result.snapshot.datasetId, responses: result.raw, accessStatus: result.snapshot.accessStatus, message: result.snapshot.message })) })) } : undefined;
       return { externalId: `${area.target.projectId}:${category}`, url, title: `${category === "school" ? "Школы" : category === "hospital" ? "Больницы" : "Социальное строительство"}: окружение ЖК, ${area.city}`, kind: "official_notice" as const,
-        document, data: { target: area.target, neighborhoodCapture: capture, neighborhoodProvenance: results.flatMap(result => result.candidates.flatMap(candidate => candidate.provenance)) } };
+        ...(document ? { document } : {}), data: { target: area.target, neighborhoodCapture: capture, neighborhoodProvenance: results.flatMap(result => result.candidates.flatMap(candidate => candidate.provenance)) } };
     });
-    const available = acquired.some(result => result.snapshot.status === "available" || result.candidates.length);
+    const available = records.some(record => record.data.neighborhoodCapture.status === "available");
     return { access: sourceAccess(available ? "available" : "unavailable", "Сохранены результаты ограниченных запросов окружения; статусы каждого набора и неполнота сохранены отдельно, отсутствие учреждений не выводится."), records,
       coverage: sourceCoverage(COVERAGE.description, [...COVERAGE.limitations, ...acquired.filter(result => result.snapshot.status !== "available").map(result => `${result.snapshot.datasetId}: ${result.snapshot.message}`)]) };
   },
   async fetch(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {
+    const capture = record.data?.neighborhoodCapture as NeighborhoodCapture | undefined;
+    if (capture?.status === "unavailable") {
+      const failure = capture.datasets.find(dataset => dataset.status !== "available");
+      return { access: sourceAccess(failure && failure.accessStatus !== "available" ? failure.accessStatus : "error",
+        failure?.message ?? "Сбор окружения не завершен.", { checkedAt: capture.observedAt }), record };
+    }
     if (record.document && record.data?.neighborhoodCapture) return { access: sourceAccess("available", "Сохранен результат ограниченного сбора окружения.", { checkedAt: record.document.fetchedAt }), record, document: record.document, payload: record.data.neighborhoodCapture };
     const result = await this.discover({ target: sourceTargetFromRecord(record) }, context);
     const found = result.records.find(candidate => candidate.externalId === record.externalId);
@@ -414,7 +421,7 @@ export const neighborhoodAdapter: SourceAdapter = {
       || !Array.isArray(capture.datasets) || capture.datasets.length > 2 || !Array.isArray(capture.limitations) || capture.coverageComplete !== false
       || typeof capture.radiusMeters !== "number" || !Number.isFinite(capture.radiusMeters) || capture.radiusMeters < 100 || capture.radiusMeters > NEIGHBORHOOD_MAX_RADIUS_METERS
       || typeof capture.city !== "string" || capture.city !== target.city || typeof capture.observedAt !== "string" || !Number.isFinite(Date.parse(capture.observedAt))
-      || capture.status !== "available" && capture.status !== "unavailable") throw new Error("Нет проверенного снимка географического окружения цели.");
+      || capture.status !== "available") throw new Error("Нет проверенного снимка географического окружения цели.");
     const center = neighborhoodPoint(capture.center);
     if (capture.center !== null && !center || target.point && (!center || neighborhoodDistanceMeters(target.point, center) > 0.01)) throw new Error("Точка окружения не совпадает с исходной точкой ЖК.");
     const category = capture.category as NeighborhoodCategory;

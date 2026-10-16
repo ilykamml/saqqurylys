@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { z } from "zod";
+import { prepareSourcePublication } from "../../db/src/publication.js";
+import { createSources } from "../../domain/src/sources.js";
 import { resolveSourceIdentity } from "../../../apps/analysis/src/identity.js";
 import { gdeltNewsAdapter, googleNewsAdapter } from "./adapters/google-news.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "./entity-match.js";
@@ -35,6 +38,25 @@ async function collected(body = articleText, options: { canonical?: string; auth
   const fetched = await googleNewsAdapter.fetch(discovery.records[0]!, context);
   return { discovery, fetched, normalized: await googleNewsAdapter.normalize(fetched, context) };
 }
+
+test("publisher visible datelines survive news extraction without inheriting RSS time or narrative dates", async () => {
+  const literal = "Четверг, 17 Окт 2024, 11:00";
+  const html = `<h1>Проверка ЖК PARK LINE</h1><div class="post_news__date">${literal}</div><article><p>${opening}</p><p>Опубликовано 13.02.2023 в другой газете.</p></article>`;
+  const http: HttpClient = { async request(url) {
+    return new URL(url).hostname === "news.google.com" ? response(rss([{ link: publisher }]), url, "application/xml") : response(html, url);
+  } };
+  const context = { http, settings };
+  const found = await googleNewsAdapter.discover({ target }, context);
+  const normalized = await googleNewsAdapter.normalize(await googleNewsAdapter.fetch(found.records[0]!, context), context);
+  const date = normalized.dates.find(item => item.kind === "published_at")!;
+  assert.equal(date.value, "2024-10-17");
+  assert.equal(date.precision, "day");
+  assert.equal(date.timeZone, null);
+  assert.equal(date.provenance.quote, literal);
+  assert.equal(date.provenance.sourceUrl, publisher);
+  assert.ok(normalized.dates.some(item => item.kind === "index_published_at" && item.value.startsWith("2025-10-21")));
+  assert.equal(normalized.dates.some(item => item.kind === "published_at" && item.value.startsWith("2023-02-13")), false);
+});
 
 test("RSS uses KZ Russian query fields, retains target and exposes actual author/date/publisher fields", async () => {
   const requests: string[] = [];
@@ -433,4 +455,154 @@ test("GDELT is a separate keyless provider and index-seen time is not publisher 
   assert.equal(normalized.dates.some((date) => date.kind === "published_at"), false);
   const limited: HttpClient = { async request() { return { access: { status: "rate_limited", message: "HTTP429", checkedAt: fetchedAt, httpStatus: 429 } }; } };
   assert.equal((await gdeltNewsAdapter.discover({ target }, { http: limited })).access.status, "rate_limited");
+});
+
+// The native field names, sale route and gallery shape are from the saved Krisha capture.
+// Prose is deliberately synthetic: the boundary is extraction, not a publisher wording snapshot.
+const saleUrl = "https://krisha.kz/a/show/1008889883";
+const saleTitle = "4-комнатная квартира · 120 м² · 2/7 этаж, Илияса Есенберлина 80";
+const saleDescription = "ЖК Satti City 3 в Усть-Каменогорске.\nДом находится на этапе строительства. Цена указана для изучения спроса, не является публичной офертой.";
+const saleListingSchema = z.object({
+  sourceUrl: z.string(), price: z.object({ amount: z.number(), currency: z.string() }).optional(), description: z.string().optional(),
+  provenance: z.array(z.object({ sourceUrl: z.string(), locator: z.string(), quote: z.string() })),
+});
+const salePhotos = [
+  { src: "https://krisha-photos.kcdn.online/webp/54/541dd069-1f4b-4174-b250-d6b15ee9b564/14-full.jpg", w: 675, h: 900, alt: "Квартира", title: "Фото квартиры" },
+  { src: "https://krisha-photos.kcdn.online/webp/54/541dd069-1f4b-4174-b250-d6b15ee9b564/22-full.jpg", w: 1200, h: 675, alt: "Жилой комплекс", title: "Фото жилого комплекса" },
+  { src: "https://krisha-photos.kcdn.online/webp/54/541dd069-1f4b-4174-b250-d6b15ee9b564/23-full.jpg", w: 1200, h: 675, alt: "Строительство", title: "Фото строительства" },
+];
+
+function saleHtml(overrides: Record<string, unknown> = {}, visiblePrice = "48&nbsp;000&nbsp;000&nbsp;₸"): string {
+  return `<html><head><title>${saleTitle}</title><script id="jsdata">window.data = ${JSON.stringify({ advert: {
+    id: 1008889883, sectionAlias: "prodazha", categoryAlias: "kvartiry", storage: "archive", hasPrice: true, price: 48000000,
+    photos: salePhotos, ...overrides,
+  } })};</script></head><body><main>
+    <section class="breadcrumbs"><a href="/prodazha/kvartiry/">Продажа квартир</a></section><h1>${saleTitle}</h1>
+    <div class="offer__price">${visiblePrice}</div><div class="offer__short-description">Усть-Каменогорск · Satti City 2</div>
+    <p>В архиве. Объявление может быть неактуальным.</p>
+    <div class="offer__description"><div class="offer__bio-title">Описание</div><div class="text">
+      <div class="js-description a-text a-text-white-spaces">${saleDescription}</div><button>Перевести</button>
+    </div></div><div class="gallery__container"><img src="/static/frontend/images/empty-photo-750.png">
+    <img src="${salePhotos[0]!.src.replace("-full.jpg", "-120x90.jpg")}"></div>
+    <div class="a-useful-articles"><p>Полезные статьи</p><img src="https://krisha-photos.kcdn.online/content/unrelated.jpg"></div>
+  </main></body></html>`;
+}
+
+async function collectedSale(html: string, url = saleUrl, target: SourceTarget = { projectId: "satti", projectName: "Satti City", city: "Усть-Каменогорск" }) {
+  const http: HttpClient = { async request(requested) {
+    return new URL(requested).hostname === "news.google.com"
+      ? response(rss([{ link: url, title: "Илияса Есенберлина 80 - Krisha.kz", publisher: "Krisha.kz" }]), requested, "application/xml")
+      : response(html, requested);
+  } };
+  const context: ConnectorContext = { http, settings, permissions: { publicDisplay: true } };
+  const result = await googleNewsAdapter.discover({ target }, context);
+  const fetched = await googleNewsAdapter.fetch(result.records[0]!, context);
+  return { fetched, context, normalized: await googleNewsAdapter.normalize(fetched, context) };
+}
+
+test("native Krisha sale found through Google News preserves exact fields, original mixed gallery and transport", async () => {
+  const html = saleHtml();
+  const { fetched, context, normalized } = await collectedSale(html);
+  assert.equal(normalized.kind, "advertisement");
+  assert.equal(normalized.url, saleUrl);
+  assert.equal(normalized.title, saleTitle);
+  const listing = saleListingSchema.parse(normalized.metadata.saleListing);
+  assert.equal(listing.sourceUrl, saleUrl);
+  assert.deepEqual(listing.price, { amount: 48000000, currency: "KZT" });
+  assert.equal(listing.description, saleDescription);
+  assert.ok(listing.provenance.some(entry => entry.locator === "html:.offer__price:0" && entry.quote === "48 000 000 ₸"));
+  assert.ok(listing.provenance.some(entry => entry.locator === "html:.offer__description .js-description:0" && entry.quote === saleDescription));
+  assert.ok(listing.provenance.every(entry => entry.sourceUrl === saleUrl));
+  assert.deepEqual(normalized.imageCandidates?.map(image => image.url), salePhotos.map(image => image.src));
+  assert.ok(normalized.imageCandidates?.every((image, index) => image.placement === "advertisement"
+    && image.provenance.locator === `json:window.data.advert.photos[${index}].src` && image.provenance.quote === image.url));
+  assert.equal(normalized.imageCandidates?.[1]?.width, 1200);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.ok(normalized.text.includes(saleDescription), "The private extraction is retained, not replaced with structured metadata");
+  assert.equal(new TextDecoder().decode(fetched.document!.body), html);
+  assert.ok(fetched.payload && typeof fetched.payload === "object" && "transport" in fetched.payload);
+  assert.equal(fetched.payload.transport, "publisher");
+  assert.equal(normalized.metadata.publicFactsPermitted, true);
+  const projection = z.object({ kind: z.literal("facts"), text: z.string(), provenance: z.array(z.object({ locator: z.string(), quote: z.string() })) })
+    .parse(normalized.metadata.publicProjection);
+  assert.deepEqual(JSON.parse(projection.text), { sourceUrl: saleUrl, price: { amount: 48000000, currency: "KZT" } });
+  assert.ok(projection.provenance.every(entry => entry.locator === "json:window.data.advert.price" || entry.locator === "html:.offer__price:0"));
+  const source = createSources().find(item => item.id === "google-news")!;
+  source.config.publicDisplay = false;
+  source.config.publicFacts = true;
+  const published = prepareSourcePublication(source, normalized);
+  assert.ok(published?.textOnly);
+  assert.equal(published.text, projection.text);
+  assert.doesNotMatch(published.text, /Satti City|строительств|Описание|не является/u);
+  source.config.publicDisplay = true;
+  assert.equal(prepareSourcePublication(source, normalized)?.text, projection.text, "A factual-price grant never publishes original HTML or seller prose");
+  assert.equal(normalized.metadata.publicDisplayPermission, false);
+  assert.equal(normalized.metadata.aiUsePermission, false);
+  assert.equal((await googleNewsAdapter.normalize(fetched, { ...context, permissions: { publicDisplay: false } })).metadata.publicFactsPermitted, true);
+  const closedOriginal = await googleNewsAdapter.normalize({ ...fetched, payload: { ...fetched.payload,
+    retainedCapture: { sourceVersionId: "retained-capture", metadata: { ...normalized.metadata, publicDisplayPermitted: false } },
+  } }, { ...context, permissions: { publicDisplay: false } });
+  assert.equal(closedOriginal.metadata.publicFactsPermitted, true);
+  assert.equal(closedOriginal.metadata.publicDisplayPermitted, false);
+  assert.deepEqual(closedOriginal.metadata.publicProjection, normalized.metadata.publicProjection);
+  const denied = await googleNewsAdapter.normalize({ ...fetched, payload: { ...fetched.payload,
+    retainedCapture: { sourceVersionId: "retained-capture", metadata: { ...normalized.metadata, publicFactsPermitted: false } },
+  } }, context);
+  assert.equal(denied.kind, "advertisement");
+  assert.equal(denied.metadata.publicFactsPermitted, false);
+  assert.equal(denied.metadata.publicProjection, null);
+  assert.equal(prepareSourcePublication(source, denied), null);
+});
+
+test("native sale price requires currency and agreement, never per-metre or recommendation prices", async () => {
+  for (const price of ["48 000 000", "48 000 001 ₸", "400 000 ₸/м²"]) {
+    const { normalized } = await collectedSale(saleHtml({}, price));
+    assert.equal(normalized.kind, "advertisement");
+    const listing = saleListingSchema.parse(normalized.metadata.saleListing);
+    assert.equal(listing.price, undefined);
+    assert.equal(listing.description, saleDescription);
+  }
+});
+
+test("housing price news and unverified, rental or wrong-id native data never become property sale adverts", async () => {
+  const news = await collected("В Усть-Каменогорске в ЖК «PARK LINE» квартиры стоят 48 000 000 ₸. Средняя цена за метр выросла.");
+  assert.equal(news.normalized.kind, "news");
+  assert.equal(news.normalized.metadata.saleListing, null);
+  for (const [html, url] of [
+    [saleHtml({ sectionAlias: "arenda" }), saleUrl],
+    [saleHtml({ id: 1008889884 }), saleUrl],
+    [saleHtml(), "https://krisha.kz/content/news/housing-prices"],
+    [saleHtml().replace(/window\.data = .*?;<\/script>/u, "window.data = makeAdvert();</script>"), saleUrl],
+  ] as const) {
+    const { normalized } = await collectedSale(html, url);
+    assert.equal(normalized.kind, "news");
+    assert.equal(normalized.metadata.saleListing, null);
+  }
+});
+
+test("a readable non-sale refresh clears current sale fields without altering historical normalized capture", async () => {
+  const previous = await collectedSale(saleHtml());
+  const snapshot = structuredClone(previous.normalized);
+  const current = await collectedSale(saleHtml({ sectionAlias: "arenda" }));
+  const merged = { ...previous.normalized.metadata, ...current.normalized.metadata };
+  assert.equal(current.normalized.kind, "news");
+  assert.equal(current.normalized.metadata.saleListing, null);
+  assert.equal(merged.saleListing, null);
+  assert.equal(merged.publicFactsPermitted, false);
+  assert.equal(merged.publicFactsBasis, null);
+  assert.notEqual(current.normalized.significantHash, previous.normalized.significantHash, "A native sale/rental transition is meaningful even when visible publisher prose is unchanged");
+  assert.deepEqual(previous.normalized, snapshot);
+});
+
+test("source listing header corroborates local identity without hiding conflicting building addresses", async () => {
+  const html = saleHtml().replace(saleDescription,
+    `Satti City 3 — современный жилой комплекс.\n\n${"Просторные комнаты и большие окна. ".repeat(30)}`)
+    .replace("Усть-Каменогорск · Satti City 2", "<div>Город Усть-Каменогорск</div><div>Жилой комплекс Satti City 2</div>");
+  const correct = await collectedSale(html, saleUrl, { projectId: "satti", projectName: 'ЖК "Satti City"', city: "Оскемен", address: "Илияса Есенберлина 80" });
+  assert.equal(correct.normalized.identity?.status, "matched");
+  assert.ok(correct.normalized.provenance.some(entry => entry.locator.includes("html:.offer__short-description:0") && entry.quote?.includes("Усть-Каменогорск")));
+  const otherBuilding = await collectedSale(html, saleUrl, { projectId: "satti", projectName: 'ЖК "Satti City"', city: "Оскемен", address: "Илияса Есенберлина 84" });
+  assert.notEqual(otherBuilding.normalized.identity?.status, "matched");
+  assert.equal(otherBuilding.normalized.kind, "advertisement", "Listing classification and advertised price do not require project identity");
+  assert.deepEqual(saleListingSchema.parse(otherBuilding.normalized.metadata.saleListing).price, { amount: 48000000, currency: "KZT" });
 });

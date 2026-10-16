@@ -3,7 +3,7 @@ import test from "node:test";
 import type { AnalysisContext, AnalysisLimits } from "../../../packages/analysis-contracts/src/index.js";
 import { chunkLegalDocument, retrieveLegalChunks } from "./legal.js";
 import { prepareAnalysis } from "./preprocess.js";
-import { redactSensitiveText } from "./privacy.js";
+import { redactSensitiveText } from "../../../packages/analysis-contracts/src/validation.js";
 
 const limits: AnalysisLimits = { maxDurationMs: 180_000, maxInputTokens: 120_000, maxOutputTokens: 12_000, maxCostUsd: 2, inputUsdPerMillion: 0, outputUsdPerMillion: 0, maxToolCalls: 12, maxToolCharacters: 40_000, maxMaterialCharacters: 24_000, maxMaterials: 100 };
 
@@ -48,4 +48,33 @@ test("legal chunking preserves edition, article, page and exact text; time filte
   assert.ok(selection.chunks.every((chunk) => chunk.lawVersionId === "edition-2010"));
   assert.equal(selection.mode, "full_text");
   assert.equal(retrieveLegalChunks(current, { query: "Договор", applicableAt: "2015-06-01" }).chunks.length, 0);
+});
+
+test("aggregate preparation retains bounded excerpts from unchanged originals as well as new documents", () => {
+  const scope = { projectId: "p1", partIds: [], companyBins: [] };
+  const subject = { type: "project" as const, id: "p1" };
+  const cutoff = "2026-10-15T01:00:00Z";
+  const evidence = [
+    { id: "original-evidence", materialId: "original", sourceVersionId: "unchanged", text: "В исходном договоре указаны обязанности сторон. ".repeat(400), page: 1, locator: "page=1", extractionVersion: "document-1" },
+    { id: "new-evidence", materialId: "new", sourceVersionId: "new-version", text: "В новом документе указано назначение участка под жилой комплекс.", page: 1, locator: "page=1", extractionVersion: "document-1" },
+  ];
+  const sourceVersions: AnalysisContext["sourceVersions"] = evidence.map(fragment => ({ id: fragment.sourceVersionId, materialId: fragment.materialId, contentHash: fragment.id,
+    fetchedAt: cutoff, issuedAt: null, eventAt: null, publishedAt: null, mediaType: "application/pdf", sourceUrl: null, extractionStatus: "ready", identityStatus: "verified", subjects: [subject], scope, kind: "document" }));
+  const context: AnalysisContext = { subject, scope, observationCutoffAt: cutoff, sourceVersions,
+    projects: [], materials: evidence.map(fragment => ({ id: fragment.materialId, title: "Оригинальный документ", kind: "document", sourceVersionIds: [fragment.sourceVersionId], projectIds: ["p1"], companyIds: [] })),
+    evidence, readingContexts: [], legalChunks: [], materialReports: [], projectReports: [], riskFacts: [],
+    previousReport: { schema_version: "1.0", subject, scope, language: "ru", available_languages: ["ru"], source_versions: ["unchanged"],
+      generated_at: cutoff, observation_cutoff_at: cutoff, rules_version: "rules", analysis_version: "analysis", runner_version: "previous", authored_fixture: false,
+      findings: [{ id: "prior-finding", type: "source_fact", subject, scope, event_at: null, title: "Указаны обязанности сторон", explanation: "Условия содержатся в исходном договоре",
+        evidence: [{ evidenceId: evidence[0]!.id, sourceVersionId: "unchanged", quote: evidence[0]!.text.slice(0, 44), start: 0, end: 44 }], legal: [], legal_conclusion: false, extraction_confidence: "high" }],
+      summary: [{ text: "Ранее разобран исходный договор", finding_ids: ["prior-finding"] }], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+      coverage: { checked_source_version_ids: ["unchanged"], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } } };
+  const original = JSON.stringify(context);
+  const prepared = prepareAnalysis(context, { ...limits, maxMaterialCharacters: 1200 });
+  assert.deepEqual(prepared.excerpts.map(fragment => fragment.sourceVersionId).sort(), ["new-version", "unchanged"]);
+  assert.ok(prepared.excerpts.find(fragment => fragment.sourceVersionId === "unchanged")!.text.includes("обязанности сторон"));
+  assert.ok(prepared.excerpts.find(fragment => fragment.sourceVersionId === "new-version")!.text.includes("назначение участка"));
+  assert.ok(prepared.excerpts.every(fragment => fragment.text.length <= 600));
+  assert.ok(prepared.excerpts.reduce((sum, fragment) => sum + fragment.text.length, 0) <= 1200);
+  assert.equal(JSON.stringify(context), original);
 });

@@ -1,6 +1,8 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { defineAgent, defineDynamic } from "eve";
 import { getAnalysisConfiguration } from "../../src/config.js";
+import { stopExhaustedProviderRetries } from "../../src/provider-errors.js";
+import { prepareProviderRequest } from "../../src/request-tokens.js";
 import { authenticatedSnapshot, budget } from "./lib/runtime.js";
 
 export default defineAgent({
@@ -23,21 +25,22 @@ export default defineAgent({
             if (outputLimit < 256 || state.requests >= 8) throw new Error("ANALYSIS_LIMIT: output token or model call limit reached");
             body.max_tokens = outputLimit;
             delete body.max_completion_tokens;
-            const encoded = JSON.stringify(body);
-            // UTF-8 byte length is a conservative upper bound, not an invented provider usage figure.
-            const inputUpperBound = Buffer.byteLength(encoded);
-            const reservedCost = (inputUpperBound * snapshot.limits.inputUsdPerMillion + outputLimit * snapshot.limits.outputUsdPerMillion) / 1_000_000;
-            if (state.inputTokens + inputUpperBound > snapshot.limits.maxInputTokens || state.costUsd + reservedCost > snapshot.limits.maxCostUsd || Date.now() >= snapshot.expiresAt) throw new Error("ANALYSIS_LIMIT: input, cost or duration limit reached before model invocation");
-            budget.update((current) => ({ ...current, requests: current.requests + 1, inputTokens: current.inputTokens + inputUpperBound, outputTokens: current.outputTokens + outputLimit, costUsd: current.costUsd + reservedCost, upperBound: true, reservedInput: inputUpperBound, reservedOutput: outputLimit, reservedCost }));
+            const { encoded, inputTokenReservation, encoding } = prepareProviderRequest(body);
+            const reservedCost = (inputTokenReservation * snapshot.limits.inputUsdPerMillion + outputLimit * snapshot.limits.outputUsdPerMillion) / 1_000_000;
+            if (state.inputTokens + inputTokenReservation > snapshot.limits.maxInputTokens) throw new Error(`ANALYSIS_LIMIT: reserved input ${state.inputTokens + inputTokenReservation} exceeds ${snapshot.limits.maxInputTokens} (${state.inputTokens} used, ${inputTokenReservation} estimated request tokens, ${encoding})`);
+            if (state.costUsd + reservedCost > snapshot.limits.maxCostUsd) throw new Error(`ANALYSIS_LIMIT: reserved cost ${state.costUsd + reservedCost} exceeds ${snapshot.limits.maxCostUsd}`);
+            if (Date.now() >= snapshot.expiresAt) throw new Error("ANALYSIS_LIMIT: duration exhausted before model invocation");
+            budget.update((current) => ({ ...current, requests: current.requests + 1, inputTokens: current.inputTokens + inputTokenReservation, outputTokens: current.outputTokens + outputLimit, costUsd: current.costUsd + reservedCost, upperBound: true, reservedInput: inputTokenReservation, reservedOutput: outputLimit, reservedCost }));
             const deadlineSignal = AbortSignal.timeout(Math.max(1, snapshot.expiresAt - Date.now()));
             const signal = init.signal ? AbortSignal.any([init.signal, deadlineSignal]) : deadlineSignal;
-            return fetch(input, { ...init, body: encoded, signal, redirect: "error" });
+            return stopExhaustedProviderRetries(await fetch(input, { ...init, body: encoded, signal, redirect: "error" }), config.baseUrl);
           },
         });
-        return { model: provider(config.model), modelContextWindowTokens: 128_000 };
+        // User-confirmed Codex context capacity; the cumulative analysis budget is separate.
+        return { model: provider(config.model), modelContextWindowTokens: 500_000 };
       },
     },
   }),
-  // These are secondary limits; the request middleware reserves a hard upper bound before every call.
+  // Secondary limits; middleware reserves a conservative local estimate, reconciled with provider usage.
   limits: { maxInputTokensPerSession: 1_000_000, maxOutputTokensPerSession: 100_000, maxTokenCostUsdPerSession: 100, sessionTimeoutMs: 900_000 },
 });

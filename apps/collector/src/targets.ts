@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { DiscoveryInput, FetchedDocument, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
-import type { Company, Project, Region, Source, Subject } from '../../../packages/domain/src/index.js';
+import type { Company, DurableJob, Project, Region, Source, Subject } from '../../../packages/domain/src/index.js';
 
 const identifier = z.string().trim().min(1).max(200);
 const text = z.string().trim().min(1).max(1_000);
@@ -46,7 +46,7 @@ export const storedDiscoveryDocumentSchema = z.object({
   status: z.number().int().min(100).max(599), headers: z.record(z.string(), z.string()),
 }).strict();
 
-export interface TargetDescriptors { projects: Project[]; companies: Company[]; regions: Region[] }
+export interface TargetDescriptors { projects: Project[]; companies: Company[]; regions: Region[]; jobs?: DurableJob[] }
 export interface CollectionTarget { target: SourceTarget; subject: Subject; regionId: string }
 
 function names(values: (string | null | undefined)[]): string[] {
@@ -97,7 +97,7 @@ export function activeCities(regions: Region[]): Region[] {
 }
 
 
-export function scheduledTargets(source: Source, state: TargetDescriptors): CollectionTarget[] {
+export function scheduledTargets(source: Source, state: TargetDescriptors, now?: Date): CollectionTarget[] {
   const cities = activeCities(state.regions).filter(city => source.coverage.some(coverage => coverage.regionId === city.id && coverage.supported));
   const projects = state.projects.filter(project => project.dataset === 'production' && !project.synthetic && !project.redirectedTo && cities.some(city => city.id === project.cityId));
   const scope = collectionScope(source);
@@ -110,7 +110,9 @@ export function scheduledTargets(source: Source, state: TargetDescriptors): Coll
   const targetIds = source.config.targetIds === undefined ? undefined : z.array(identifier).max(1_000).parse(source.config.targetIds);
   const cursor = typeof source.config.targetCursor === 'string' ? source.config.targetCursor : '';
   const limit = Math.min(100, Math.max(1, typeof source.config.maxTargetsPerRun === 'number' && Number.isFinite(source.config.maxTargetsPerRun) ? Math.floor(source.config.maxTargetsPerRun) : Math.min(20, source.schedule.maxRequestsPerRun)));
-  const ordered = candidates.filter(candidate => !targetIds || targetIds.includes(candidate.subject.id)).sort((left, right) => left.subject.id.localeCompare(right.subject.id));
+  const scheduledKeys = new Set(now ? state.jobs?.map(job => job.idempotencyKey) : []);
+  const ordered = candidates.filter(candidate => (!targetIds || targetIds.includes(candidate.subject.id)) &&
+    (!now || !scheduledKeys.has(targetJobKey(source, candidate.subject, now)))).sort((left, right) => left.subject.id.localeCompare(right.subject.id));
   const rotated = [...ordered.filter(candidate => candidate.subject.id > cursor), ...ordered.filter(candidate => candidate.subject.id <= cursor)];
   const cursors = source.config.discoveryCursors;
   const unfinished: CollectionTarget[] = [];
@@ -171,16 +173,20 @@ export function scheduledAt(source: Source, identity: string, now: Date): string
   return new Date(now.getTime() + delay).toISOString();
 }
 
-const multiQueryAdapters = new Set(['gov-akimat', 'gosexpertiza', 'hearings', 'ecoportal', 'epsd', 'google-news', 'gdelt-news']);
+const multiQueryAdapters = new Set(['gov-akimat', 'gosexpertiza', 'hearings', 'ecoportal', 'epsd', 'google-news', 'gdelt-news', 'google-ads']);
 
 export function discoveryDefaults(source: Source, input: DiscoveryInput): DiscoveryInput {
   const config = source.config;
   const configuredIds = config.externalIds === undefined ? undefined : externalIds.parse(config.externalIds);
   const multipleCompanyBins = collectionScope(source) === 'company' && new Set([...(input.target?.bins ?? []), ...(input.target?.companies ?? []).flatMap(company => company.bins)]).size > 1;
+  const projectQuery = source.adapterId === 'meta-ads' ? input.target?.projectName
+    ?.replace(/^(?:ЖК|жилой комплекс|тұрғын үй кешені)\s+/iu, '').trim()
+    .replace(/^(?:"(.+)"|«(.+)»|“(.+)”)$/u, (match: string, straight: string | undefined, angle: string | undefined, curly: string | undefined) => straight ?? angle ?? curly ?? match)
+    .trim() : input.target?.projectName;
   return { ...input,
     externalIds: { ...input.region?.externalIds, ...configuredIds, ...input.externalIds },
     url: input.url ?? (typeof config.url === 'string' ? config.url : undefined),
-    query: input.query ?? (typeof config.query === 'string' ? config.query : multiQueryAdapters.has(source.adapterId) || multipleCompanyBins ? undefined : input.target?.projectName ?? input.target?.bins?.[0] ?? input.target?.developerNames?.[0]),
+    query: input.query ?? (typeof config.query === 'string' ? config.query : multiQueryAdapters.has(source.adapterId) || multipleCompanyBins ? undefined : projectQuery ?? input.target?.bins?.[0] ?? input.target?.developerNames?.[0]),
     domain: input.domain ?? (typeof config.domain === 'string' ? config.domain : undefined),
     advertiserId: input.advertiserId ?? (typeof config.advertiserId === 'string' ? config.advertiserId : undefined),
     typeName: input.typeName ?? (typeof config.typeName === 'string' ? config.typeName : undefined),

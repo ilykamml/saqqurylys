@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { RULES_VERSION } from "../../analysis-contracts/src/types.js";
 
 if (existsSync(resolve(process.cwd(), '.env'))) process.loadEnvFile(resolve(process.cwd(), '.env'));
 
@@ -36,7 +37,7 @@ export function getConfig(): RuntimeConfig {
     analysisHour,
     collectorConcurrency,
     collectorMaxRequests,
-    analysisRulesVersion: process.env.ANALYSIS_RULES_VERSION || 'r1-r6-2026-10-15',
+    analysisRulesVersion: process.env.ANALYSIS_RULES_VERSION || RULES_VERSION,
     analysisVersion: process.env.ANALYSIS_VERSION || 'evidence-1',
   };
 }

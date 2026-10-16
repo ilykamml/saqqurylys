@@ -3,6 +3,7 @@ import type { Geometry } from "@saq/domain";
 
 export interface EvidenceView {
   id: string; quote: string; href: string; title: string; locator: string; version: string;
+  publisher?: string; sourceUrl?: string; authors?: string[];
 }
 export interface TimelineView {
   id: string; title: string; description: string; date: string; published: string; observed: string;
@@ -33,7 +34,15 @@ export function Metadata({ rows }: { rows: { label: string; value: ReactNode }[]
   return <dl className="metadata">{rows.map((row, index) => <div key={`${row.label}-${index}`}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}</dl>;
 }
 export function EvidenceList({ items, title }: { items: EvidenceView[]; title: string }) {
-  return <div className="evidence-list" aria-label={title}>{items.map(item => <figure className="evidence" key={item.id}><blockquote>{item.quote}</blockquote><figcaption><a href={item.href}>{item.title}</a><span>{item.locator}</span><small>{item.version}</small></figcaption></figure>)}</div>;
+  const sources = new Set<string>();
+  const visible = items.filter(item => {
+    if (item.quote) return true;
+    const key = JSON.stringify([item.href.split("#")[0], item.title, item.version, item.locator, item.sourceUrl, item.publisher, item.authors]);
+    if (sources.has(key)) return false;
+    sources.add(key);
+    return true;
+  });
+  return <div className="evidence-list" aria-label={title}>{visible.map((item, index) => <figure className="evidence" key={`${item.id}-${index}`}>{item.quote && <blockquote>{item.quote}</blockquote>}<figcaption><a href={item.href}>{item.title}</a>{item.sourceUrl && <a href={item.sourceUrl} target="_blank" rel="noreferrer">{item.publisher ?? item.sourceUrl} ↗</a>}{!!item.authors?.length && <span>{item.authors.join(", ")}</span>}<span>{item.locator}</span><small>{item.version}</small></figcaption></figure>)}</div>;
 }
 export function Timeline({ items, labels, idPrefix = "event" }: { items: TimelineView[]; labels: Record<string, string>; idPrefix?: string }) {
   return items.length ? <ol className="timeline">{items.map(item => <li key={item.id} id={`${idPrefix}-${item.id}`}>{item.date && <p className="eyebrow">{item.date}</p>}<h3>{item.title}</h3>{item.description && item.description.trim() !== item.title.trim() && <p>{item.description}</p>}{item.scope && <p><strong>{labels.scope}:</strong> {item.scope}</p>}{item.court && <p className="notice">{item.court}</p>}{item.outcome && <p><strong>{labels.outcome}:</strong> <a href={`#${idPrefix}-${item.outcome}`}>{item.outcome}</a></p>}{(item.published || item.observed) && <dl className="inline-meta">{item.published && <div><dt>{labels.publicationDate}</dt><dd>{item.published}</dd></div>}{item.observed && <div><dt>{labels.fetchedDate}</dt><dd>{item.observed}</dd></div>}</dl>}{item.links.length > 0 && <ul className="link-list">{item.links.map(link => <li key={link.href}><a href={link.href}>{link.label}</a></li>)}</ul>}</li>)}</ol> : <p>{labels.noHistory}</p>;

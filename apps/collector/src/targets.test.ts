@@ -189,3 +189,26 @@ test('captured document metadata is valid for every discovered material kind, no
     assert.equal(document.url, record.url);
   }
 });
+
+test('bounded target batches keep advancing in the same slot without resurrecting completed or cancelled roots', () => {
+  const { state, source, project } = fixture();
+  state.projects = Array.from({ length: 7 }, (_, index) => ({ ...structuredClone(project), id: `collector-project-0${index + 1}` }));
+  source.config = { collectionScope: 'project', maxTargetsPerRun: 2 };
+  const now = new Date('2026-10-15T09:00:00.000Z');
+  const seen: string[] = [];
+  for (const expected of [2, 2, 2, 1, 0]) {
+    const batch = scheduledTargets(source, state, now);
+    assert.equal(batch.length, expected);
+    for (const selected of batch) {
+      seen.push(selected.subject.id);
+      const job = createJobInState(state, { kind: 'discovery', sourceId: source.id, subject: selected.subject,
+        key: targetJobKey(source, selected.subject, now), payload: { target: selected.target } });
+      if (seen.length === 1) { job.status = 'cancelled'; job.cancelRequested = true; }
+      else job.status = 'completed';
+    }
+    if (batch.length) source.config.targetCursor = batch.at(-1)!.subject.id;
+  }
+  assert.equal(new Set(seen).size, 7);
+  assert.equal(state.jobs.length, 7);
+  assert.equal(scheduledTargets(source, state, new Date('2026-10-16T09:00:00.000Z')).length, 2);
+});

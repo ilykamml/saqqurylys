@@ -5,11 +5,11 @@ import { date, dictionary, href, label, type Language } from "../lib/i18n";
 import { CompareToggle } from "./comparison-selection";
 import { ProjectCover, Score } from "./document-ui";
 
-export function CatalogueCard({ project, image, lang, from }: { project: ProjectSummary; image?: string | null; lang: Language; from?: string }) {
+export function CatalogueCard({ project, image, imageWidth, imageHeight, lang, from }: { project: ProjectSummary; image?: string | null; imageWidth?: number; imageHeight?: number; lang: Language; from?: string }) {
   const t = dictionary(lang);
   const projectHref = href(`/projects/${encodeURIComponent(project.id)}`, lang, from ? { from } : {});
-  return <article className="catalogue-card" data-reveal>
-    <Link className="cover-link" href={projectHref} prefetch={true}><ProjectCover id={project.id} name={project.name} src={image} /></Link>
+  return <article className="catalogue-card" id={`catalogue-${project.id}`} data-project-id={project.id} data-reveal>
+    <Link className="cover-link" href={projectHref} prefetch={true} style={image && imageWidth && imageHeight ? { aspectRatio: `${imageWidth} / ${imageHeight}` } : undefined}><ProjectCover id={project.id} name={project.name} src={image} /></Link>
     <div className="card-heading"><h2><Link href={projectHref}>{project.name}</Link></h2><Score value={project.score} zone={project.zone} unknownCount={project.unknownCount} lang={lang} /></div>
     <p className="card-address">{project.address || project.city}</p>
     {project.companyId ? <Link className="company-link" href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang)}>{project.companyName} →</Link> : project.companyName && <span className="company-link">{project.companyName}</span>}

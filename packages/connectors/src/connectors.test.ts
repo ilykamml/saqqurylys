@@ -41,6 +41,16 @@ test("HTML includes div, span and loose text when headings already exist", () =>
   assert.equal(extraction.pages[0]!.fragments.filter((fragment) => fragment.text.includes("90 дней")).length, 1);
 });
 
+test("document link labels exclude embedded CSS and hidden text without moving original anchor references", () => {
+  const html = `<nav><a href="/navigation">Навигация</a></nav><main><a href="/brochure.pdf">СКАЧАТЬ БУКЛЕТ<style>.button { color: white; }</style><span hidden>Служебный текст</span><span aria-hidden="true">Иконка</span></a><a href="/permit.pdf" title="Разрешение"><svg><title>Декоративная иконка</title></svg></a></main>`;
+  const extraction = extractHtml(html, "https://example.com/");
+  assert.deepEqual(extraction.links, [
+    { url: "https://example.com/navigation", text: "Навигация", locator: "html:a:0" },
+    { url: "https://example.com/brochure.pdf", text: "СКАЧАТЬ БУКЛЕТ", locator: "html:a:1" },
+    { url: "https://example.com/permit.pdf", text: "Разрешение", locator: "html:a:2" },
+  ]);
+});
+
 test("incidental HTML, counters and key ordering deduplicate, changed payment clause does not", async () => {
   const base = "<title>Договор</title><main><h1>Условия</h1><div>Возврат через 90 дней</div></main>";
   const first = await importDocument({ bytes: bytes.encode(`<nav>1</nav>${base}<script>counter=1</script>`), mediaType: "text/html", sourceUrl: "https://example.com/contract" });

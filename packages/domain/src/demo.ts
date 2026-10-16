@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { AuditEntry, BrandRelation, Company, Coverage, DurableJob, Evidence, Finding, Geometry, IdentityCandidate, LegalBasis, LegalEntity, Material, MaterialKind, MaterialVersion, Participation, Project, ProjectPart, Region, ReportBody, ReportState, ReportVersion, RiskAssessment, RiskFactor, Signal, Source, SourceCoverage, SourceVersion, SourcedDate, Stage, TimelineEvent } from './index.js';
 import { FACTOR_WEIGHTS, riskZone } from './index.js';
 import { createSources } from './sources.js';
+import { DEMO_ASSET_SETS, DEMO_IMAGE_NOTICE } from './demo-assets.js';
 
 export const DEMO_TIMESTAMP = '2026-10-15T06:00:00.000Z';
 export const UNKNOWN_DATE: SourcedDate = { value: null, precision: 'unknown', provenance: 'Дата в источнике не установлена' };
@@ -24,7 +25,28 @@ export function createRegions(): Region[] {
 }
 
 
-export function createDemoData(): DemoData {
+export function createDemoData(options: { cardsOnly?: boolean } = {}): DemoData {
+  if (options.cardsOnly) {
+    const projects: Project[] = DEMO_ASSET_SETS.map(set => ({
+      id: set.projectId, name: set.name, formerNames: [], address: set.address,
+      regionId: 'vko', cityId: 'oskemen', city: 'Оскемен', stage: 'construction',
+      companyId: null, companyName: 'ТОО «Алтай Демо Макет» (вымышленная компания)',
+      score: null, zone: null, unknownCount: 6, highlights: ['Вымышленный ЖК', 'Изображения созданы ИИ'],
+      reportAt: null, updateStatus: 'missing', point: [...set.point], basisKinds: [],
+      dataAvailability: 'missing', synthetic: true, dataset: 'demo', description: DEMO_IMAGE_NOTICE,
+      parts: [], participants: [], geometries: [{
+        id: `${set.projectId}-point`, kind: 'project_point',
+        geojson: { type: 'Point', coordinates: [...set.point] }, sourceCrs: 'EPSG:4326',
+        sourceId: 'document-import', accuracy: 'approximate',
+        method: 'Условная точка вымышленного ЖК для демонстрации карты, не проверенный адрес', relation: 'candidate',
+      }],
+      deadlines: [], bases: [], materialIds: [], timeline: [],
+      report: { status: 'missing', lastError: null, report: null, history: [] }, risk: null,
+      sourceUrls: [], identityStatus: 'confirmed', redirectedTo: null,
+      createdAt: DEMO_TIMESTAMP, updatedAt: DEMO_TIMESTAMP,
+    }));
+    return { regions: createRegions(), sources: [], projects, companies: [], materials: [], sourceVersions: [], signals: [], jobs: [], audit: [], identityQueue: [], archivedReports: [] };
+  }
   const regions = createRegions();
   const sources = createSources();
   const materials: Material[] = [];

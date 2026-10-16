@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDemoData } from '../../domain/src/demo.js';
 import { projectReport, projectStateReports } from './report-projection.js';
+import type { SourceFact } from '../../analysis-contracts/src/types.js';
 
 test('historical statement projection preserves published payload and every substantive field', () => {
   const report = createDemoData().materials[0]!.report.report!;
@@ -138,4 +139,45 @@ test('state report reads restore historical scopes in archive and embedded repor
   assert.deepEqual(state.materials[0]!.report.report, state.reportArchive[0]);
   assert.equal(JSON.stringify(archived), JSON.stringify(JSON.parse(persisted).reportArchive[0]));
   assert.equal(JSON.stringify(embedded), JSON.stringify(JSON.parse(persisted).materials[0].report.report));
+});
+
+test('historical report projection restores exact selected citation spans without rewriting published history', () => {
+  const material = createDemoData().materials[0]!;
+  const report = material.report.report!;
+  const finding = report.body.findings[0]!;
+  const fragment = material.versions[0]!.fragments[0]!;
+  const quote = fragment.text.slice(0, 30);
+  const evidence = [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: 0, end: quote.length }];
+  const analysis = { findings: [{ id: finding.id, scope: { projectId: finding.projectId }, evidence }] };
+  const original = JSON.stringify(report);
+  const projected = projectReport(report, analysis);
+  assert.deepEqual(projected.body.findings[0]!.evidenceCitations, evidence);
+  assert.equal(JSON.stringify(report), original);
+  assert.equal(report.body.findings[0]!.evidenceCitations, undefined);
+  assert.equal(projectReport(projected, analysis), projected);
+});
+
+test('saved machine facts project without depending on narrative and never rewrite the historical payload', () => {
+  const material = createDemoData().materials[0]!;
+  const report = material.report.report!;
+  const version = material.versions[0]!;
+  const fragment = version.fragments[0]!;
+  const quote = fragment.text.slice(0, 20);
+  const fact: SourceFact = { key: 'address', value: 'Сохранённый адрес', group: { kind: 'source', index: 0 }, sourceId: material.sourceId,
+    materialId: material.id, materialVersionId: version.id, sourceVersionId: version.sourceVersionId, extractionVersion: version.extractionVersion,
+    scope: { projectId: null, partIds: [], companyBins: [] }, evidence: [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: 0, end: quote.length }] };
+  const analysis = { source_facts: [fact] };
+  const original = JSON.stringify(report);
+  const projected = projectReport(report, analysis);
+  assert.deepEqual(projected.body.sourceFacts, [fact]);
+  assert.notEqual(projected.body.sourceFacts, analysis.source_facts);
+  assert.equal(projected.body.summary, report.body.summary);
+  assert.equal(projected.body.findings, report.body.findings);
+  assert.equal(JSON.stringify(report), original);
+  assert.equal(report.body.sourceFacts, undefined);
+  assert.equal(projectReport(projected, analysis), projected);
+  assert.equal(projectReport(projected, null), projected);
+  projected.body.sourceFacts![0]!.value = 'Изменение только проекции';
+  assert.equal(fact.value, 'Сохранённый адрес');
+  assert.equal(JSON.stringify(report), original);
 });

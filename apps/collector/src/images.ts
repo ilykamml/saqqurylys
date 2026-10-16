@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DelayedError, Worker } from 'bullmq';
+import { APICallError } from 'ai';
 import Redis from 'ioredis';
 import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
 import { validatePublicUrl } from '../../../packages/connectors/src/http.js';
@@ -13,6 +14,7 @@ import { createJobInState, IMAGES_QUEUE, setJobState } from '../../../packages/d
 import { readJob } from '../../../packages/db/src/reads.js';
 import { emptyState } from '../../../packages/db/src/state.js';
 import { storage } from '../../../packages/db/src/storage.js';
+import { isDatabaseConnectionError } from '../../../packages/db/src/client.js';
 import { prepareImageForReview } from '../../../packages/images/src/index.js';
 import { reviewProjectImage } from '../../analysis/src/image-review.js';
 import type { ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
@@ -20,6 +22,11 @@ import { createConnectorContext } from './context.js';
 
 const imageTypes = ['image/jpeg','image/png','image/webp'] as const;
 const maxImageBytes = 20 * 1024 * 1024;
+
+function imageDependencyUnavailable(error: unknown): boolean {
+  return isDatabaseConnectionError(error)
+    || APICallError.isInstance(error) && error.isRetryable && (error.statusCode === 502 || error.statusCode === 503 || error.statusCode === 504);
+}
 
 function collectionImageUrl(value: string): string {
   const url = validatePublicUrl(value);
@@ -171,9 +178,14 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     return completed;
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Ошибка обработки изображения';
+    const current = await readJob(job.id);
+    if (current?.status === 'completed') return current.result;
+    const cancelled = current?.cancelRequested || current?.status === 'cancelled';
+    const interrupted = signal?.aborted || imageDependencyUnavailable(error);
     if (review) await failImageReview(review.projectId,review.assetId,review.token,message);
-    await setImageOriginStatus(job.id,'failed',message);
-    await setJobState(job.id,{ status: signal?.aborted ? 'cancelled' : 'failed', error: message });
+    if (!interrupted || cancelled) await setImageOriginStatus(job.id,'failed',message);
+    await setJobState(job.id,{ status: cancelled ? 'cancelled' : interrupted ? 'queued' : 'failed', error: message,
+      ...(interrupted && !cancelled ? { nextRunAt: new Date(Date.now()+15_000).toISOString() } : {}) });
     throw error;
   }
 }
@@ -182,6 +194,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
 export function startImageWorker(): Worker {
   if (getConfig().demoMode) throw new Error('Очередь изображений запрещена в DEMO_MODE');
   const connection = new Redis(requireRedisUrl(),{ maxRetriesPerRequest: null });
+  const shutdown = new AbortController();
   const worker = new Worker(IMAGES_QUEUE,async (queued,token) => {
     const stored = await readJob(String(queued.data.jobId));
     if (!stored || !isImageCollectionJob(stored)) throw new Error('Задание очереди изображений не найдено');
@@ -190,12 +203,16 @@ export function startImageWorker(): Worker {
       throw new DelayedError();
     }
     const controller = new AbortController();
+    const signal = AbortSignal.any([shutdown.signal,controller.signal]);
+    let checking: Promise<void> | undefined;
     const poll = setInterval(() => {
-      void readJob(stored.id).then(current => { if (current?.cancelRequested) controller.abort(new Error('Задание остановлено оператором')); })
-        .catch(error => controller.abort(error));
+      if (checking) return;
+      checking = readJob(stored.id).then(current => { if (current?.cancelRequested) controller.abort(new Error('Задание остановлено оператором')); })
+        .catch(error => controller.abort(error)).finally(() => { checking = undefined; });
     },3000);
+    poll.unref();
     try {
-      const result = await collectImageJob(stored,controller.signal);
+      const result = await collectImageJob(stored,signal);
       const current = await readJob(stored.id);
       if (current?.status === 'queued' && new Date(current.nextRunAt).getTime() > Date.now()) {
         await queued.moveToDelayed(new Date(current.nextRunAt).getTime(),token);
@@ -204,13 +221,23 @@ export function startImageWorker(): Worker {
       return result;
     } catch (error) {
       if (!(error instanceof DelayedError)) {
-        await setJobState(stored.id,{ status: controller.signal.aborted ? 'cancelled' : queued.attemptsMade+1 < (queued.opts.attempts || 1) ? 'queued' : 'failed',
-          error: error instanceof Error ? error.message : 'Ошибка обработки изображения' });
+        const current = await readJob(stored.id);
+        if (current?.status === 'completed') return current.result;
+        const interrupted = signal.aborted || imageDependencyUnavailable(error);
+        await setJobState(stored.id,{ status: current?.cancelRequested || current?.status === 'cancelled' ? 'cancelled' : interrupted || queued.attemptsMade+1 < (queued.opts.attempts || 1) ? 'queued' : 'failed',
+          error: error instanceof Error ? error.message : 'Ошибка обработки изображения',
+          ...(interrupted ? { nextRunAt: new Date(Date.now()+15_000).toISOString() } : {}) });
       }
       throw error;
-    } finally { clearInterval(poll); }
-  },{ connection, concurrency: 1, lockDuration: 180_000 });
+    } finally { clearInterval(poll); await checking; }
+  },{ connection, autorun: false, concurrency: 1, lockDuration: 180_000 });
   worker.on('error',error => console.error('Ошибка очереди изображений:',error.message));
-  worker.on('closed',() => { void connection.quit().catch(() => connection.disconnect()); });
+  worker.on('failed',(job,error) => console.error(`Ошибка задания изображения ${job?.id ?? ''}: ${error.message}`));
+  worker.once('closing',() => {
+    shutdown.abort(new Error('Image worker stopping'));
+    if (connection.status !== 'ready') connection.disconnect();
+  });
+  connection.on('close',() => { if (shutdown.signal.aborted) connection.disconnect(); });
+  worker.once('closed',() => connection.disconnect());
   return worker;
 }

@@ -18,6 +18,7 @@ const DOCUMENT_TYPES = ["application/pdf", "text/html", "application/xhtml+xml",
 const coverage = sourceCoverage("Целевой поиск в ограниченных страницах новостей настроенных органов gov.kz, не по всему порталу.", [
   "Пустая выдача и историческая публикация не устанавливают наличие или отсутствие актуального разрешения.",
   "Упоминание названия ЖК или компании не подтверждает конкретный дом, очередь или строительное пятно.",
+  "Анафорический «Адрес объекта» учитывается только в одном коротком абзаце с единственным явно названным ЖК, его городом и буквальным точным адресом; соседние объекты и адресные утверждения не объединяются.",
   "Продолжение обхода передается nextCursor; выдача органа может изменяться между запросами.",
   "Часть публикаций не содержит body в API; поиск использует доступные поля, а для совпавшей записи загружается оригинальная HTML-страница.",
   "Официальные вложения — отдельные кандидаты; ссылка из статьи не устанавливает их принадлежность дому или очереди. На статью действует maxAttachmentsPerPublication (по умолчанию 5), на ответ — общий limit.",
@@ -151,12 +152,54 @@ function officialAttachments(links: { url: string; text: string; locator: string
   return documents;
 }
 
+/** An explicit house reference may inherit the sole named project's city inside one
+ * source paragraph, never from a title, neighboring paragraph or a multi-object list.
+ * Keep the literal address (including house suffix/separator) and original evidence.
+ */
+function referencedAddressEvidence(text: string, target: SourceTarget, url: string): SourceIdentityMatch["evidence"] {
+  if (!target.city || !target.address) return [];
+  const key = (value: string) => (value.normalize("NFKC").toLowerCase().replace(/ё/gu, "е").match(/[\p{L}\p{N}]+|[/-]/gu) ?? []).join(" ");
+  const names = new Set([target.projectName, ...(target.projectAliases ?? [])].filter((name): name is string => Boolean(name)).map(name => key(projectSearchName(name))));
+  const addressKey = key(target.address);
+  const street = /(\p{L}+)[\s.,]*(?:(?:д(?:ом)?\.?)[\s.,]*)?\d/iu.exec(target.address)?.[1];
+  const cityKeys = new Set(cityAliases(target.city).map(key));
+  const nameTarget = { projectId: target.projectId, projectName: target.projectName, projectAliases: target.projectAliases, city: target.city };
+  const addressTarget = { projectId: target.projectId, city: target.city, address: target.address };
+  for (const block of text.matchAll(/[^\n]+(?:\n[^\n]+)*/gu)) {
+    const paragraph = block[0];
+    if (paragraph.length > 1_200) continue;
+    const reference = /(?:^|[.!?]\s+)адрес\s+объекта\s*:\s*(.+?)\s*[.!?]?\s*$/iu.exec(paragraph);
+    if (!reference || key(reference[1]!) !== addressKey) continue;
+    const prefix = paragraph.slice(0, reference.index);
+    const mentions = [...prefix.matchAll(/(?<!\p{L})(?:М?ЖК|жил(?:ой|ого|ому|ом|ым)\s+комплекс[\p{L}]*|residential\s+complex)(?!\p{L})/giu)];
+    if (mentions.length !== 1) continue;
+    const mention = mentions[0]!;
+    const name = /^\s*[«"“]([^»"”\n]{2,100})[»"”]/u.exec(prefix.slice(mention.index + mention[0].length))?.[1];
+    if (!name || !names.has(key(name))) continue;
+    // A second address/location cannot become the antecedent of "объекта".
+    if (/(?<!\p{L})(?:адрес[\p{L}]*|ул\.|улиц[\p{L}]*|пр\.|просп[\p{L}]*|пер\.|переул[\p{L}]*|шоссе|бульвар[\p{L}]*|бул\.|көш[\p{L}]*|даңғыл[\p{L}]*|street|avenue)(?!\p{L})/iu.test(prefix) ||
+      street && key(prefix).split(" ").includes(key(street))) continue;
+    const locations = [...prefix.matchAll(/(?<!\p{L})(?:в|В|из|Из|городе|города|селе|села|пос[её]лке|пос[её]лка|г\.)\s+([\p{Lu}][\p{L}]{2,}(?:-[\p{Lu}][\p{L}]+)*)/gu)];
+    if (locations.some(location => !cityKeys.has(key(location[1]!)))) continue;
+    const project = matchSourceTarget(prefix, nameTarget, url, "publication");
+    if (project.status !== "matched" || project.subject?.type !== "project") continue;
+    if (matchSourceTarget(paragraph, addressTarget, url, "record").status !== "matched") continue;
+    return [{ sourceUrl: url, locator: `text:offset:${block.index}-${block.index + paragraph.length}`, quote: paragraph }];
+  }
+  return [];
+}
+
 function identityFor(text: string, target: SourceTarget, url: string): SourceIdentityMatch {
   const identity = matchSourceTarget(text, target, url, "publication");
   if (identity.status === "matched" && identity.subject?.type === "project" && target.address) {
     const addressMatch = matchSourceTarget(text, { projectId: target.projectId, city: target.city, address: target.address }, url, "publication");
-    if (addressMatch.status !== "matched") return { ...identity, status: "ambiguous", subject: null,
-      reasons: [...identity.reasons, "Публикация не подтверждает точный адрес дома; название ЖК и город не определяют очередь или строительное пятно."] };
+    if (addressMatch.status !== "matched") {
+      const reference = addressMatch.status === "ambiguous" ? referencedAddressEvidence(text, target, url) : [];
+      if (reference.length) return { ...identity, evidence: [...identity.evidence, ...reference],
+        reasons: [...identity.reasons, "Явный «Адрес объекта» относится к единственному названному ЖК и его городу в том же исходном абзаце."] };
+      return { ...identity, status: "ambiguous", subject: null,
+        reasons: [...identity.reasons, "Публикация не подтверждает точный адрес дома; название ЖК и город не определяют очередь или строительное пятно."] };
+    }
   }
   return identity;
 }
@@ -276,20 +319,9 @@ export const govPublicationsAdapter: SourceAdapter = {
     const date = typeof publication?.createdDate === "string" ? parseSourceDate(publication.createdDate) : null;
     const htmlSource = fetched.document!.contentType.includes("html") ? decodeText(fetched.document!.body) : undefined;
     if (!isAttachment) {
-      // Narrative "опубликовано ..." remains an event mention even if API created_date is absent or invalid.
-      normalized.dates = normalized.dates.map(entry => entry.kind === "published_at" && !entry.provenance.locator.startsWith("html:meta:") ?
-        { ...entry, kind: "mentioned_at" } : entry);
-      if (date) normalized.dates.push({ ...date, kind: "published_at", provenance: { sourceUrl: evidenceUrl,
+      // Explicit source datelines precede the API field; narrative publication events never become this article's date.
+      if (date && !normalized.dates.some(entry => entry.kind === "published_at")) normalized.dates.unshift({ ...date, kind: "published_at", provenance: { sourceUrl: evidenceUrl,
         locator: `${String(publication?.locator ?? "json:news")}.created_date`, quote: String(publication?.createdDate) } });
-      else if (htmlSource !== undefined) {
-        const $ = load(htmlSource);
-        $("time[pubdate][datetime], [itemprop='datePublished']").each((index, element) => {
-          const raw = $(element).attr("datetime") ?? $(element).attr("content") ?? $(element).text().trim();
-          const parsed = parseSourceDate(raw);
-          if (parsed) normalized.dates.push({ ...parsed, kind: "published_at", provenance: { sourceUrl: fetched.document!.url,
-            locator: `html:published_date:${index}`, quote: raw } });
-        });
-      }
       if (!normalized.dates.some(entry => entry.kind === "published_at")) normalized.warnings.push("Источник не предоставил распознанную дату публикации; даты событий не подставляются вместо нее.");
     }
     const maxAttachments = integer(context?.settings?.maxAttachmentsPerPublication, 5, 20, "maxAttachmentsPerPublication");
@@ -323,7 +355,7 @@ export const govPublicationsAdapter: SourceAdapter = {
         ...(typeof attachment.quote === "string" ? { quote: attachment.quote } : {}) });
     }
     normalized.imageCandidates = normalized.imageCandidates?.map(image => ({ ...image, placement: "article" }));
-    normalized.parserVersion += "/gov-publications-3";
+    normalized.parserVersion += "/gov-publications-4";
     normalized.metadata = { ...normalized.metadata, publication: publication ?? null, attachment: attachment ?? null, documents, target: target ?? null, namedParticipants,
       aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: false, rawPublicDisplay: false, publicFactsPermitted: false };
     const sourceMetadata = normalized.metadata.htmlMetadata as Record<string, unknown> | undefined;

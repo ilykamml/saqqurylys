@@ -11,7 +11,7 @@ import { getAnalysisConfiguration } from './config.js';
 import { IDENTITY_POLICY_VERSION, identityVerdictSchema } from './identity-contracts.js';
 import type { IdentityInput } from './identity-contracts.js';
 import { runEveIdentityMatch } from './identity-eve.js';
-import { redactSensitiveText } from './privacy.js';
+import { redactSensitiveText } from '../../../packages/analysis-contracts/src/validation.js';
 
 const inflight = new Map<string, Promise<SourceIdentityMatch>>();
 const cachedDecision = z.object({ version: z.literal(IDENTITY_POLICY_VERSION), model: z.string(), verdict: identityVerdictSchema });
