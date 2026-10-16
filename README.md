@@ -247,7 +247,7 @@ SAQ_RECOVERY_INTEGRATION=1 SAQ_IMAGES_INTEGRATION=1 SAQ_COLLECTOR_INTEGRATION=1 
 
 ### Изолированное демо fin: Git main и systemd
 
-Демо использует прежний `saq-demo.service`, пользователя `saq-demo` и только `127.0.0.1:18080`. NPM и остальные службы не меняются. Источник — исключительно `https://github.com/ilykamml/saqqurylys.git`, ветка `main`: резервные коммиты `dev` не являются развертыванием. Публичный репозиторий читается без токенов и deploy key. PostgreSQL, Redis, сборщики, обработчики и AI gateway здесь не запускаются.
+Демо использует прежний `saq-demo.service`, пользователя `saq-demo` и только `127.0.0.1:18080`. NPM и остальные службы не меняются. Источник — исключительно `github.com/ilykamml/saqqurylys`, ветка `main`: резервные коммиты `dev` не являются развертыванием. Приватный репозиторий читается через отдельный read-only SSH deploy key, а не общий GitHub token. PostgreSQL, Redis, сборщики, обработчики и AI gateway здесь не запускаются.
 
 Не переносите рабочий `.env`, базу или частные материалы. Сохраняется root-owned `/etc/saq-demo.env` (`0640 root:saq-demo`):
 
@@ -266,10 +266,46 @@ STORAGE_DIR=/var/lib/saq-demo/cards-20261016
 
 Установка управляющих файлов выполняется администратором **из уже опубликованного и принятого main**, а не из рабочего `dev`. На fin требуется существующий Node 24 по `/opt/node-v24.21.0-linux-x64/bin`, npm, Git, curl и systemd. Первичная установка для существующего архивного release:
 
+До клонирования создайте `ed25519` key от пользователя `saq-demo` в `/var/lib/saq-demo-deploy/id_ed25519` (private `0600`, никогда не копируется с fin). Только `.pub` добавляется в **Deploy keys** этого репозитория без права записи; рабочий ключ fin называется `fin-saq-demo-main-readonly`. Файл `/var/lib/saq-demo-deploy/known_hosts` содержит ключ `github.com`, полученный из официального HTTPS `https://api.github.com/meta` (`ssh_keys`), а не слепо принятый `ssh-keyscan`. Владелец known_hosts — root, режим `0644`.
+
+Подготовка доступа на новом хосте (существующий ключ fin повторно не создавать):
+
+```sh
+# На fin; существующий системный пользователь saq-demo сохраняется
+sudo install -d -o saq-demo -g saq-demo -m 750 /var/lib/saq-demo-deploy
+sudo runuser -u saq-demo -- ssh-keygen -t ed25519 -N '' \
+  -C saqqurylys-fin-main-readonly -f /var/lib/saq-demo-deploy/id_ed25519
+sudo /opt/node-v24.21.0-linux-x64/bin/node --input-type=module -e \
+  'const r=await fetch("https://api.github.com/meta"); if(!r.ok) throw Error(`GitHub meta ${r.status}`); const k=(await r.json()).ssh_keys.find(k=>k.startsWith("ssh-ed25519 ")); if(!k) throw Error("No GitHub ed25519 host key"); console.log(`github.com ${k}`)' \
+  | sudo tee /var/lib/saq-demo-deploy/known_hosts
+sudo chown root:root /var/lib/saq-demo-deploy/known_hosts
+sudo chmod 644 /var/lib/saq-demo-deploy/known_hosts
+```
+
+На авторизованной рабочей станции администратора зарегистрируйте **только публичную часть**:
+
+```sh
+gh api --method POST repos/ilykamml/saqqurylys/keys \
+  -f title=fin-saq-demo-main-readonly \
+  -f key="$(ssh fin cat /var/lib/saq-demo-deploy/id_ed25519.pub)" -F read_only=true
+```
+
+Затем на fin сначала проверьте доступ от выделенного пользователя; SSH строго проверяет официальный host key:
+
+```sh
+sudo runuser -u saq-demo -- env \
+  GIT_SSH_COMMAND='ssh -i /var/lib/saq-demo-deploy/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/var/lib/saq-demo-deploy/known_hosts' \
+  git ls-remote git@github.com:ilykamml/saqqurylys.git refs/heads/main
+```
+
+Только после успешного probe и проверки ожидаемого SHA принятого `main` устанавливайте управляющие файлы:
+
 ```sh
 sudo install -d -o saq-demo -g saq-demo -m 750 /var/lib/saq-demo-deploy
-sudo runuser -u saq-demo -- git clone --depth=1 --single-branch --branch main \
-  https://github.com/ilykamml/saqqurylys.git /var/lib/saq-demo-deploy/controls
+sudo runuser -u saq-demo -- env \
+  GIT_SSH_COMMAND='ssh -i /var/lib/saq-demo-deploy/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/var/lib/saq-demo-deploy/known_hosts' \
+  git clone --depth=1 --single-branch --branch main \
+  git@github.com:ilykamml/saqqurylys.git /var/lib/saq-demo-deploy/controls
 sudo install -d /usr/local/lib/saq-demo /etc/systemd/system/saq-demo.service.d
 sudo install -m 755 /var/lib/saq-demo-deploy/controls/scripts/deploy-demo.sh /usr/local/sbin/saq-demo-deploy
 sudo install -m 644 /var/lib/saq-demo-deploy/controls/scripts/deploy-demo-smoke.mjs /usr/local/lib/saq-demo/
@@ -282,7 +318,7 @@ sudo /usr/local/sbin/saq-demo-deploy update
 sudo systemctl enable --now saq-demo-update.timer
 ```
 
-Повторная установка не должна заменять `current` архивом. Управляющие файлы root-owned; приложение не может менять updater или ссылки активации. При изменении самих deploy scripts администратор обновляет отдельный checkout `controls` через `git pull --ff-only origin main`, повторяет команды `install` и `daemon-reload`; автоматический updater меняет только release приложения, не собственный привилегированный код.
+Повторная установка не должна заменять `current` архивом. Управляющие файлы root-owned; приложение не может менять updater или ссылки активации. При изменении самих deploy scripts администратор обновляет отдельный checkout `controls` через `git pull --ff-only origin main` от `saq-demo` с тем же явным `GIT_SSH_COMMAND`, повторяет команды `install` и `daemon-reload`; автоматический updater меняет только release приложения, не собственный привилегированный код. Updater жестко задает repo-specific key и pinned known_hosts при каждом fetch.
 
 Таймер проверяет `main` раз в пять минут с небольшим jitter. Один `flock` исключает конкурирующие update/rollback. SHA уже активного release — немедленный выход без сборки и перезапуска. SHA неудачной попытки сохраняется и не собирается бесконечно: новый main разрешен автоматически, повтор того же SHA — только явной командой `retry`.
 
