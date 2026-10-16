@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { request } from 'node:http';
+import { Readable } from 'node:stream';
 
 const [release, endpoint] = process.argv.slice(2);
 assert(release && endpoint, 'Usage: deploy-demo-smoke.mjs RELEASE files|PORT|https://ORIGIN');
@@ -28,10 +30,19 @@ const external = endpoint.startsWith('https://');
 const base = external ? endpoint : `http://127.0.0.1:${endpoint}`;
 async function get(path, admin = false, expected = 200) {
   const url = external && admin ? `https://ozek.saqurylys.help${path}` : `${base}${path}`;
-  const response = await fetch(url, {
-    redirect: 'manual', signal: AbortSignal.timeout(10_000),
-    headers: external ? {} : { Host: admin ? 'ozek.saqurylys.help' : 'saqurylys.help' },
-  });
+  // Node 24 fetch ignores a custom Host; loopback must exercise the real virtual-host boundary.
+  const response = external
+    ? await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10_000) })
+    : await new Promise((resolve, reject) => {
+      const req = request(url, {
+        headers: { Host: admin ? 'ozek.saqurylys.help' : 'saqurylys.help' },
+        signal: AbortSignal.timeout(10_000),
+      }, incoming => resolve(new Response(Readable.toWeb(incoming), {
+        status: incoming.statusCode, headers: incoming.headers,
+      })));
+      req.once('error', reject);
+      req.end();
+    });
   assert.equal(response.status, expected, `${url} status`);
   return response;
 }
