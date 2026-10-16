@@ -243,7 +243,72 @@ SAQ_RECOVERY_INTEGRATION=1 SAQ_IMAGES_INTEGRATION=1 SAQ_COLLECTOR_INTEGRATION=1 
   apps/collector/src/research-requests.integration.test.ts
 ```
 
-При будущем запуске за Nginx Proxy Manager с host networking оба Proxy Host (`saqurylys.help`, `ozek.saqurylys.help`) должны передавать исходный `Host` в один backend `http://127.0.0.1:18080`. TLS завершается в NPM; backend остается доступным только через loopback. Для контейнера задайте `WEB_PORT=18080`, а `APP_ORIGIN` и `ADMIN_ORIGIN` оставьте внешними HTTPS-адресами. `compose.app.yaml` уже передает эти переменные через `env_file: .env`, дополнительный список forwarding-переменных не нужен. Это инструкция конфигурации, не выполненное развертывание.
+Для реального контура контейнеров за Nginx Proxy Manager с host networking оба Proxy Host (`saqurylys.help`, `ozek.saqurylys.help`) должны передавать исходный `Host` в один backend `http://127.0.0.1:18080`. TLS завершается в NPM; backend остается доступным только через loopback. Для контейнера задайте `WEB_PORT=18080`, а `APP_ORIGIN` и `ADMIN_ORIGIN` оставьте внешними HTTPS-адресами. `compose.app.yaml` передает переменные через `env_file: .env`; это отдельная конфигурация настоящей инфраструктуры, **не способ обновления изолированного демо на fin**.
+
+### Изолированное демо fin: Git main и systemd
+
+Демо использует прежний `saq-demo.service`, пользователя `saq-demo` и только `127.0.0.1:18080`. NPM и остальные службы не меняются. Источник — исключительно `https://github.com/ilykamml/saqqurylys.git`, ветка `main`: резервные коммиты `dev` не являются развертыванием. Публичный репозиторий читается без токенов и deploy key. PostgreSQL, Redis, сборщики, обработчики и AI gateway здесь не запускаются.
+
+Не переносите рабочий `.env`, базу или частные материалы. Сохраняется root-owned `/etc/saq-demo.env` (`0640 root:saq-demo`):
+
+```dotenv
+NODE_ENV=production
+NEXT_TELEMETRY_DISABLED=1
+DEMO_MODE=true
+DATABASE_URL=
+REDIS_URL=
+APP_ORIGIN=https://saqurylys.help
+ADMIN_ORIGIN=https://ozek.saqurylys.help
+STORAGE_DIR=/var/lib/saq-demo/cards-20261016
+```
+
+Хранилище остается вне release. Запуск службы дополнительно принудительно задает `DEMO_MODE=true`, пустые `DATABASE_URL` и `REDIS_URL`, независимо от EnvironmentFile. Обновление отклоняет противоречащую конфигурацию до сборки.
+
+Установка управляющих файлов выполняется администратором **из уже опубликованного и принятого main**, а не из рабочего `dev`. На fin требуется существующий Node 24 по `/opt/node-v24.21.0-linux-x64/bin`, npm, Git, curl и systemd. Первичная установка для существующего архивного release:
+
+```sh
+sudo install -d -o saq-demo -g saq-demo -m 750 /var/lib/saq-demo-deploy
+sudo runuser -u saq-demo -- git clone --depth=1 --single-branch --branch main \
+  https://github.com/ilykamml/saqqurylys.git /var/lib/saq-demo-deploy/controls
+sudo install -d /usr/local/lib/saq-demo /etc/systemd/system/saq-demo.service.d
+sudo install -m 755 /var/lib/saq-demo-deploy/controls/scripts/deploy-demo.sh /usr/local/sbin/saq-demo-deploy
+sudo install -m 644 /var/lib/saq-demo-deploy/controls/scripts/deploy-demo-smoke.mjs /usr/local/lib/saq-demo/
+sudo install -m 644 /var/lib/saq-demo-deploy/controls/infra/systemd/saq-demo-update.{service,timer} /etc/systemd/system/
+sudo install -m 644 /var/lib/saq-demo-deploy/controls/infra/systemd/saq-demo-git.conf \
+  /etc/systemd/system/saq-demo.service.d/git.conf
+sudo ln -s /opt/saq-demo/releases/cards-20261016-mapfit /opt/saq-demo/current
+sudo systemctl daemon-reload
+sudo /usr/local/sbin/saq-demo-deploy update
+sudo systemctl enable --now saq-demo-update.timer
+```
+
+Повторная установка не должна заменять `current` архивом. Управляющие файлы root-owned; приложение не может менять updater или ссылки активации. При изменении самих deploy scripts администратор обновляет отдельный checkout `controls` через `git pull --ff-only origin main`, повторяет команды `install` и `daemon-reload`; автоматический updater меняет только release приложения, не собственный привилегированный код.
+
+Таймер проверяет `main` раз в пять минут с небольшим jitter. Один `flock` исключает конкурирующие update/rollback. SHA уже активного release — немедленный выход без сборки и перезапуска. SHA неудачной попытки сохраняется и не собирается бесконечно: новый main разрешен автоматически, повтор того же SHA — только явной командой `retry`.
+
+Git fetch, `npm ci` по lockfile и production build выполняются от `saq-demo` в новой директории, пока старый сайт работает. Сборка ограничена 20 минутами, 1400 MiB RAM, без swap, 120% одного CPU и heap 768 MiB; `CIRCLE_NODE_TOTAL=2` задает поддерживаемый Next 16 расчет `experimental.cpus=1`. При свободном месте менее 3 GiB сборка не начинается. OOM завершает собственную группу сборки, а не соседние службы; автоматического повтора того же SHA нет.
+
+Перед переключением проверяются все 8 проектов и 28 фото manifest, размеры и SHA-256 файлов, затем HTTP candidate на свободном loopback `18081`: карточки, галереи, все фото, HTML карты, robots/sitemap и изоляция public/admin. Candidate останавливается перед активацией. После атомарной смены `current` та же служба перезапускается и проверяется повторно; ошибка старта или smoke возвращает прежнюю ссылку и службу. Автоматический smoke не заменяет браузерную проверку карты и overflow.
+
+```sh
+# Обновить сейчас / посмотреть состояние и журнал
+sudo systemctl start saq-demo-update.service
+sudo /usr/local/sbin/saq-demo-deploy status
+sudo systemctl list-timers saq-demo-update.timer
+sudo journalctl -u saq-demo-update -u saq-demo-build -u saq-demo-candidate -u saq-demo --since today
+
+# Повторить ранее отклоненный main после устранения причины
+sudo /usr/local/sbin/saq-demo-deploy retry
+
+# Одной командой вернуть previous; отклоненный SHA не вернется таймером
+sudo /usr/local/sbin/saq-demo-deploy rollback
+
+# Приостановить / возобновить автоматическое следование main
+sudo systemctl stop saq-demo-update.timer
+sudo systemctl start saq-demo-update.timer
+```
+
+Идентичность сборки: `/opt/saq-demo/current/REVISION` и `apps/web/.next/BUILD_ID`; активный/предыдущий release — ссылки `/opt/saq-demo/{current,previous}`, отклоненный SHA — `/opt/saq-demo/state/failed-sha`. Блокировка — `state/update.lock`, Git object store — `/var/lib/saq-demo-deploy/repository.git`. Успешная активация удаляет только более старые **собственные** `releases/git-<40hex>-<UTC>` директории, на которые не ссылаются `current` и `previous`. Оба рабочих release и все прежние архивные release сохраняются; общей очистки диска нет. Неудачные build artifacts остаются для диагностики до следующей успешной активации.
 
 ## Структура
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Follow only accepted SAQ Git main every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30s
+Unit=saq-demo-update.service
+
+[Install]
+WantedBy=timers.target
