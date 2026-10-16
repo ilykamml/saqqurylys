@@ -1,13 +1,14 @@
 import { load } from "cheerio";
 import { z } from "zod";
 import { googleDriveDownloadUrl, isPdfDocument } from "../documents.js";
-import { projectSearchName } from "../entity-match.js";
+import { cityAliases, projectSearchName } from "../entity-match.js";
 import { decodeText, extractHtml } from "../extraction.js";
 import { canonicalJson, canonicalUrl, normalizeText, sha256 } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
 import type { ConnectorContext, FetchedDocument, Provenance, SourceIdentityMatch, SourceTarget } from "../types.js";
 import type { PageReviewResult } from "../page-review.js";
 import { isDedicatedProjectPage } from "./project-page-facts.js";
+import { projectContactHash, type NativeProjectContact } from "../project-contact.js";
 
 const DOCUMENT_HINTS = /(разреш|декларац|лиценз|экспертиз|заключен|документ|презентац|скачат|сертификат|договор|смета|сараптама|рұқсат|permit|licen[cs]e|declaration|expertise|document|download|attachment|presentation|brochure|certificate|contract)/iu;
 const DEVELOPER_HINTS = /^(?:о\s+(?:застройщике|девелопере)|(?:сайт|веб-сайт)\s+(?:застройщика|девелопера)|(?:застройщик|девелопер)|about\s+(?:the\s+)?developer|developer(?:\s+(?:website|site))?|құрылыс\s+салушы\s+туралы)(?![\p{L}\p{N}])/iu;
@@ -34,7 +35,11 @@ export interface PageLink {
 export interface ProjectWebsiteOrigin { provenance: Provenance; originRawHash: string; selection?: "page_review" }
 export interface ProjectWebsitePresence extends ProjectWebsiteOrigin {
   role: "project";
+  nativeContactSupport?: { sourceId: string; sourceVersionId: string; scope: "whole_complex" };
   selfIdentification: {
+    sourceId?: string;
+    sourceVersionId?: string;
+    contact?: { hash: string; locator: string };
     sourceUrl: string;
     requestedUrl: string;
     rawHash: string;
@@ -128,6 +133,70 @@ export function projectWebsitePresence(document: FetchedDocument, target: Source
     ...(verified.selection ? { selection: verified.selection } : {}),
     selfIdentification: { sourceUrl: document.url, requestedUrl: document.requestedUrl, rawHash: sha256(document.body), fetchedAt: document.fetchedAt, identity,
       provenance: [{ sourceUrl: document.url, locator: "html:title", quote: title }, { sourceUrl: document.url, locator: "html:h1:0", quote: h1 }] } };
+}
+
+function contactCityKey(value: string): string {
+  return normalizeText(value).toLocaleLowerCase("ru").replace(/^(?:г\.\s*|г\s+|город\s+)/u,"")
+    .replace(/\s+(?:қ\.?|қаласы|c\.?|city)$/u,"").replace(/[^\p{L}\p{N}]+/gu," ").trim();
+}
+
+/** Association with this project, not domain ownership or proof for an individual parcel. */
+export function nativeContactWebsitePresence(document: FetchedDocument, target: SourceTarget, identity: SourceIdentityMatch | undefined,
+  contacts: NativeProjectContact[]): ProjectWebsitePresence | undefined {
+  if (!target.projectId || !target.city || identity?.status !== "matched" || identity.subject?.type !== "project" || identity.subject.id !== target.projectId ||
+    !document.contentType.includes("html") || document.status < 200 || document.status >= 300) return undefined;
+  const html = decodeText(document.body);
+  const $ = load(html);
+  // Website association does not inherit body-wide facts. CMS pages can have several real content containers.
+  const name = projectSearchName(target.projectName ?? "").toLocaleLowerCase("ru");
+  if (!name ||
+    !normalizeText($("title").first().text()).toLocaleLowerCase("ru").includes(name) ||
+    $("[itemprop='articleBody'],[role='article'],body>article,main>article").length ||
+    $("meta[property='og:type']").toArray().some(node => /article|news/iu.test($(node).attr("content") ?? "")) ||
+    $("[itemtype$='/Article'],[itemtype$='/NewsArticle'],[itemtype$='/BlogPosting']").length ||
+    /\/(?:news|novosti|blog|press|articles?)(?:[/.+-]|$)/iu.test(new URL(document.url).pathname) ||
+    $("script[type='application/ld+json']").slice(0,32).toArray().some(node =>
+      /"@type"\s*:\s*(?:"(?:Article|NewsArticle|BlogPosting)"|\[[^\]]*"(?:Article|NewsArticle|BlogPosting)")/iu.test($(node).text()))) return undefined;
+  const ownContacts: { hash: string; locator: string }[] = [];
+  $("a[href]").slice(0,1_000).each((index,node) => {
+    try {
+      const link = new URL($(node).attr("href")!,document.url);
+      const value = link.protocol === "tel:" ? decodeURIComponent(link.pathname) :
+        link.protocol === "https:" && link.hostname === "wa.me" ? link.pathname.slice(1) :
+          link.protocol === "https:" && link.hostname === "api.whatsapp.com" && link.pathname === "/send" ? link.searchParams.get("phone") : null;
+      const hash = projectContactHash(value);
+      if (hash) ownContacts.push({ hash,locator: `html:a:${index}` });
+    } catch { /* Malformed or unrelated contacts provide no proof. */ }
+  });
+  const selector = "main,[role='main'],[data-hook='blocks-collection-content-node']";
+  const containers = $(selector).filter((_index,node) => !$(node).parents(selector).length);
+  const root = containers.length === 1 ? containers.first() : $("body");
+  root.find("script,style,noscript,template,svg,nav,aside,form,[hidden],[aria-hidden='true']").remove();
+  const text = normalizeText(root.text());
+  const nameMention = text.match(new RegExp(`(?<![\\p{L}\\p{N}])${name.replace(/[.*+?^${}()|[\]\\]/gu,"\\$&")}(?![\\p{L}\\p{N}])`,"iu"));
+  if (!nameMention) return undefined;
+  const cities = cityAliases(target.city);
+  const expectedCities = new Set(cities.map(contactCityKey));
+  for (const support of contacts) {
+    if (support.projectId !== target.projectId || !["homeportal-search","homeportal-detail"].includes(support.sourceId) ||
+      !/^[a-f0-9]{64}$/u.test(support.rawHash) || !support.sourceVersionId ||
+      !support.cityNames.some(city => expectedCities.has(contactCityKey(city)))) continue;
+    const nativeUrl = safeUrl(support.sourceUrl);
+    if (!nativeUrl || new URL(nativeUrl).origin !== "https://api.homeportal.kz" || !/^\/api\/v1\/objects-detail\/\d+$/u.test(new URL(nativeUrl).pathname)) continue;
+    const contact = ownContacts.find(own => own.hash === support.hash);
+    if (!contact) continue;
+    const city = cities.map(value => text.match(new RegExp(`(?<![\\p{L}\\p{N}])${value.replace(/[.*+?^${}()|[\]\\]/gu,"\\$&")}(?![\\p{L}\\p{N}])`,"iu"))).find(Boolean);
+    if (!city) continue;
+    return { role: "project",originRawHash: support.rawHash,
+      provenance: { sourceUrl: support.sourceUrl,locator: support.locator },
+      nativeContactSupport: { sourceId: support.sourceId,sourceVersionId: support.sourceVersionId,scope: "whole_complex" },
+      selfIdentification: { sourceUrl: document.url,requestedUrl: document.requestedUrl,rawHash: sha256(document.body),fetchedAt: document.fetchedAt,
+        identity: identity!,contact,
+        provenance: [{ sourceUrl: document.url,locator: "html:title",quote: normalizeText($("title").first().text()) },
+          { sourceUrl: document.url,locator: `html:project-root:text:offset:${nameMention.index}-${nameMention.index!+nameMention[0].length}`,quote: nameMention[0] },
+          { sourceUrl: document.url,locator: `html:project-root:text:offset:${city.index}-${city.index!+city[0].length}`,quote: city[0] }] } };
+  }
+  return undefined;
 }
 
 export interface PageReviewCapture extends PageReviewResult {

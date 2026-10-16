@@ -9,6 +9,8 @@ import { publicFactualProjection } from "./page.js";
 import { extractAdvertisementImageCandidates } from "../image-candidates.js";
 import { findDirectPaymentOffer } from "../../../analysis-contracts/src/offer-factors.js";
 import type { BrowserAdvertisement, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAdapter, SourceDate, SourceRecord } from "../types.js";
+import { advertisementCreativeImageIdentity } from "../advertising-image-identity.js";
+import { discoverGoogleAdvertisements, readGoogleCreative } from "../google-ads.js";
 
 const advertisementSchema: z.ZodType<BrowserAdvertisement> = z.object({
   id: z.string().min(1).max(200), url: z.string().url(), text: z.string().max(200_000), creativeText: z.string().max(200_000).optional(),
@@ -20,6 +22,7 @@ const advertisementSchema: z.ZodType<BrowserAdvertisement> = z.object({
 const kzFiltersSchema = z.object({ country: z.literal("KZ") });
 const advertiserSearchSchema = z.object({ query: z.string().min(1).max(200), candidateCount: z.number().int().min(0).max(10),
   selectedAdvertiserId: z.string().regex(/^AR\d{1,30}$/).optional() });
+const googleNativeProofSchema = z.object({ lookupResponseSha256: z.string().regex(/^[a-f0-9]{64}$/) });
 const MONTH_ABBREVIATIONS: Record<string, string> = { янв: "января", февр: "февраля", мар: "марта", апр: "апреля", июн: "июня", июл: "июля", авг: "августа", сен: "сентября", сент: "сентября", окт: "октября", нояб: "ноября", дек: "декабря" };
 const ENGLISH_AD_MONTHS: Record<string, string> = { jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06", jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12" };
 
@@ -139,16 +142,21 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       google?.[2] !== advertisement.id || google?.[1] !== advertisement.advertiserId) throw new Error("ID рекламы или рекламодателя не совпадает с URL карточки.");
     return advertisement;
   };
+  const readGoogleSnapshot = (record: SourceRecord, document: FetchedDocument, advertisement: BrowserAdvertisement) => {
+    if (meta) throw new Error("Google native capture is not a Meta source");
+    const creative = readGoogleCreative(document, { advertiserId: advertisement.advertiserId, id: advertisement.id });
+    if (googleNativeProofSchema.parse(record.data?.googleNative).lookupResponseSha256 !== creative.responseSha256 ||
+      advertisement.provenance.sourceUrl !== document.url) throw new Error("Google native response hash or provenance does not match its original");
+    return creative;
+  };
   const adapter: SourceAdapter = {
-    id, name: meta ? "Meta, разрешенный браузерный сбор" : "Google, разрешенный браузерный сбор",
-    capabilities: adapterCapabilities({ transports: ["browser", "http", "json", "import"], discovery: true, access: "configured_browser", coverage: coverage.description,
-      rights: { status: "permission_required", note: "Настроить применимое разрешение, отдельный служебный браузер и права на креативы." }, limitations: coverage.limitations }),
+    id, name: meta ? "Meta, разрешенный браузерный сбор" : "Google, нативный публичный коннектор",
+    capabilities: adapterCapabilities({ transports: ["browser", "http", "json", "import"], discovery: true, access: meta ? "configured_browser" : "public", coverage: coverage.description,
+      rights: { status: "permission_required", note: "Настроить применимое разрешение; Meta требует отдельного служебного браузера. Права на креативы проверяются отдельно." }, limitations: coverage.limitations }),
     async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
       if (!context?.permissions?.automatedCollection) return failedDiscovery(sourceAccess("permission_required", "Рекламный сбор не разрешен в настройках источника."), coverage);
       if (context.settings?.transport === "meta-library-api") return meta ? discoverMetaApi(input, context) :
-        failedDiscovery(sourceAccess("unsupported", "Meta Ads Library API неприменим к Google; открытый API KZ-рекламы Google не подтвержден.", { action: accessInstructions }), coverage);
-      if (!context.browser) return failedDiscovery(sourceAccess("needs_configuration", "Не настроен отдельный разрешенный браузер.", { action: `Установить отдельный Chromium и подключить createPlaywrightBrowserBridge; для диагностической команды задать CONNECTOR_BROWSER=true. ${accessInstructions}` }), coverage);
-      if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
+        failedDiscovery(sourceAccess("unsupported", "Meta Ads Library API неприменим к Google; используйте нативный Google HTTP-коннектор.", { action: accessInstructions }), coverage);
       if (!meta && !input.url && !input.domain && !input.advertiserId && !input.query?.trim() &&
         input.externalIds?.domain === undefined && input.externalIds?.advertiserId === undefined &&
         Array.isArray(context.settings?.targetDomains) && context.settings.targetDomains.length) {
@@ -190,7 +198,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           url = new URL("https://adstransparency.google.com/");
           url.search = new URLSearchParams({ region: "KZ", domain: advertiserDomain(domain ?? context.confirmedDomains![0]!) }).toString();
         } else if (!meta && (input.query?.trim() || input.target?.developerNames?.[0]?.trim() || input.target?.projectName?.trim())) {
-          advertiserQuery = (input.query ?? input.target?.developerNames?.[0] ?? input.target?.projectName)!.trim();
+          advertiserQuery = (input.query ?? input.target?.projectName ?? input.target?.developerNames?.[0])!.trim();
           if (!advertiserQuery || advertiserQuery.length > 200 || /[\u0000-\u001f]/.test(advertiserQuery)) throw new Error("Нужно имя рекламодателя длиной до 200 символов.");
           url = new URL("https://adstransparency.google.com/?region=KZ");
         } else return failedDiscovery(sourceAccess("needs_configuration", meta ? "Укажите поисковую фразу, подтвержденный ID рекламодателя или проверенный URL Meta." : "Укажите название, подтвержденный домен, ID рекламодателя или URL Google."), coverage);
@@ -206,6 +214,11 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           return failedDiscovery(sourceAccess("needs_configuration", "Нужен конкретный поиск, домен или рекламодатель, а не общая страница библиотеки."), coverage);
         }
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Недопустимый рекламный URL."), coverage); }
+      if (!meta && url.pathname === "/" && (context.http || !context.browser)) {
+        return discoverGoogleAdvertisements({ ...input, query: advertiserQuery, domain: url.searchParams.get("domain") ?? undefined }, context);
+      }
+      if (!context.browser) return failedDiscovery(sourceAccess("needs_configuration", "Не настроен отдельный разрешенный браузер.", { action: `Установить отдельный Chromium и подключить createPlaywrightBrowserBridge; для диагностической команды задать CONNECTOR_BROWSER=true. ${accessInstructions}` }), coverage);
+      if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
       try {
         const capture = await context.browser.capture({ url: url.toString(), purpose: "advertisement", maxBytes: 8 * 1024 * 1024, timeoutMs: 45_000, signal: context.signal,
           ...(advertiserQuery ? { advertiserQuery } : {}) });
@@ -256,13 +269,14 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       if (!context?.permissions?.automatedCollection) return { access: sourceAccess("permission_required", "Не подтверждено разрешение на рекламный сбор."), record };
       if (record.document && record.data?.advertisement) {
         try {
+          const advertisement = readAdvertisement(record.data.advertisement);
           if (record.data.transport === "meta-library-api") {
             const url = validatePublicUrl(record.document.url, ["graph.facebook.com"], 4_096);
             if (!meta || !/^\/v\d{1,2}\.0\/ads_archive$/.test(url.pathname) || url.searchParams.get("ad_reached_countries") !== '["KZ"]' || url.searchParams.has("access_token")) throw new Error("Не подтвержден безопасный Meta API запрос KZ.");
             const apiAd = metaArchiveAdSchema.parse(record.data.apiAd);
             if (apiAd.id !== record.externalId) throw new Error("Meta API ad ID не совпадает с записью.");
-          } else countryUrl(record.document.url);
-          const advertisement = readAdvertisement(record.data.advertisement);
+          } else if (record.data.transport === "google-native-http") readGoogleSnapshot(record, record.document, advertisement);
+          else countryUrl(record.document.url);
           if (kzFiltersSchema.safeParse(record.data.verifiedFilters).success && record.externalId === advertisement.id && record.url === advertisement.url) {
             return { access: sourceAccess("available", "Сохранена конкретная прочитанная рекламная карточка.", { checkedAt: record.document.fetchedAt }), record, document: record.document, payload: advertisement };
           }
@@ -295,10 +309,11 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       if (!context?.permissions?.automatedCollection || fetched.access.status !== "available" || !fetched.document || !kzFiltersSchema.safeParse(fetched.record.data?.verifiedFilters).success) throw new Error("Advertisement capture is unavailable or not permitted");
       const advertisement = readAdvertisement(fetched.record.data?.advertisement);
       const apiAd = fetched.record.data?.transport === "meta-library-api" ? metaArchiveAdSchema.parse(fetched.record.data.apiAd) : undefined;
+      const googleCreative = fetched.record.data?.transport === "google-native-http" ? readGoogleSnapshot(fetched.record, fetched.document, advertisement) : undefined;
       if (apiAd) {
         const url = validatePublicUrl(fetched.document.url, ["graph.facebook.com"], 4_096);
         if (!meta || !/^\/v\d{1,2}\.0\/ads_archive$/.test(url.pathname) || url.searchParams.get("ad_reached_countries") !== '["KZ"]' || url.searchParams.has("access_token") || apiAd.id !== advertisement.id) throw new Error("Meta API capture is not a safe KZ response");
-      } else countryUrl(fetched.document.url);
+      } else if (!googleCreative) countryUrl(fetched.document.url);
       if (fetched.record.externalId !== advertisement.id || fetched.record.url !== advertisement.url) throw new Error("Advertisement record identity does not match its capture");
       const identityConfirmed = advertisement.advertiserId.length > 0 && context?.confirmedAdvertiserIds?.includes(advertisement.advertiserId) === true;
       const dates: SourceDate[] = [];
@@ -325,7 +340,10 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       const payloadText = advertisement.provenance.locator.includes("/preview-payload");
       const metadataOnly = !text;
       const creativeTextStatus = metadataOnly ? "not_extracted" : ocrText ? "ocr_frame_text" : payloadText ? "preview_payload_text" : frameText ? "frame_dom_text" : "source_text";
-      const imageCandidates = apiAd ? [] : extractAdvertisementImageCandidates(decodeText(fetched.document.body), fetched.document.url, advertisement);
+      const imageCandidates = apiAd ? [] : extractAdvertisementImageCandidates(googleCreative ?? decodeText(fetched.document.body), fetched.document.url, advertisement);
+      const imageIdentities = new Set<string>();
+      for (const candidate of imageCandidates) imageIdentities.add(advertisementCreativeImageIdentity(id, candidate.url));
+      const creativeImageIdentities = [...imageIdentities].sort();
       const creativeImageStatus = imageCandidates.length ? "source_candidates" : "not_extracted";
       const publicFacts = publicFactualProjection({ sourceUrl: advertisement.url, text, dates, participants: extractedFacts.participants,
         fields: { creativeId: advertisement.id, advertiserId: advertisement.advertiserId, advertiserName: publicName, country: "KZ", format,
@@ -337,17 +355,18 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       const detailAccess = z.object({ status: z.string(), message: z.string() }).safeParse(fetched.record.data?.creativeDetailAccess);
       const semantic = { id: advertisement.id, text, advertiserId: advertisement.advertiserId, advertiserName: advertisement.advertiserName ?? null,
         destinations: [...advertisement.destinationUrls].sort(), firstShownAt: advertisement.firstShownAt ?? null, lastShownAt: advertisement.lastShownAt ?? null,
-        dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), ...(apiAd ? { apiFields: apiAd } : {}) };
+        dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), creativeImageIdentities, ...(apiAd ? { apiFields: apiAd } : {}) };
       const target = sourceTargetFromRecord(fetched.record);
       return { sourceId: id, externalId: advertisement.id, url: advertisement.url, title: fetched.record.title ?? `${meta ? "Meta Ads Library" : "Google Ads Transparency"} — объявление ${advertisement.id}`,
-        kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "advertising-6", text,
+        kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "advertising-7", text,
         pages: [{ number: 1, text, fragments: text ? [{ text, start: 0, end: text.length, locator: advertisement.provenance.locator }] : [] }],
         extractionStatus: text ? "ready" : "partial", dates, participants: extractedFacts.participants, geometries: [], provenance: [advertisement.provenance],
         imageCandidates,
         ...(target ? { identity: text ? matchSourceTarget(text, target, advertisement.url, "publication") :
           { status: "ambiguous" as const, subject: null, method: "programmatic" as const, evidence: [], reasons: ["Текст креатива недоступен; имя и местонахождение рекламного аккаунта не подтверждают связь с ЖК."] } } : {}),
         metadata: { ...semantic, ...publicFacts, cardText, sourceUrl: fetched.document.url, adUrl: advertisement.url, format, identityVerification: identityConfirmed ? "confirmed_account" : "candidate", verifiedFilters: fetched.record.data?.verifiedFilters,
-          target: target ?? null, transport: apiAd ? "meta-library-api" : "browser", destinationStatus: advertisement.destinationUrls.length ? "disclosed" : "not_disclosed",
+          target: target ?? null, transport: apiAd ? "meta-library-api" : googleCreative ? "google-native-http" : "browser", destinationStatus: advertisement.destinationUrls.length ? "disclosed" : "not_disclosed",
+          ...(googleCreative ? { googleNative: fetched.record.data!.googleNative } : {}),
           ...(fetched.record.data?.advertiserSearch ? { advertiserSearch: advertiserSearchSchema.parse(fetched.record.data.advertiserSearch) } : {}),
           creativeTextStatus, creativeImageStatus,
           ...(!meta ? { videoTranscript: false } : {}), ...(ocrText ? { ocrEngine: "tesseract" } : {}), creativeDetailAccess: detailAccess.success ? detailAccess.data : null, captureLimitations,

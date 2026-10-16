@@ -77,6 +77,7 @@ export async function processAnalysisJob(input: AnalysisRequest, dependencies: {
     extractions: context.evidence.filter(fragment => fragment.origin !== "article_quotation").map((fragment) => [fragment.id, fragment.extractionVersion]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     readings: context.readingContexts.map((reading) => [reading.materialVersionId, reading.sourceVersionId, reading.extractionVersion, reading.contentHash]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     sourceFacts: context.sourceFacts,
+    registryChecks: context.registryChecks,
     legal: context.legalChunks.map((chunk) => [chunk.id, chunk.contentHash, chunk.validFrom, chunk.validTo]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     riskFacts: context.riskFacts.filter(fact => !(fact.factor === "R4" && fact.verifiedBy === "deterministic" && fact.details?.verificationMethod === "literal_collective_fundraising_appeal_v1")),
     riskQuotationSelections: context.riskQuotationSelections ?? [],
@@ -143,6 +144,7 @@ export async function processAnalysisJob(input: AnalysisRequest, dependencies: {
       schema_version: REPORT_SCHEMA_VERSION, subject: request.subject, scope: context.scope,
       language: "ru", available_languages: ["ru"], source_versions: request.sourceVersionIds,
       source_facts: structuredClone(context.sourceFacts ?? []),
+      registry_checks: structuredClone(context.registryChecks ?? []),
       generated_at: new Date().toISOString(), observation_cutoff_at: context.observationCutoffAt,
       rules_version: request.rulesVersion, analysis_version: request.analysisVersion, runner_version: dependencies.runner.version, authored_fixture: false,
     };

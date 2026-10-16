@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDemoData } from '../../domain/src/demo.js';
 import { projectReport, projectStateReports } from './report-projection.js';
-import type { SourceFact } from '../../analysis-contracts/src/types.js';
+import type { HomeportalRegistryCheck, SourceFact } from '../../analysis-contracts/src/types.js';
 
 test('historical statement projection preserves published payload and every substantive field', () => {
   const report = createDemoData().materials[0]!.report.report!;
@@ -180,4 +180,29 @@ test('saved machine facts project without depending on narrative and never rewri
   projected.body.sourceFacts![0]!.value = 'Изменение только проекции';
   assert.equal(fact.value, 'Сохранённый адрес');
   assert.equal(JSON.stringify(report), original);
+});
+
+test('registry projection uses only a frozen observation and hides it without a current public grant', () => {
+  const report = createDemoData().projects[0]!.report.report!;
+  const check: HomeportalRegistryCheck = {
+    registry: 'khc_housing_portal', projectId: report.subject.id, state: 'not_found',
+    checkedAt: report.observationCutoffAt, sourceUrl: 'https://homeportal.kz/ru/projects', query: 'Старый поисковый запрос', cityId: '73',
+    reason: 'Сохранённый результат применимой проверки.', provenance: {
+      materialId: 'lookup-material', materialVersionId: 'lookup-material-v1', sourceVersionId: 'lookup-source-v1', rawHash: 'a'.repeat(64), locator: 'json:$.data.objects',
+    },
+  };
+  const analysis = { registry_checks: [check] };
+  const before = JSON.stringify({ report, analysis });
+  const visible = projectReport(report, analysis, { homeportalPublicFacts: true });
+  assert.deepEqual(visible.body.registryChecks, [check]);
+  assert.equal(visible.body.riskAssessment, report.body.riskAssessment);
+  assert.equal(visible.observationCutoffAt, report.observationCutoffAt);
+  assert.equal(JSON.stringify({ report, analysis }), before);
+  assert.equal(projectReport(visible, analysis).body.registryChecks, undefined);
+  assert.equal(projectReport(visible, analysis, { homeportalPublicFacts: false }).body.registryChecks, undefined);
+  assert.deepEqual(visible.body.registryChecks, [check], 'Revocation projection cannot rewrite the saved observation');
+  assert.equal(projectReport(report, undefined, { homeportalPublicFacts: true }).body.registryChecks, undefined, 'Old reports do not acquire a live registry state');
+  const changedPayload = structuredClone(visible);
+  changedPayload.body.registryChecks![0]!.state = 'found';
+  assert.deepEqual(projectReport(changedPayload, analysis, { homeportalPublicFacts: true }).body.registryChecks, [check], 'Only the saved analysis snapshot is authoritative');
 });

@@ -141,7 +141,8 @@ function searchCard(document: FetchedDocument, city: NativeCity, complex: Native
   if (!name || !region) throw new Error("Krisha: в карточке выдачи отсутствуют нативные имя или город.");
   if (nameKey(name) !== nameKey(complex.value) || !sameCity(region, city.name)) throw new NativeMatchError("not_found", "Krisha: имя или город возвращенной карточки не совпадают с каталогом.");
   const url = cardUrl(links.attr("href")!, document.url);
-  if (new URL(url).pathname.split("/")[3] !== city.alias) throw new NativeMatchError("not_found", "Krisha: ссылка карточки принадлежит другому regionAlias.");
+  // Legacy native card paths omit city-alias hyphens; never generate or rewrite the returned URL.
+  if (new URL(url).pathname.split("/")[3]?.replaceAll("-", "") !== city.alias.replaceAll("-", "")) throw new NativeMatchError("not_found", "Krisha: ссылка карточки принадлежит другому regionAlias.");
   return { url, provenance: [
     { sourceUrl: document.url, locator: "json:window.data.search.ids", quote: canonicalJson(search.ids) },
     { sourceUrl: document.url, locator: `html:.complex-cards--search .complex-card[data-complex-id="${nativeId(complex.id)}"] a.complex-card__main-block`, quote: links.attr("href")! },

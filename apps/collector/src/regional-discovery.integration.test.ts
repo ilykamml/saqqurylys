@@ -80,6 +80,16 @@ test('bounded regional scheduler discovers projects without names, reuses native
     assert.ok(calls.length > 0);
     // No immediate pagination of the city: the saved cursor is for the next daily slot.
     assert.equal((await f.getPool().query("SELECT id FROM jobs WHERE payload->'payload'->>'regionalDiscovery'='true'")).rowCount, 1);
+    await f.worker.scheduleDueJobs(now);
+    assert.equal((await f.getPool().query("SELECT id FROM jobs WHERE payload->'payload'->>'regionalDiscovery'='true'")).rowCount, 1);
+    await f.worker.scheduleDueJobs(new Date(now.getTime() + 24 * 3_600_000));
+    const next = (await f.getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload->'payload'->>'regionalDiscovery'='true' AND id<>$1", [regional.id])).rows[0]!.payload;
+    assert.equal(next.payload.cursor, 'krisha:224:810001');
+    await f.runCollectionJob(next.id);
+    const nextFetch = (await f.getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='fetch' AND payload->'payload'->>'discoveryJobId'=$1", [next.id])).rows[0]!.payload;
+    const nextSaved = await f.runCollectionJob(nextFetch.id) as { projectId: string };
+    assert.notEqual(nextSaved.projectId, saved.projectId);
+    assert.equal((await f.getProject(nextSaved.projectId))?.name, 'Региональный Берег');
     await f.mutateState(state => { state.sources.find(source => source.id === 'krisha-projects')!.coverage[0]!.supported = false; }, { scope: { sourceIds: ['krisha-projects'] } });
     const before = calls.length;
     const denied = await f.collectOnce({ sourceId: 'krisha-projects', regionId: 'oskemen', limit: 1 });

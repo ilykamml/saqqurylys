@@ -1,10 +1,10 @@
-import { execFile } from "node:child_process";
 import { chromium, type Route, type Request } from "playwright";
 import { load } from "cheerio";
 import { parseCookie } from "undici";
 import { SafeHttpClient, SourceHttpError, validatePublicUrl } from "./http.js";
 import { sourceAccess } from "./common.js";
 import type { BrowserBridge, BrowserCaptureResult, SourceAccess } from "./types.js";
+import { recognizeAdvertisementImage } from "./advertising-ocr.js";
 
 export interface PlaywrightBridgeOptions {
   executablePath?: string;
@@ -598,14 +598,8 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
               const png = await creative.screenshot({ type: "png", animations: "disabled", timeout: 8_000 });
               if (png.length > 2 * 1024 * 1024) throw new Error("Creative PNG exceeds 2 MiB");
               const languages = options.ocrLanguages ?? "rus+kaz+eng";
-              if (!/^[a-z_]{3,20}(?:\+[a-z_]{3,20}){0,7}$/.test(languages)) throw new Error("Invalid OCR language selection");
               visualSnapshot = { mediaType: "image/png", base64: png.toString("base64"), ocrText: "", languages };
-              const ocrText = await new Promise<string>((resolve, reject) => {
-                const child = execFile(options.ocrExecutablePath ?? "tesseract", ["stdin", "stdout", "-l", languages, "--psm", "6"],
-                  { encoding: "utf8", timeout: 15_000, maxBuffer: 1024 * 1024, signal }, (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
-                child.stdin?.on("error", reject);
-                child.stdin?.end(png);
-              });
+              const ocrText = await recognizeAdvertisementImage(png, { languages, executablePath: options.ocrExecutablePath, signal });
               visualSnapshot.ocrText = ocrText;
               if (ocrText) {
                 for (const record of captured.records) {

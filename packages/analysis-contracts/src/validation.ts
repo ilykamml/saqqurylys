@@ -141,6 +141,11 @@ export function validateReport(value: unknown, context: AnalysisContext): Analys
   if (JSON.stringify([...report.source_versions].sort()) !== JSON.stringify(sourceIds)) issues.push("report input versions differ from the immutable snapshot");
   if (report.observation_cutoff_at !== context.observationCutoffAt) issues.push("observation cutoff differs from the trusted snapshot");
   if (!sameJsonValue(report.source_facts ?? [], context.sourceFacts ?? [])) issues.push("source facts differ from the trusted machine snapshot");
+  if (!sameJsonValue(report.registry_checks ?? [], context.registryChecks ?? [])) issues.push("registry checks differ from the trusted machine snapshot");
+  for (const check of report.registry_checks ?? []) {
+    if (check.state !== "not_checked" && (!check.provenance || !check.checkedAt)) issues.push("performed registry check has no immutable provenance");
+    if (check.checkedAt && (!dateRange(check.checkedAt) || check.checkedAt > context.observationCutoffAt)) issues.push("registry check date exceeds the trusted snapshot");
+  }
   for (const fact of report.source_facts ?? []) {
     const source = context.sourceVersions.find(source => source.id === fact.sourceVersionId && source.materialId === fact.materialId);
     if (!source || source.identityStatus !== "verified" || !sameScope(fact.scope, source.scope)) issues.push("source fact identity or scope differs from its selected version");

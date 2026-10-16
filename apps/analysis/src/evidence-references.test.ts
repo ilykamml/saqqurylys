@@ -159,7 +159,7 @@ test('four new short article quotations remain valid alongside an already publis
   reading.text += `\n\n${passages.join('\n\n')}`;
   const selections = passages.map(quote => ({ readingReference: articleReadingReference(reading), quote }));
   const old = context.evidence[0]!;
-  const citations = await resolveEvidenceSelections([reference(old, 0, old.text.length), ...selections.slice(0, 4)], context, async requests => requests.map((request, index) => {
+  const citations = await resolveEvidenceSelections([{ reference: reference(old, 0, old.text.length), quote: old.text }, ...selections.slice(0, 4)], context, async requests => requests.map((request, index) => {
     const saved = { ...old, id: `selected-quotation-${index}`, text: request.quote };
     context.evidence.push(saved);
     return { evidenceId: saved.id, sourceVersionId: saved.sourceVersionId, quote: saved.text, start: 0, end: saved.text.length };
@@ -219,7 +219,7 @@ test('full public news paragraphs yield bounded exact references, not one whole-
   }
   const context = articleContext();
   context.evidence = [{ ...source, sourceVersionId: 'capture' }];
-  await assert.rejects(resolveEvidenceSelections([reference(context.evidence[0]!, 0, source.text.length)], context, undefined), /short supporting/);
+  await assert.rejects(resolveEvidenceSelections([{ reference: reference(context.evidence[0]!, 0, source.text.length), quote: source.text }], context, undefined), /short supporting/);
 });
 
 test('stored citations retain public UTF-16 spans exactly and expose masking only as non-citable context', () => {
@@ -324,9 +324,9 @@ test('material and aggregate inputs share compact exact citations, every fact va
     assert.equal(encoded.includes('private@example.test'), false);
     assert.equal(encoded.includes('050850911463'), false);
     assert.ok(input.facts[0].evidence.some((item: unknown) => typeof item !== 'string'));
-    assert.equal(Object.keys(input.evidenceText).length, 1);
-    for (const [prefix, spans] of Object.entries(input.evidenceText)) for (const [span, quote] of Object.entries(spans as Record<string, string>)) {
-      const reference = restoreModelEvidenceReference(`${prefix}:${span}`, [source]);
+    assert.ok(Object.keys(input.evidenceText).every(reference => reference.startsWith('e0:')));
+    for (const [selected, quote] of Object.entries(input.evidenceText)) {
+      const reference = restoreModelEvidenceReference(selected, [source]);
       assert.equal(resolve(reference).quote, quote);
     }
     const excerptPrefix = input.excerpts[0].evidence;
@@ -336,14 +336,14 @@ test('material and aggregate inputs share compact exact citations, every fact va
     assert.equal(original.materialId, source.materialId);
     assert.equal(original.extractionVersion, source.extractionVersion);
     assert.equal(original.totalCharacters, source.text.length);
-    for (const span of input.excerpts[0].lines) if (typeof span === 'string') {
-      const citation = resolve(restoreModelEvidenceReference(`${excerptPrefix}:${span}`, [source]));
-      const container = Object.entries(input.evidenceText[excerptPrefix] as Record<string, string>).find(([range]) => {
-        const [start, end] = range.split(':').map(Number);
+    for (const selected of input.excerpts[0].lines) if (typeof selected === 'string') {
+      const citation = resolve(restoreModelEvidenceReference(selected, [source]));
+      const container = Object.entries(input.evidenceText as Record<string, string>).find(([reference]) => {
+        const [start, end] = reference.split(':').slice(-2).map(Number);
         return start! <= citation.start && end! >= citation.end;
       });
       assert.ok(container);
-      const start = Number(container[0].split(':')[0]);
+      const start = Number(container[0].split(':').at(-2));
       assert.equal(container[1].slice(citation.start - start, citation.end - start), citation.quote);
     }
     assert.equal(input.materialReports.length, type === 'material' ? 0 : 1);
@@ -379,7 +379,7 @@ test('identical saved reading text is delivered once, without replacing a differ
   assert.deepEqual(delivered.quotationSelection, { readingReference: articleReadingReference(reading), ...reading.quotationPolicy });
   const { evidence, start, end } = delivered.textFromEvidence;
   assert.equal(createEvidenceResolver(context.evidence, [])(restoreModelEvidenceReference(`${evidence}:${start}:${end}`, context.evidence)).quote, reading.text);
-  assert.equal(input.evidenceText[evidence][`${start}:${end}`], reading.text);
+  assert.equal(input.evidenceText[`${evidence}:${start}:${end}`], reading.text);
   const different = { ...reading, text: `${source.text}\nДополнительный смысл сохранённого оригинала.` };
   const distinct = JSON.parse(buildAnalysisInput(request, { ...prepared, context: { ...context, readingContexts: [different] },
     readingContexts: [{ ...different, truncated: false }] }));
@@ -402,7 +402,7 @@ test('model output inherits the exact task subject, restores canonical tool refe
   if (emptyResult.success) assert.deepEqual(emptyResult.data, emptyNarrative);
   for (const selected of [reference(source, 0, source.text.length), `e0:0:${source.text.length}`]) {
     const finding = { id: 'source', type: 'source_fact', event_at: null, title: 'Сообщение редакции', explanation: source.text,
-      legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: [selected] } };
+      legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: [{ reference: selected, quote: source.text }] } };
     const wire = { ...empty, findings: [finding] };
     assert.equal(outputSchema.safeParse(wire).success, true);
     const result = await restoreAnalysisNarrative(request, prepared, wire, undefined);
@@ -415,7 +415,8 @@ test('model output inherits the exact task subject, restores canonical tool refe
     const obsolete = { ...wire, findings: [{ ...finding, subject: { type: 'material', id: 'model-copied-wrong-id' } }] };
     assert.equal(outputSchema.safeParse(obsolete).success, false);
     assert.equal((await restoreAnalysisNarrative(request, prepared, obsolete, undefined)).success, false);
-    await assert.rejects(restoreAnalysisNarrative(request, prepared, { ...wire, findings: [{ ...finding, support: { scope: context.scope, evidence: [`e0:0:${source.text.length + 1}`] } }] }, undefined), /outside/);
+    await assert.rejects(restoreAnalysisNarrative(request, prepared, { ...wire, findings: [{ ...finding, support: { scope: context.scope,
+      evidence: [{ reference: `e0:0:${source.text.length + 1}`, quote: source.text }] } }] }, undefined), /outside/);
   }
 });
 
@@ -491,4 +492,166 @@ test('a finding cannot cite an unselected quotation slot even when the article i
   await assert.rejects(restoreAnalysisNarrative(request, prepared, wire, async () => {
     assert.fail('An unselected quotation cannot be published');
   }), /Quotation q0:0 was not selected/);
+});
+
+function publicModelCase(text: string) {
+  const context = articleContext();
+  const source = { ...context.evidence[0]!, text };
+  context.evidence = [source];
+  context.sourceVersions[0]!.kind = 'official_notice';
+  context.readingContexts = [];
+  const prepared: PreparedAnalysis = { context, facts: [], excerpts: [source], readingContexts: [],
+    relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
+  const request = { jobId: 'job', subject: context.subject, sourceVersionIds: [source.sourceVersionId], rulesVersion: 'rules', analysisVersion: 'analysis' };
+  const empty = { quotations: {}, findings: [], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+    coverage: { checked_source_version_ids: request.sourceVersionIds, earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  const finding = { id: 'source', type: 'source_fact', event_at: null, title: 'Сведения источника', explanation: text,
+    legal: [], legal_conclusion: false, extraction_confidence: 'high' };
+  return { context, source, prepared, request, empty, finding };
+}
+
+test('the observed in-bounds wrong-range attempt is rejected while literal JSON evidence works across layouts', async () => {
+  const names = ['КГП на ПХВ "Городская больница №4 города Усть-Каменогорска"',
+    'КГП на ПХВ «Восточно-Казахстанский областной специализированный медицинский центр»',
+    'КГП на ПХВ «Восточно-Казахстанская областная больница»',
+    'КГП на ПХВ «Восточно-Казахстанский областной реабилитационный центр»'];
+  const record = { city: 'Оскемен', radiusMeters: 2000, distanceMeasure: 'not_computed', count: 4,
+    datasetVersions: [{ datasetId: 'pgb_vko', version: 'v2', metadataModifiedAt: '2026-02-18T04:46:19.765Z' }],
+    places: names.map(name => ({ name, address: 'Адрес учреждения', distanceMeters: null, details: { Охват: 'Городская выборка' } })) };
+  const pretty = JSON.stringify(record, null, 2);
+  for (const text of [pretty, JSON.stringify(record), `🏠\r\n${pretty.replace(/\n/g, '\r\n')}`]) {
+    const { source, context, prepared, request, empty, finding } = publicModelCase(text);
+    const input = JSON.parse(buildAnalysisInput(request, prepared));
+    const anchors = Object.entries(input.evidenceText as Record<string, string>);
+    assert.equal(anchors.map(([, text]) => text).join(''), text);
+    assert.deepEqual(input.excerpts[0].lines, anchors.map(([reference]) => reference));
+    const quotes = names.map(name => JSON.stringify(name));
+    const wire = { ...empty, findings: [{ ...finding, explanation: `В городской выборке перечислены: ${names.join('; ')}. Расстояния не рассчитаны.`,
+      support: { scope: context.scope, evidence: quotes.map(quote => ({ reference: anchors.find(([, text]) => text.includes(quote))![0], quote })) } }] };
+    const restored = await restoreAnalysisNarrative(request, prepared, wire, async () => assert.fail('Existing public facts must not be republished'));
+    assert.equal(restored.success, true);
+    if (restored.success) for (const [index, citation] of restored.data.findings[0]!.evidence.entries()) {
+      assert.equal(citation.quote, quotes[index]);
+      assert.equal(citation.start, text.indexOf(quotes[index]!));
+      assert.equal(citation.end, citation.start + quotes[index]!.length);
+      assert.equal(text.slice(citation.start, citation.end), citation.quote);
+    }
+    if (text === pretty) {
+      const wrong = ['e0:146:163', 'e0:249:266', 'e0:346:363', 'e0:443:460'];
+      const obsolete = { ...wire, findings: [{ ...wire.findings[0]!, support: { scope: context.scope, evidence: wrong } }] };
+      assert.equal((await restoreAnalysisNarrative(request, prepared, obsolete, undefined)).success, false);
+      for (const [index, reference] of wrong.entries()) {
+        const attempted = { ...wire, findings: [{ ...wire.findings[0]!, support: { scope: context.scope,
+          evidence: [{ reference, quote: quotes[index]! }] } }] };
+        await assert.rejects(restoreAnalysisNarrative(request, prepared, attempted, async () => assert.fail('A mismatched anchor cannot publish')),
+          error => error instanceof ModelEvidenceSelectionError && /within its selected evidence anchor/.test(error.message));
+      }
+    }
+  }
+});
+
+test('literal selection stays inside its anchor, rejects ambiguous occurrences and retains privacy and source-version checks', async () => {
+  const { context, source, prepared, request, empty, finding } = publicModelCase('🏠 Северный корпус: площадь 5045 м².\r\nЮжный корпус: площадь 5045 м².');
+  const whole = { evidenceId: source.id, sourceVersionId: source.sourceVersionId, quote: source.text, start: 0, end: source.text.length };
+  prepared.facts = [{ kind: 'object', value: 'Площади двух корпусов', evidence: whole }];
+  const input = JSON.parse(buildAnalysisInput(request, prepared));
+  const anchor = input.facts[0].evidence[0];
+  const wire = (reference: string, quote: string) => ({ ...empty, findings: [{ ...finding, support: { scope: context.scope, evidence: [{ reference, quote }] } }] });
+  await assert.rejects(restoreAnalysisNarrative(request, prepared, wire(anchor, 'площадь 5045 м².'), undefined), /ambiguous/);
+  const quote = 'Южный корпус: площадь 5045 м².';
+  const restored = await restoreAnalysisNarrative(request, prepared, wire(anchor, quote), undefined);
+  assert.equal(restored.success, true);
+  if (restored.success) assert.equal(restored.data.findings[0]!.evidence[0]!.start, source.text.indexOf(quote));
+  const lineAnchor = Object.entries(input.evidenceText as Record<string, string>).find(([, text]) => text.includes(quote))![0];
+  const repeatedLiteral = await restoreAnalysisNarrative(request, prepared, wire(lineAnchor, 'площадь 5045 м².'), undefined);
+  assert.equal(repeatedLiteral.success, true);
+  if (repeatedLiteral.success) assert.equal(repeatedLiteral.data.findings[0]!.evidence[0]!.start, source.text.indexOf('площадь 5045 м².', source.text.indexOf('Южный')));
+  const first = reference(source, 0, source.text.indexOf('\r\n'));
+  await assert.rejects(restoreAnalysisNarrative(request, prepared, wire(first, quote), undefined), /exact match within/);
+  const otherVersion = reference({ ...source, sourceVersionId: 'other-version' }, 0, source.text.length);
+  assert.equal((await restoreAnalysisNarrative(request, prepared, wire(otherVersion, quote), undefined)).success, false);
+  context.sourceVersions[0]!.identityStatus = 'uncertain';
+  assert.equal((await restoreAnalysisNarrative(request, prepared, wire(anchor, quote), undefined)).success, false);
+
+  const privateCase = publicModelCase('ИИН 900101300123.\nПубличный срок: 2027 год.');
+  const start = privateCase.source.text.indexOf('900101300123');
+  const privateWire = { ...privateCase.empty, findings: [{ ...privateCase.finding, support: { scope: privateCase.context.scope,
+    evidence: [{ reference: reference(privateCase.source, start, start + 4), quote: '9001' }] } }] };
+  await assert.rejects(restoreAnalysisNarrative(privateCase.request, privateCase.prepared, privateWire, undefined), /non-public/);
+});
+
+test('corporate facts retain their own sources and scopes when a combined finding is corrected into separate findings', async () => {
+  const { context, prepared, request, empty, finding } = publicModelCase('');
+  const subject = { type: 'project' as const, id: 'project' };
+  const scopes = [{ projectId: null, partIds: [], companyBins: ['190340009596'] }, { projectId: null, partIds: [], companyBins: ['190740008285'] }];
+  const texts = ['БИН 190340009596: ТОО «Север». Регистрация 11 марта 2019 года.',
+    'БИН 190740008285: ТОО «Юг». Регистрация 16 января 2018 года.'];
+  context.subject = subject;
+  context.scope = { projectId: subject.id, partIds: [], companyBins: scopes.flatMap(scope => scope.companyBins) };
+  context.projects = [{ id: subject.id, name: 'ЖК «Пример»', city: 'Оскемен' }];
+  context.evidence = texts.map((text, index) => ({ ...context.evidence[0]!, id: `corporate-${index}`, materialId: `company-${index}`, sourceVersionId: `capture-${index}`, text }));
+  const originalSource = context.sourceVersions[0]!;
+  context.sourceVersions = context.evidence.map((source, index) => ({ ...originalSource, id: source.sourceVersionId,
+    materialId: source.materialId, subjects: [subject], scope: scopes[index]! }));
+  prepared.excerpts = context.evidence;
+  request.subject = subject;
+  request.sourceVersionIds = context.sourceVersions.map(source => source.id);
+  const anchors = Object.keys(JSON.parse(buildAnalysisInput(request, prepared)).evidenceText);
+  const findings = texts.map((text, index) => ({ ...finding, id: `company-${index}`, explanation: text,
+    support: { scope: scopes[index]!, evidence: [{ reference: anchors[index]!, quote: text }] } }));
+  const wire = { ...empty, findings, summary: [{ text: texts.join(' '), finding_ids: findings.map(finding => finding.id) }],
+    coverage: { ...empty.coverage, checked_source_version_ids: request.sourceVersionIds } };
+  const mixed = { ...wire, findings: [{ ...findings[0]!, explanation: texts.join(' '),
+    support: { scope: scopes[0]!, evidence: findings.flatMap(finding => finding.support.evidence) } }] };
+  assert.equal((await restoreAnalysisNarrative(request, prepared, mixed, undefined)).success, false);
+  const restored = await restoreAnalysisNarrative(request, prepared, wire, undefined);
+  assert.equal(restored.success, true);
+  if (restored.success) for (const [index, finding] of restored.data.findings.entries()) {
+    assert.equal(finding.explanation, texts[index]);
+    assert.deepEqual(finding.scope, scopes[index]);
+    assert.equal(finding.evidence[0]!.sourceVersionId, context.sourceVersions[index]!.id);
+    assert.equal(finding.evidence[0]!.quote, texts[index]);
+  }
+});
+
+test('public literal subspans still obey article per-quote and aggregate limits without persisting new quotations', async () => {
+  const first = `Первый абзац. ${'Сведения о сроках проекта. '.repeat(20)}`.trimEnd();
+  const second = `Второй абзац. ${'Сведения об участниках. '.repeat(23)}`.trimEnd();
+  const { context, source, prepared, request, empty, finding } = publicModelCase(`${first}\n\n${second}`);
+  context.sourceVersions[0]!.kind = 'news';
+  const anchors = Object.entries(JSON.parse(buildAnalysisInput(request, prepared)).evidenceText as Record<string, string>);
+  const selections = [first, second].map(quote => ({ reference: anchors.find(([, text]) => text.includes(quote))![0], quote }));
+  const wire = (evidence: { reference: string; quote: string }[]) => ({ ...empty, findings: [{ ...finding, support: { scope: context.scope, evidence } }] });
+  const valid = await restoreAnalysisNarrative(request, prepared, wire(selections.slice(0, 1)), async () => assert.fail('Public article evidence is already stored'));
+  assert.equal(valid.success, true);
+  await assert.rejects(restoreAnalysisNarrative(request, prepared, wire(selections), undefined),
+    error => error instanceof ArticleQuotationLimitError && error.limit === 1_000);
+  await assert.rejects(restoreAnalysisNarrative(request, prepared, wire([{ reference: reference(source, 0, source.text.length), quote: source.text }]), undefined), /short supporting quotation/);
+});
+
+test('physical line anchors preserve admitted UTF-16 text and paragraph gaps without exposing omitted continuation', async () => {
+  const admitted = `${'Я'.repeat(11_999)}🏠\r\n${'Б'.repeat(11_999)}\r\n\r\nСрок строительства — 2027 год.\n`;
+  const { context, source, prepared, request, empty, finding } = publicModelCase(`${admitted}НЕПЕРЕДАННОЕ ПРОДОЛЖЕНИЕ`);
+  prepared.excerpts = [{ ...source, text: admitted }];
+  const encoded = buildAnalysisInput(request, prepared);
+  const input = JSON.parse(encoded);
+  assert.equal(encoded.includes('НЕПЕРЕДАННОЕ ПРОДОЛЖЕНИЕ'), false);
+  assert.equal(input.excerpts[0].truncated, true);
+  const anchors = Object.entries(input.evidenceText as Record<string, string>);
+  assert.equal(anchors.map(([, text]) => text).join(''), admitted);
+  for (const [reference, text] of anchors) {
+    const [start, end] = reference.split(':').slice(-2).map(Number);
+    assert.equal(source.text.slice(start, end), text);
+    assert.ok(text.length <= 12_000);
+    assert.equal(/[\uD800-\uDBFF]$/u.test(text), false);
+    assert.equal(/^[\uDC00-\uDFFF]/u.test(text), false);
+    assert.equal(text.endsWith('\r') && source.text[end!] === '\n', false);
+    assert.ok(end! <= admitted.length);
+  }
+  const quote = 'Срок строительства — 2027 год.';
+  const anchor = anchors.find(([, text]) => text.includes(quote))![0];
+  const restored = await restoreAnalysisNarrative(request, prepared, { ...empty, findings: [{ ...finding,
+    explanation: quote, support: { scope: context.scope, evidence: [{ reference: anchor, quote }] } }] }, undefined);
+  assert.equal(restored.success, true);
+  if (restored.success) assert.equal(restored.data.findings[0]!.evidence[0]!.start, source.text.indexOf(quote));
 });

@@ -19,12 +19,13 @@ import { readJob } from '../../../packages/db/src/reads.js';
 import { refreshDueOverdueProjects } from '../../../packages/db/src/overdue-facts.js';
 import { storage } from '../../../packages/db/src/storage.js';
 
-import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
+import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
 import { createConnectorContext, withTargetWebPresence } from './context.js';
 import { collectImageJob, enqueueImageCandidates, isImageCollectionJob, startImageWorker } from './images.js';
 import { prepareResearchNormalized, reconcileResearchRequests, runResearchCoordinator, runResearchSource, type ResearchIngestOptions } from './research-requests.js';
-import { isResearchRequest } from '../../../packages/db/src/research-requests.js';
+import { createRegionalResearchRequest, isResearchRequest, recordResearchMaterial } from '../../../packages/db/src/research-requests.js';
+import { recordHomeportalRegistryLookup } from '../../../packages/db/src/homeportal-registry.js';
 import { extractNamedProjectParticipants } from '../../../packages/connectors/src/adapters/project-page-facts.js';
 export type { AutomaticCollectionRequest, CollectionRequest } from './targets.js';
 
@@ -86,6 +87,13 @@ async function retainedPublisherFetch(source:Source,fetched:FetchResult,observat
 
 async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:ConnectorContext,record:SourceRecord,options:{regionId?:string|null;target?:SourceTarget;externalIds?:DiscoveryInput['externalIds'];materialId?:string;recordId?:string;immediateAnalysis?:boolean;jobId?:string;research?:ResearchIngestOptions;researchSaved?:(saved:IngestSourceResult)=>Promise<void>}):Promise<{access:SourceAccess;saved?:IngestSourceResult;attachments?:SourceRecord[];target?:SourceTarget}>{
   context.signal?.throwIfAborted();
+  if(record.data?.regionalDiscovery===true){
+    const state=await readState({sourceIds:[source.id]});
+    if(source.adapterId!=='krisha-projects'||!source.enabled||!source.discoveryEnabled||source.config.automatedCollection!==true||source.config.regionalDiscovery!==true||
+      !source.coverage.some(coverage=>coverage.regionId===options.regionId&&coverage.supported)||!activeCities(state.regions).some(city=>city.id===options.regionId)){
+      return {access:{status:'no_coverage',message:'Региональное обнаружение выключено или город не поддерживается',checkedAt:new Date().toISOString()}};
+    }
+  }
   const publisherIdentificationOnly=record.data?.publisherIdentificationOnly===true;
   if(publisherIdentificationOnly)options.target=undefined;
   const fetchRecord=targetRecord(record,options.target);
@@ -95,6 +103,18 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   await recordSourceAccess(source.id,fetched.access,{recordId:options.recordId,externalId:record.externalId,url:record.url});
   if(fetched.access.status!=='available')return {access:fetched.access};
   let normalized=await adapter.normalize(fetched,context);
+  if(!options.target&&record.data?.regionalDiscovery===true&&source.adapterId==='krisha-projects'){
+    if(!options.regionId)throw new Error('Региональная находка не содержит выбранный город');
+    const intake=await createRegionalResearchRequest(normalized,options.regionId);
+    const state=await readState({collectionSubject:{type:'project',id:intake.projectId}});
+    const project=state.projects.find(project=>project.id===intake.projectId);
+    if(!project)throw new Error('Предмет регионального исследования не найден');
+    options.target=projectTarget(project,state.companies);
+    options.research={requestId:intake.id,sourceJobId:options.jobId??intake.id,regionId:options.regionId,target:options.target};
+    options.researchSaved=saved=>recordResearchMaterial(intake.id,options.jobId??intake.id,saved);
+    fetched.record=targetRecord(fetched.record,options.target);
+    normalized=await adapter.normalize(fetched,context);
+  }
   let observation:SourceAccess|undefined;
   if(['google-news','gdelt-news'].includes(source.adapterId)&&normalized.metadata.articleTextAvailable===false){
     observation=normalized.metadata.publisherAccess as SourceAccess;
@@ -242,11 +262,18 @@ export async function collectOnce(request:CollectionRequest,signal?:AbortSignal)
   const region=regionId?state.regions.find(r=>r.id===regionId):undefined;
   if(regionId&&!region)throw new Error('Регион не найден');
   const coverage=source.coverage.find(c=>c.regionId===regionId);
+  const regional=source.adapterId==='krisha-projects'&&!selected&&!input.query&&!input.url&&!input.externalId;
+  if(regional&&(!source.enabled||!source.discoveryEnabled||source.config.automatedCollection!==true||source.config.regionalDiscovery!==true||
+    !coverage?.supported||!activeCities(state.regions).some(city=>city.id===regionId))){
+    return {discovered:0,changed:0,unchanged:0,materials:[],access:{status:'no_coverage',message:'Региональное обнаружение выключено или город не поддерживается',checkedAt:new Date().toISOString()}};
+  }
   const limit=Math.max(1,Math.min(source.schedule.maxRequestsPerRun,input.limit??getConfig().collectorMaxRequests));
   const context=await withTargetWebPresence(createConnectorContext(source,signal),source,selected?.target);
   const discovery=discoveryDefaults(source,{region:region?{id:region.id,name:region.name,externalIds:{...region.externalIds,...coverage?.externalIds}}:undefined,externalIds:{...coverage?.externalIds,...input.externalIds},target:selected?.target,cursor:input.cursor,limit,url:input.url,query:input.query,domain:input.domain,advertiserId:input.advertiserId});
+  if(regional){discovery.query=undefined;discovery.url=undefined;}
   const result=input.externalId&&input.url&&!['meta-ads','google-ads'].includes(source.adapterId)?{access:{status:'available' as const,message:'Запрошена конкретная запись',checkedAt:new Date().toISOString()},records:[{externalId:input.externalId,url:input.url}],nextCursor:undefined}:await adapter.discover(discovery,context);
   await recordSourceAccess(source.id,result.access);
+  await recordHomeportalRegistryLookup(source.id,'homeportalLookup' in result?result.homeportalLookup:undefined,{target:selected?.target,regionId,immediateAnalysis:input.immediateAnalysis});
   if(result.access.status!=='available'&&!result.records.length)return {discovered:0,changed:0,unchanged:0,materials:[],access:result.access};
   let changed=0;let unchanged=0;const materials:string[]=[];let access=result.access;
   for(const record of result.records.slice(0,limit)){
@@ -274,6 +301,10 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   if(!source.enabled){await setJobState(job.id,{status:'waiting',error:'Источник выключен'});return {waiting:true};}
   const region=job.regionId?state.regions.find(r=>r.id===job.regionId):null;
   if(region&&job.payload.manual!==true&&(region.kind==='city'?!activeCities(state.regions).some(city=>city.id===region.id):!region.discoveryEnabled||!region.schedulesEnabled)){await setJobState(job.id,{status:'cancelled',error:'Мониторинг региона выключен'});return {cancelled:true};}
+  if(job.payload.regionalDiscovery===true&&(!source.discoveryEnabled||source.config.automatedCollection!==true||source.config.regionalDiscovery!==true||
+    !source.coverage.some(coverage=>coverage.regionId===job.regionId&&coverage.supported))){
+    await setJobState(job.id,{status:'cancelled',error:'Региональное обнаружение выключено или город не поддерживается'});return {cancelled:true};
+  }
   if(isImageCollectionJob(job))return collectImageJob(job,signal);
   await setJobState(job.id,{status:'running',stage:job.kind,progress:0,error:null});
   const adapter=getAdapter(source.adapterId);if(!adapter)throw new Error(`Адаптер ${source.adapterId} отсутствует`);
@@ -295,8 +326,10 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     if(job.payload.remaining!==undefined&&(typeof job.payload.remaining!=='number'||!Number.isSafeInteger(job.payload.remaining)||job.payload.remaining<1))throw new Error('Некорректный остаток лимита сбора');
     const remaining=target?(typeof job.payload.remaining==='number'&&Number.isSafeInteger(job.payload.remaining)&&job.payload.remaining>0?Math.min(job.payload.remaining,source.schedule.maxRequestsPerRun):limit):undefined;
     const discovery=discoveryDefaults(source,{region:region?{id:region.id,name:region.name,externalIds:{...region.externalIds,...coverage?.externalIds}}:undefined,externalIds:{...coverage?.externalIds,...input.externalIds},target,cursor:input.cursor,limit:Math.min(limit,remaining??limit),url:input.url,query:input.query,domain:input.domain,advertiserId:input.advertiserId});
+    if(job.payload.regionalDiscovery===true){discovery.query=undefined;discovery.url=undefined;}
     const result=await adapter.discover(discovery,context);
     await recordSourceAccess(source.id,result.access);
+    await recordHomeportalRegistryLookup(source.id,result.homeportalLookup,{target,regionId:job.regionId,immediateAnalysis:job.payload.critical===true});
     if(result.access.status!=='available'&&!result.records.length){
       if(result.access.status==='rate_limited'){await setJobState(job.id,{status:'queued',error:result.access.message,nextRunAt:new Date(Date.now()+(result.access.retryAfterSeconds||60)*1000).toISOString()});throw new Error(`rate_limited: ${result.access.message}`);}
       await setJobState(job.id,{status:accessJobState(result.access),error:result.access.message,result:{access:result.access,coverage:result.coverage}});return {access:result.access};
@@ -305,7 +338,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     if((await readJob(jobId))?.cancelRequested)throw new Error('Задание остановлено оператором');
     const records=await serializeRecords(result.records.slice(0,discovery.limit).map(record=>({...targetRecord(record,target),data:{...record.data,...(target?{target}:{}),externalIds:discovery.externalIds}})));
     const nextRemaining=remaining===undefined?undefined:remaining-Math.max(1,records.length);
-    const continueDiscovery=result.access.status==='available'&&!!result.nextCursor&&result.nextCursor!==input.cursor&&(nextRemaining===undefined||nextRemaining>0);
+    const continueDiscovery=job.payload.regionalDiscovery!==true&&result.access.status==='available'&&!!result.nextCursor&&result.nextCursor!==input.cursor&&(nextRemaining===undefined||nextRemaining>0);
     await mutateState(current=>{
       for(const {record,discoveryDocument} of records){
         const key=createHash('sha256').update(`${job.id}:${record.externalId}`).digest('hex');
@@ -320,6 +353,13 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         if(result.nextCursor&&result.nextCursor!==input.cursor)cursors[cursorKey]=result.nextCursor;
         else delete cursors[cursorKey];
         currentSource.config.discoveryCursors=cursors;
+      }
+      if(job.payload.regionalDiscovery===true&&job.regionId&&result.access.status==='available'){
+        const currentSource=current.sources.find(candidate=>candidate.id===source.id)!;
+        const saved=currentSource.config.regionalDiscoveryCursors;
+        const cursors:Record<string,string>=saved&&typeof saved==='object'&&!Array.isArray(saved)?Object.fromEntries(Object.entries(saved).filter((entry):entry is [string,string]=>typeof entry[1]==='string')):{};
+        if(result.nextCursor)cursors[job.regionId]=result.nextCursor;else delete cursors[job.regionId];
+        currentSource.config.regionalDiscoveryCursors=cursors;
       }
       const currentRegion=current.regions.find(r=>r.id===job.regionId);if(currentRegion&&!target)currentRegion.fillStatus=continueDiscovery?'running':'partial';
     },{scope:{sourceIds:[source.id],regionIds:job.regionId?[job.regionId]:[]}});
@@ -338,7 +378,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   }
   if(job.kind==='fetch'||job.kind==='extract'){
     const record:SourceRecord=queuedRecordSchema.parse(job.payload.record);
-    if(!target&&record.data?.target!==undefined)target=sourceTargetSchema.parse(record.data.target);
+    if(!target&&record.data?.target!==undefined&&record.data?.regionalDiscovery!==true)target=sourceTargetSchema.parse(record.data.target);
     if(job.payload.discoveryDocument!==undefined){
       const {storageKey,...metadata}=storedDiscoveryDocumentSchema.parse(job.payload.discoveryDocument);
       record.document={...metadata,body:await storage.get(storageKey)};
@@ -413,6 +453,17 @@ export async function scheduleDueJobs(now=new Date()):Promise<number>{
       if(!subjectBatches&&source.config.lastScheduledSlot===slot)continue;
       source.config.lastScheduledSlot=slot;
       if(source.discoveryEnabled){
+        if(source.adapterId==='krisha-projects'&&source.config.automatedCollection===true&&source.config.regionalDiscovery===true&&source.config.regionalLastScheduledSlot!==slot){
+          const configured=source.config.regionalDiscoveryLimit;
+          const limit=Math.min(5,source.schedule.maxRequestsPerRun,typeof configured==='number'&&Number.isSafeInteger(configured)&&configured>0?configured:2);
+          for(const city of activeCities(state.regions).filter(city=>source.coverage.some(coverage=>coverage.regionId===city.id&&coverage.supported))){
+            const cursors=source.config.regionalDiscoveryCursors;
+            const cursor=cursors&&typeof cursors==='object'&&!Array.isArray(cursors)?Reflect.get(cursors,city.id):undefined;
+            createJobInState(state,{kind:'discovery',key:`scheduled-regional-${source.id}-${city.id}-${slot}`,sourceId:source.id,regionId:city.id,
+              payload:{regionalDiscovery:true,limit,...(typeof cursor==='string'?{cursor}:{})},nextRunAt:scheduledAt(source,city.id,now)});
+          }
+          source.config.regionalLastScheduledSlot=slot;
+        }
         if(scope==='project'||scope==='company'){
           const targets=scheduledTargets(source,state,now);
           let nextRun=now.getTime();

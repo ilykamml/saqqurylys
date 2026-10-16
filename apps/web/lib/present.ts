@@ -17,6 +17,12 @@ export function sourcedDate(value: SourcedDate | null | undefined, lang: Languag
   const zone = value.value?.includes("T") && value.timezone ? ` (${/^[+-]/.test(value.timezone) ? `UTC${value.timezone}` : value.timezone === "Z" ? "UTC" : value.timezone})` : "";
   return includeProvenance && value.provenance ? `${formatted}${zone} (${value.provenance})` : `${formatted}${zone}`;
 }
+export function preliminaryRegistryChecks(report: ReportVersion) {
+  const projectId = report.subject.type === "project" ? report.subject.id : report.body.projectSnapshot?.id;
+  const risk = report.body.riskAssessment ?? report.body.projectSnapshot?.risk;
+  if (!projectId || risk?.factors.some(factor => factor.code === "R1" && factor.state === "confirmed")) return [];
+  return report.body.registryChecks?.filter(check => check.registry === "khc_housing_portal" && check.projectId === projectId && check.state === "not_found") ?? [];
+}
 export function catalogueView(project: ProjectSummary, lang: Language): CatalogueItemView {
   return { id: project.id, name: project.name, href: href(`/projects/${encodeURIComponent(project.id)}`, lang), address: project.address, company: project.companyName, companyHref: project.companyId ? href(`/companies/${encodeURIComponent(project.companyId)}`, lang) : null, stage: label(project.stage, lang), score: project.score, zone: project.zone, zoneLabel: label(project.zone, lang), unknownCount: project.unknownCount, highlights: project.highlights, reportDate: date(project.reportAt, lang), updateStatus: label(project.updateStatus, lang), synthetic: project.synthetic, hasCoordinates: project.point !== null };
 }

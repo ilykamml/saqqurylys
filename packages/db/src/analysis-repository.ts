@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { MAX_ARTICLE_QUOTATION_CHARACTERS } from '../../analysis-contracts/src/types.js';
-import type { AnalysisContext, AnalysisJobClaim, AnalysisReport, AnalysisRepository, ArticleQuotationSelection, EvidenceCitation, EvidenceFragment, LegalChunk, SourceReadingContext, SourceVersionInput, Subject, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+import type { AnalysisContext, AnalysisJobClaim, AnalysisReport, AnalysisRepository, ArticleQuotationSelection, EvidenceCitation, EvidenceFragment, HomeportalRegistryCheck, LegalChunk, SourceReadingContext, SourceVersionInput, Subject, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import { articleQuotationSpan, validateReport } from '../../analysis-contracts/src/validation.js';
 import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
 import { deriveVerifiedLegalBasisFactors } from '../../analysis-contracts/src/legal-basis-factors.js';
@@ -19,6 +19,7 @@ import { calendarAssessmentDay } from './overdue-facts.js';
 import { deriveSelectedCollectiveAppealEvidence } from './collective-appeal-risk-facts.js';
 import { deriveSelectedProgressFactors } from './progress-risk-facts.js';
 import { deriveSelectedOfferFactors } from './offer-facts.js';
+import { isHomeportalRegistryMaterial, snapshotHomeportalRegistryChecks } from './homeportal-registry.js';
 
 function companyParticipates(project: Project, company: Company | undefined): boolean {
   return !!company && project.participants.some(participant => participant.confirmed && company.relations.some(relation => relation.confirmed && relation.legalEntityId === participant.legalEntityId));
@@ -55,14 +56,15 @@ export function mayAnalyzeMaterialVersion(state: StoreState, material: Material,
     && (!version.metadata?.analysisInput || source.config.aiUse === true);
 }
 
-async function contextFromState(state: StoreState,subject:Subject,requested?:string[]):Promise<AnalysisContext> {
+async function contextFromState(state: StoreState,subject:Subject,requested?:string[],registrySelection?:HomeportalRegistryCheck[]):Promise<AnalysisContext> {
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
   const company=subject.type==='company'?state.companies.find(c=>c.id===subject.id):null;
   const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
   if(!project&&!company&&!material)throw new Error('Субъект анализа не найден');
+  if(material&&isHomeportalRegistryMaterial(material,state.sources.find(source=>source.id===material.sourceId)))throw new Error('Служебная проверка реестра не является материалом для модельного анализа.');
   const linkedMaterials=relevantMaterials(state,subject);
   const requestedIds=requested?.length?new Set(requested):null;
-  const versions=linkedMaterials.flatMap(m=>{
+  const versions=linkedMaterials.filter(material=>!isHomeportalRegistryMaterial(material,state.sources.find(source=>source.id===material.sourceId))).flatMap(m=>{
     const current=m.versions.find(v=>v.id===m.currentVersionId);
     if(!requestedIds)return current?[{m,v:current}]:[];
     const versions=m.versions.filter(v=>requestedIds.has(v.sourceVersionId)&&!v.metadata?.publicQuotation);
@@ -147,7 +149,9 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
       && row.fact.details?.verificationMethod === 'verified_calendar_overdue_v1' ? row.fact.details.asOf : null;
     return typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(day) ? [new Date(`${day}T00:00:00+05:00`).toISOString()] : [];
   });
-  const cutoff=[...sourceVersions.map(v=>v.fetchedAt),...calendarChecks].sort().at(-1)||new Date().toISOString();
+  const registryChecks=subject.type==='project'?await snapshotHomeportalRegistryChecks({projects:involved,materials:linkedMaterials,selected,
+    sourceVersions:state.sourceVersions,sources:state.sources,selection:registrySelection}):[];
+  const cutoff=[...sourceVersions.map(v=>v.fetchedAt),...calendarChecks,...registryChecks.flatMap(check=>check.checkedAt?[check.checkedAt]:[])].sort().at(-1)||new Date().toISOString();
   const sourceFacts=selected.flatMap(({m,v})=>{
     const source=sourceVersions.find(source=>source.id===v.sourceVersionId&&source.materialId===m.id);
     if(m.rights!=='public'||source?.identityStatus!=='verified')return [];
@@ -185,7 +189,7 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
     if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
   const riskFacts=[...factors.values()];
-  return {subject,scope,projects,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,sourceFacts,readingContexts,riskQuotationSelections:appeals.selections,legalChunks:state.lawChunks,previousReport,materialReports,projectReports,riskFacts,observationCutoffAt:cutoff};
+  return {subject,scope,projects,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,sourceFacts,registryChecks,readingContexts,riskQuotationSelections:appeals.selections,legalChunks:state.lawChunks,previousReport,materialReports,projectReports,riskFacts,observationCutoffAt:cutoff};
 }
 
 function fingerprint(context:AnalysisContext):string {
@@ -195,6 +199,7 @@ function fingerprint(context:AnalysisContext):string {
     versions:context.sourceVersions.map(v=>[v.id,v.contentHash,v.identityStatus,v.scope,[...new Set(v.subjects.map(subject=>`${subject.type}:${subject.id}`))].sort()]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),
     evidence:context.evidence.filter(fragment=>fragment.origin!=='article_quotation').map(fragment=>[fragment.id,fragment.extractionVersion]).sort((a,b)=>a[0]!.localeCompare(b[0]!)),
     sourceFacts:context.sourceFacts,readings:context.readingContexts.map(reading=>[reading.materialVersionId,reading.sourceVersionId,reading.extractionVersion,reading.contentHash]).sort((a,b)=>a[0]!.localeCompare(b[0]!)),
+    registryChecks:context.registryChecks,
     legal:context.legalChunks.map(c=>[c.id,c.contentHash,c.validFrom,c.validTo]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),
     riskQuotationSelections:context.riskQuotationSelections??[],
     // Exact deterministic R4 depends on the stable selected plan, not on whether its public admission ran yet.
@@ -253,7 +258,7 @@ function publicReport(body:AnalysisReport,state:StoreState):ReportBody {
     materialIds:[...new Set(body.findings.filter(f=>entry.finding_ids.includes(f.id)).flatMap(f=>f.evidence.map(e=>state.materials.find(m=>m.versions.some(v=>v.fragments.some(fragment=>fragment.id===e.evidenceId)))?.id).filter((id):id is string=>!!id)))],
     evidenceIds:[...new Set(body.findings.filter(f=>entry.finding_ids.includes(f.id)).flatMap(f=>f.evidence.map(e=>e.evidenceId)))],legalEntityId:null,partIds:body.scope.partIds,resolvesEventId:entry.resolves_finding_id,
   }));
-  return {subject:body.subject,scope:{partIds:body.scope.partIds,legalEntityIds:state.companies.flatMap(c=>c.legalEntities).filter(e=>body.scope.companyBins.includes(e.bin)).map(e=>e.id)},summary:statements(body.summary).join('\n\n'),findings,...(body.source_facts?{sourceFacts:structuredClone(body.source_facts)}:{}),timeline,strengths:statements(body.strengths),concerns:statements(body.concerns),unknowns:body.unknowns,contradictions:statements(body.contradictions),changes_since_previous:statements(body.changes_since_previous),coverage:{checkedSources:[...new Set(state.sourceVersions.filter(v=>body.source_versions.includes(v.id)).map(v=>v.sourceId))],earliestEventAt:body.coverage.earliest_event_at,checkedAt:body.observation_cutoff_at,gaps:body.coverage.gaps,period:'',complete:false},source_versions:body.source_versions,generated_at:body.generated_at,observation_cutoff_at:body.observation_cutoff_at,language:body.language,availableLanguages:body.available_languages};
+  return {subject:body.subject,scope:{partIds:body.scope.partIds,legalEntityIds:state.companies.flatMap(c=>c.legalEntities).filter(e=>body.scope.companyBins.includes(e.bin)).map(e=>e.id)},summary:statements(body.summary).join('\n\n'),findings,...(body.source_facts?{sourceFacts:structuredClone(body.source_facts)}:{}),...(body.registry_checks?{registryChecks:structuredClone(body.registry_checks)}:{}),timeline,strengths:statements(body.strengths),concerns:statements(body.concerns),unknowns:body.unknowns,contradictions:statements(body.contradictions),changes_since_previous:statements(body.changes_since_previous),coverage:{checkedSources:[...new Set(state.sourceVersions.filter(v=>body.source_versions.includes(v.id)).map(v=>v.sourceId))],earliestEventAt:body.coverage.earliest_event_at,checkedAt:body.observation_cutoff_at,gaps:body.coverage.gaps,period:'',complete:false},source_versions:body.source_versions,generated_at:body.generated_at,observation_cutoff_at:body.observation_cutoff_at,language:body.language,availableLanguages:body.available_languages};
 }
 
 export const analysisRepository:AnalysisRepository={
@@ -267,7 +272,7 @@ export const analysisRepository:AnalysisRepository={
         throw new Error('Выбор цитат не относится к действующему запуску анализа');
       const current=await contextFromState(state,run.subject);
       if(fingerprint(current)!==run.stages.__inputFingerprint)throw new Error('Исходные данные изменились до сохранения выбранных цитат');
-      const context=await contextFromState(state,run.subject,run.inputVersionIds);
+      const context=await contextFromState(state,run.subject,run.inputVersionIds,run.stages.__registryChecks as HomeportalRegistryCheck[]|undefined);
       const groups=new Map<string,{material:Material;version:MaterialVersion;reading:SourceReadingContext;selections:ArticleQuotationSelection[]}>();
       for(const selection of input.selections){
         const reading=context.readingContexts.find(reading=>reading.materialVersionId===selection.materialVersionId);
@@ -375,7 +380,13 @@ export const analysisRepository:AnalysisRepository={
       }
       const run:StoredAnalysisRun=existing||{id:randomUUID(),jobId:job.id,idempotencyKey:runKey,subject:input.subject,inputVersionIds:input.sourceVersionIds,rulesVersion:input.rulesVersion,runnerVersion:input.runnerVersion,model:input.model,status:'running',stages:{},reportId:null,leaseUntil:null,error:null,startedAt:now,finishedAt:null};
       run.status='running';run.leaseUntil=new Date(Date.now()+30*60_000).toISOString();run.finishedAt=null;run.error=null;
-      if(!existing){run.stages.__inputFingerprint=fingerprint(await contextFromState(state,input.subject,input.sourceVersionIds));if(runKey!==input.idempotencyKey)run.stages.__contextIdempotencyKey=input.idempotencyKey;state.runs.push(run);}
+      if(!existing){
+        const context=await contextFromState(state,input.subject,input.sourceVersionIds);
+        run.stages.__inputFingerprint=fingerprint(context);
+        run.stages.__registryChecks=structuredClone(context.registryChecks??[]);
+        if(runKey!==input.idempotencyKey)run.stages.__contextIdempotencyKey=input.idempotencyKey;
+        state.runs.push(run);
+      }
       if(entity){entity.report.status='updating';if('updateStatus'in entity)entity.updateStatus='updating';}
       return {jobId:job.id,runId:run.id,status:'claimed',stages:run.stages};
     },{scope:{subjects:[input.subject],expandSubjects:true,legalFor:input.subject,jobIds:[input.jobId],runKey:input.idempotencyKey}});
@@ -391,7 +402,7 @@ export const analysisRepository:AnalysisRepository={
       if(run.status==='published'&&run.reportId){if(job){job.status='completed';job.progress=100;job.finishedAt=run.finishedAt;job.error=null;job.result={status:'already_published',reportId:run.reportId};}return {reportId:run.reportId,status:'already_published'};}
       if(job?.cancelRequested)throw new Error('Задание остановлено оператором');
       if(run.subject.id!==input.subject.id||run.subject.type!==input.subject.type||run.rulesVersion!==input.rulesVersion||run.runnerVersion!==input.body.runner_version||JSON.stringify([...run.inputVersionIds].sort())!==JSON.stringify([...input.inputVersionIds].sort()))throw new Error('Параметры публикации не совпадают с запуском');
-      const context=await contextFromState(state,input.subject,input.inputVersionIds);
+      const context=await contextFromState(state,input.subject,input.inputVersionIds,run.stages.__registryChecks as HomeportalRegistryCheck[]|undefined);
       validateReport(input.body,context);
       const current=await contextFromState(state,input.subject);
       const entity=input.subject.type==='project'?state.projects.find(p=>p.id===input.subject.id):input.subject.type==='company'?state.companies.find(c=>c.id===input.subject.id):state.materials.find(m=>m.id===input.subject.id);

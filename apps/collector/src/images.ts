@@ -36,6 +36,8 @@ function collectionImageUrl(value: string): string {
   return url.toString();
 }
 
+const imageCollectionVersion = 'observed-public-bytes-1';
+
 /** Only enqueue SQL work here: source collection never waits for image downloads or visual review. */
 export async function enqueueImageCandidates(input: { normalized: NormalizedSourceRecord; saved: IngestSourceResult; target?: SourceTarget }): Promise<number> {
   const { normalized, saved, target } = input;
@@ -67,7 +69,7 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
   let count = 0;
   const slot = new Date().toISOString().slice(0,10);
   for (const [url,candidates] of groups) {
-    const key = `image-${createHash('sha256').update(JSON.stringify([saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,publicDisplayPermitted,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION])).digest('hex')}`;
+    const key = `image-${createHash('sha256').update(JSON.stringify([imageCollectionVersion,saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,publicDisplayPermitted,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION])).digest('hex')}`;
     const job = createJobInState(emptyState('production'), { kind: 'fetch', key, subject: { type: 'project', id: projectId }, sourceId: normalized.sourceId,
       regionId: context.project.cityId, inputVersionIds: [saved.sourceVersionId], payload: { operation: 'image', projectId, sourceVersionId: saved.sourceVersionId, imageUrl: url, collectionSlot: slot } });
     if (await persistImageCandidateJob({ job, projectId, sourceVersionId: saved.sourceVersionId, sourceUrl: normalized.url, candidates,

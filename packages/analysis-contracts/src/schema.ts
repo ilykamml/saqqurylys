@@ -24,6 +24,20 @@ export const sourceFactSchema = z.object({
   scope: scopeSchema,
   evidence: z.array(citationSchema).min(1).max(40),
 }).strict();
+export const homeportalRegistryCheckSchema = z.object({
+  registry: z.literal("khc_housing_portal"),
+  projectId: id,
+  state: z.enum(["found", "not_found", "incomplete", "blocked", "failed", "not_checked"]),
+  checkedAt: date.nullable(),
+  sourceUrl: z.url().max(2000),
+  query: z.string().max(2000).nullable(),
+  cityId: z.string().regex(/^\d{1,8}$/u).nullable(),
+  reason: text,
+  provenance: z.object({
+    materialId: id, materialVersionId: id, sourceVersionId: id,
+    rawHash: z.string().regex(/^[a-f0-9]{64}$/u), locator: id,
+  }).strict().nullable(),
+}).strict();
 export const findingSchema = z.object({
   id,
   type: z.enum(["source_fact", "author_claim", "analysis_inference", "uncertainty"]),
@@ -64,6 +78,7 @@ export const reportSchema = narrativeSchema.extend({
   available_languages: z.array(z.enum(["ru", "kk"])).min(1).max(2),
   source_versions: z.array(id).max(500),
   source_facts: z.array(sourceFactSchema).optional(),
+  registry_checks: z.array(homeportalRegistryCheckSchema).max(500).optional(),
   generated_at: date,
   observation_cutoff_at: date,
   rules_version: id,

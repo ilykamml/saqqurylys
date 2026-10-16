@@ -161,6 +161,7 @@ export async function saveCanonicalImage(input: {
       }
       scannedThrough = through;
     }
+    let preserveObservedVariant = false;
     const decision = await transaction(async client => {
       await client.query("SELECT pg_advisory_xact_lock(hashtext('saq-canonical-image-assets'))");
       signal?.throwIfAborted();
@@ -180,11 +181,29 @@ export async function saveCanonicalImage(input: {
       }
       await client.query(`INSERT INTO image_asset_hashes(sha256,asset_id,match_method,match_score) VALUES($1,$2,$3,$4) ON CONFLICT(sha256) DO NOTHING`,
         [hash,canonical.id,method,score]);
-      await client.query(`UPDATE image_origins SET asset_id=$2,observed_sha256=$3,public_display_permitted=public_display_permitted AND $4,
-        status='stored',error=NULL,updated_at=now() WHERE id=ANY($1::text[])`, [input.originIds,canonical.id,hash,input.anonymous]);
+      const observed = await client.query<{ public_display_permitted: boolean }>(`UPDATE image_origins
+        SET asset_id=$2,observed_sha256=$3,public_display_permitted=public_display_permitted AND $4,
+        status='stored',error=NULL,updated_at=now() WHERE id=ANY($1::text[]) RETURNING public_display_permitted`,
+        [input.originIds,canonical.id,hash,input.anonymous]);
+      preserveObservedVariant = observed.rows.some(origin => origin.public_display_permitted);
       return { asset: canonical, duplicate, method, score };
     });
-    if (decision) return decision;
+    if (decision) {
+      if (preserveObservedVariant && decision.asset.sha256 !== hash) {
+        const retained = await getPool().query<{ storage_key: string | null }>(
+          'SELECT storage_key FROM image_asset_hashes WHERE sha256=$1 AND asset_id=$2', [hash,decision.asset.id]);
+        if (!retained.rows[0]?.storage_key) {
+          const observedFingerprint = fingerprint.sha256 === hash ? fingerprint : await computeImageFingerprint(input.bytes,signal);
+          if (observedFingerprint.sha256 !== hash) throw new Error('Отпечаток публичного варианта не соответствует полученным байтам');
+          const stored = await storage.put(input.bytes,'private');
+          if (stored.hash !== hash) throw new Error('Хранилище вернуло другой SHA-256 публичного варианта');
+          await getPool().query(`UPDATE image_asset_hashes SET storage_key=$3,media_type=$4,byte_length=$5,width=$6,height=$7
+            WHERE sha256=$1 AND asset_id=$2`,
+            [hash,decision.asset.id,stored.key,input.mediaType,stored.byteLength,observedFingerprint.width,observedFingerprint.height]);
+        }
+      }
+      return decision;
+    }
   }
 }
 
@@ -272,15 +291,24 @@ function safeAttributionUrl(value: string): string | null {
     return url.toString();
   } catch { return null; }
 }
-const publicImagePermissionSql = `p.payload->>'identityStatus'='confirmed'
-  AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)
-  AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
-  AND EXISTS(SELECT 1 FROM canonical_origins origin JOIN sources source ON source.id=origin.source_id
-    WHERE origin.asset_id=a.id AND origin.public_display_permitted
-      AND origin.observed_sha256=a.sha256 AND source.enabled
-      AND COALESCE(source.payload->'config'->>'publicImages','true') <> 'false'
-      AND EXISTS(SELECT 1 FROM material_versions mv JOIN material_links link ON link.material_id=mv.material_id
-        WHERE mv.source_version_id=origin.source_version_id AND link.subject_type='project' AND link.subject_id=p.id AND link.confirmed))`;
+const publicImageFileSql = `SELECT origin.observed_sha256 AS sha256,
+    CASE WHEN origin.observed_sha256=a.sha256 THEN a.storage_key ELSE variant.storage_key END AS storage_key,
+    CASE WHEN origin.observed_sha256=a.sha256 THEN a.media_type ELSE variant.media_type END AS media_type,
+    CASE WHEN origin.observed_sha256=a.sha256 THEN a.byte_length ELSE variant.byte_length END AS byte_length,
+    CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END AS width,
+    CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END AS height
+  FROM canonical_origins origin JOIN sources source ON source.id=origin.source_id
+  LEFT JOIN image_asset_hashes variant ON variant.sha256=origin.observed_sha256 AND variant.asset_id=a.id
+  WHERE origin.asset_id=a.id AND origin.public_display_permitted AND source.enabled
+    AND (origin.observed_sha256=a.sha256 OR variant.storage_key IS NOT NULL)
+    AND p.payload->>'identityStatus'='confirmed'
+    AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)
+    AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
+    AND COALESCE(source.payload->'config'->>'publicImages','true') <> 'false'
+    AND EXISTS(SELECT 1 FROM material_versions mv JOIN material_links link ON link.material_id=mv.material_id
+      WHERE mv.source_version_id=origin.source_version_id AND link.subject_type='project' AND link.subject_id=p.id AND link.confirmed)
+  ORDER BY CASE WHEN origin.observed_sha256=a.sha256 THEN a.width::bigint*a.height ELSE variant.width::bigint*variant.height END DESC,
+    (origin.observed_sha256=a.sha256) DESC,origin.id LIMIT 1`;
 
 export interface AcceptedProjectImage {
   id: string;
@@ -307,8 +335,10 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
     SELECT count(*)::integer AS total FROM current_reviews r JOIN projects p ON p.id=$1 WHERE ${where}`, parameters)).rows[0]!.total;
   const selected = await getPool().query<{ id: string; width: number; height: number; category: ImageReviewVerdict['category']; beauty_score: number; confidence: number; result: ImageReviewResult; publishable: boolean }>(
     `${projectImageScopeSql}
-     SELECT a.id,a.width,a.height,r.category,r.beauty_score,r.confidence,r.result,(${publicImagePermissionSql}) AS publishable FROM current_reviews r
-     JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id WHERE ${where}
+     SELECT a.id,COALESCE(public_file.width,a.width) AS width,COALESCE(public_file.height,a.height) AS height,
+       r.category,r.beauty_score,r.confidence,r.result,(public_file.storage_key IS NOT NULL) AS publishable FROM current_reviews r
+     JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
+     LEFT JOIN LATERAL (${publicImageFileSql}) public_file ON true WHERE ${where}
      ORDER BY r.beauty_score DESC,a.id ASC LIMIT $4 OFFSET $5`, [...parameters,pageSize,(page-1)*pageSize]);
   const origins = selected.rows.length ? (await getPool().query<{ asset_id: string; source_id: string; name: string; source_url: string; rights: string; observed_at: Date }>(
     `${projectImageScopeSql}
@@ -323,11 +353,17 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
 
 /** A visual duplicate's permission cannot publish a different canonical crop or an unlicensed original. */
 export async function readPublicProjectImage(projectId: string, imageId: string): Promise<{ bytes: Uint8Array; mediaType: ImageAsset['mediaType'] } | null> {
-  const selected = await getPool().query<{ storage_key: string; media_type: ImageAsset['mediaType'] }>(
+  const selected = await getPool().query<{ storage_key: string; media_type: ImageAsset['mediaType']; byte_length: number; sha256: string }>(
     `${projectImageScopeSql}
-     SELECT a.storage_key,a.media_type FROM current_reviews r JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
-     WHERE a.id=$4 AND r.relevance='project'
-       AND ${publicImagePermissionSql} LIMIT 1`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
+     SELECT public_file.storage_key,public_file.media_type,public_file.byte_length,public_file.sha256
+     FROM current_reviews r JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
+     JOIN LATERAL (${publicImageFileSql}) public_file ON true
+     WHERE a.id=$4 AND r.relevance='project' LIMIT 1`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
   const row = selected.rows[0];
-  return row ? { bytes: await storage.get(row.storage_key), mediaType: row.media_type } : null;
+  if (!row) return null;
+  const bytes = await storage.get(row.storage_key);
+  if (bytes.byteLength !== row.byte_length || createHash('sha256').update(bytes).digest('hex') !== row.sha256) {
+    throw new Error('Сохранённые байты изображения не соответствуют разрешённому исходному варианту');
+  }
+  return { bytes, mediaType: row.media_type };
 }

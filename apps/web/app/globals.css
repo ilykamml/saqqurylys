@@ -74,6 +74,8 @@ main { padding-block: 34px 64px; min-height: 60vh; }
 .demo-notice { font-size: 13px; }
 .notice.success { background: var(--positive); border-color: #6e8062; }
 .notice.error { background: var(--danger); border-color: #a13732; }
+.notice.registry-review { background: var(--attention); border-color: #98642c; }
+.registry-review .metadata { margin-block: 16px; font-size: 13px; }
 .panel { padding: 0; margin-block: 38px; min-width: 0; overflow-wrap: anywhere; }
 .panel .panel { margin-block: 24px; }
 .panel > h2 { margin-bottom: 24px; }

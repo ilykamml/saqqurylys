@@ -56,7 +56,8 @@ export async function createResearchRequest(actor: Actor, input: ResearchRequest
   if (getConfig().demoMode) throw new ResearchInputError('Исследование реальных источников требует DEMO_MODE=false');
   const parsed = researchRequestSchema.safeParse(input);
   if (!parsed.success) throw new ResearchInputError(parsed.error.issues[0]?.message ?? 'Проверьте поля запроса');
-  return mutateState(state => createResearchRequestInState(state, actor, parsed.data), { scope: {} });
+  const { id, statusUrl } = await mutateState(state => createResearchRequestInState(state, actor, parsed.data), { scope: {} });
+  return { id, statusUrl };
 }
 
 function createResearchRequestInState(state: StoreState, actor: { id: string; role: Actor['role'] | 'system' }, input: ResearchRequestInput,
@@ -145,7 +146,8 @@ export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot
     })])];
     if (reportIds.length && projectId) {
       const reports = await client.query<{ payload: StoreState['reportArchive'][number]; analysis_body: ReportProjectionSource | null }>("SELECT payload,analysis_body FROM report_versions WHERE subject_type='project' AND subject_id=$1 AND id=ANY($2::text[])", [projectId, reportIds]);
-      state.reportArchive = [...new Map([...state.reportArchive, ...reports.rows.map(row => projectReport(row.payload, row.analysis_body))].map(report => [report.id, report])).values()];
+      state.reportArchive = [...new Map([...state.reportArchive, ...reports.rows.map(row => projectReport(row.payload, row.analysis_body,
+        { homeportalPublicFacts: state.sources.find(source => source.id === 'homeportal-search')?.config.publicFacts === true }))].map(report => [report.id, report])).values()];
     }
     return { root, request, progress, jobs: lineageJobs, state, project };
   });

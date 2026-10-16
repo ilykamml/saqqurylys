@@ -199,6 +199,22 @@ test("regional discovery needs only city and limit and resumes stable native IDs
   assert.equal(last.nextCursor, undefined);
 });
 
+test("native legacy city aliases keep their observed URL and still require the same ID, name and city", async () => {
+  const entry = CATALOG[2]!;
+  const url = URLS[String(entry.id)]!.replace("/ust-kamenogorsk/", "/ustkamenogorsk/");
+  for (const input of [{ region: { name: "Оскемен" }, limit: 1 }, { target: target(entry) }]) {
+    const protocol = fixture({ searchHtml: nativeSearch(entry, { url }), cardHtml: nativeCard(NATIVE_CARDS[String(entry.id)]!, url) });
+    const found = await krishaProjectsAdapter.discover(input, { http: protocol.http });
+    assert.equal(found.access.status, "available");
+    assert.equal(found.records[0]?.url, url);
+    const fetched = await krishaProjectsAdapter.fetch(found.records[0]!, { http: protocol.http });
+    assert.equal(fetched.access.status, "available");
+    assert.equal((await krishaProjectsAdapter.normalize(fetched)).project?.name, entry.value);
+  }
+  const foreign = fixture({ searchHtml: nativeSearch(entry, { url: url.replace("/ustkamenogorsk/", "/almaty/") }) });
+  assert.deepEqual((await krishaProjectsAdapter.discover({ region: { name: "Оскемен" }, limit: 1 }, { http: foreign.http })).records, []);
+});
+
 test("regional native discovery rejects foreign cities, ordinary apartment listings and cross-city cursors", async () => {
   for (const searchHtml of [
     nativeSearch(CATALOG[2], { city: "Алматы" }),

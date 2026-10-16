@@ -11,6 +11,7 @@ import { createJobInState, dispatchPendingJobs, setJobState } from '../../../pac
 import { readJob } from '../../../packages/db/src/reads.js';
 import { mutateState, readState } from '../../../packages/db/src/state.js';
 import { ingestSourceRecord, recordSourceAccess, resolveNamedResearchCompany, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
+import { isHomeportalRegistryMaterial, recordHomeportalRegistryLookup } from '../../../packages/db/src/homeportal-registry.js';
 import { pendingNamedCompanies, type NamedCaptureReference, type NamedCompanyProgress } from '../../../packages/db/src/named-company-resolution.js';
 import { sourceIdentityChecksSchema } from '../../../packages/db/src/source-links.js';
 import { ensureResearchMaterialAnalysesInState, isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchAnalysisLeaf, researchAnalysisSucceeded, researchDetail, researchProgress, researchReportOutcome } from '../../../packages/db/src/research-requests.js';
@@ -141,6 +142,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
         if (pending?.id.startsWith('project-research-')) {
           pending.redirectedTo = canonicalId;
           for (const material of state.materials) for (const link of material.links.filter(link => link.confirmed && link.subject.type === 'project' && link.subject.id === pending.id)) {
+            if (isHomeportalRegistryMaterial(material, state.sources.find(source => source.id === material.sourceId))) continue;
             const version = material.versions.find(version => version.id === material.currentVersionId);
             const checks = sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
             const prior = checks.success && material.metadata.identityContentHash === version?.significantHash ? checks.data[`project:${pending.id}`] : undefined;
@@ -447,6 +449,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
         const discovered = await adapter.discover(input, context);
         parentSignal?.throwIfAborted();
         await recordSourceAccess(source.id, discovered.access);
+        await recordHomeportalRegistryLookup(source.id, discovered.homeportalLookup, { target: selected, regionId: city.id, immediateAnalysis: true });
         parentSignal?.throwIfAborted();
         if (budgetExhausted && !discovered.records.length) return await continueLater();
         const records = await serialize(discovered.records);

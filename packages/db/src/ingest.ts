@@ -20,6 +20,8 @@ import { publicDocumentPermission } from '../../connectors/src/public-documents.
 import { isPdfDocument } from '../../connectors/src/documents.js';
 import { selectProjectLocations } from './project-location.js';
 import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim, type NamedRegistrationReference } from './named-company-resolution.js';
+import { nativeContactWebsitePresence } from '../../connectors/src/adapters/public-web-links.js';
+import { loadTargetWebPresence } from './web-presence.js';
 
 export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
@@ -287,6 +289,22 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
     const priorVersionId=material?.currentVersionId;
     const priorDocument=material?.versions.find(version=>version.id===priorVersionId);
+    const websiteAssociationChecked=!!input.document&&!!input.target?.projectId&&input.document.contentType.includes('html')
+      &&['public-web-search','project-documents','developer-page'].includes(source.adapterId);
+    if(websiteAssociationChecked&&normalized.metadata.websitePresence===undefined){
+      const retained=priorDocument?.rawHash===normalized.rawHash?priorDocument.metadata?.websitePresence:undefined;
+      const nativeProof=z.object({nativeContactSupport:z.object({sourceId:z.string(),sourceVersionId:z.string(),scope:z.literal('whole_complex')})}).safeParse(retained);
+      if(retained&&!nativeProof.success)normalized.metadata.websitePresence=structuredClone(retained);
+      else{
+        const presence=await loadTargetWebPresence(input.target!);
+        const associated=nativeContactWebsitePresence(input.document!,input.target!,normalized.identity,presence.nativeProjectContacts??[]);
+        if(associated){
+          if(associated.selfIdentification.rawHash!==normalized.rawHash)throw new Error('Подтверждение сайта не соответствует полученным байтам');
+          associated.selfIdentification.sourceId=source.id;
+          normalized.metadata.websitePresence=associated;
+        }
+      }
+    }
     if(normalized.metadata.publicDocument===undefined&&priorDocument?.rawHash===normalized.rawHash&&priorDocument.metadata?.publicDocument){
       const metadata={...normalized.metadata,publicDocument:priorDocument.metadata.publicDocument};
       if(publicDocumentPermission(metadata,normalized.rawHash,contentType,normalized.url))normalized.metadata.publicDocument=structuredClone(metadata.publicDocument);
@@ -297,7 +315,11 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const publishedPages=publication?.pages??normalized.pages;
     const hasNamedObservation=Array.isArray(normalized.metadata.namedParticipants)&&normalized.metadata.namedParticipants.length>0||Array.isArray(normalized.metadata.developerLinks)&&normalized.metadata.developerLinks.length>0||!!normalized.metadata.selfIdentification;
     // New target-scoped observations are new extractions, not edits to an older immutable capture.
-    const publicExtractionVersion=`${publication?.extractionVersion??normalized.parserVersion}${hasNamedObservation?`:named-observation-1:${normalized.normalizedHash}`:''}`;
+    const associated=z.object({nativeContactSupport:z.object({sourceId:z.string(),sourceVersionId:z.string(),scope:z.literal('whole_complex')}),originRawHash:z.string(),provenance:z.unknown(),
+      selfIdentification:z.object({contact:z.unknown()})}).safeParse(normalized.metadata.websitePresence);
+    const websiteProofVersion=websiteAssociationChecked?`:website-association-1:${createHash('sha256').update(JSON.stringify(
+      [normalized.rawHash,associated.success?[associated.data.nativeContactSupport,associated.data.originRawHash,associated.data.provenance,associated.data.selfIdentification.contact]:null])).digest('hex')}`:'';
+    const publicExtractionVersion=`${publication?.extractionVersion??normalized.parserVersion}${hasNamedObservation?`:named-observation-1:${normalized.normalizedHash}`:''}${websiteProofVersion}`;
     const previousMaterial=material&&material.rights!=='public'&&publication?material:null;
     if(previousMaterial)material=state.materials.find(item=>item.id===`material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0,32)}`);
     const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
@@ -318,10 +340,12 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const currentCapture=material.versions.find(version=>version.id===material.currentVersionId);
     // A direct refresh of identical bytes retains its previously captured incoming-link proof.
     // Changed bytes require a fresh source-backed discovery rather than inherited domain trust.
-    if(normalized.metadata.websitePresence===undefined&&currentCapture?.rawHash===normalized.rawHash&&currentCapture.metadata?.websitePresence){
+    if(normalized.metadata.websitePresence===undefined&&currentCapture?.rawHash===normalized.rawHash&&currentCapture.metadata?.websitePresence
+      &&(!websiteAssociationChecked||!z.object({nativeContactSupport:z.object({sourceId:z.string(),sourceVersionId:z.string(),scope:z.literal('whole_complex')})}).safeParse(currentCapture.metadata.websitePresence).success)){
       normalized.metadata.websitePresence=structuredClone(currentCapture.metadata.websitePresence);
       material.metadata.websitePresence=normalized.metadata.websitePresence;
     }
+    if(websiteAssociationChecked&&normalized.metadata.websitePresence===undefined)delete material.metadata.websitePresence;
     if(['public-web-search','project-documents'].includes(source.adapterId)&&currentCapture?.rawHash===normalized.rawHash&&material.metadata.identityContentHash===currentCapture.significantHash){
       // Legacy public-web hashes included query scope. Identical original bytes retain verified decisions during the cutover.
       material.metadata.identityContentHash=normalized.significantHash;
@@ -337,6 +361,11 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(!record){record={id:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,projectId:recordProjectId,materialId:material.id,firstSeenAt:normalized.fetchedAt,lastSeenAt:observedAt,lastSuccessfulCheckAt:publisherFailed?null:normalized.fetchedAt,metadata:{}};state.records.push(record);}else{record.lastSeenAt=observedAt;if(!publisherFailed)record.lastSuccessfulCheckAt=normalized.fetchedAt;record.projectId=recordProjectId;record.materialId=material.id;}
     const existing=state.sourceVersions.find(v=>v.sourceRecordId===recordId&&v.significantHash===normalized.significantHash);
     const sourceVersionId=existing?.id||`sv-${createHash('sha256').update(`${recordId}:${normalized.significantHash}`).digest('hex')}`;
+    const nativeWebsite=z.object({nativeContactSupport:z.object({sourceId:z.string(),sourceVersionId:z.string(),scope:z.literal('whole_complex')}),selfIdentification:z.record(z.string(),z.unknown())}).safeParse(normalized.metadata.websitePresence);
+    if(nativeWebsite.success){
+      const proof=normalized.metadata.websitePresence as {selfIdentification:Record<string,unknown>};
+      proof.selfIdentification.sourceVersionId=sourceVersionId;
+    }
     const analysisInput=publication?.textOnly&&source.config.aiUse===true&&allowedAi&&normalized.text.trim()
       ? await storeSourceReading({text:normalized.text,sourceVersionId,rawHash:normalized.rawHash,significantHash:normalized.significantHash,extractionVersion:normalized.parserVersion})
       : null;

@@ -21,7 +21,7 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context);
 } });
 // Static loading would evaluate the server-only marker before the test hook is installed.
-const { evidenceViews, materialReport, projectTimelineSources, reportView, sourcedDate, timelineViews } = await import("./present");
+const { evidenceViews, materialReport, preliminaryRegistryChecks, projectTimelineSources, reportView, sourcedDate, timelineViews } = await import("./present");
 hooks.deregister();
 
 for (const lang of ["ru", "kz"] as const) {
@@ -326,3 +326,38 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(sourcedDate({ value: "2024-10-17", precision: "day", provenance: "17 October 2024, 11:00 without a zone" }, lang), date("2024-10-17", lang));
   });
 }
+
+test("only a frozen, project-scoped not-found lookup becomes a preliminary check without changing risk", () => {
+  const project = createDemoData().projects[0]!;
+  const report = structuredClone(project.report.report!);
+  const risk = report.body.riskAssessment ?? report.body.projectSnapshot!.risk!;
+  risk.factors.find(factor => factor.code === "R1")!.state = "unknown";
+  const check = { registry: "khc_housing_portal" as const, projectId: project.id, checkedAt: "2026-10-16T20:00:00Z", sourceUrl: "https://homeportal.kz/ru/projects", query: project.name, cityId: project.cityId, reason: "Complete selected lookup", provenance: null };
+  for (const state of ["found", "not_found", "incomplete", "blocked", "failed", "not_checked"] as const) {
+    report.body.registryChecks = [{ ...check, state }];
+    const before = JSON.stringify(report);
+    const reads = projectReads.length;
+    assert.deepEqual(preliminaryRegistryChecks(report), state === "not_found" ? report.body.registryChecks : []);
+    assert.equal(JSON.stringify(report), before);
+    assert.equal(projectReads.length, reads);
+  }
+  report.body.registryChecks = [{ ...check, state: "not_found", projectId: "another-project" }];
+  assert.deepEqual(preliminaryRegistryChecks(report), []);
+  delete report.body.registryChecks;
+  assert.deepEqual(preliminaryRegistryChecks(report), []);
+});
+
+test("confirmed R1 in the report's selected assessment suppresses a duplicate preliminary warning", () => {
+  const project = createDemoData().projects[0]!;
+  const report = structuredClone(project.report.report!);
+  const snapshotRisk = report.body.projectSnapshot!.risk!;
+  snapshotRisk.factors.find(factor => factor.code === "R1")!.state = "unknown";
+  report.body.registryChecks = [{ registry: "khc_housing_portal", projectId: project.id, state: "not_found", checkedAt: null, sourceUrl: "https://homeportal.kz/ru/projects", query: project.name, cityId: project.cityId, reason: "", provenance: null }];
+  report.body.riskAssessment = structuredClone(snapshotRisk);
+  report.body.riskAssessment.factors.find(factor => factor.code === "R1")!.state = "confirmed";
+  const before = JSON.stringify(report);
+  assert.deepEqual(preliminaryRegistryChecks(report), []);
+  assert.equal(JSON.stringify(report), before);
+  delete report.body.riskAssessment;
+  assert.equal(preliminaryRegistryChecks(report).length, 1);
+});

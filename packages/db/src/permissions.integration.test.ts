@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import pg from 'pg';
 import { requireDatabaseUrl } from '../../config/src/index.js';
-import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
+import type { NormalizedSourceRecord, SourceTarget } from '../../connectors/src/types.js';
 import { createSources } from '../../domain/src/sources.js';
 import { createRegions } from '../../domain/src/demo.js';
 import { pdfFixture } from '../../connectors/src/test-support/pdf.js';
@@ -147,6 +147,46 @@ test('collection permissions survive storage, direct analysis and changed public
       assert.equal(await getPublicMaterialFile(material.id, version.id), null);
       await mutateState(state => { state.regions.find(region => region.id === 'oskemen')!.publicEnabled = true; }, { scope: { regionIds: ['oskemen'] } });
       assert.deepEqual(Buffer.from((await getPublicMaterialFile(material.id, version.id))!.bytes), bytes);
+    });
+
+    await t.test('associated project sites need current independent native contacts without opening their HTML', async () => {
+      const { HomeportalAdapter } = await import('../../connectors/src/adapters/homeportal.js');
+      const { publicWebSearchAdapter } = await import('../../connectors/src/adapters/public-web.js');
+      const { loadTargetWebPresence } = await import('./web-presence.js');
+      await mutateState(state => {
+        state.sources.find(source => source.id === 'homeportal-detail')!.enabled = true;
+        const web = state.sources.find(source => source.id === 'public-web-search')!;
+        web.enabled = true; web.config.publicDisplay = false; web.config.publicFacts = false;
+      },{ scope: { sourceIds: ['homeportal-detail','public-web-search'] } });
+      const nativeUrl = 'https://api.homeportal.kz/api/v1/objects-detail/900001';
+      const fetchedAt = new Date().toISOString();
+      const access = { status: 'available' as const,message: 'Synthetic native capture',checkedAt: fetchedAt,httpStatus: 200 };
+      const nativeDocument = { url: nativeUrl,requestedUrl: nativeUrl,contentType: 'application/json',status: 200,fetchedAt,headers: {},
+        body: Buffer.from(JSON.stringify({ data: { basicData: { name: 'Cedar Meadow',address: 'ул. Искусственная, 20',
+          city: { id: 73,name_ru: 'Усть-Каменогорск',name_kz: 'Өскемен' },region: { id: 16 },developerData: { phone: '+7 (700) 000-00-00' } } } })) };
+      const native = await new HomeportalAdapter('homeportal-detail').normalize({ access,record: { externalId: '900001',url: nativeUrl,kind: 'project' },document: nativeDocument });
+      assert.equal(native.text.includes('77000000000'),false);
+      const anchor = await ingestSourceRecord({ normalized: native,document: nativeDocument,regionId: 'oskemen' });
+      const project = (await getProject(anchor.projectId!))!;
+      const target: SourceTarget = { projectId: project.id,projectName: project.name,city: project.city,address: project.address };
+      const siteUrl = 'https://builder.example.org/projects/cedar-meadow';
+      const siteDocument = { url: siteUrl,requestedUrl: siteUrl,contentType: 'text/html',status: 200,fetchedAt,headers: {},
+        body: Buffer.from('<html><head><title>Cedar Meadow</title></head><body><main><h1>Cedar Meadow</h1><p>Усть-Каменогорск, ул. Искусственная, 20</p><a href="https://wa.me/77000000000">Contact</a></main></body></html>') };
+      const site = await publicWebSearchAdapter.normalize({ access,record: { externalId: siteUrl,url: siteUrl,kind: 'project',data: { target } },document: siteDocument });
+      const saved = await ingestSourceRecord({ normalized: site,document: siteDocument,target });
+      assert.deepEqual((await loadTargetWebPresence(target)).domains,['builder.example.org']);
+      const publicSite = (await getMaterial(saved.materialId))!;
+      assert.equal(publicSite.versions.find(version => version.id === publicSite.currentVersionId)!.publicFileAvailable,false);
+      await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.enabled = false; },{ scope: { sourceIds: ['homeportal-detail'] } });
+      assert.deepEqual((await loadTargetWebPresence(target)).domains,[]);
+      await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.enabled = true; },{ scope: { sourceIds: ['homeportal-detail'] } });
+      assert.deepEqual((await loadTargetWebPresence(target)).domains,['builder.example.org']);
+      await mutateState(state => { state.materials.find(material => material.id === anchor.materialId)!.links.forEach(link => { link.confirmed = false; }); },{ scope: { materialIds: [anchor.materialId] } });
+      assert.deepEqual((await loadTargetWebPresence(target)).domains,[]);
+      await mutateState(state => { state.materials.find(material => material.id === anchor.materialId)!.links.forEach(link => { link.confirmed = true; }); },{ scope: { materialIds: [anchor.materialId] } });
+      await mutateState(state => { state.sources.find(source => source.id === 'public-web-search')!.enabled = false; },{ scope: { sourceIds: ['public-web-search'] } });
+      assert.deepEqual((await loadTargetWebPresence(target)).domains,[]);
+      await mutateState(state => { state.sources.find(source => source.id === 'public-web-search')!.enabled = true; },{ scope: { sourceIds: ['public-web-search'] } });
     });
 
     await t.test('project markers use current whole-project parcel evidence in either collection order and lose it on revocation', async () => {

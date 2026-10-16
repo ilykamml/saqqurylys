@@ -62,11 +62,12 @@ export function articleReadingReference(reading: SourceReadingContext): string {
   return `rd:${createHash('sha256').update(JSON.stringify([reading.materialId,reading.materialVersionId,reading.sourceVersionId,reading.extractionVersion,reading.contentHash])).digest('hex')}`;
 }
 
-export type ModelEvidenceSelection = string | { readingReference: string; quote: string };
+type PublicEvidenceSelection = { reference: string; quote: string };
+export type ModelEvidenceSelection = PublicEvidenceSelection | { readingReference: string; quote: string };
 
 /** A rejected model choice can be corrected without granting more quotation rights. */
 export class ModelEvidenceSelectionError extends Error {
-  constructor(message: string, readonly sourceVersionId: string, readonly selection?: { readingReference: string; quote: string }) {
+  constructor(message: string, readonly sourceVersionId: string, readonly selection?: ModelEvidenceSelection) {
     super(message);
     this.name = "ModelEvidenceSelectionError";
   }
@@ -83,7 +84,8 @@ export class ArticleQuotationLimitError extends ModelEvidenceSelectionError {
 export async function resolveEvidenceSelections(selections: readonly ModelEvidenceSelection[], context: AnalysisContext,
   persist: Parameters<AnalysisRunner['run']>[2]['selectArticleQuotations']): Promise<EvidenceCitation[]> {
   const verified = new Set(context.sourceVersions.filter(source => source.identityStatus === 'verified').map(source => source.id));
-  const resolve = createEvidenceResolver(context.evidence.filter(fragment => verified.has(fragment.sourceVersionId)), context.scope.companyBins);
+  const citableEvidence = context.evidence.filter(fragment => verified.has(fragment.sourceVersionId));
+  const resolve = createEvidenceResolver(citableEvidence, context.scope.companyBins);
   const readings = new Map(context.readingContexts.filter(reading => reading.quotationPolicy && verified.has(reading.sourceVersionId)).map(reading => [articleReadingReference(reading), reading]));
   const requests: ArticleQuotationSelection[] = [];
   const newQuotationCounts = new Map<string, number>();
@@ -91,10 +93,17 @@ export async function resolveEvidenceSelections(selections: readonly ModelEviden
   const requestIndices: number[] = [];
   const resolved: (EvidenceCitation | null)[] = [];
   for (const selection of selections) {
-    if (typeof selection === 'string') {
-      const citation = resolve(selection);
+    if ('reference' in selection) {
+      const anchor = resolve(restoreModelEvidenceReference(selection.reference, citableEvidence));
+      // indexOf and slice both use the immutable original's UTF-16 coordinates.
+      const offset = anchor.quote.indexOf(selection.quote);
+      if (!selection.quote.trim() || offset < 0)
+        throw new ModelEvidenceSelectionError('Public quotation is not an exact match within its selected evidence anchor', anchor.sourceVersionId, selection);
+      if (anchor.quote.indexOf(selection.quote, offset + 1) >= 0)
+        throw new ModelEvidenceSelectionError('Public quotation is ambiguous within its selected evidence anchor; select a more specific literal passage or anchor', anchor.sourceVersionId, selection);
+      const citation = resolve(evidenceReference({ ...anchor, start: anchor.start + offset, end: anchor.start + offset + selection.quote.length }));
       if (context.sourceVersions.find(source => source.id === citation.sourceVersionId)?.kind === 'news' && citation.quote.length > MAX_ARTICLE_QUOTATION_CHARACTERS)
-        throw new Error('News evidence must be a short supporting quotation');
+        throw new ModelEvidenceSelectionError('News evidence must be a short supporting quotation', citation.sourceVersionId, selection);
       resolved.push(citation);
       requestIndices.push(-1);
       continue;

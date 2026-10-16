@@ -1,7 +1,8 @@
 import { load } from "cheerio";
-import { normalizeText } from "./hash.js";
+import { normalizeText, sha256 } from "./hash.js";
 import { validatePublicUrl } from "./http.js";
 import type { BrowserAdvertisement, SourceImageCandidate } from "./types.js";
+import type { GoogleCreative } from "./google-ads.js";
 
 const MAX_IMAGES = 100;
 const ARTICLE_REGIONS = ["[itemprop='articleBody']", ".article__body", ".article-body", ".article-text", ".article-content", ".news-text", ".news-content", ".newscont .text", ".entry-content", ".post-content", ".content_text", "article", "main"];
@@ -162,8 +163,21 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
 }
 
 /** Reads only the selected creative and explicitly captured frames, never the library's image grid. */
-export function extractAdvertisementImageCandidates(html: string, sourceUrl: string, ad: BrowserAdvertisement): SourceImageCandidate[] {
-  const $ = load(html);
+export function extractAdvertisementImageCandidates(source: string | GoogleCreative, sourceUrl: string, ad: BrowserAdvertisement): SourceImageCandidate[] {
+  if (typeof source !== "string") {
+    const url = new URL(sourceUrl);
+    if (url.origin !== "https://adstransparency.google.com" || url.pathname !== "/anji/_/rpc/LookupService/GetCreativeById" ||
+      source.id !== ad.id || source.advertiserId !== ad.advertiserId || source.countryEntry["1"] !== 2398) return [];
+    const candidates: SourceImageCandidate[] = [];
+    for (const markup of source.markup) {
+      candidates.push(...extractHtmlImageCandidates(`<div data-saq-image-region>${markup}</div>`, sourceUrl, {
+        placement: "advertisement", regionSelector: "[data-saq-image-region]", includeMetadata: false,
+        locatorPrefix: `json:creative:${ad.id}:native-creative:1.5[*].3.2:capture-sha256:${source.responseSha256}`,
+      }));
+    }
+    return candidates.slice(0, MAX_IMAGES);
+  }
+  const $ = load(source);
   const isDetail = new URL(sourceUrl).origin === new URL(ad.url).origin && new URL(sourceUrl).pathname === new URL(ad.url).pathname && new URL(sourceUrl).searchParams.get("id") === new URL(ad.url).searchParams.get("id");
   const meta = /^(?:www\.)?facebook\.com$/.test(new URL(ad.url).hostname);
   let region = meta ? $("[data-saq-advertisement-id]").filter((_index, node) => $(node).attr("data-saq-advertisement-id") === ad.id &&
@@ -173,6 +187,11 @@ export function extractAdvertisementImageCandidates(html: string, sourceUrl: str
     if (region.length !== 1) return [];
     const disclosedIds = new Set([...region.text().matchAll(/(?:Library ID|ID в Библиотеке|ID Библиотеки|Идентификатор библиотеки)\s*:\s*(\d{3,30})/gi)].map((match) => match[1]));
     if (disclosedIds.size !== 1 || !disclosedIds.has(ad.id)) return [];
+    const nativeCreative = region.find("[data-testid='ad-library-dynamic-content-container']");
+    if (nativeCreative.length !== 1) return [];
+    region = nativeCreative;
+    // This native Meta image is the Page avatar above Sponsored, not the creative.
+    region.find("img._8nqq").remove();
   }
   if (!meta && !region.length) {
     const anchor = $("a[href]").toArray().find((node) => {
@@ -192,8 +211,9 @@ export function extractAdvertisementImageCandidates(html: string, sourceUrl: str
       }
     }
   }
+  const captureHash = sha256(source);
   const options: HtmlImageOptions = { placement: "advertisement", regionSelector: "[data-saq-image-region]", includeMetadata: false,
-    ...(meta ? { locatorPrefix: `html:library-id:${ad.id}` } : {}) };
+    locatorPrefix: `${meta ? `html:library-id:${ad.id}:native-creative` : "html:creative"}:capture-sha256:${captureHash}` };
   const candidates = region.length ? extractHtmlImageCandidates(`<div data-saq-image-region>${$.html(region)}</div>`, sourceUrl, options) : [];
   // Snapshots belong to a single detail capture, not arbitrary cards on a search page.
   if (!isDetail) return candidates;
@@ -205,7 +225,7 @@ export function extractAdvertisementImageCandidates(html: string, sourceUrl: str
         const frame = object(value);
         if (typeof frame.html !== "string" || frame.html.length > 2 * 1024 * 1024 || typeof frame.url !== "string") continue;
         const base = frame.url === "about:blank" ? sourceUrl : validatePublicUrl(frame.url).toString();
-        candidates.push(...extractHtmlImageCandidates(`<div data-saq-image-region>${frame.html}</div>`, base, { ...options, locatorPrefix: `html:captured-frame:${index}` }));
+        candidates.push(...extractHtmlImageCandidates(`<div data-saq-image-region>${frame.html}</div>`, base, { ...options, locatorPrefix: `html:captured-frame:${index}:capture-sha256:${captureHash}` }));
       }
     } catch { /* Unreadable optional snapshot is not an image URL; screenshots/base64 are deliberately ignored. */ }
   });

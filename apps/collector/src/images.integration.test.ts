@@ -227,6 +227,22 @@ test('image lifecycle preserves origins, verifies transformations before another
           },{ scope: { sourceIds: ['homeportal-detail'] } });
           await getPool().query('UPDATE image_origins SET public_display_permitted=true WHERE job_id=$1',[byName.crop!.id]);
           assert.equal((await GET(request,params)).status,404);
+          const cropOrigins = await readImageJobOrigins(byName.crop!.id);
+          await saveCanonicalImage({ bytes: images.crop!,mediaType: 'image/jpeg',originIds: cropOrigins.map(origin => origin.id),anonymous: true });
+          const cropResponse = await GET(request,params);
+          assert.equal(cropResponse.status,200);
+          const observedBytes = Buffer.from(await cropResponse.arrayBuffer());
+          const observedHash = createHash('sha256').update(observedBytes).digest('hex');
+          assert.deepEqual(observedBytes,Buffer.from(images.crop!));
+          assert.equal(observedHash,createHash('sha256').update(images.crop!).digest('hex'));
+          assert.notEqual(observedHash,original.asset.sha256, 'A public crop never returns the private canonical original');
+          assert.deepEqual(await storage.get(original.asset.storageKey),images.original!, 'The original private binary remains unchanged');
+          await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false; },{ scope: { sourceIds: ['homeportal-detail'] } });
+          assert.equal((await GET(request,params)).status,404);
+          await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = true; },{ scope: { sourceIds: ['homeportal-detail'] } });
+          assert.equal((await GET(request,params)).status,200);
+          await getPool().query('UPDATE image_origins SET public_display_permitted=false WHERE job_id=$1',[byName.crop!.id]);
+          assert.equal((await GET(request,params)).status,404, 'Withdrawing the crop cannot fall back to the unlicensed original');
           const publishedCapture = { ...normalized, metadata: { ...normalized.metadata, publicDisplayPermitted: false },
             imageCandidates: normalized.imageCandidates!.filter(candidate => candidate.url === byName.original!.payload.imageUrl) };
           await enqueueImageCandidates({ normalized: publishedCapture, saved });

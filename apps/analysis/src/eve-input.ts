@@ -8,6 +8,22 @@ type WireFactGroup = Omit<SourceFact, 'key' | 'value' | 'unit' | 'scale' | 'evid
   facts: (Pick<SourceFact, 'key' | 'value' | 'unit' | 'scale'> & { evidence: WireEvidence[] })[];
 };
 
+// The same bounded text window as read_material; never split a surrogate pair or CRLF.
+const MAX_EVIDENCE_ANCHOR_CHARACTERS = 12_000;
+function* evidenceAnchorLines(citation: Pick<EvidenceCitation, 'quote' | 'start' | 'end'>) {
+  for (const line of citation.quote.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/gu)) {
+    for (let from = 0; from < line[0].length;) {
+      let to = Math.min(line[0].length, from + MAX_EVIDENCE_ANCHOR_CHARACTERS);
+      const previous = line[0].charCodeAt(to - 1);
+      const next = line[0].charCodeAt(to);
+      if ((previous >= 0xD800 && previous <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) || (previous === 13 && next === 10)) to--;
+      const start = citation.start + line.index + from;
+      yield { quote: line[0].slice(from, to), start, end: citation.start + line.index + to };
+      from = to;
+    }
+  }
+}
+
 /** Model-only compaction; the immutable prepared context is never rewritten. */
 export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedAnalysis) {
   const { context } = prepared;
@@ -43,9 +59,9 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
   }
   for (const reading of context.readingContexts) if (reading.quotationPolicy && verifiedSources.has(reading.sourceVersionId)) technicalIds.add(articleReadingReference(reading));
   const selectedSpans = new Map<string, Map<string, Pick<EvidenceCitation, 'start' | 'end'>>>();
-  const evidenceText: Record<string, Record<string, string>> = {};
+  const evidenceText: Record<string, string> = {};
   // Only already-validated public spans enter this dictionary or bypass prose redaction.
-  const wireCitation = (citation: EvidenceCitation, relative = false) => {
+  const wireCitation = (citation: EvidenceCitation) => {
     const prefix = prefixes.get(citation.evidenceId)!;
     const span = `${citation.start}:${citation.end}`;
     const spans = selectedSpans.get(prefix) ?? new Map();
@@ -54,7 +70,7 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
     const reference = `${prefix}:${span}`;
     technicalIds.add(reference);
     technicalIds.add(citation.quote);
-    return relative ? span : reference;
+    return reference;
   };
   const wireCitations = (citation: EvidenceCitation): WireEvidence[] => readStoredEvidence(citation, sources.get(citation.sourceVersionId)?.kind === 'news' ? MAX_ARTICLE_QUOTATION_CHARACTERS : undefined)
     .map(line => line.citation ? wireCitation(line.citation) : line);
@@ -92,7 +108,11 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
     return {
       evidence: referencePrefix, start: 0, end, truncated: end < original.text.length,
       lines: readStoredEvidence(citation, sources.get(fragment.sourceVersionId)?.kind === 'news' ? MAX_ARTICLE_QUOTATION_CHARACTERS : undefined)
-        .map(line => line.citation ? wireCitation(line.citation, true) : line),
+        .flatMap((line): WireEvidence[] => {
+          if (!line.citation) return [line];
+          const citation = line.citation;
+          return Array.from(evidenceAnchorLines(citation), span => wireCitation({ ...citation, ...span }));
+        }),
     };
   });
   const previousSourceIds = new Set(context.previousReport?.source_versions ?? []);
@@ -142,11 +162,12 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
       else merged.push({ ...span });
     }
     const original = fragments.get(evidenceOriginals[prefix]!.evidenceId)!;
-    evidenceText[prefix] = Object.fromEntries(merged.map(({ start, end }) => {
-      const text = original.text.slice(start, end);
-      technicalIds.add(text);
-      return [`${start}:${end}`, text];
-    }));
+    for (const { start, end } of merged) {
+      for (const span of evidenceAnchorLines({ quote: original.text.slice(start, end), start, end })) {
+        technicalIds.add(span.quote);
+        evidenceText[`${prefix}:${span.start}:${span.end}`] = span.quote;
+      }
+    }
   }
   return JSON.stringify(envelope, (_key, value: unknown) => typeof value === 'string' && !technicalIds.has(value)
     ? redactSensitiveText(value, context.scope.companyBins) : value);

@@ -2,7 +2,7 @@ import Link from "next/link";
 import type { Material, ReportState, ReportVersion } from "@saq/domain";
 import { Badge, Metadata, Timeline, type FindingView } from "@saq/ui";
 import { date, dictionary, href, label, type Language } from "../lib/i18n";
-import { evidenceViews, externalUrl, reportView, sourcedDate } from "../lib/present";
+import { evidenceViews, externalUrl, preliminaryRegistryChecks, reportView, sourcedDate } from "../lib/present";
 import { Bases, Deadlines } from "./project-details";
 import { Icon, Score, SourceList } from "./document-ui";
 import { groupReportEvidence } from "../lib/report-evidence";
@@ -11,6 +11,7 @@ import { reportRiskViews } from "../lib/report-risk";
 
 function RiskBreakdown({ report, materials, lang }: { report: ReportVersion; materials: Material[]; lang: Language }) {
   const factors = reportRiskViews(report, materials, lang);
+  const registryChecks = preliminaryRegistryChecks(report);
   if (!factors.length) return null;
   return <section className="report-risk">
     <h2>{report.subject.type === "material" ? (lang === "kz" ? "Материал бойынша баллдар" : "Баллы по материалу") : (lang === "kz" ? "Балл негіздемесі" : "Обоснование баллов")}</h2>
@@ -18,6 +19,20 @@ function RiskBreakdown({ report, materials, lang }: { report: ReportVersion; mat
       <h3>{factor.code} — {factor.title}</h3>
       {factor.points !== null && <p><strong>{factor.points > 0 ? "+" : ""}{factor.points} {lang === "kz" ? "балл" : "баллов"}</strong></p>}
       <p>{factor.explanation}</p>
+      {factor.code === "R1" && registryChecks.map((check, index) => {
+        const sourceUrl = externalUrl(check.sourceUrl);
+        return <div className="notice registry-review" data-registry-state={check.state} key={index}>
+        <Badge tone="yellow">{lang === "kz" ? "Алдын ала тексеру" : "Предварительная проверка"}</Badge>
+        <p><strong>{lang === "kz" ? "ҚТК Тұрғын үй порталының тексерілген нәтижелерінен табылмады" : "Не найден в проверенной выдаче Жилищного портала КЖК"}</strong></p>
+        <p>{lang === "kz" ? "Бұл тек осы тексерудің нәтижесі. Ол құрылыстың заңсыздығын немесе ақша тартуға басқа негіздердің жоқтығын дәлелдемейді және тәуекел балдарын қоспайды." : "Это результат конкретной проверки выдачи. Он не доказывает незаконность строительства или отсутствие других оснований привлечения денег и не начисляет рисковые баллы."}</p>
+        <Metadata rows={[
+          { label: lang === "kz" ? "Тексерілген күні" : "Проверено", value: date(check.checkedAt, lang) },
+          { label: lang === "kz" ? "Сұрау" : "Запрос", value: check.query ?? dictionary(lang).notEstablished },
+          ...(check.cityId ? [{ label: lang === "kz" ? "Тексерудегі қала ID" : "ID города в проверке", value: check.cityId }] : []),
+        ]} />
+        {check.reason && <p>{check.reason}</p>}
+        <div className="actions">{sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">{lang === "kz" ? "Тексеру дереккөзі" : "Источник проверки"} ↗</a>}{check.provenance && <Link href={href(`/materials/${encodeURIComponent(check.provenance.materialId)}`, lang, { version: check.provenance.materialVersionId, report: report.id })}>{lang === "kz" ? "Сақталған дереккөз нұсқасы" : "Сохранённая версия источника"} →</Link>}</div>
+      </div>; })}
       {!!factor.evidence.length && <ul>{factor.evidence.map(source => <li key={source.id}><Link href={source.href}>{source.title}</Link> — {source.publisher}</li>)}</ul>}
       {factor.state !== "unknown" && !factor.evidence.length && <p className="muted">{lang === "kz" ? "Негіздеме дереккөзі ашық көрсетілім үшін қолжетімсіз" : "Источник основания недоступен для публичного показа"}</p>}
     </article>)}</div>

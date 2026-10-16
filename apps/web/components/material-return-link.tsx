@@ -14,7 +14,7 @@ function validEntry(value: unknown, material: string): value is MaterialEntry {
   if (!value || typeof value !== "object") return false;
   const entry = value as Partial<MaterialEntry>;
   return entry.material === material && typeof entry.from === "string"
-    && documentReturnLocation(entry.from) === entry.from && !entry.from.startsWith("/materials/");
+    && documentReturnLocation(entry.from) === entry.from && entry.from.split(/[?#]/, 1)[0] !== material;
 }
 
 /** Preserve the actual browser entry, including the selected tab and its scroll position. */
@@ -55,7 +55,9 @@ export function MaterialReturnLink({ fallback, children, lang }: { fallback: str
   }, [pathname, query]);
   const label = entry ? entry.from.startsWith("/projects/") ? (lang === "kz" ? "ЖК-ге оралу" : "Вернуться к ЖК")
     : entry.from.startsWith("/reports/") ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт")
-      : (lang === "kz" ? "Компанияға оралу" : "Вернуться к компании") : children;
+      : entry.from.startsWith("/companies/") ? (lang === "kz" ? "Компанияға оралу" : "Вернуться к компании")
+        : entry.from.startsWith("/materials/") ? (lang === "kz" ? "Материалға оралу" : "Вернуться к материалу")
+          : (lang === "kz" ? "Каталогқа оралу" : "Вернуться в каталог") : children;
   return <Link className="back-link" href={entry?.from ?? fallback} onClick={event => {
     if (!entry || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || entry.historyLength !== window.history.length - 1) return;
     event.preventDefault();

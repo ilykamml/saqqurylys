@@ -153,12 +153,24 @@ test("Meta image extraction uses only the browser-selected visible native card, 
     provenance: { sourceUrl: "https://www.facebook.com/ads/library/?country=KZ&q=Сынақ", locator: "html:library-id:123456" } };
   const html = `<section><span>Library ID: 111111</span><img src="https://cdn.example.com/neighbor.jpg"></section>
     <section hidden data-saq-advertisement-id="123456"><span>Library ID: 123456</span><img src="https://cdn.example.com/hidden.jpg"></section>
-    <article data-saq-advertisement-id="123456"><span>Library ID: 123456</span><img width="600" height="400" src="https://cdn.example.com/creative.jpg"><video poster="https://cdn.example.com/poster.jpg"></video></article>`;
+    <article data-saq-advertisement-id="123456"><span>Library ID: 123456</span><div data-testid="ad-library-dynamic-content-container"><img width="600" height="400" src="https://cdn.example.com/creative.jpg"><video poster="https://cdn.example.com/poster.jpg"></video></div></article>`;
   const candidates = extractAdvertisementImageCandidates(html, metaAd.provenance.sourceUrl, metaAd);
   assert.deepEqual(candidates.map((candidate) => candidate.url), ["https://cdn.example.com/creative.jpg", "https://cdn.example.com/poster.jpg"]);
   assert.ok(candidates.every((candidate) => candidate.placement === "advertisement" && candidate.provenance.locator.startsWith("html:library-id:123456")));
-  assert.deepEqual(extractAdvertisementImageCandidates(html.replace("data-saq-advertisement-id=\"123456\"><span>Library ID: 123456</span><img width", "data-saq-advertisement-id=\"123456\"><span>Library ID: 654321</span><img width"), metaAd.provenance.sourceUrl, metaAd), []);
+  assert.deepEqual(extractAdvertisementImageCandidates(html.replace("data-saq-advertisement-id=\"123456\"><span>Library ID: 123456</span>", "data-saq-advertisement-id=\"123456\"><span>Library ID: 654321</span>"), metaAd.provenance.sourceUrl, metaAd), []);
   assert.deepEqual(extractAdvertisementImageCandidates(`${html}<article data-saq-advertisement-id="123456"><span>Library ID: 123456</span><img src="https://cdn.example.com/ambiguous.jpg"></article>`, metaAd.provenance.sourceUrl, metaAd), []);
+  assert.deepEqual(extractAdvertisementImageCandidates(html.replace('data-testid="ad-library-dynamic-content-container"', ""), metaAd.provenance.sourceUrl, metaAd), []);
+});
+
+test("the native Meta Page avatar is not a creative image even when it has no disclosed dimensions", () => {
+  const ad: BrowserAdvertisement = { id: "1549679196454906", advertiserId: "100088242949424",
+    advertiserName: "Tumar Oskemen", url: "https://www.facebook.com/ads/library/?id=1549679196454906&country=KZ",
+    text: "Library ID: 1549679196454906\nTumar Oskemen\nSponsored\nASYL TAU", creativeText: "ASYL TAU", destinationUrls: [],
+    provenance: { sourceUrl: "https://www.facebook.com/ads/library/?country=KZ&q=Asyl+Tau", locator: "html:library-id:1549679196454906" } };
+  const html = `<article data-saq-advertisement-id="1549679196454906"><span>Library ID: 1549679196454906</span>
+    <div data-testid="ad-library-dynamic-content-container"><div class="_8nsi _8nqp"><img class="_8nqq img" alt="Tumar Oskemen" src="https://cdn.example.com/page-avatar.jpg"><span>Sponsored</span></div>
+    <p>ASYL TAU</p><img alt="" src="https://cdn.example.com/native-creative.jpg"></div></article>`;
+  assert.deepEqual(extractAdvertisementImageCandidates(html, ad.provenance.sourceUrl, ad).map((image) => image.url), ["https://cdn.example.com/native-creative.jpg"]);
 });
 
 test("Telegram normalizer emits only actual post photo and video poster, not channel avatar or video URL", async () => {

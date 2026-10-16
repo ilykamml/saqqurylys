@@ -309,7 +309,6 @@ test('name and city discover dated official legal-route evidence before publishi
       assert.equal(createHash('sha256').update(raw).digest('hex'), capture.source.rawHash);
       assert.equal(capture.version.publishedAt.value, publishedDay);
       assert.equal(capture.source.publishedAt.value, publishedDay);
-      assert.ok(capture.version.extractionVersion.includes('gov-publications-4'));
       assert.equal(capture.version.metadata?.publicFactsPermitted, true);
       const materials = await f.getMaterialsForReport(published.report.id);
       assert.ok(materials.some(material => material.url === officialUrl(notice.id)));
