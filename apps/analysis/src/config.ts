@@ -50,7 +50,7 @@ export async function getAnalysisConfiguration(): Promise<AnalysisConfiguration>
     missing,
     limits: {
       maxDurationMs: positive("ANALYSIS_MAX_DURATION_MS", 180_000, 900_000),
-      maxInputTokens: positive("ANALYSIS_MAX_INPUT_TOKENS", 300_000, 1_000_000),
+      maxInputTokens: positive("ANALYSIS_MAX_INPUT_TOKENS", 500_000, 1_000_000),
       maxOutputTokens: positive("ANALYSIS_MAX_OUTPUT_TOKENS", 40_000, 100_000),
       maxCostUsd: positive("ANALYSIS_MAX_COST_USD", 2, 100, false),
       inputUsdPerMillion: rate("ANALYSIS_INPUT_USD_PER_MILLION"), outputUsdPerMillion: rate("ANALYSIS_OUTPUT_USD_PER_MILLION"),

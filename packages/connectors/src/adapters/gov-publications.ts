@@ -124,6 +124,16 @@ function capturePublication(row: Publication, response: FetchedDocument, sourceB
     fetchedAt: response.fetchedAt, status: 200, headers: {} };
 }
 
+function publicationRecord(row: Publication, response: FetchedDocument, locator: string, target?: SourceTarget): SourceRecord {
+  const document = row.body === undefined ? undefined : capturePublication(row, response, row.body);
+  return { externalId: row.id, url: `${ORIGIN}/memleket/entities/${row.project}/press/news/details/${row.id}?lang=ru`,
+    title: row.title, kind: "official_notice", document,
+    data: { target, publication: { id: row.id, project: row.project, projectSlugs: row.projectSlugs, slug: row.slug ?? null, createdDate: row.createdDate ?? null,
+      apiUrl: response.url, locator, bodyAvailable: row.body !== undefined,
+      externallyAttributed: row.externallyAttributed || /(?:©|(?:^|[>\n])\s*(?:автор|источник|по материалам)\s*[:—-]|rel\s*=\s*["']author["']|itemprop\s*=\s*["']author["'])/iu.test(row.body ?? ""),
+      representation: document ? "html-from-publication-body" : "original-html-required" } } };
+}
+
 function articleUrl(value: string): URL {
   const url = validatePublicUrl(value, HOSTS);
   if (url.origin !== ORIGIN || !/^\/(?:memleket\/entities|org)\/[a-z0-9-]+\/press\/news\/details\/\d+\/?$/.test(url.pathname)) throw new Error("Ожидается оригинальная страница публикации gov.kz.");
@@ -240,12 +250,7 @@ export const govPublicationsAdapter: SourceAdapter = {
           const url = `${ORIGIN}/memleket/entities/${row.project}/press/news/details/${row.id}?lang=ru`;
           const extracted = row.body === undefined ? undefined : extractHtml(row.body, url);
           if (matchSourceTarget(`${row.title}\n\n${extracted?.text ?? ""}`, target, url, "publication").status === "unrelated") continue;
-          const document = row.body === undefined ? undefined : capturePublication(row, result.document, row.body);
-          const article: SourceRecord = { externalId: row.id, url, title: row.title, kind: "official_notice", document,
-            data: { target, publication: { id: row.id, project: row.project, projectSlugs: row.projectSlugs, slug: row.slug ?? null, createdDate: row.createdDate ?? null,
-              apiUrl: result.document.url, locator: `json:$[${index}]`, bodyAvailable: row.body !== undefined,
-              externallyAttributed: row.externallyAttributed || /(?:©|(?:^|[>\n])\s*(?:автор|источник|по материалам)\s*[:—-]|rel\s*=\s*["']author["']|itemprop\s*=\s*["']author["'])/iu.test(row.body ?? ""),
-              representation: document ? "html-from-publication-body" : "original-html-required" } } };
+          const article = publicationRecord(row, result.document, `json:$[${index}]`, target);
           const documents = officialAttachments(extracted?.links ?? [], maxAttachments);
           const members: SourceRecord[] = [article, ...documents.map(link => ({ externalId: `attachment:${sha256(link.url)}`, url: link.url,
             title: link.text || undefined, kind: "document" as const, data: { target, attachment: { sourceUrl: url, parentExternalId: row.id,
@@ -307,6 +312,36 @@ export const govPublicationsAdapter: SourceAdapter = {
       if (result.document) {
         const final = articleUrl(result.document.url);
         if (final.pathname.replace(/^\/org\//, "/memleket/entities/") !== url.pathname.replace(/^\/org\//, "/memleket/entities/")) throw new Error("Перенаправление gov.kz ведет к другой публикации.");
+        // Scheduled refreshes carry an ID and URL, not discovery-time publication metadata.
+        // Preserve real HTML and recover the same article's date and attribution from the bounded API.
+        const originalText = extractHtml(decodeText(result.document.body), final.toString()).text.trim();
+        if (!record.data?.publication || !originalText) {
+          const parts = /^\/(?:memleket\/entities|org)\/([a-z0-9-]+)\/press\/news\/details\/(\d+)\/?$/.exec(final.pathname)!;
+          const project = parts[1]!;
+          const id = parts[2]!;
+          if (record.externalId !== id) throw new Error("ID записи не соответствует публикации gov.kz.");
+          const pageSize = integer(context?.settings?.pageSize, 100, 100, "pageSize");
+          const maxPages = integer(context?.settings?.maxPagesPerRun, 4, 10, "maxPagesPerRun");
+          for (let page = 1; page <= maxPages; page++) {
+            const apiUrl = new URL(API);
+            apiUrl.search = new URLSearchParams({ projects: project, lang: "ru", size: String(pageSize), page: String(page), "sort-by": "created_date:DESC" }).toString();
+            const response = await apiPage(apiUrl.toString(), context?.http ?? defaultHttpClient, context);
+            if (response.access.status !== "available" || !response.document) return { access: response.access, record };
+            const payload: unknown = JSON.parse(decodeText(response.document.body));
+            if (!Array.isArray(payload)) throw new Error("API gov.kz не вернул ожидаемый список публикаций.");
+            const index = payload.findIndex(value => publication(value, project).id === id);
+            if (index >= 0) {
+              const refreshed = publicationRecord(publication(payload[index], project), response.document, `json:$[${index}]`, sourceTargetFromRecord(record));
+              const document = originalText ? { ...result.document, headers: {} } : refreshed.document;
+              if (!document) return { access: sourceAccess("unavailable", "API не предоставил текст выбранной публикации; пустая оболочка не сохранена."), record };
+              const metadata = refreshed.data?.publication;
+              if (originalText && metadata && typeof metadata === "object" && !Array.isArray(metadata)) metadata.representation = "original-html-with-publication-metadata";
+              return { access: response.access, record: { ...record, ...refreshed, data: { ...record.data, ...refreshed.data } }, document };
+            }
+            if (payload.length < pageSize) break;
+          }
+          return { access: sourceAccess("no_coverage", "Выбранная публикация не найдена в ограниченных страницах органа; её отсутствие на портале не установлено."), record };
+        }
         return { access: result.access, record, document: { ...result.document, headers: {} } };
       }
       return { access: result.access, record };

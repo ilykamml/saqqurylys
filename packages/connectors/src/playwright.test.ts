@@ -12,6 +12,37 @@ const metaUrl = metaOrigin + metaPath;
 const emptyPage = "<!doctype html><html><body><button>Kazakhstan</button><p>No ads found</p></body></html>";
 const bridgeOptions = { executablePath: process.env.CONNECTOR_BROWSER_EXECUTABLE, minIntervalMs: 250 };
 const captureLimits = { purpose: "advertisement" as const, maxBytes: 1024 * 1024, timeoutMs: 15_000 };
+const metaVerificationPath = `/__rd_verify_${"a".repeat(50)}?challenge=3`;
+
+// Sanitized complete source document, not a marker-only imitation; the browser runs its original program.
+function nativeMetaBootstrap(path = metaVerificationPath): string {
+  return `<!DOCTYPE html>
+<html>
+<head>
+<title>Ad Library</title>
+</head>
+<body>
+<script>
+
+(function() {
+  if (document.readyState !== 'loading') {
+    executeChallenge();
+  } else {
+    document.addEventListener('DOMContentLoaded', executeChallenge);
+  }
+  function executeChallenge() {
+    fetch('${path}', {
+      method: 'POST',
+    })
+    .finally(() => window.location.reload());
+  }
+})();
+
+</script>
+</body>
+</html>
+`;
+}
 
 test("an ordinary 200 page executes source JavaScript and keeps separately scoped session cookies", async t => {
   const { agent } = mockPublicHttp(t);
@@ -102,6 +133,101 @@ test("a publisher rejection keeps its body but never executes source-supplied ve
   assert.deepEqual(requested, [metaUrl]);
   assert.deepEqual(result.records, []);
   agent.assertNoPendingInterceptors();
+});
+
+test("the complete native Meta bootstrap runs once with original statuses and only its newly issued first-party cookie", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  const statuses: number[] = [];
+  const original = SafeHttpClient.prototype.request;
+  t.mock.method(SafeHttpClient.prototype, "request", async function (this: SafeHttpClient, url: string, options?: HttpRequestOptions) {
+    const response = await original.call(this, url, options);
+    if (response.access.httpStatus !== undefined) statuses.push(response.access.httpStatus);
+    return response;
+  });
+  agent.get(metaOrigin).intercept({ path: metaPath, headers: headers => !headers.cookie })
+    .reply(403, nativeMetaBootstrap(), { headers: { "content-type": "text/html" } });
+  agent.get(metaOrigin).intercept({ path: metaVerificationPath, method: "POST", headers: headers => {
+    assert.equal(headers.origin, metaOrigin);
+    assert.equal(headers.cookie, undefined);
+    return true;
+  } }).reply(200, "", { headers: { "content-type": "text/plain", "set-cookie": "rd_challenge=source-issued; Path=/; Secure; HttpOnly; SameSite=Lax" } });
+  const creativeText = "ЖК Сынақ в Астане. Выберите квартиру и планировку.";
+  agent.get(metaOrigin).intercept({ path: metaPath, headers: headers => /(?:^|; )rd_challenge=source-issued(?:;|$)/.test(headers.cookie ?? "") })
+    .reply(200, `<!doctype html><body><button>Kazakhstan</button><article><span>Library ID: 424242</span>
+      <p>Started running on 1 Oct 2026</p><a href="/987654321">Account in Алматы</a><p>Sponsored</p><p>${creativeText}</p>
+    </article></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.deepEqual(statuses, [403, 200, 200], "The initial rejection is never relabelled as HTTP 200");
+  assert.equal(result.access.status, "available");
+  assert.equal(result.access.httpStatus, 200);
+  assert.equal(result.verifiedFilters.country, "KZ");
+  assert.equal(result.records?.length, 1);
+  assert.equal(result.records![0]!.id, "424242");
+  assert.equal(result.records![0]!.creativeText, creativeText);
+  assert.deepEqual(lookups, ["www.facebook.com", "www.facebook.com", "www.facebook.com"]);
+  agent.assertNoPendingInterceptors();
+});
+
+test("a repeated native Meta bootstrap remains a real HTTP refusal and never starts a second cycle", async t => {
+  const { agent } = mockPublicHttp(t);
+  const requests: { url: string; method: string }[] = [];
+  const original = SafeHttpClient.prototype.request;
+  t.mock.method(SafeHttpClient.prototype, "request", async function (this: SafeHttpClient, url: string, options?: HttpRequestOptions) {
+    requests.push({ url, method: options?.method ?? "GET" });
+    return original.call(this, url, options);
+  });
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(403, nativeMetaBootstrap(), { headers: { "content-type": "text/html" } });
+  agent.get(metaOrigin).intercept({ path: metaVerificationPath, method: "POST" }).reply(200, "", { headers: {
+    "content-type": "text/plain", "set-cookie": "rd_challenge=source-issued; Path=/; Secure; HttpOnly",
+  } });
+  agent.get(metaOrigin).intercept({ path: metaPath }).reply(403,
+    nativeMetaBootstrap(`/__rd_verify_${"b".repeat(50)}?challenge=3`), { headers: { "content-type": "text/html" } });
+  const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaUrl, ...captureLimits });
+  assert.equal(result.access.status, "forbidden");
+  assert.equal(result.access.httpStatus, 403);
+  assert.deepEqual(result.records, []);
+  assert.deepEqual(requests, [
+    { url: metaUrl, method: "GET" },
+    { url: metaOrigin + metaVerificationPath, method: "POST" },
+    { url: metaUrl, method: "GET" },
+  ]);
+  agent.assertNoPendingInterceptors();
+});
+
+test("the bootstrap exception rejects altered programs, targets, markup, statuses and source paths", async t => {
+  const cases: { name: string; body: string; status: number; expected: string; path?: string }[] = [
+    { name: "marker with changed program", body: nativeMetaBootstrap().replace("window.location.reload()", "window.location.replace('/other')"), status: 403, expected: "forbidden" },
+    { name: "foreign target", body: nativeMetaBootstrap("https://outside.example" + metaVerificationPath), status: 403, expected: "forbidden" },
+    { name: "private target", body: nativeMetaBootstrap("http://127.0.0.1" + metaVerificationPath), status: 403, expected: "forbidden" },
+    { name: "additional query", body: nativeMetaBootstrap(metaVerificationPath + "&redirect=other"), status: 403, expected: "forbidden" },
+    { name: "changed method", body: nativeMetaBootstrap().replace("method: 'POST'", "method: 'GET'"), status: 403, expected: "forbidden" },
+    { name: "extra executable code", body: nativeMetaBootstrap().replace("</body>", "<script>fetch('/must-not-run')</script></body>"), status: 403, expected: "forbidden" },
+    { name: "oversized document", body: nativeMetaBootstrap().replace("<script>", "<script>" + " ".repeat(1_024)), status: 403, expected: "forbidden" },
+    { name: "CAPTCHA", body: nativeMetaBootstrap().replace("</body>", "<p>Verify you are human</p></body>"), status: 403, expected: "needs_user_action" },
+    { name: "login", body: nativeMetaBootstrap().replace("</body>", "<p>Log in to continue</p></body>"), status: 403, expected: "needs_authentication" },
+    { name: "consent", body: nativeMetaBootstrap().replace("</body>", '<div role="dialog"><p>Choose cookies</p><button>Accept cookies</button></div></body>'), status: 403, expected: "needs_user_action" },
+    { name: "HTTP 429", body: nativeMetaBootstrap(), status: 429, expected: "rate_limited" },
+    { name: "HTTP 401", body: nativeMetaBootstrap(), status: 401, expected: "needs_authentication" },
+    { name: "another Meta path", body: nativeMetaBootstrap(), status: 403, expected: "forbidden", path: "/not-library/?country=KZ" },
+  ];
+  for (const entry of cases) await t.test(entry.name, async sub => {
+    const { agent, lookups } = mockPublicHttp(sub);
+    const requested: string[] = [];
+    const original = SafeHttpClient.prototype.request;
+    sub.mock.method(SafeHttpClient.prototype, "request", async function (this: SafeHttpClient, url: string, options?: HttpRequestOptions) {
+      requested.push(url);
+      return original.call(this, url, options);
+    });
+    const path = entry.path ?? metaPath;
+    agent.get(metaOrigin).intercept({ path }).reply(entry.status, entry.body, { headers: { "content-type": "text/html" } });
+    const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({ url: metaOrigin + path, ...captureLimits });
+    assert.equal(result.access.status, entry.expected);
+    assert.equal(result.access.httpStatus, entry.status);
+    assert.deepEqual(requested, [metaOrigin + path], "Rejected documents never initiate any verification or private/external request");
+    assert.deepEqual(lookups, ["www.facebook.com"]);
+    assert.deepEqual(result.records, []);
+    agent.assertNoPendingInterceptors();
+  });
 });
 
 test("Google advertiser discovery activates visible native suggestions and obtains their disclosed account URL", async t => {

@@ -59,6 +59,25 @@ export type SourceFact = {
   scope: AnalysisScope;
   evidence: EvidenceCitation[];
 };
+/** A frozen lookup observation, not a legal conclusion or a scored risk fact. */
+export type HomeportalRegistryCheck = {
+  registry: "khc_housing_portal";
+  projectId: string;
+  state: "found" | "not_found" | "incomplete" | "blocked" | "failed" | "not_checked";
+  checkedAt: string | null;
+  sourceUrl: string;
+  query: string | null;
+  cityId: string | null;
+  reason: string;
+  provenance: {
+    materialId: string;
+    materialVersionId: string;
+    sourceVersionId: string;
+    rawHash: string;
+    locator: string;
+  } | null;
+};
+
 export type SourceVersionInput = {
   id: string;
   materialId: string;
@@ -153,6 +172,8 @@ export type AnalysisReport = ReportNarrative & {
   source_versions: string[];
   /** Absent only on historical reports created before machine fact snapshots. */
   source_facts?: SourceFact[];
+  /** Exact selected Homeportal checks; absent on reports predating this snapshot. */
+  registry_checks?: HomeportalRegistryCheck[];
   generated_at: string;
   observation_cutoff_at: string;
   rules_version: string;
@@ -190,6 +211,7 @@ export type AnalysisContext = {
   evidence: EvidenceFragment[];
   /** Read only from public, permitted normalized fields of these exact versions. */
   sourceFacts?: SourceFact[];
+  registryChecks?: HomeportalRegistryCheck[];
   readingContexts: SourceReadingContext[];
   /** Stable candidate plan only; actual publication still requires the capture's remaining quotation allowance. */
   riskQuotationSelections?: ArticleQuotationSelection[];

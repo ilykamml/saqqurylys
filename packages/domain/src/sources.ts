@@ -51,7 +51,7 @@ const browser = { ocr: true, resourceHosts: ['displayads-formats.googleuserconte
 const settings: Record<string, Record<string, unknown>> = {
   'homeportal-search': { collectionScope: 'region', targetRequirements: 'either', publicDisplay: true },
   'homeportal-detail': { searchable: false, publicDisplay: true },
-  'krisha-projects': { collectionScope: 'project', targetRequirements: 'project', publicDisplay: false, publicFacts: true },
+  'krisha-projects': { collectionScope: 'project', targetRequirements: 'project', regionalDiscovery: true, regionalDiscoveryLimit: 2, publicDisplay: false, publicFacts: true },
   'khc-guarantee-register': { collectionScope: 'project' },
   'ashyq-mio': { sharedOrigin: 'kazreestr-mio-b80110e9' },
   qazreestr: { sharedOrigin: 'kazreestr-mio-b80110e9' },

@@ -85,6 +85,38 @@ test("captured publication is reused without a session or another network reques
   assert.deepEqual(fetched.document!.headers, {});
 });
 
+test("URL-only refresh preserves real article bytes and recovers exact API publication metadata without using fetch time", async () => {
+  const id = "72002";
+  const url = `${ORIGIN}/org/vko-gask/press/news/details/${id}?lang=ru`;
+  const html = `<html><head><title>Долевое строительство</title></head><body><main>${HISTORY}</main></body></html>`;
+  const f = fixture([[row(Number(id), HISTORY)]]);
+  const http: HttpClient = { async request(requested, options) {
+    return requested === url ? response(url, html, "text/html", 200, { "set-cookie": "private-not-retained" }) : f.http.request(requested, options);
+  } };
+  const fetched = await govPublicationsAdapter.fetch({ externalId: id, url, data: { target: TARGET } }, { ...f.context, http });
+  assert.equal(fetched.access.status, "available");
+  assert.equal(new TextDecoder().decode(fetched.document!.body), html);
+  assert.deepEqual(fetched.document!.headers, {});
+  const normalized = await govPublicationsAdapter.normalize(fetched);
+  assert.equal(normalized.dates.find(date => date.kind === "published_at")?.value, "2025-07-29T13:37:00.000Z");
+  assert.ok(normalized.dates.find(date => date.kind === "published_at")?.provenance.sourceUrl.includes("/api/v1/public/content-manager/news?"));
+  assert.ok(normalized.text.includes("привлечены к административной ответственности"));
+  assert.doesNotMatch(JSON.stringify(fetched), /private-not-retained|ephemeral-test-value/);
+  assert.equal(f.requests.filter(request => request.options?.method !== "POST").length, 1);
+});
+
+test("URL-only refresh never saves a shell or another article when the exact ID is outside the bounded API pages", async () => {
+  const url = `${ORIGIN}/org/vko-gask/press/news/details/72003?lang=ru`;
+  const f = fixture([[row(72004, HISTORY), row(72005, HISTORY)]], { ...SETTINGS, maxPagesPerRun: 1 });
+  const http: HttpClient = { async request(requested, options) {
+    return requested === url ? response(url, "<html><body><div id='app'></div></body></html>", "text/html") : f.http.request(requested, options);
+  } };
+  const fetched = await govPublicationsAdapter.fetch({ externalId: "72003", url }, { ...f.context, http });
+  assert.equal(fetched.access.status, "no_coverage");
+  assert.equal(fetched.document, undefined);
+  assert.equal(f.requests.filter(request => request.options?.method !== "POST").length, 1);
+});
+
 test("publication timestamp stays separate from historical events and never becomes a current permit finding", async () => {
   const body = `${HISTORY}<p>Проверка проведена 09.10.2024. События опубликованы 13.02.2025.</p>`;
   const f = fixture([[row(73001, body)]]);
@@ -312,7 +344,8 @@ test("uncaptured selected article uses the real gov.kz page, follows its org red
     return response(finalUrl, `<html><head><title>Долевое строительство</title></head><body><main>${HISTORY}</main></body></html>`, "text/html", 200,
       { "set-cookie": "private-session=not-retained" });
   } };
-  const fetched = await govPublicationsAdapter.fetch({ externalId: "83001", url, data: { target: TARGET } }, { http });
+  const fetched = await govPublicationsAdapter.fetch({ externalId: "83001", url, data: { target: TARGET,
+    publication: { id: "83001", project: "vko-gask", bodyAvailable: false } } }, { http });
   assert.equal(fetched.access.status, "available");
   assert.equal(fetched.document!.url, finalUrl);
   assert.deepEqual(fetched.document!.headers, {});

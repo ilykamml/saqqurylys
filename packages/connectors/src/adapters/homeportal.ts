@@ -4,6 +4,7 @@ import { parseSourceDate } from "../facts.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "../entity-match.js";
 import { validatePublicUrl } from "../http.js";
 import { extractHomeportalImageCandidates } from "../image-candidates.js";
+import { homeportalLookup } from "../homeportal-registry.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceParticipant, SourceRecord } from "../types.js";
 
 const API = "https://api.homeportal.kz/api/v1";
@@ -100,6 +101,14 @@ export class HomeportalAdapter implements SourceAdapter {
   }
 
   async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
+    const result = await this.discoverRecords(input, context);
+    if (this.id === "homeportal-search" && input.target?.projectId && !result.homeportalLookup) {
+      result.homeportalLookup = homeportalLookup(input, result.access);
+    }
+    return result;
+  }
+
+  private async discoverRecords(input: DiscoveryInput, context?: ConnectorContext): Promise<DiscoveryResult> {
     const ids = { ...input.region?.externalIds, ...input.externalIds };
     if (this.id === "homeportal-detail" || this.id !== "homeportal-flagged" && (ids.objectId !== undefined || input.url?.match(/(?:objects-detail|projects)\/\d+/))) {
       const id = String(ids.objectId ?? input.url?.match(/(?:objects-detail|projects)\/(\d+)/)?.[1] ?? "");
@@ -143,13 +152,14 @@ export class HomeportalAdapter implements SourceAdapter {
           if (!Number.isSafeInteger(lastPage) || lastPage < page || lastPage > 500 ||
             object(objects).current_page !== undefined && Number(object(objects).current_page) !== page) throw new Error("Unexpected Homeportal pagination metadata");
           return { ...result, rows: rows as Record<string, unknown>[], lastPage };
-        } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Homeportal JSON parse failure"), rows: [] }; }
+        } catch (error) { return { ...result, access: sourceAccess("error", error instanceof Error ? error.message : "Homeportal JSON parse failure", { checkedAt: result.document.fetchedAt }), rows: [] }; }
       })();
       cache = { expires: Date.now() + 120_000, pending };
       if (!context?.http) cachedLists.set(key, cache);
     }
     const result = await cache.pending;
-    if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, COVERAGE);
+    if (result.access.status !== "available" || !result.document) return { ...failedDiscovery(result.access, COVERAGE),
+      ...(flagged ? {} : { homeportalLookup: homeportalLookup(input, result.access, result.document) }) };
     const needle = lookupQuery?.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
     const candidates = result.rows.filter((row) => {
       if (!needle) return true;
@@ -164,6 +174,7 @@ export class HomeportalAdapter implements SourceAdapter {
       title: string(row.name ?? row.residential_complex) ?? undefined, kind: "project", data: { homeportalRow: row, cityId: cityId ?? null, flagged, target: input.target, lookupQuery: lookupQuery ?? null },
       ...(flagged ? { document: result.document } : {}) })),
       ...(offset + rows.length < candidates.length ? { nextCursor: `${page}:${offset + rows.length}` } : page < (result.lastPage ?? 1) ? { nextCursor: `${page + 1}:0` } : {}),
+      ...(flagged ? {} : { homeportalLookup: homeportalLookup(input, result.access, result.document) }),
       coverage: flagged ? sourceCoverage("Отдельный опубликованный реестр замечаний Homeportal без подтвержденного фильтра по городу.", [...COVERAGE.limitations, "Запись отражает формулировку источника, а не самостоятельный вывод о правонарушении."]) : COVERAGE };
   }
 

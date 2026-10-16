@@ -1,4 +1,5 @@
 import type { PageReviewInput, PageReviewResult } from './page-review.js';
+import type { HomeportalLookup } from './homeportal-registry.js';
 
 export type AccessStatus =
   | "available" | "no_coverage" | "needs_configuration" | "needs_authentication"
@@ -185,6 +186,8 @@ export interface DiscoveryResult {
   records: SourceRecord[];
   nextCursor?: string;
   coverage: SourceCoverage;
+  /** Target-local native registry check; records remain actual source objects only. */
+  homeportalLookup?: HomeportalLookup;
 }
 export interface FetchResult {
   access: SourceAccess;

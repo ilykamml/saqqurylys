@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -91,6 +92,7 @@ test('image lifecycle preserves origins, verifies transformations before another
       const { claimImageReview, completeImageReview, failImageReview, listAcceptedProjectImages, readImageCollectionContext, readImageJobOrigins, readImageReferenceAssets, readPublicProjectImage, saveCanonicalImage, setImageOriginStatus } = await import('../../../packages/db/src/image-repository.js');
       const { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION } = await import('../../analysis/src/image-review-contracts.js');
       const { collectImageJob, enqueueImageCandidates, isImageCollectionJob } = await import('./images.js');
+      const { runCollectionJob } = await import('./worker.js');
       closeDatabase = close;
       await migrate();
       await mutateState(state => {
@@ -180,6 +182,20 @@ test('image lifecycle preserves origins, verifies transformations before another
           assert.equal(request.mock.callCount(),1);
           assert.deepEqual(await collectImageJob(byName.exact!),result);
           assert.equal(request.mock.callCount(),1);
+          for (const stale of [
+            { ...result, model: IMAGE_REVIEW_MODEL, policyVersion: 'image-review-1' },
+            { ...result, model: 'previous-image-model', policyVersion: IMAGE_REVIEW_POLICY_VERSION },
+          ]) {
+            await setJobState(byName.exact!.id,{ status: 'completed',result: stale });
+            const refreshed = await runCollectionJob(byName.exact!.id);
+            assert.deepEqual(refreshed,result, 'A stale terminal job must reach the current review cache, not return its old policy/model');
+          }
+          assert.equal(request.mock.callCount(),3);
+          await setJobState(byName.exact!.id,{ status: 'cancelled',cancelRequested: true });
+          assert.deepEqual(await runCollectionJob(byName.exact!.id),{ cancelled: true });
+          assert.deepEqual(await collectImageJob(byName.exact!),{ status: 'cancelled' });
+          assert.equal(request.mock.callCount(),3, 'Operator cancellation never reopens collection');
+          await setJobState(byName.exact!.id,{ status: 'completed',cancelRequested: false,result });
         } finally { request.mock.restore(); }
       });
       const beautiful = await persist('beautiful');
@@ -260,7 +276,12 @@ test('image lifecycle preserves origins, verifies transformations before another
         }
       });
       await t.test('disabling the parent region hides image metadata even while the city remains public', async () => {
-        const { GET } = await import('../../web/app/api/images/[projectId]/route.js');
+        const hooks = registerHooks({ resolve(specifier,context,nextResolve) {
+          if (specifier === 'server-only') return { url: 'data:text/javascript,export {}',shortCircuit: true };
+          return nextResolve(specifier,context);
+        } });
+        // Run the real server route and database outside Next, isolating only its compile-time server marker.
+        const { GET } = await import('../../web/app/api/images/[projectId]/route.js').finally(() => hooks.deregister());
         const request = new Request(`https://example.test/api/images/${projectId}`);
         const params = { params: Promise.resolve({ projectId }) };
         assert.equal((await GET(request,params)).status,200);

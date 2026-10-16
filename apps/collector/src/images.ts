@@ -86,11 +86,14 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
   if (getConfig().demoMode) throw new Error('Сбор изображений запрещён в DEMO_MODE');
   const job = await readJob(received.id);
   if (!job || !isImageCollectionJob(job)) throw new Error('Сохранённое задание изображения не найдено');
-  if (job.status === 'completed') return job.result;
   if (job.cancelRequested || job.status === 'cancelled') {
     await setJobState(job.id,{ status: 'cancelled' });
     return { status: 'cancelled' };
   }
+  const result = job.result;
+  if (job.status === 'completed' && result && typeof result === 'object' && !Array.isArray(result)
+    && 'model' in result && result.model === IMAGE_REVIEW_MODEL
+    && 'policyVersion' in result && result.policyVersion === IMAGE_REVIEW_POLICY_VERSION) return result;
   let review: { projectId: string; assetId: string; token: string } | undefined;
   try {
     signal?.throwIfAborted();

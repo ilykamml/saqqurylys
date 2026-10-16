@@ -26,6 +26,7 @@ export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang
   const loadMore = useCallback(async () => {
     if (!hasMore || request.current) return;
     const controller = new AbortController();
+    const origin = window.location.pathname + window.location.search;
     request.current = controller;
     setLoading(true);
     setError(false);
@@ -40,7 +41,7 @@ export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang
       const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
       if (!response.ok) throw new Error("Catalogue unavailable");
       const next = await response.json() as FeedPage;
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || window.location.pathname + window.location.search !== origin) return;
       const fresh = next.items.filter(item => {
         if (seen.current.has(item.id)) return false;
         seen.current.add(item.id);

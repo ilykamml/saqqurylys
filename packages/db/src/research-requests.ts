@@ -5,6 +5,7 @@ import { validatePublicUrl } from '../../connectors/src/http.js';
 import { canonicalUrl, normalizeText } from '../../connectors/src/hash.js';
 import { cityAliases, projectSearchName } from '../../connectors/src/entity-match.js';
 import type { Actor, Company, DurableJob, Material, Project, Source } from '../../domain/src/index.js';
+import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import { getPool, transaction } from './client.js';
 import { mayAnalyzeMaterialVersion, relevantMaterials } from './analysis-repository.js';
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
@@ -55,28 +56,63 @@ export async function createResearchRequest(actor: Actor, input: ResearchRequest
   if (getConfig().demoMode) throw new ResearchInputError('Исследование реальных источников требует DEMO_MODE=false');
   const parsed = researchRequestSchema.safeParse(input);
   if (!parsed.success) throw new ResearchInputError(parsed.error.issues[0]?.message ?? 'Проверьте поля запроса');
-  return mutateState(state => {
+  return mutateState(state => createResearchRequestInState(state, actor, parsed.data), { scope: {} });
+}
+
+function createResearchRequestInState(state: StoreState, actor: { id: string; role: Actor['role'] | 'system' }, input: ResearchRequestInput,
+  discovery?: { key: string; projectId?: string }): { id: string; statusUrl: string; projectId: string } {
     const active = state.regions.filter(city => city.kind === 'city' && city.discoveryEnabled && city.schedulesEnabled && !state.regions.some(parent => parent.id === city.parentId && parent.kind !== 'country' && (!parent.discoveryEnabled || !parent.schedulesEnabled))).sort((a, b) => a.id.localeCompare(b.id));
-    const city = parsed.data.cityId ? active.find(candidate => candidate.id === parsed.data.cityId) : active[0];
-    if (!city) throw new ResearchInputError(parsed.data.cityId ? 'Указанный город не найден или его мониторинг выключен' : 'Нет активного города исследования');
+    const city = input.cityId ? active.find(candidate => candidate.id === input.cityId) : active[0];
+    if (!city) throw new ResearchInputError(input.cityId ? 'Указанный город не найден или его мониторинг выключен' : 'Нет активного города исследования');
     const now = new Date().toISOString();
     const projectId = `project-research-${randomUUID()}`;
-    const project: Project = { id: projectId, name: parsed.data.name, formerNames: [], address: '', regionId: city.parentId ?? city.id, cityId: city.id, city: city.name,
+    const project: Project = { id: projectId, name: input.name, formerNames: [], address: '', regionId: city.parentId ?? city.id, cityId: city.id, city: city.name,
       stage: 'unknown', companyId: null, companyName: 'Компания не установлена', score: null, zone: null, unknownCount: 6, highlights: [], reportAt: null,
       updateStatus: 'missing', point: null, basisKinds: ['unknown'], dataAvailability: 'missing', synthetic: false, dataset: 'production',
       description: 'Запрос исследования. Сведения и принадлежность устанавливаются только по сохраненным источникам.', parts: [], participants: [], geometries: [],
       deadlines: [], bases: [], materialIds: [], timeline: [], report: { status: 'missing', lastError: null, report: null, history: [] }, risk: null, sourceUrls: [],
       identityStatus: 'needs_review', redirectedTo: null, createdAt: now, updatedAt: now };
-    state.projects.push(project);
-    const request: PersistedResearchInput = { ...parsed.data, cityId: city.id, city: city.name, actorId: actor.id };
-    const root = createJobInState(state, { kind: 'discovery', key: `research-${randomUUID()}`, subject: { type: 'project', id: projectId }, regionId: city.id,
-      payload: { operation: 'research-request', projectId, request, critical: true, sourceJobIds: [] } });
+    const existing = discovery?.projectId ? state.projects.find(project => project.id === discovery.projectId && project.cityId === city.id && !project.redirectedTo) : undefined;
+    if (!existing) state.projects.push(project);
+    const actualProjectId = existing?.id ?? projectId;
+    const request: PersistedResearchInput = { ...input, cityId: city.id, city: city.name, actorId: actor.id };
+    const root = createJobInState(state, { kind: 'discovery', key: discovery?.key ?? `research-${randomUUID()}`, subject: { type: 'project', id: actualProjectId }, regionId: city.id,
+      payload: { operation: 'research-request', projectId: actualProjectId, request, critical: true, sourceJobIds: [] } });
     root.payload.researchRequestId = root.id;
     root.result = { status: 'queued', firstResultAt: null, finishedAt: null, planned: false, expanded: false, materialIds: [] } satisfies ResearchProgress;
-    state.audit.push({ id: randomUUID(), actorId: actor.id, actorRole: actor.role, action: 'research-request', subjectType: 'project', subjectId: projectId,
-      reason: 'Автономное исследование по запросу администратора', before: null, after: { researchRequestId: root.id, name: request.name, cityId: city.id }, createdAt: now });
-    return { id: root.id, statusUrl: `/api/admin/research/${encodeURIComponent(root.id)}` };
-  }, { scope: {} });
+    state.audit.push({ id: randomUUID(), actorId: actor.id, actorRole: actor.role, action: 'research-request', subjectType: 'project', subjectId: actualProjectId,
+      reason: discovery ? 'Автономное исследование нативной региональной находки' : 'Автономное исследование по запросу администратора', before: null,
+      after: { researchRequestId: root.id, name: request.name, cityId: city.id }, createdAt: now });
+    return { id: root.id, statusUrl: `/api/admin/research/${encodeURIComponent(root.id)}`, projectId: actualProjectId };
+}
+
+/** Only a fetched, verified native project enters the ordinary name/city research workflow. */
+export async function createRegionalResearchRequest(normalized: NormalizedSourceRecord, regionId: string): Promise<{ id: string; projectId: string }> {
+  if (getConfig().demoMode) throw new ResearchInputError('Исследование реальных источников требует DEMO_MODE=false');
+  const reported = z.object({ id: z.union([z.string(), z.number()]), name: z.string().min(1).max(200), region: z.string().min(1) }).safeParse(normalized.metadata.sourceReported);
+  if (normalized.sourceId !== 'krisha-projects' || normalized.kind !== 'project' || !normalized.project || normalized.metadata.nativeIdentityVerified !== true
+    || !reported.success || String(reported.data.id) !== normalized.externalId || reported.data.name !== normalized.project.name
+    || !nativeCardUrl(normalized.url)) throw new ResearchInputError('Региональная находка не подтверждена нативной карточкой ЖК');
+  const key = `regional-research-${normalized.sourceId}-${regionId}-${normalized.externalId}`;
+  const jobId = `job-${createHash('sha256').update(key).digest('hex').slice(0, 40)}`;
+  return mutateState(state => {
+    const source = state.sources.find(source => source.id === normalized.sourceId);
+    const city = state.regions.find(city => city.id === regionId && city.kind === 'city');
+    if (!source?.enabled || !source.discoveryEnabled || source.config.automatedCollection !== true || source.config.regionalDiscovery !== true
+      || !source.coverage.some(coverage => coverage.regionId === regionId && coverage.supported)
+      || !city || !city.discoveryEnabled || !city.schedulesEnabled
+      || state.regions.some(parent => parent.id === city.parentId && parent.kind !== 'country' && (!parent.discoveryEnabled || !parent.schedulesEnabled))
+      || !cityAliases(city.name).some(alias => identityName(alias) === identityName(reported.data.region))) {
+      throw new ResearchInputError('Региональное обнаружение источника недоступно для выбранного города');
+    }
+    const previous = state.jobs.find(job => job.id === jobId);
+    if (previous && typeof previous.payload.projectId === 'string') return { id: previous.id, projectId: previous.payload.projectId };
+    const records = state.records.filter(record => record.sourceId === normalized.sourceId && record.externalId === normalized.externalId && record.projectId);
+    const projectIds = [...new Set(records.map(record => record.projectId!))];
+    if (projectIds.length > 1) throw new ResearchInputError('Нативный ID уже связан с несколькими проектами');
+    return createResearchRequestInState(state, { id: 'collector:regional-discovery', role: 'system' },
+      { name: reported.data.name, cityId: regionId }, { key, projectId: projectIds[0] });
+  }, { scope: { record: { sourceId: normalized.sourceId, externalId: normalized.externalId }, jobIds: [jobId], regionIds: [regionId] } });
 }
 
 export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot | null> {

@@ -209,6 +209,9 @@ tbody tr:last-child > * { border-bottom: 0; }
 .catalogue-card .cover-link { display: block; aspect-ratio: 4 / 3; margin-bottom: 17px; }
 .catalogue-card .project-cover > img { object-fit: contain; }
 .catalogue-card .cover-unavailable { min-height: 0; }
+.catalogue-card .cover-link-empty { aspect-ratio: auto; }
+.catalogue-card .cover-link-empty .cover-unavailable { padding: 20px 24px; flex-direction: row; justify-content: start; text-align: left; }
+.catalogue-card .cover-link-empty .cover-unavailable span { max-width: none; }
 .catalogue-card .card-heading { align-items: start; flex-wrap: nowrap; gap: 14px; }
 .catalogue-card h2 { font-size: 27px; letter-spacing: -.7px; margin: 0; flex: 1; }
 .catalogue-card h2 a { color: var(--text); }

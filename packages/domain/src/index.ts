@@ -1,4 +1,4 @@
-import type { SourceFact } from '../../analysis-contracts/src/types.js';
+import type { HomeportalRegistryCheck, SourceFact } from '../../analysis-contracts/src/types.js';
 
 export type EntityId = string;
 export type Dataset = 'demo' | 'production';
@@ -19,7 +19,7 @@ export interface TimelineEvent { id: string; title: string; description: string;
 export interface Coverage { checkedSources: string[]; earliestEventAt: string | null; checkedAt: string; gaps: string[]; period: string; complete: false }
 export interface RiskFactor { code: 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'R6'; weight: number; state: 'confirmed' | 'refuted' | 'unknown'; explanation: string; evidenceIds: string[] }
 export interface RiskAssessment { id: string; rulesVersion: string; score: number; zone: Zone; factors: RiskFactor[]; unknownCount: number; calculatedAt: string; scope: { projectId: string; partIds: string[] } }
-export interface ReportBody { subject: Subject; scope: { partIds: string[]; legalEntityIds: string[] }; summary: string; findings: Finding[]; sourceFacts?: SourceFact[]; timeline: TimelineEvent[]; strengths: string[]; concerns: string[]; unknowns: { text: string; finding_ids: string[] }[]; contradictions: string[]; changes_since_previous: string[]; coverage: Coverage; source_versions: string[]; generated_at: string; observation_cutoff_at: string; language: 'ru' | 'kk'; availableLanguages: ('ru' | 'kk')[]; riskAssessment?: Omit<RiskAssessment, 'id' | 'scope'>; projectSnapshot?: Omit<Project,'report'>; [key: string]: unknown }
+export interface ReportBody { subject: Subject; scope: { partIds: string[]; legalEntityIds: string[] }; summary: string; findings: Finding[]; sourceFacts?: SourceFact[]; registryChecks?: HomeportalRegistryCheck[]; timeline: TimelineEvent[]; strengths: string[]; concerns: string[]; unknowns: { text: string; finding_ids: string[] }[]; contradictions: string[]; changes_since_previous: string[]; coverage: Coverage; source_versions: string[]; generated_at: string; observation_cutoff_at: string; language: 'ru' | 'kk'; availableLanguages: ('ru' | 'kk')[]; riskAssessment?: Omit<RiskAssessment, 'id' | 'scope'>; projectSnapshot?: Omit<Project,'report'>; [key: string]: unknown }
 export interface ReportVersion { id: string; subject: Subject; version: number; inputVersionIds: string[]; rulesVersion: string; runnerVersion: string; body: ReportBody; generatedAt: string; publishedAt: string; observationCutoffAt: string; authoredFixture: boolean; dataset: Dataset }
 export interface ReportState { status: 'ready' | 'queued' | 'updating' | 'failed' | 'missing' | 'needs_configuration' | 'stale'; lastError: string | null; report: ReportVersion | null; history: { id: string; version: number; publishedAt: string }[] }
 export interface Deadline { id: string; kind: 'advertised' | 'project' | 'revised' | 'actual'; date: SourcedDate; partIds: string[]; evidenceIds: string[]; supersedesId: string | null }

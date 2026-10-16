@@ -96,7 +96,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const metadata = [
     ...(saleListing?.price ? [{ label: lang === "kz" ? "Бағасы" : "Цена", value: `${new Intl.NumberFormat(lang === "kz" ? "kk-KZ" : "ru-KZ").format(saleListing.price.amount)} ${saleListing.price.currency}` }] : []),
     ...(author ? [{ label: t.actor, value: author }] : []),
-    ...(version?.publishedAt.value ? [{ label: t.publicationDate, value: sourcedDate(version.publishedAt, lang) }] : []),
+    ...(version && (version.publishedAt.value || isPublication) ? [{ label: t.publicationDate, value: sourcedDate(version.publishedAt, lang) }] : []),
     ...(version?.sourceCreatedAt.value ? [{ label: t.issuedDate, value: sourcedDate(version.sourceCreatedAt, lang) }] : []),
     ...(version ? [{ label: t.fetchedDate, value: date(version.fetchedAt, lang) }, { label: t.extraction, value: label(version.extractionStatus, lang) }] : []),
     { label: lang === "kz" ? "Материал бойынша есеп" : "Отчёт по материалу", value: label(selectedReport ? material.report.status : material.report.report ? "missing" : material.report.status, lang) },

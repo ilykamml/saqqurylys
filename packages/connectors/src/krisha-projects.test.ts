@@ -178,6 +178,44 @@ async function normalizeCard(cardHtml: string): Promise<NormalizedSourceRecord> 
   return krishaProjectsAdapter.normalize(fetched);
 }
 
+test("regional discovery needs only city and limit and resumes stable native IDs despite index reordering", async () => {
+  const first = fixture();
+  const found = await krishaProjectsAdapter.discover({ region: { id: "oskemen", name: "Оскемен" }, limit: 1 }, { http: first.http });
+  assert.equal(found.access.status, "available");
+  assert.deepEqual(found.records.map(record => record.externalId), ["14199791"]);
+  assert.equal(found.nextCursor, "krisha:224:14199791");
+  assert.equal(found.records[0]?.data?.regionalDiscovery, true);
+  assert.deepEqual(found.records[0]?.data?.target, { projectName: "Viva Park", city: "Оскемен" });
+  const fetched = await krishaProjectsAdapter.fetch(found.records[0]!, { http: first.http });
+  assert.equal(fetched.access.status, "available");
+  assert.equal((await krishaProjectsAdapter.normalize(fetched)).project?.name, "Viva Park");
+  assert.equal(first.requests.length, 4, "Two native indexes, one selected search, one real project card");
+  const second = fixture({ complexes: [...CATALOG].reverse() });
+  const resumed = await krishaProjectsAdapter.discover({ region: { name: "Өскемен" }, limit: 1, cursor: found.nextCursor }, { http: second.http });
+  assert.deepEqual(resumed.records.map(record => record.externalId), ["14255317"]);
+  assert.equal(resumed.nextCursor, "krisha:224:14255317");
+  const last = await krishaProjectsAdapter.discover({ region: { name: "Оскемен" }, limit: 1, cursor: resumed.nextCursor }, { http: second.http });
+  assert.deepEqual(last.records.map(record => record.externalId), ["20173115"]);
+  assert.equal(last.nextCursor, undefined);
+});
+
+test("regional native discovery rejects foreign cities, ordinary apartment listings and cross-city cursors", async () => {
+  for (const searchHtml of [
+    nativeSearch(CATALOG[2], { city: "Алматы" }),
+    nativeSearch(CATALOG[2], { url: `${ORIGIN}/a/show/123456789` }),
+  ]) {
+    const protocol = fixture({ searchHtml });
+    const result = await krishaProjectsAdapter.discover({ region: { name: "Оскемен" }, limit: 1 }, { http: protocol.http });
+    assert.notEqual(result.access.status, "available");
+    assert.deepEqual(result.records, []);
+  }
+  const protocol = fixture();
+  const wrongCursor = await krishaProjectsAdapter.discover({ region: { name: "Оскемен" }, limit: 1, cursor: "krisha:2:14199791" }, { http: protocol.http });
+  assert.equal(wrongCursor.access.status, "error");
+  assert.deepEqual(wrongCursor.records, []);
+  assert.equal(protocol.requests.length, 2);
+});
+
 test("Krisha discovers an ordinary name and city without a URL and follows native IDs, not a guessed slug", async () => {
   const protocol = fixture();
   const requestedTarget = { ...target(), projectName: "МЖК «MUZ TAU»", city: "Оскемен" };

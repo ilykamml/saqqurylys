@@ -23,6 +23,42 @@ export interface PlaywrightBridgeOptions {
 
 const JAVASCRIPT_ESCAPES: Readonly<Record<string, string>> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "0": "\0" };
 
+// Entire non-interactive source program observed on Meta /ads/library/ on 2026-10-16.
+// Only the nonce varies: extra markup, code, controls, redirects or another fetch target fail closed.
+const META_ANONYMOUS_BOOTSTRAP_DOCUMENT = `<!DOCTYPE html>
+<html>
+<head>
+<title>Ad Library</title>
+</head>
+<body>
+<script>
+(function() {
+  if (document.readyState !== 'loading') {
+    executeChallenge();
+  } else {
+    document.addEventListener('DOMContentLoaded', executeChallenge);
+  }
+  function executeChallenge() {
+    fetch('__SAQ_META_BOOTSTRAP_URL__', {
+      method: 'POST',
+    })
+    .finally(() => window.location.reload());
+  }
+})();
+</script>
+</body>
+</html>`.replace(/\s/g, "");
+
+function metaAnonymousBootstrapUrl(body: Uint8Array, source: URL): string | undefined {
+  if (body.byteLength > 1_024 || source.protocol !== "https:" || !/^(?:www\.)?facebook\.com$/.test(source.hostname) ||
+    source.pathname !== "/ads/library/" || source.searchParams.getAll("country").length !== 1 || source.searchParams.get("country") !== "KZ") return;
+  const html = Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString("utf8");
+  const path = /fetch\('([^']+)',/.exec(html)?.[1];
+  if (!path || !/^\/__rd_verify_[A-Za-z0-9_-]{1,128}\?challenge=3$/.test(path) ||
+    html.replace(path, "__SAQ_META_BOOTSTRAP_URL__").replace(/\s/g, "") !== META_ANONYMOUS_BOOTSTRAP_DOCUMENT) return;
+  return new URL(path, source).toString();
+}
+
 function quotedJavaScriptValue(source: string, start: number): { value: string; end: number } {
   const quote = source[start];
   for (let end = start + 1; end < source.length; end += 1) {
@@ -249,6 +285,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
         finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
         access: sourceAccess("needs_configuration", "Браузер Google разрешён только для обычной HTTPS-страницы поиска www.google.com/search.") };
       const googleDetail = advertisement && target.hostname === "adstransparency.google.com" && /\/creative\/[^/]+\/?$/.test(target.pathname);
+      const metaLibrary = advertisement && /^(?:www\.)?facebook\.com$/.test(target.hostname) && target.pathname === "/ads/library/";
       if (input.advertiserQuery !== undefined && (!advertisement || googleSearch || target.origin !== "https://adstransparency.google.com" ||
         target.pathname !== "/" || target.searchParams.getAll("region").length !== 1 || target.searchParams.get("region") !== "KZ" ||
         !input.advertiserQuery.trim() || input.advertiserQuery.length > 200 || /[\u0000-\u001f]/.test(input.advertiserQuery))) {
@@ -273,6 +310,8 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
       let closeOnAbort: (() => void) | undefined;
       let advertiserSearch: BrowserCaptureResult["advertiserSearch"];
       let advertiserSearchEvidence: { sourceUrl: string; locator: string; quote: string }[] = [];
+      let metaBootstrapUrl: string | undefined;
+      let metaBootstrapPostSent = false;
       try {
         signal.throwIfAborted();
         browser = await chromium.launch({ headless: true, executablePath: options.executablePath, timeout: Math.min(30_000, input.timeoutMs),
@@ -298,6 +337,14 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
           }
           try {
             const admittedUrl = validatePublicUrl(request.url(), hosts);
+            const metaVerification = advertisement && /^(?:www\.)?facebook\.com$/.test(admittedUrl.hostname) && admittedUrl.pathname.startsWith("/__rd_verify_");
+            if (metaVerification && (!metaLibrary || primary || type !== "fetch" || method !== "POST" ||
+              request.postDataBuffer()?.length || admittedUrl.toString() !== metaBootstrapUrl || metaBootstrapPostSent)) {
+              resourceAccess ??= sourceAccess("forbidden", "Неподтверждённый или повторный запрос анонимного bootstrap не исполняется.");
+              await route.abort("blockedbyclient").catch(() => {});
+              return;
+            }
+            if (metaVerification) metaBootstrapPostSent = true;
             requests += 1;
             if (requests > 64 || bytes >= 32 * 1024 * 1024) {
               resourceLimit = true;
@@ -318,7 +365,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
               navigationAccess.set(request, result.access);
             } else if (result.access.status !== "available" && ["document", "script", "xhr", "fetch"].includes(type)) {
               resourceAccess ??= { ...result.access,
-                message: `Ресурс ${admittedUrl.origin}${admittedUrl.pathname.slice(0, 300)}: ${result.access.message}` };
+                message: `Ресурс ${admittedUrl.origin}${metaVerification ? "/__rd_verify_[redacted]" : admittedUrl.pathname.slice(0, 300)}: ${result.access.message}` };
             }
             const redirectUrl = result.redirect?.url ?? (result.document?.url !== request.url() ? result.document?.url : undefined);
             if (redirectUrl) {
@@ -372,8 +419,12 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
             const responseHeaders = { ...result.document.headers };
             for (const key of ["content-encoding", "content-length", "transfer-encoding", "connection", "set-cookie"]) delete responseHeaders[key];
             if (advertisement && result.document.setCookieHeaders?.length) responseHeaders["set-cookie"] = result.document.setCookieHeaders.join("\n");
-            // A rejected response may contain anti-abuse JavaScript. Retain its body, never execute a challenge or follow its scripts.
-            if (result.access.status !== "available") responseHeaders["content-security-policy"] = "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox";
+            const bootstrapUrl = metaLibrary && primary && method === "GET" && result.document.status === 403 ?
+              metaAnonymousBootstrapUrl(result.document.body, admittedUrl) : undefined;
+            const allowBootstrap = bootstrapUrl !== undefined && metaBootstrapUrl === undefined;
+            if (allowBootstrap) metaBootstrapUrl = bootstrapUrl;
+            // Let only the complete known Meta program run once in its fresh native context; never solve it ourselves.
+            if (result.access.status !== "available" && !allowBootstrap) responseHeaders["content-security-policy"] = "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox";
             await route.fulfill({ status: result.document.status, headers: responseHeaders, body: Buffer.from(result.document.body) });
           } catch (error) {
             // Unapproved third-party resources (including analytics) stay blocked. Only parsed cards with a verified country can be accepted by the adapter.
@@ -416,7 +467,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
             }
             next = pendingNavigations.shift();
             if (next) continue;
-            await page.locator("body").waitFor();
+            await page.locator("body").waitFor({ state: (primaryAccess ?? primaryAttemptAccess)?.status === "available" ? "visible" : "attached" });
             // Only ordinary source execution runs; no consent, challenge or login controls are activated.
             await page.waitForLoadState("networkidle", { timeout: Math.min(8_000, input.timeoutMs) }).catch((error: unknown) => {
               if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;

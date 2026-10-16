@@ -23,8 +23,8 @@ const PARAMETER_ROOT = ".offer__content > .complex-parameters";
 const SIDEBAR_ROOT = ".offer__sidebar .complex__short-description";
 const DESCRIPTION_ROOT = ".offer__content > .offer__description > .text";
 const PARAMETER_KEYS: Record<string, true> = { housingClass: true, "count.of.floors": true, "ceilings.height": true, "home.type": true, "facing.type": true, "count.of.apartments": true, parking: true, heating: true, lifts: true };
-const COVERAGE = sourceCoverage("Публичный каталог новостроек Krisha: точное название и город, нативные идентификаторы и карточка из выдачи, без угадывания URL.", [
-  "Не более одной однозначно совпавшей записи, трех запросов обнаружения и одного запроса карточки; не полный реестр недвижимости.",
+const COVERAGE = sourceCoverage("Публичный каталог новостроек Krisha: ограниченное обнаружение по городу или точное название и город, нативные идентификаторы и карточка из выдачи, без угадывания URL.", [
+  "Региональный проход проверяет не более пяти записей нативного индекса; курсор продолжает индекс в следующем проходе. Поиск по имени возвращает не более одного однозначного совпадения.",
   "Рекламные сведения и отметка документов отражают заявления Krisha, а не самостоятельную юридическую проверку.",
   "Координаты — сообщенная площадкой точка ЖК, не граница или подтверждение кадастрового участка.",
   "Публичный доступ не предоставляет лицензию на фотографии или перепубликацию исходной карточки; блокировки не обходятся.",
@@ -315,17 +315,19 @@ export const krishaProjectsAdapter: SourceAdapter = {
   async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
     const name = input.target?.projectName ?? input.query;
     const city = input.target?.city ?? input.region?.name;
-    if (!name?.trim() || !city?.trim()) return failedDiscovery(sourceAccess("needs_configuration", "Для Krisha требуются название ЖК и город; заранее известный URL не нужен."), COVERAGE);
-    if (name.length > 2_000 || city.length > 200 || (input.target?.projectAliases?.length ?? 0) > 100 || input.cursor !== undefined || input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1)) {
-      return failedDiscovery(sourceAccess("error", "Krisha: некорректный или превышающий ограничения запрос; постраничный перебор не поддерживается."), COVERAGE);
+    const regional = !name?.trim() && !input.target && !input.url;
+    if (!city?.trim() || !regional && !name?.trim()) return failedDiscovery(sourceAccess("needs_configuration", "Для Krisha требуется город; для поиска конкретного ЖК — также название. Заранее известный URL не нужен."), COVERAGE);
+    if ((name?.length ?? 0) > 2_000 || city.length > 200 || (input.target?.projectAliases?.length ?? 0) > 100 || !regional && input.cursor !== undefined || input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1)) {
+      return failedDiscovery(sourceAccess("error", "Krisha: некорректный или превышающий ограничения запрос."), COVERAGE);
     }
-    const target: SourceTarget = { ...input.target, projectName: name.trim(), city: cityName(city) };
+    const target: SourceTarget = { ...input.target, ...(name?.trim() ? { projectName: name.trim() } : {}), city: cityName(city) };
     const names = targetNames(target);
-    if (!names.size) return failedDiscovery(sourceAccess("needs_configuration", "Krisha: требуется собственное название ЖК, а не только обозначение «ЖК»."), COVERAGE);
+    if (!regional && !names.size) return failedDiscovery(sourceAccess("needs_configuration", "Krisha: требуется собственное название ЖК, а не только обозначение «ЖК»."), COVERAGE);
     const http = context?.http ?? defaultHttpClient;
     const options = { allowedHosts: HOSTS, limits: LIMITS, signal: context?.signal };
     const cityUrl = new URL("/region/ajaxAutocomplete", ORIGIN);
     cityUrl.searchParams.set("query", cityAliases(target.city)[0] ?? target.city!);
+    const records: SourceRecord[] = [];
     try {
       const cities = await http.request(cityUrl.toString(), { ...options, acceptedMediaTypes: ["application/json"], headers: { "x-requested-with": "XMLHttpRequest" } });
       if (cities.access.status !== "available") return failedDiscovery(cities.access, COVERAGE);
@@ -342,24 +344,38 @@ export const krishaProjectsAdapter: SourceAdapter = {
       if (list.access.status !== "available") return failedDiscovery(list.access, COVERAGE);
       const listDocument = requireDocument(list);
       const rows = jsonRows(listDocument, MAX_COMPLEXES).map(nativeComplex);
-      const matches = rows.map((row, index) => ({ row, index })).filter(({ row }) => names.has(nameKey(row.value)));
-      if (!matches.length) throw new NativeMatchError("not_found", "Krisha: точное название ЖК в выбранном городе не найдено; другие очереди не подменяют объект.");
-      if (matches.length !== 1) throw new NativeMatchError("needs_user_action", "Krisha: название совпадает с несколькими нативными записями; объект не подтвержден.");
-      const { row: complex, index } = matches[0]!;
-      const searchUrl = new URL("/complex/search", ORIGIN);
-      searchUrl.searchParams.set("regionAlias", nativeRegion.alias);
-      searchUrl.searchParams.set("mapComplexId", nativeId(complex.key));
-      const search = await http.request(searchUrl.toString(), { ...options, acceptedMediaTypes: ["text/html", "application/xhtml+xml"] });
-      if (search.access.status !== "available") return failedDiscovery(search.access, COVERAGE);
-      const found = searchCard(requireDocument(search), nativeRegion, complex);
-      const discovery: NativeDiscovery = { city: nativeRegion, complex, cityUrl: cityDocument.url, listUrl: listDocument.url, searchUrl: search.document!.url, cardUrl: found.url,
-        provenance: [
-          { sourceUrl: cityDocument.url, locator: `json:$[${cityRows.indexOf(nativeRegion)}]`, quote: canonicalJson(nativeRegion) },
-          { sourceUrl: listDocument.url, locator: `json:$[${index}]`, quote: canonicalJson(complex) },
-          ...found.provenance,
-        ] };
-      return { access: search.access, records: [{ externalId: nativeId(complex.id), url: found.url, title: complex.value, kind: "project", data: { target, krishaDiscovery: discovery } }], coverage: COVERAGE };
-    } catch (error) { return failedDiscovery(failure(error), COVERAGE); }
+      if (new Set(rows.map(row => nativeId(row.id))).size !== rows.length) throw new Error("Krisha: индекс содержит повторяющиеся нативные ID.");
+      const indexed = rows.map((row, index) => ({ row, index }));
+      let matches = indexed.filter(({ row }) => names.has(nameKey(row.value)));
+      if (regional) {
+        const cursor = input.cursor?.match(/^krisha:([1-9]\d{0,11}):([1-9]\d{0,11})$/u);
+        if (input.cursor && (!cursor || cursor[1] !== nativeId(nativeRegion.id))) throw new Error("Krisha: курсор не принадлежит выбранному городу.");
+        matches = indexed.sort((a, b) => Number(a.row.id) - Number(b.row.id)).filter(({ row }) => !cursor || Number(row.id) > Number(cursor[2]));
+      } else {
+        if (!matches.length) throw new NativeMatchError("not_found", "Krisha: точное название ЖК в выбранном городе не найдено; другие очереди не подменяют объект.");
+        if (matches.length !== 1) throw new NativeMatchError("needs_user_action", "Krisha: название совпадает с несколькими нативными записями; объект не подтвержден.");
+      }
+      const selected = matches.slice(0, regional ? Math.min(input.limit ?? 2, 5) : 1);
+      for (const { row: complex, index } of selected) {
+        const searchUrl = new URL("/complex/search", ORIGIN);
+        searchUrl.searchParams.set("regionAlias", nativeRegion.alias);
+        searchUrl.searchParams.set("mapComplexId", nativeId(complex.key));
+        const search = await http.request(searchUrl.toString(), { ...options, acceptedMediaTypes: ["text/html", "application/xhtml+xml"] });
+        if (search.access.status !== "available") return { ...failedDiscovery(search.access, COVERAGE), records };
+        const found = searchCard(requireDocument(search), nativeRegion, complex);
+        const discovery: NativeDiscovery = { city: nativeRegion, complex, cityUrl: cityDocument.url, listUrl: listDocument.url, searchUrl: search.document!.url, cardUrl: found.url,
+          provenance: [
+            { sourceUrl: cityDocument.url, locator: `json:$[${cityRows.indexOf(nativeRegion)}]`, quote: canonicalJson(nativeRegion) },
+            { sourceUrl: listDocument.url, locator: `json:$[${index}]`, quote: canonicalJson(complex) },
+            ...found.provenance,
+          ] };
+        const recordTarget = regional ? { projectName: complex.value, city: target.city } : target;
+        records.push({ externalId: nativeId(complex.id), url: found.url, title: complex.value, kind: "project",
+          data: { target: recordTarget, krishaDiscovery: discovery, ...(regional ? { regionalDiscovery: true } : {}) } });
+      }
+      return { access: sourceAccess("available", "Проверены нативный индекс города и ссылки карточек ЖК."), records, coverage: COVERAGE,
+        ...(regional && matches.length > selected.length && selected.length ? { nextCursor: `krisha:${nativeId(nativeRegion.id)}:${nativeId(selected[selected.length - 1]!.row.id)}` } : {}) };
+    } catch (error) { return { ...failedDiscovery(failure(error), COVERAGE), records }; }
   },
 
   async fetch(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {

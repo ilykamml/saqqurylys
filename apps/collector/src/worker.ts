@@ -264,7 +264,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   const state=await readState({jobIds:[jobId]});
   const job=state.jobs.find(j=>j.id===jobId);if(!job)throw new Error('Задание не найдено');
   if(job.cancelRequested||job.status==='cancelled')return {cancelled:true};
-  if(job.status==='completed')return job.result;
+  if(job.status==='completed'&&!isImageCollectionJob(job))return job.result;
   if(isResearchRequest(job))return runResearchCoordinator(job);
   if(job.payload.operation==='research-source')return runResearchSource(job,async(source,context,record,research,recordSaved)=>{
     const adapter=getAdapter(source.adapterId);if(!adapter)throw new Error(`Адаптер ${source.adapterId} отсутствует`);
