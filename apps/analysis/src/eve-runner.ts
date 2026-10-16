@@ -16,8 +16,9 @@ const quotationSelectionSchema = z.object({
 const publicEvidenceSelectionSchema = z.object({
   reference: z.string().regex(/^(?:ev:[a-f0-9]{64}|e\d+):\d+:\d+$/u),
   quote: z.string().min(1),
-}).strict();
-const evidenceSelectionSchema = z.union([publicEvidenceSelectionSchema, z.string().regex(/^q\d+:\d+$/u)]);
+}).strict().describe("Только уже публичный anchor eN:start:end или ev:hash:start:end с дословным quote. Для слота новой цитаты qN:индекс используй отдельную JSON-строку, не этот объект.");
+const evidenceSelectionSchema = z.union([publicEvidenceSelectionSchema, z.string().regex(/^q\d+:\d+$/u)
+  .describe("Отдельная JSON-строка qN:индекс ссылается на уже выбранный quotations-слот. Не объект {reference, quote}; текст цитаты здесь не повторяется.")]);
 const referencedNarrativeSchema = narrativeSchema.extend({
   quotations: z.record(z.string().regex(/^q\d+$/u), z.array(quotationSelectionSchema).max(4)),
   findings: z.array(narrativeSchema.shape.findings.element.omit({ subject: true, scope: true, evidence: true }).extend({
@@ -29,7 +30,7 @@ const referencedNarrativeSchema = narrativeSchema.extend({
 });
 type ReferencedNarrative = z.infer<typeof referencedNarrativeSchema>;
 
-export const EVE_RUNNER_VERSION = "eve-0.79.1-source-facts-31";
+export const EVE_RUNNER_VERSION = "eve-0.79.1-source-facts-32";
 
 function quotationGroups(prepared: PreparedAnalysis) {
   const verifiedSources = new Set(prepared.context.sourceVersions.filter(source => source.identityStatus === "verified").map(source => source.id));
@@ -70,7 +71,8 @@ function buildAnalysisSchema(request: AnalysisRequest, prepared: PreparedAnalysi
       .map(group => `${group.key}:[0-${group.maxQuotes - 1}]`);
     const choices = [
       ...(keys.length ? [publicEvidenceSelectionSchema.extend({ reference: z.string().regex(new RegExp(`^(?:${keys.join("|")}):\\d+:\\d+$`, "u")) })] : []),
-      ...(quotationKeys.length ? [z.string().regex(new RegExp(`^(?:${quotationKeys.join("|")})$`, "u"))] : []),
+      ...(quotationKeys.length ? [z.string().regex(new RegExp(`^(?:${quotationKeys.join("|")})$`, "u"))
+        .describe("Отдельная JSON-строка qN:индекс из quotations. Не передавай её как объект {reference, quote} и не повторяй текст цитаты.")] : []),
     ];
     if (!choices.length) return [];
     return [z.object({
@@ -106,7 +108,7 @@ export function buildAnalysisTurn(request: AnalysisRequest, prepared: PreparedAn
   const quotationPlan = groups.map(({ key, sourceVersionId, readings, maxQuotes, maxQuoteCharacters, remaining }) => ({
     key, sourceVersionId, readingReferences: readings.map(articleReadingReference), maxQuotes, maxQuoteCharacters, remainingCharacters: remaining,
   }));
-  const quotationInstructions = `Новые цитаты выбирай один раз в quotations по плану ниже; для неиспользованной статьи верни пустой массив. Findings ссылаются на выбранную цитату как qN:индекс, начиная с нуля; одну ссылку можно использовать в нескольких findings без повторного текста. Уже публичные отрывки выбирай как {reference, quote} внутри готового anchor, не добавляй их в quotations. Дословные подтверждения должны быть короткими и достаточными для вывода; сохраняй полный смысловой разбор своими словами, не копируй абзацы ради ссылки. В quote не исправляй оригинальные буквы, пробелы и пунктуацию. remainingCharacters — общий остаток для всех новых цитат одной статьи, а не отдельный лимит каждой; maxQuoteCharacters — предел одного фрагмента. Распределяй общий остаток между действительно нужными цитатами, учитывая два символа разделителя между непересекающимися отрывками; заполнять все четыре позиции не нужно. Число цитат и длина каждой ограничены схемой, суммарный бюджет и точность дополнительно проверяет программа. План цитат: ${JSON.stringify(quotationPlan)}.`;
+  const quotationInstructions = `Новые цитаты выбирай один раз в quotations по плану ниже; для неиспользованной статьи верни пустой массив. Findings ссылаются на выбранную цитату отдельной JSON-строкой "qN:индекс" в массиве support.evidence, начиная с нуля; одну строку можно использовать в нескольких findings без повторного текста. Объект {reference: "qN:индекс", quote} недопустим: текст новой цитаты задаётся только в quotations. Уже публичные отрывки выбирай как {reference, quote} внутри готового anchor, не добавляй их в quotations. Дословные подтверждения должны быть короткими и достаточными для вывода; сохраняй полный смысловой разбор своими словами, не копируй абзацы ради ссылки. В quote не исправляй оригинальные буквы, пробелы и пунктуацию. remainingCharacters — общий остаток для всех новых цитат одной статьи, а не отдельный лимит каждой; maxQuoteCharacters — предел одного фрагмента. Распределяй общий остаток между действительно нужными цитатами, учитывая два символа разделителя между непересекающимися отрывками; заполнять все четыре позиции не нужно. Число цитат и длина каждой ограничены схемой, суммарный бюджет и точность дополнительно проверяет программа. План цитат: ${JSON.stringify(quotationPlan)}.`;
   return { message: `${quotationInstructions}\n${anchorInstructions}\n${message}`, outputSchema };
 }
 

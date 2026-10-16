@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEv
 import type { CatalogResult, ProjectSummary } from "@saq/domain";
 import type { Language } from "../lib/i18n";
 import { catalogueLayout } from "../lib/catalogue-layout";
-import { catalogueCardLocation } from "../lib/catalogue-location";
+import { catalogueCardLocation, documentReturnLocation } from "../lib/catalogue-location";
 import { CatalogueCard } from "./catalogue-card";
 
 type FeedItem = ProjectSummary & { coverImage?: string | null; coverWidth?: number; coverHeight?: number };
@@ -130,7 +130,7 @@ export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang
     if (!(anchor instanceof HTMLAnchorElement) || anchor.target && anchor.target !== "_self") return;
     const destination = new URL(anchor.href, window.location.href);
     const card = anchor.closest<HTMLElement>(".catalogue-card");
-    if (!card?.dataset.projectId || destination.origin !== window.location.origin || !destination.pathname.startsWith("/projects/")) return;
+    if (!card?.dataset.projectId || destination.origin !== window.location.origin || !documentReturnLocation(destination.pathname)) return;
     window.history.replaceState(window.history.state, "", catalogueCardLocation(from, card.dataset.projectId, page));
   }
 

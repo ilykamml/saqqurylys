@@ -11,6 +11,9 @@ import pg from 'pg';
 import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
 import type { HttpRequestOptions, NormalizedSourceRecord, SourceImageCandidate } from '../../../packages/connectors/src/types.js';
 import { SafeHttpClient } from '../../../packages/connectors/src/http.js';
+import { contentHashes } from '../../../packages/connectors/src/hash.js';
+import { extractAdvertisementImageCandidates } from '../../../packages/connectors/src/image-candidates.js';
+import { advertisementCreativeImageIdentity } from '../../../packages/connectors/src/advertising-image-identity.js';
 import type { CanonicalImageResult, ImageOrigin } from '../../../packages/db/src/image-repository.js';
 import { createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
@@ -568,6 +571,138 @@ test('image lifecycle preserves origins, verifies transformations before another
         assert.equal(await readImageCollectionContext(projectId,normalized.sourceId,saved.sourceVersionId),null);
         assert.equal((await listAcceptedProjectImages(canonical.projectId)).total,0);
         assert.deepEqual(await readImageReferenceAssets(canonical.projectId,'not-an-asset'),[]);
+      });
+      await t.test('native ad preview binds actual captured creative bytes, rejects private variants and revokes without opening HTML or gallery',async () => {
+        const { AD_PREVIEW_POLICY_VERSION } = await import('../../analysis/src/ad-preview-contracts.js');
+        const { claimNativeAdPreviewReview,completeNativeAdPreviewReview,listMaterialAdvertisementImages,readNativeAdPreviewJobContext } = await import('../../../packages/db/src/image-repository.js');
+        const { getPublicMaterialFile } = await import('../../../packages/db/src/service.js');
+        const nativeProject = record('native-ad-preview-project',[]);
+        const project = await ingestSourceRecord({ normalized: nativeProject,regionId: 'oskemen' });
+        assert.ok(project.projectId);
+        const adProjectId = project.projectId;
+        await mutateState(state => {
+          const source = createSources().find(source => source.id === 'meta-ads')!;
+          source.enabled = true; source.coverage = [];
+          source.config = { ...source.config,aiUse: true,publicDisplay: false };
+          delete source.config.credentialsEnv; delete source.config.publicImages;
+          state.sources.push(source);
+          for (const region of state.regions) if (region.id === 'oskemen' || region.id === 'east-kazakhstan') region.publicEnabled = true;
+        },{ forceDatabase: true });
+        const imageUrl = (id: string) => `https://scontent.example.fbcdn.net/v/t39.35426-6/${id}_456_789_n.jpg?oh=synthetic`;
+        const capture = async (id: string,nonce: string,legacy = false) => {
+          const url = `https://www.facebook.com/ads/library/?id=${id}&country=KZ`;
+          const text = `${nativeProject.project!.name}, Оскемен. Synthetic public advertisement.`;
+          const html = `<html><body><div data-saq-advertisement-id="${id}" data-capture="${nonce}">Library ID: ${id}<div data-testid="ad-library-dynamic-content-container"><p>${text}</p><img src="${imageUrl(id)}"></div></div></body></html>`;
+          const ad = { id,url,text,creativeText: text,advertiserId: 'synthetic-advertiser',destinationUrls: [],provenance: { sourceUrl: url,locator: `html:library-id:${id}`,quote: text } };
+          const candidates = extractAdvertisementImageCandidates(html,url,ad).map(candidate => legacy
+            ? { ...candidate,provenance: { ...candidate.provenance,locator: candidate.provenance.locator.replace(/:native-creative:capture-sha256:[a-f0-9]{64}/u,'') } }
+            : candidate);
+          assert.equal(candidates.length,1);
+          const identities = [advertisementCreativeImageIdentity('meta-ads',imageUrl(id))];
+          const normalized: NormalizedSourceRecord = { sourceId: 'meta-ads',externalId: id,url,title: 'Synthetic native creative',kind: 'advertisement',
+            fetchedAt: new Date().toISOString(),...contentHashes(Buffer.from(html),legacy ? { id,text } : { id,text,creativeImageIdentities: identities }),parserVersion: legacy ? 'advertising-6' : 'advertising-7',
+            text,pages: [{ number: 1,text,fragments: [{ text,start: 0,end: text.length,locator: ad.provenance.locator }] }],
+            extractionStatus: 'ready',dates: [],participants: [],geometries: [],provenance: [ad.provenance],warnings: [],imageCandidates: candidates,
+            identity: { status: 'matched',subject: { type: 'project',id: adProjectId },method: 'programmatic',evidence: [ad.provenance],reasons: [] },
+            metadata: { id,...(legacy ? {} : { creativeImageIdentities: identities }),creativeImageStatus: 'source_candidates',transport: 'browser',verifiedFilters: { country: 'KZ' },
+              aiUsePermitted: true,publicDisplayPermitted: false } };
+          const saved = await ingestSourceRecord({ normalized,regionId: 'oskemen',
+            target: { projectId: adProjectId,projectName: nativeProject.project!.name,city: 'Оскемен' },
+            document: { requestedUrl: url,url,status: 200,headers: {},contentType: 'text/html',body: Buffer.from(html),fetchedAt: normalized.fetchedAt } });
+          await enqueueImageCandidates({ normalized,saved,target: { projectId: adProjectId } });
+          const job = (await getPool().query<{ payload: DurableJob }>(`SELECT j.payload FROM jobs j JOIN image_origins o ON o.job_id=j.id
+            WHERE o.source_id='meta-ads' AND o.provenance->>'locator'=$1 LIMIT 1`,[candidates[0]!.provenance.locator])).rows[0]!.payload;
+          const versionId = (await getPool().query('SELECT current_version_id FROM materials WHERE id=$1',[saved.materialId])).rows[0]!.current_version_id as string;
+          return { normalized,saved,job,versionId,origins: await readImageJobOrigins(job.id) };
+        };
+        await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.publicImages = false; },{ scope: { sourceIds: ['meta-ads'] } });
+        const legacy = await capture('123456','legacy-without-native-proof',true);
+        const privateCapture = await capture('123456','first-private-capture');
+        await mutateState(state => { delete state.sources.find(source => source.id === 'meta-ads')!.config.publicImages; },{ scope: { sourceIds: ['meta-ads'] } });
+        const current = await capture('123456','current-public-capture');
+        assert.equal(current.saved.sourceVersionId,privateCapture.saved.sourceVersionId);
+        assert.notEqual(current.normalized.rawHash,privateCapture.normalized.rawHash);
+        assert.equal((await getPool().query("SELECT payload->>'rawHash' AS raw_hash FROM source_versions WHERE id=$1",[current.saved.sourceVersionId])).rows[0]!.raw_hash,privateCapture.normalized.rawHash);
+        assert.ok(await readNativeAdPreviewJobContext(current.job.id,current.origins.map(origin => origin.id)));
+        const creative = await saveCanonicalImage({ bytes: images.crop!,mediaType: 'image/jpeg',originIds: current.origins.map(origin => origin.id),anonymous: true });
+        assert.equal(creative.asset.id,original.asset.id);
+        const observedSha256 = createHash('sha256').update(images.crop!).digest('hex');
+        const finish = async (fixture: typeof current,assetId: string,sha: string,safe: boolean,confidence = 0.95) => {
+          const claim = await claimNativeAdPreviewReview(adProjectId,assetId,fixture.origins[0]!.id,sha);
+          assert.equal(claim.status,'claimed');
+          if (claim.status !== 'claimed') throw new Error('Expected the independent ad privacy review claim');
+          await completeNativeAdPreviewReview(adProjectId,assetId,claim.token,{ model: IMAGE_REVIEW_MODEL,policyVersion: AD_PREVIEW_POLICY_VERSION,
+            observedSha256: sha,reviewedAt: new Date().toISOString(),verdict: { safeForPublicAdPreview: safe,confidence,reason: 'Recorded privacy fixture, not a model invocation' },
+            usage: { inputTokens: null,outputTokens: null,costUsd: null } });
+        };
+        await finish(current,creative.asset.id,observedSha256,true);
+        const transport = t.mock.method(SafeHttpClient.prototype,'request',async (url: string) => ({
+          access: { status: 'available' as const,message: 'Synthetic anonymous image transport',checkedAt: new Date().toISOString() },
+          document: { requestedUrl: url,url,status: 200,headers: {},contentType: 'image/jpeg',body: images.crop!,fetchedAt: new Date().toISOString() },
+        }));
+        const noRemote = t.mock.method(globalThis,'fetch',async () => { throw new Error('Public reads and cached privacy reviews must never invoke a remote model or fetch'); });
+        try {
+          const completed = await collectImageJob(current.job);
+          assert.equal((completed as { policyVersion: string }).policyVersion,AD_PREVIEW_POLICY_VERSION);
+          assert.deepEqual(await collectImageJob(current.job),completed);
+          assert.equal(transport.mock.callCount(),1);
+          assert.equal(noRemote.mock.callCount(),0);
+          const hooks = registerHooks({ resolve(specifier,context,nextResolve) {
+            return specifier === 'server-only' ? { url: 'data:text/javascript,export {}',shortCircuit: true } : nextResolve(specifier,context);
+          } });
+          let GET: typeof import('../../web/app/api/materials/[id]/advertisement-images/[versionId]/[imageId]/route.js').GET;
+          try { ({ GET } = await import('../../web/app/api/materials/[id]/advertisement-images/[versionId]/[imageId]/route.js')); }
+          finally { hooks.deregister(); }
+          const api = (materialId = current.saved.materialId,versionId = current.versionId,imageId = creative.asset.id) =>
+            GET(new Request(`https://example.test/api/materials/${materialId}/advertisement-images/${versionId}/${imageId}?url=${encodeURIComponent(imageUrl('123456'))}&purpose=project_gallery`),
+              { params: Promise.resolve({ id: materialId,versionId,imageId }) });
+          const response = await api();
+          assert.equal(response.status,200);
+          const bytes = Buffer.from(await response.arrayBuffer());
+          assert.equal(bytes.byteLength,images.crop!.byteLength);
+          assert.equal(Number(response.headers.get('content-length')),images.crop!.byteLength);
+          assert.equal(response.headers.get('content-type'),'image/jpeg');
+          assert.deepEqual(bytes,images.crop!);
+          assert.equal(createHash('sha256').update(bytes).digest('hex'),observedSha256);
+          assert.notEqual(observedSha256,original.asset.sha256);
+          assert.deepEqual(await storage.get(original.asset.storageKey),images.original!);
+          assert.equal((await listMaterialAdvertisementImages(current.saved.materialId,current.versionId)).length,1);
+          assert.equal(await getPublicMaterialFile(current.saved.materialId,current.versionId),null);
+          assert.equal((await listAcceptedProjectImages(adProjectId)).total,0);
+          assert.equal(await readPublicProjectImage(adProjectId,creative.asset.id),null);
+          const otherPrivate = await persist('rejected');
+          assert.equal((await api(current.saved.materialId,current.versionId,otherPrivate.asset.id)).status,404);
+          assert.equal((await api(project.materialId,current.versionId)).status,404);
+          assert.equal((await api(current.saved.materialId,legacy.versionId)).status,404);
+          assert.equal((await api(current.saved.materialId,`${current.versionId}-different`)).status,404);
+          await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.publicImages = false; },{ scope: { sourceIds: ['meta-ads'] } });
+          assert.equal((await api()).status,404);
+          await mutateState(state => { delete state.sources.find(source => source.id === 'meta-ads')!.config.publicImages; },{ scope: { sourceIds: ['meta-ads'] } });
+          assert.equal((await api()).status,200);
+          await mutateState(state => { state.regions.find(region => region.id === 'oskemen')!.publicEnabled = false; },{ forceDatabase: true });
+          assert.equal((await api()).status,404);
+          await mutateState(state => { state.regions.find(region => region.id === 'oskemen')!.publicEnabled = true; },{ forceDatabase: true });
+          await getPool().query('UPDATE fetch_observations SET raw_hash=$2 WHERE source_version_id=$1 AND raw_hash=$3',[current.saved.sourceVersionId,'0'.repeat(64),current.normalized.rawHash]);
+          assert.equal((await api()).status,404,'A canonical source hash cannot substitute for the actual observed capture');
+          await getPool().query('UPDATE fetch_observations SET raw_hash=$2 WHERE source_version_id=$1 AND raw_hash=$3',[current.saved.sourceVersionId,current.normalized.rawHash,'0'.repeat(64)]);
+          await getPool().query('UPDATE image_origins SET public_display_permitted=false WHERE job_id=$1',[current.job.id]);
+          assert.equal((await api()).status,404);
+          await getPool().query('UPDATE image_origins SET public_display_permitted=true WHERE job_id=$1',[current.job.id]);
+          await mutateState(state => { for (const link of state.materials.find(material => material.id === current.saved.materialId)!.links) link.confirmed = false; },{ scope: { materialIds: [current.saved.materialId] } });
+          assert.equal((await api()).status,404);
+          const unsafe = await capture('123457','private-document-fixture');
+          const unsafeImage = await saveCanonicalImage({ bytes: images.rejected!,mediaType: 'image/jpeg',originIds: unsafe.origins.map(origin => origin.id),anonymous: true });
+          await finish(unsafe,unsafeImage.asset.id,createHash('sha256').update(images.rejected!).digest('hex'),false);
+          assert.equal((await api(unsafe.saved.materialId,unsafe.versionId,unsafeImage.asset.id)).status,404);
+          const row = (await getPool().query("SELECT relevance,category,beauty_score,confidence FROM image_reviews WHERE project_id=$1 AND asset_id=$2 AND policy_version=$3",
+            [adProjectId,unsafeImage.asset.id,AD_PREVIEW_POLICY_VERSION])).rows[0]!;
+          assert.deepEqual(row,{ relevance: null,category: null,beauty_score: null,confidence: null });
+          const uncertain = await capture('123458','uncertain-privacy-fixture');
+          const uncertainImage = await saveCanonicalImage({ bytes: images.uncertain!,mediaType: 'image/jpeg',originIds: uncertain.origins.map(origin => origin.id),anonymous: true });
+          await finish(uncertain,uncertainImage.asset.id,createHash('sha256').update(images.uncertain!).digest('hex'),true,0.4);
+          assert.equal((await api(uncertain.saved.materialId,uncertain.versionId,uncertainImage.asset.id)).status,404);
+          assert.equal(noRemote.mock.callCount(),0);
+        } finally { transport.mock.restore(); noRemote.mock.restore(); }
       });
     } finally {
       await closeDatabase?.();

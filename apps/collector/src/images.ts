@@ -5,20 +5,26 @@ import Redis from 'ioredis';
 import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
 import { validatePublicUrl } from '../../../packages/connectors/src/http.js';
 import type { NormalizedSourceRecord, SourceImageCandidate, SourceTarget } from '../../../packages/connectors/src/types.js';
+import { nativeAdvertisementImageCapture } from '../../../packages/connectors/src/advertisement-image-publication.js';
 import type { DurableJob } from '../../../packages/domain/src/index.js';
 import { mayUseMaterialInAi } from '../../../packages/db/src/ai-permissions.js';
 import type { IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { claimImageReview, completeImageReview, failImageReview, persistImageCandidateJob, readImageCollectionContext,
-  readImageJobOrigins, readImageReferenceAssets, saveCanonicalImage, setImageOriginStatus } from '../../../packages/db/src/image-repository.js';
+  readImageJobOrigins, readImageReferenceAssets, saveCanonicalImage, setImageOriginStatus,
+  claimNativeAdPreviewReview, completeNativeAdPreviewReview, failNativeAdPreviewReview, readNativeAdPreviewJobContext } from '../../../packages/db/src/image-repository.js';
 import { createJobInState, IMAGES_QUEUE, setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
 import { emptyState } from '../../../packages/db/src/state.js';
 import { storage } from '../../../packages/db/src/storage.js';
 import { isDatabaseConnectionError } from '../../../packages/db/src/client.js';
+import { enqueuePublicDocumentPreview } from '../../../packages/db/src/document-previews.js';
 import { prepareImageForReview } from '../../../packages/images/src/index.js';
 import { reviewProjectImage } from '../../analysis/src/image-review.js';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
+import { AD_PREVIEW_POLICY_VERSION, isSafeAdPreview, type AdPreviewResult } from '../../analysis/src/ad-preview-contracts.js';
+import { reviewNativeAdPreview } from '../../analysis/src/ad-preview-review.js';
 import { createConnectorContext } from './context.js';
+import { collectDocumentPreviewJob } from './document-previews.js';
 
 const imageTypes = ['image/jpeg','image/png','image/webp'] as const;
 const maxImageBytes = 20 * 1024 * 1024;
@@ -38,10 +44,14 @@ function collectionImageUrl(value: string): string {
 
 const imageCollectionVersion = 'observed-public-bytes-1';
 
-/** Only enqueue SQL work here: source collection never waits for image downloads or visual review. */
+/** Only enqueue SQL work here: collection never waits for binary derivatives or visual review. */
 export async function enqueueImageCandidates(input: { normalized: NormalizedSourceRecord; saved: IngestSourceResult; target?: SourceTarget }): Promise<number> {
   const { normalized, saved, target } = input;
-  if (!normalized.imageCandidates?.length || normalized.identity?.status === 'unrelated') return 0;
+  if (normalized.identity?.status === 'unrelated') return 0;
+  if (!getConfig().demoMode && (normalized.kind === 'document' || normalized.metadata.publicDocument)) {
+    await enqueuePublicDocumentPreview(saved.materialId,saved.sourceVersionId);
+  }
+  if (!normalized.imageCandidates?.length) return 0;
   if (getConfig().demoMode) throw new Error('Сбор изображений запрещён в DEMO_MODE');
   const projectId = saved.projectId ?? target?.projectId;
   if (!projectId) return 0;
@@ -57,6 +67,8 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
   const publicDisplayPermitted = context.source.config.publicImages !== false && normalized.metadata.publicImagesPermitted !== false
     && (publicSource && identityStatus === 'matched' && anonymous
       || context.source.config.publicDisplay === true && normalized.metadata.publicDisplayPermitted !== false);
+  const advertisementPreview = normalized.sourceId === 'meta-ads' || normalized.sourceId === 'google-ads';
+  const reviewPolicy = advertisementPreview ? AD_PREVIEW_POLICY_VERSION : IMAGE_REVIEW_POLICY_VERSION;
   const groups = new Map<string,SourceImageCandidate[]>();
   for (const candidate of normalized.imageCandidates) {
     let url: string;
@@ -69,11 +81,16 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
   let count = 0;
   const slot = new Date().toISOString().slice(0,10);
   for (const [url,candidates] of groups) {
-    const key = `image-${createHash('sha256').update(JSON.stringify([imageCollectionVersion,saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,publicDisplayPermitted,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION])).digest('hex')}`;
+    const groupPublicDisplayPermitted = advertisementPreview
+      ? context.source.config.publicImages !== false && normalized.metadata.publicImagesPermitted !== false && anonymous && identityStatus === 'matched'
+        && candidates.every(candidate => nativeAdvertisementImageCapture({ sourceId: normalized.sourceId,sourceUrl: normalized.url,metadata: normalized.metadata,candidate })?.captureSha256 === normalized.rawHash)
+      : publicDisplayPermitted;
+    const key = `image-${createHash('sha256').update(JSON.stringify([imageCollectionVersion,saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,groupPublicDisplayPermitted,IMAGE_REVIEW_MODEL,reviewPolicy])).digest('hex')}`;
     const job = createJobInState(emptyState('production'), { kind: 'fetch', key, subject: { type: 'project', id: projectId }, sourceId: normalized.sourceId,
-      regionId: context.project.cityId, inputVersionIds: [saved.sourceVersionId], payload: { operation: 'image', projectId, sourceVersionId: saved.sourceVersionId, imageUrl: url, collectionSlot: slot } });
+      regionId: context.project.cityId, inputVersionIds: [saved.sourceVersionId], payload: { operation: 'image', projectId, sourceVersionId: saved.sourceVersionId, imageUrl: url, collectionSlot: slot,
+        ...(advertisementPreview ? { reviewPurpose: 'advertisement_preview' } : {}) } });
     if (await persistImageCandidateJob({ job, projectId, sourceVersionId: saved.sourceVersionId, sourceUrl: normalized.url, candidates,
-      identityStatus, nativeProjectGallery, aiUsePermitted, publicDisplayPermitted,
+      identityStatus, nativeProjectGallery, aiUsePermitted, publicDisplayPermitted: groupPublicDisplayPermitted,
       observedAt: normalized.fetchedAt })) count++;
   }
   return count;
@@ -92,11 +109,14 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     await setJobState(job.id,{ status: 'cancelled' });
     return { status: 'cancelled' };
   }
+  if (job.payload.purpose === 'document_preview') return collectDocumentPreviewJob(job,signal);
+  const advertisementPreview = job.sourceId === 'meta-ads' || job.sourceId === 'google-ads';
+  const reviewPolicy = advertisementPreview ? AD_PREVIEW_POLICY_VERSION : IMAGE_REVIEW_POLICY_VERSION;
   const result = job.result;
   if (job.status === 'completed' && result && typeof result === 'object' && !Array.isArray(result)
     && 'model' in result && result.model === IMAGE_REVIEW_MODEL
-    && 'policyVersion' in result && result.policyVersion === IMAGE_REVIEW_POLICY_VERSION) return result;
-  let review: { projectId: string; assetId: string; token: string } | undefined;
+    && 'policyVersion' in result && result.policyVersion === reviewPolicy) return result;
+  let review: { projectId: string; assetId: string; token: string; advertisementPreview?: boolean } | undefined;
   try {
     signal?.throwIfAborted();
     await setJobState(job.id,{ status: 'running', stage: 'image_download', progress: 5, error: null });
@@ -108,6 +128,14 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     }
     const context = await readImageCollectionContext(origin.projectId,job.sourceId,origin.sourceVersionId);
     if (!context) throw new Error('ЖК или версия источника изображения больше не доступны для сбора');
+    const adContext = advertisementPreview ? await readNativeAdPreviewJobContext(job.id,origins.map(item => item.id)) : null;
+    if (advertisementPreview && !adContext) {
+      const message = 'Текущее публичное происхождение конкретного native-креатива не подтверждено';
+      await setImageOriginStatus(job.id,'blocked',message);
+      const result = { status: 'needs_configuration',purpose: 'advertisement_preview' };
+      await setJobState(job.id,{ status: 'needs_configuration',stage: 'image_ad_origin',error: message,result });
+      return result;
+    }
     const connector = createConnectorContext(context.source,signal);
     if (!connector.http) throw new Error('HTTP-клиент источника не настроен');
     const imageUrl = collectionImageUrl(origin.imageUrl);
@@ -146,6 +174,33 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       return result;
     }
     await setJobState(job.id,{ stage: 'image_review', progress: 45 });
+    if (adContext) {
+      const observedSha256 = createHash('sha256').update(bytes).digest('hex');
+      const claim = await claimNativeAdPreviewReview(origin.projectId,canonical.asset.id,permittedOrigins[0]!.id,observedSha256);
+      if (claim.status === 'busy') {
+        await setJobState(job.id,{ status: 'queued',stage: 'image_review_waiting',nextRunAt: claim.retryAt });
+        return { status: 'waiting',retryAt: claim.retryAt,assetId: canonical.asset.id };
+      }
+      let result: AdPreviewResult;
+      if (claim.status === 'cached') result = claim.result;
+      else {
+        review = { projectId: origin.projectId,assetId: canonical.asset.id,token: claim.token,advertisementPreview: true };
+        // Review the actual observed creative, never a visually similar private canonical crop.
+        const prepared = await prepareImageForReview(bytes,signal);
+        result = await reviewNativeAdPreview({ image: { bytes: prepared.bytes,mediaType: prepared.mediaType },
+          observedSha256,sourceId: origin.sourceId,creativeId: adContext.creativeId },signal);
+        await completeNativeAdPreviewReview(origin.projectId,canonical.asset.id,claim.token,result);
+        review = undefined;
+      }
+      await setImageOriginStatus(job.id,'reviewed');
+      const completed = { status: 'completed',purpose: 'advertisement_preview',assetId: canonical.asset.id,observedSha256,
+        duplicate: canonical.duplicate,matchMethod: canonical.method,accepted: isSafeAdPreview(result),
+        safeForPublicAdPreview: result.verdict.safeForPublicAdPreview,privacyConfidence: result.verdict.confidence,
+        reviewCached: claim.status === 'cached',model: result.model,policyVersion: result.policyVersion };
+      await setJobState(job.id,{ status: 'completed',stage: 'image_complete',progress: 100,error: null,result: completed,
+        costUsd: claim.status === 'cached' ? 0 : result.usage.costUsd });
+      return completed;
+    }
     const referenceAssets = await readImageReferenceAssets(context.project.id,canonical.asset.id);
     const projectContext = { id: context.project.id, name: context.project.name, city: context.project.city, address: context.project.address,
       developerNames: [...new Set([context.project.companyName,...context.project.participants.filter(item => item.role === 'developer' || item.role === 'authorized_company').map(item => item.legalEntityName)])].filter(name => name && name !== 'Компания не установлена') };
@@ -192,7 +247,8 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     if (current?.status === 'completed') return current.result;
     const cancelled = current?.cancelRequested || current?.status === 'cancelled';
     const interrupted = signal?.aborted || imageDependencyUnavailable(error);
-    if (review) await failImageReview(review.projectId,review.assetId,review.token,message);
+    if (review?.advertisementPreview) await failNativeAdPreviewReview(review.projectId,review.assetId,review.token,message);
+    else if (review) await failImageReview(review.projectId,review.assetId,review.token,message);
     if (!interrupted || cancelled) await setImageOriginStatus(job.id,'failed',message);
     await setJobState(job.id,{ status: cancelled ? 'cancelled' : interrupted ? 'queued' : 'failed', error: message,
       ...(interrupted && !cancelled ? { nextRunAt: new Date(Date.now()+15_000).toISOString() } : {}) });

@@ -14,14 +14,14 @@ function validEntry(value: unknown, material: string): value is MaterialEntry {
   if (!value || typeof value !== "object") return false;
   const entry = value as Partial<MaterialEntry>;
   return entry.material === material && typeof entry.from === "string"
-    && documentReturnLocation(entry.from) === entry.from && entry.from.split(/[?#]/, 1)[0] !== material;
+    && documentReturnLocation(entry.from, material) === entry.from;
 }
 
 /** Preserve the actual browser entry, including the selected tab and its scroll position. */
 export function trackMaterialEntry(event: MouseEvent) {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
-  if (!(anchor instanceof HTMLAnchorElement) || anchor.target && anchor.target !== "_self" || anchor.hasAttribute("download")) return;
+  if (!(anchor instanceof HTMLAnchorElement) || anchor.target && anchor.target !== "_self" || anchor.hasAttribute("download") || anchor.classList.contains("back-link")) return;
   const destination = new URL(anchor.href, window.location.href);
   if (destination.origin !== window.location.origin || !destination.pathname.startsWith("/materials/")) return;
   const entry = { material: destination.pathname, from: window.location.pathname + window.location.search + window.location.hash, historyLength: window.history.length };
@@ -47,12 +47,12 @@ export function MaterialReturnLink({ fallback, children, lang }: { fallback: str
         }
       }
     } catch { /* Direct visits still use the explicit fallback. */ }
-    const explicit = { material: pathname, from: query.get("from") };
+    const explicit = { material: pathname, from: documentReturnLocation(query.get("from") ?? "", pathname) ?? fallback };
     const selected = validEntry(saved, pathname) ? saved : retained.current?.material === pathname ? retained.current : validEntry(explicit, pathname) ? explicit : null;
     retained.current = selected;
     setEntry(selected);
     if (selected) window.history.replaceState({ ...window.history.state, [stateKey]: selected }, "");
-  }, [pathname, query]);
+  }, [pathname, query, fallback]);
   const label = entry ? entry.from.startsWith("/projects/") ? (lang === "kz" ? "ЖК-ге оралу" : "Вернуться к ЖК")
     : entry.from.startsWith("/reports/") ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт")
       : entry.from.startsWith("/companies/") ? (lang === "kz" ? "Компанияға оралу" : "Вернуться к компании")

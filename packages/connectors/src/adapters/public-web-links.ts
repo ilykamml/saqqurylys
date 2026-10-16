@@ -172,7 +172,7 @@ export function nativeContactWebsitePresence(document: FetchedDocument, target: 
   const containers = $(selector).filter((_index,node) => !$(node).parents(selector).length);
   const root = containers.length === 1 ? containers.first() : $("body");
   root.find("script,style,noscript,template,svg,nav,aside,form,[hidden],[aria-hidden='true']").remove();
-  const text = normalizeText(root.text());
+  const text = extractHtml(root.toString(),document.url).text;
   const nameMention = text.match(new RegExp(`(?<![\\p{L}\\p{N}])${name.replace(/[.*+?^${}()|[\]\\]/gu,"\\$&")}(?![\\p{L}\\p{N}])`,"iu"));
   if (!nameMention) return undefined;
   const cities = cityAliases(target.city);

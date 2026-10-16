@@ -655,3 +655,29 @@ test('physical line anchors preserve admitted UTF-16 text and paragraph gaps wit
   assert.equal(restored.success, true);
   if (restored.success) assert.equal(restored.data.findings[0]!.evidence[0]!.start, source.text.indexOf(quote));
 });
+
+test('whitespace-only PDF fragments do not block meaningful immutable evidence', async () => {
+  const quote = 'Срок строительства — 2027 год.';
+  for (const whitespace of ['', ' ', '\t\r\n\u00a0\ufeff']) {
+    const { context, source, prepared, request, empty, finding } = publicModelCase(quote);
+    const blank = { ...source, id: 'blank-pdf-object', text: whitespace };
+    context.evidence = [blank, source];
+    prepared.excerpts = [blank, source];
+    const before = JSON.stringify(prepared);
+    const input = JSON.parse(buildAnalysisInput(request, prepared));
+    assert.deepEqual(input.excerpts[0].lines, []);
+    const [reference, text] = Object.entries(input.evidenceText as Record<string, string>)[0]!;
+    assert.equal(text, quote);
+    const wire = { ...empty, findings: [{ ...finding,
+      support: { scope: context.scope, evidence: [{ reference, quote }] } }] };
+    const restored = await restoreAnalysisNarrative(request, prepared, wire, undefined);
+    assert.equal(restored.success, true);
+    if (restored.success) assert.deepEqual(restored.data.findings[0]!.evidence, [{
+      evidenceId: source.id, sourceVersionId: source.sourceVersionId, quote, start: 0, end: quote.length,
+    }]);
+    const blankSelection = { ...wire, findings: [{ ...wire.findings[0]!, support: { scope: context.scope,
+      evidence: [{ reference: 'e0:0:1', quote: ' ' }] } }] };
+    await assert.rejects(restoreAnalysisNarrative(request, prepared, blankSelection, undefined));
+    assert.equal(JSON.stringify(prepared), before);
+  }
+});

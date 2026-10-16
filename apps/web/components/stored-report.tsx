@@ -9,8 +9,8 @@ import { groupReportEvidence } from "../lib/report-evidence";
 import { reportSourceFactViews, type ReportSourceFactView } from "../lib/report-source-facts";
 import { reportRiskViews } from "../lib/report-risk";
 
-function RiskBreakdown({ report, materials, lang }: { report: ReportVersion; materials: Material[]; lang: Language }) {
-  const factors = reportRiskViews(report, materials, lang);
+function RiskBreakdown({ report, materials, lang, from }: { report: ReportVersion; materials: Material[]; lang: Language; from?: string }) {
+  const factors = reportRiskViews(report, materials, lang, from);
   const registryChecks = preliminaryRegistryChecks(report);
   if (!factors.length) return null;
   return <section className="report-risk">
@@ -31,7 +31,7 @@ function RiskBreakdown({ report, materials, lang }: { report: ReportVersion; mat
           ...(check.cityId ? [{ label: lang === "kz" ? "Тексерудегі қала ID" : "ID города в проверке", value: check.cityId }] : []),
         ]} />
         {check.reason && <p>{check.reason}</p>}
-        <div className="actions">{sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">{lang === "kz" ? "Тексеру дереккөзі" : "Источник проверки"} ↗</a>}{check.provenance && <Link href={href(`/materials/${encodeURIComponent(check.provenance.materialId)}`, lang, { version: check.provenance.materialVersionId, report: report.id })}>{lang === "kz" ? "Сақталған дереккөз нұсқасы" : "Сохранённая версия источника"} →</Link>}</div>
+        <div className="actions">{sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">{lang === "kz" ? "Тексеру дереккөзі" : "Источник проверки"} ↗</a>}{check.provenance && <Link href={href(`/materials/${encodeURIComponent(check.provenance.materialId)}`, lang, { version: check.provenance.materialVersionId, report: report.id, from })}>{lang === "kz" ? "Сақталған дереккөз нұсқасы" : "Сохранённая версия источника"} →</Link>}</div>
       </div>; })}
       {!!factor.evidence.length && <ul>{factor.evidence.map(source => <li key={source.id}><Link href={source.href}>{source.title}</Link> — {source.publisher}</li>)}</ul>}
       {factor.state !== "unknown" && !factor.evidence.length && <p className="muted">{lang === "kz" ? "Негіздеме дереккөзі ашық көрсетілім үшін қолжетімсіз" : "Источник основания недоступен для публичного показа"}</p>}
@@ -71,7 +71,7 @@ export async function StoredReport({ state, materials, lang, selected, partId, t
   const t = dictionary(lang);
   const report = selected === undefined ? state.report : selected;
   const status = selected === null ? "missing" : state.status;
-  const view = report ? await reportView(report, materials, lang, partId) : null;
+  const view = report ? await reportView(report, materials, lang, partId, from) : null;
   const unknownGroups = view?.unknownGroups ?? [];
   const movedIds = new Set(view?.unknownGroups.flatMap(group => group.findings.map(finding => finding.id)));
   const findings = view?.findings.filter(finding => !movedIds.has(finding.id)) ?? [];
@@ -82,8 +82,8 @@ export async function StoredReport({ state, materials, lang, selected, partId, t
     {report && view ? <>
       {report.authoredFixture && <Badge tone="demo">{t.synthetic}</Badge>}
       {!partId && <p className="report-summary">{view.summary}</p>}
-      {!partId && <RiskBreakdown report={report} materials={materials} lang={lang} />}
-      <SourceFacts groups={reportSourceFactViews(report, materials, lang, partId)} lang={lang} compact />
+      {!partId && <RiskBreakdown report={report} materials={materials} lang={lang} from={from} />}
+      <SourceFacts groups={reportSourceFactViews(report, materials, lang, partId, from)} lang={lang} compact />
       {findings.map(finding => <ReportFinding finding={finding} lang={lang} compact key={finding.id} />)}
       <div className="summary-grid">{groups.filter(group => group.values.length > 0).map(group => <section className="panel" key={group.title}><h2>{group.title}</h2><ul>{group.values.map((text, index) => <li key={index}>{text}</li>)}</ul></section>)}</div>
       {(unknownGroups.length > 0 || (!partId && gaps.length > 0)) && <section><h2>{t.unknowns}</h2>{unknownGroups.map((group, index) => <div key={index}><ul>{group.texts.map((text, textIndex) => <li key={textIndex}>{text}</li>)}</ul>{group.findings.map(finding => <ReportFinding finding={finding} lang={lang} compact key={finding.id} />)}</div>)}{!partId && gaps.length > 0 && <ul>{gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul>}</section>}
@@ -96,10 +96,10 @@ export async function StoredReport({ state, materials, lang, selected, partId, t
   </section>;
 }
 
-export async function ReportDocument({ report, materials, lang }: { report: ReportVersion; materials: Material[]; lang: Language }) {
+export async function ReportDocument({ report, materials, lang, from }: { report: ReportVersion; materials: Material[]; lang: Language; from: string }) {
   const t = dictionary(lang);
-  const view = await reportView(report, materials, lang);
-  const evidence = evidenceViews(materials, lang, report.id);
+  const view = await reportView(report, materials, lang, undefined, from);
+  const evidence = evidenceViews(materials, lang, report.id, from);
   const snapshot = report.body.projectSnapshot;
   const hasRisk = report.subject.type !== "company" || !!snapshot?.risk;
   const selectedEvidence = view.findings.flatMap(finding => finding.evidence)[0] ?? evidence.find(item => materials.some(material => material.versions.some(version => report.inputVersionIds.includes(version.sourceVersionId) && version.fragments.some(fragment => fragment.id === item.id))));
@@ -110,7 +110,7 @@ export async function ReportDocument({ report, materials, lang }: { report: Repo
   const findings = view.findings.filter(finding => !movedIds.has(finding.id));
   const gaps = [...new Set(view.coverage.gaps)].filter(gap => !view.unknowns.includes(gap));
   const hasChronology = view.timeline.length > 0 || !!snapshot?.deadlines.length || !!snapshot?.parts.some(part => part.deadlines.length);
-  const sourceFacts = reportSourceFactViews(report, materials, lang);
+  const sourceFacts = reportSourceFactViews(report, materials, lang, undefined, from);
   const sections = [{ id: "summary", title: t.summary }, ...(hasRisk ? [{ id: "risk-factors", title: lang === "kz" ? "Балл негіздемесі" : "Обоснование баллов" }] : []), ...(sourceFacts.length ? [{ id: "source-facts", title: lang === "kz" ? "Дереккөздердегі мәліметтер" : "Сведения из источников" }] : []), ...(snapshot ? [{ id: "bases", title: t.basis }] : []), ...(findings.length ? [{ id: "findings", title: t.details }] : []), ...(terms.length ? [{ id: "terms", title: t.conditions }] : []), ...(hasChronology ? [{ id: "construction", title: t.timeline }] : []), ...(view.unknownGroups.length || gaps.length ? [{ id: "gaps", title: t.unknowns }] : []), { id: "sources", title: t.sources }];
   return <div className="report-layout">
     <nav className="report-toc no-print" aria-label={lang === "kz" ? "Есеп мазмұны" : "Содержание отчёта"}><strong>{lang === "kz" ? "Есепте" : "В отчёте"}</strong>{sections.map(section => <a href={`#${section.id}`} key={section.id}>{section.title}</a>)}</nav>
@@ -119,16 +119,16 @@ export async function ReportDocument({ report, materials, lang }: { report: Repo
         {snapshot && <div className="report-priority"><Score value={snapshot.risk?.score ?? snapshot.score} zone={snapshot.risk?.zone ?? snapshot.zone} unknownCount={snapshot.risk?.unknownCount ?? snapshot.unknownCount} lang={lang} /><div><strong>{lang === "kz" ? "Тексеру басымдығы" : "Приоритет проверки"}</strong><small>{label(snapshot.dataAvailability, lang)}</small></div></div>}
         {report.authoredFixture && <Badge tone="demo">{t.synthetic}</Badge>}{[{ title: t.strengths, values: view.strengths }, { title: t.concerns, values: view.concerns }, { title: t.contradictions, values: view.contradictions }, { title: t.changes, values: view.changes }].filter(group => group.values.length).map(group => <div key={group.title}><h3>{group.title}</h3><ul>{group.values.map((value, index) => <li key={index}>{value}</li>)}</ul></div>)}
       </section>
-      {hasRisk && <div id="risk-factors"><RiskBreakdown report={report} materials={materials} lang={lang} /></div>}
+      {hasRisk && <div id="risk-factors"><RiskBreakdown report={report} materials={materials} lang={lang} from={from} /></div>}
       <SourceFacts groups={sourceFacts} lang={lang} />
       {snapshot && <section id="bases"><h2>{t.basis}</h2><Bases items={snapshot.bases} evidence={evidence} lang={lang} />{snapshot.parts.map(part => <div key={part.id}><h3>{part.name}</h3><Bases items={part.bases} evidence={evidence} lang={lang} /></div>)}</section>}
       {findings.length > 0 && <section id="findings"><h2>{t.details}</h2>{findings.map(finding => <ReportFinding finding={finding} lang={lang} key={finding.id} />)}</section>}
-      {!!terms.length && <section id="terms"><h2>{t.conditions}</h2>{terms.map((term, index) => <div className="term-row" key={index}><span>{term.label}</span><div><p>{term.value}</p>{term.evidenceIds.length ? term.evidenceIds.map(id => evidence.find(item => item.id === id)).filter(item => !!item).map(item => <p key={item.id}><Link href={item.href}>{item.title} — {item.locator} →</Link></p>) : <Link href={href(`/materials/${encodeURIComponent(term.material.id)}`, lang, { version: term.version.id })}>{term.material.title} →</Link>}</div></div>)}</section>}
+      {!!terms.length && <section id="terms"><h2>{t.conditions}</h2>{terms.map((term, index) => <div className="term-row" key={index}><span>{term.label}</span><div><p>{term.value}</p>{term.evidenceIds.length ? term.evidenceIds.map(id => evidence.find(item => item.id === id)).filter(item => !!item).map(item => <p key={item.id}><Link href={item.href}>{item.title} — {item.locator} →</Link></p>) : <Link href={href(`/materials/${encodeURIComponent(term.material.id)}`, lang, { version: term.version.id, from })}>{term.material.title} →</Link>}</div></div>)}</section>}
       {hasChronology && <section id="construction"><h2>{lang === "kz" ? "Мерзімдер мен тарих" : "Сроки и история"}</h2>{snapshot && <>{snapshot.deadlines.length > 0 && <Deadlines items={snapshot.deadlines} evidence={evidence} lang={lang} prefix="report-deadline" />}{snapshot.parts.filter(part => part.deadlines.length).map(part => <div key={part.id}><h3>{part.name}</h3><Deadlines items={part.deadlines} evidence={evidence} lang={lang} prefix={`report-part-${part.id}`} /></div>)}</>}{view.timeline.length > 0 && <Timeline items={view.timeline} labels={t} idPrefix="report-event" />}</section>}
       {(view.unknownGroups.length > 0 || gaps.length > 0) && <section id="gaps"><h2>{lang === "kz" ? "Жетіспейтін материалдар" : "Недостающие материалы"}</h2>{view.unknownGroups.map((group, index) => <div key={index}><ul>{group.texts.map((text, textIndex) => <li key={textIndex}>{text}</li>)}</ul>{group.findings.map(finding => <ReportFinding finding={finding} lang={lang} key={finding.id} />)}</div>)}{gaps.length > 0 && <ul>{gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul>}</section>}
-      <section id="sources"><h2>{lang === "kz" ? "Есеп дереккөздері" : "Источники отчёта"}</h2><SourceList materials={materials} lang={lang} versions={report.inputVersionIds} />
+      <section id="sources"><h2>{lang === "kz" ? "Есеп дереккөздері" : "Источники отчёта"}</h2><SourceList materials={materials} lang={lang} versions={report.inputVersionIds} from={from} />
       </section>
     </div>
-    <aside className="report-aside">{source && <><div className="source-preview"><p className="eyebrow brand-color">{selectedEvidence?.locator ?? label(source.kind, lang)}</p><h3>{selectedEvidence?.title ?? sourceVersion?.title ?? source.title}</h3>{selectedEvidence?.quote && <div className="document-excerpt"><blockquote>{selectedEvidence.quote}</blockquote></div>}{selectedEvidence?.sourceUrl && <p><a href={selectedEvidence.sourceUrl} target="_blank" rel="noreferrer">{selectedEvidence.publisher ?? source.sourceName} ↗</a>{!!selectedEvidence.authors?.length && <small>{selectedEvidence.authors.join(", ")}</small>}</p>}<Link className="button" href={selectedEvidence?.href ?? href(`/materials/${encodeURIComponent(source.id)}`, lang, sourceVersion ? { version: sourceVersion.id, report: report.id } : { report: report.id })}><Icon name="document" size={16} />{lang === "kz" ? "Дереккөзді ашу" : "Открыть источник"}</Link></div>{sourceVersion && <><h2 style={{ marginTop: 28, fontSize: 28 }}>{lang === "kz" ? "Дереккөз деректемелері" : "Реквизиты источника"}</h2><Metadata rows={[{ label: t.issuedDate, value: sourcedDate(sourceVersion.sourceCreatedAt, lang, false) }, { label: t.publicationDate, value: sourcedDate(sourceVersion.publishedAt, lang, false) }, { label: t.fetchedDate, value: date(sourceVersion.fetchedAt, lang) }]} />{!selectedEvidence?.sourceUrl && externalUrl(source.url) && <p><a href={externalUrl(source.url)!} target="_blank" rel="noreferrer">{source.sourceName || (lang === "kz" ? "Түпнұсқа жарияланым" : "Оригинальная публикация")} ↗</a></p>}</>}</>}</aside>
+    <aside className="report-aside">{source && <><div className="source-preview"><p className="eyebrow brand-color">{selectedEvidence?.locator ?? label(source.kind, lang)}</p><h3>{selectedEvidence?.title ?? sourceVersion?.title ?? source.title}</h3>{selectedEvidence?.quote && <div className="document-excerpt"><blockquote>{selectedEvidence.quote}</blockquote></div>}{selectedEvidence?.sourceUrl && <p><a href={selectedEvidence.sourceUrl} target="_blank" rel="noreferrer">{selectedEvidence.publisher ?? source.sourceName} ↗</a>{!!selectedEvidence.authors?.length && <small>{selectedEvidence.authors.join(", ")}</small>}</p>}<Link className="button" href={selectedEvidence?.href ?? href(`/materials/${encodeURIComponent(source.id)}`, lang, sourceVersion ? { version: sourceVersion.id, report: report.id, from } : { report: report.id, from })}><Icon name="document" size={16} />{lang === "kz" ? "Дереккөзді ашу" : "Открыть источник"}</Link></div>{sourceVersion && <><h2 style={{ marginTop: 28, fontSize: 28 }}>{lang === "kz" ? "Дереккөз деректемелері" : "Реквизиты источника"}</h2><Metadata rows={[{ label: t.issuedDate, value: sourcedDate(sourceVersion.sourceCreatedAt, lang, false) }, { label: t.publicationDate, value: sourcedDate(sourceVersion.publishedAt, lang, false) }, { label: t.fetchedDate, value: date(sourceVersion.fetchedAt, lang) }]} />{!selectedEvidence?.sourceUrl && externalUrl(source.url) && <p><a href={externalUrl(source.url)!} target="_blank" rel="noreferrer">{source.sourceName || (lang === "kz" ? "Түпнұсқа жарияланым" : "Оригинальная публикация")} ↗</a></p>}</>}</>}</aside>
   </div>;
 }

@@ -22,3 +22,47 @@ export async function stopExhaustedProviderRetries(response: Response, url: stri
     url, requestBodyValues: undefined, statusCode: response.status, isRetryable: false,
   });
 }
+
+/** Reservations are conservative holds, not confirmed provider consumption. */
+export function assertProviderRequestReady(state: { reservedInput: number; reservedOutput: number; reservedCost: number }, expiresAt: number): void {
+  if (Date.now() >= expiresAt) throw new Error("ANALYSIS_LIMIT: duration exhausted before model invocation");
+  if (state.reservedInput > 0 || state.reservedOutput > 0 || state.reservedCost > 0) {
+    throw new Error("ANALYSIS_LIMIT: previous model invocation has unconfirmed provider usage; its reservation remains held");
+  }
+}
+
+/** An unreconciled reservation is not permission to retry an invocation with unknown usage. */
+export async function fetchReservedProviderRequest(input: Parameters<typeof fetch>[0], init: RequestInit, expiresAt: number): Promise<Response> {
+  const url = input instanceof Request ? input.url : String(input);
+  const remainingMs = expiresAt - Date.now();
+  if (remainingMs <= 0) throw new APICallError({
+    message: "ANALYSIS_LIMIT: duration exhausted before model invocation",
+    url, requestBodyValues: undefined, isRetryable: false,
+  });
+  const deadlineSignal = AbortSignal.timeout(remainingMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, deadlineSignal]) : deadlineSignal;
+  try {
+    const response = await stopExhaustedProviderRetries(await fetch(input, { ...init, signal, redirect: "error" }), url);
+    if (response.ok) return response;
+    const responseBody = await response.text();
+    let message = `Model provider HTTP ${response.status}`;
+    try {
+      const body = JSON.parse(responseBody) as { error?: { message?: unknown } };
+      if (typeof body.error?.message === "string") message += `: ${body.error.message}`;
+    } catch { /* Preserve non-JSON refusals in responseBody without replacing their HTTP status. */ }
+    throw new APICallError({
+      message, url, requestBodyValues: undefined, statusCode: response.status,
+      responseHeaders: Object.fromEntries(response.headers), responseBody, isRetryable: false,
+    });
+  } catch (error) {
+    if (APICallError.isInstance(error) && !error.isRetryable) throw error;
+    // The SDK retries network errors found in an Error.cause chain even when isRetryable=false.
+    // Retain the original failure in data so it cannot silently restart this reservation.
+    throw new APICallError({
+      message: deadlineSignal.aborted ? "ANALYSIS_LIMIT: duration exhausted during model invocation"
+        : signal.aborted ? "ANALYSIS_LIMIT: model invocation cancelled"
+        : error instanceof Error ? error.message : "Model provider request failed before usage was confirmed",
+      url, requestBodyValues: undefined, data: error, isRetryable: false,
+    });
+  }
+}

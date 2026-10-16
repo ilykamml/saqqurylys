@@ -238,16 +238,26 @@ export async function getMaterialsForReport(reportId: string): Promise<Material[
   if(!getConfig().demoMode){const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT DISTINCT m.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});return publicMaterial(row.payload);}));}
   return Promise.all((await readState()).materials.filter(m=>m.versions.some(v=>versions.includes(v.sourceVersionId)||v.fragments.some(e=>evidence.includes(e.id)))).map(publicMaterial));
 }
-export async function getPublicMaterialFile(id: string, versionId?: string): Promise<{bytes:Uint8Array;contentType:string;filename:string}|null> {
+/** Server-only admission descriptor. Never serialize its storage key into a public DTO. */
+export async function getPublicMaterialFileMetadata(id: string, versionId?: string): Promise<{
+  materialId: string; materialVersionId: string; sourceVersionId: string; sourceId: string | null;
+  storageKey: string; sha256: string; contentType: string; filename: string;
+} | null> {
   const material = await readMaterial(id);
   if (!material || material.rights !== 'public') return null;
   const version = material.versions.find(v => v.id === (versionId || material.currentVersionId) || v.sourceVersionId === versionId);
-  if (!version?.publicStorageKey || !version.publicStorageKey.startsWith('public/')) return null;
+  const hash = version?.publicStorageKey?.match(/^public\/[a-f0-9]{2}\/([a-f0-9]{64})$/u)?.[1];
+  if (!version?.publicStorageKey || !hash) return null;
   if ((await publicDocumentRestrictions(material)).has(version.id)) return null;
   const capturedName = version.metadata?.filename;
   const filename = typeof capturedName === 'string' && capturedName.trim() && !/[\\/\u0000-\u001f\u007f]/u.test(capturedName)
     ? capturedName : `${material.id}-${version.version}${version.contentType.includes('pdf') ? '.pdf' : '.txt'}`;
-  return { bytes:await storage.get(version.publicStorageKey),contentType:version.contentType,filename };
+  return { materialId: material.id,materialVersionId: version.id,sourceVersionId: version.sourceVersionId,sourceId: material.sourceId,
+    storageKey: version.publicStorageKey,sha256: hash,contentType: version.contentType,filename };
+}
+export async function getPublicMaterialFile(id: string, versionId?: string): Promise<{bytes:Uint8Array;contentType:string;filename:string}|null> {
+  const file = await getPublicMaterialFileMetadata(id,versionId);
+  return file ? { bytes: await storage.get(file.storageKey),contentType: file.contentType,filename: file.filename } : null;
 }
 export async function compareProjects(ids: string[]): Promise<Comparison> {
   const unique=[...new Set(ids)];if(unique.length<2||unique.length>4)throw new DataError('Выберите от двух до четырех разных ЖК');

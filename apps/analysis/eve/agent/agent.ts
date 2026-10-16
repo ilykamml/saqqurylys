@@ -1,7 +1,7 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { defineAgent, defineDynamic } from "eve";
 import { getAnalysisConfiguration } from "../../src/config.js";
-import { stopExhaustedProviderRetries } from "../../src/provider-errors.js";
+import { assertProviderRequestReady, fetchReservedProviderRequest } from "../../src/provider-errors.js";
 import { prepareProviderRequest } from "../../src/request-tokens.js";
 import { authenticatedSnapshot, budget } from "./lib/runtime.js";
 
@@ -18,6 +18,7 @@ export default defineAgent({
           includeUsage: true, supportsStructuredOutputs: true,
           fetch: async (input, init) => {
             const state = budget.get();
+            assertProviderRequestReady(state, snapshot.expiresAt);
             if (typeof init?.body !== "string") throw new Error("ANALYSIS_LIMIT: unaccountable provider request");
             const body = JSON.parse(init.body) as Record<string, unknown>;
             if (body.model !== config.model) throw new Error("ANALYSIS_MODEL_MISMATCH: provider attempted to substitute the configured model");
@@ -31,9 +32,7 @@ export default defineAgent({
             if (state.costUsd + reservedCost > snapshot.limits.maxCostUsd) throw new Error(`ANALYSIS_LIMIT: reserved cost ${state.costUsd + reservedCost} exceeds ${snapshot.limits.maxCostUsd}`);
             if (Date.now() >= snapshot.expiresAt) throw new Error("ANALYSIS_LIMIT: duration exhausted before model invocation");
             budget.update((current) => ({ ...current, requests: current.requests + 1, inputTokens: current.inputTokens + inputTokenReservation, outputTokens: current.outputTokens + outputLimit, costUsd: current.costUsd + reservedCost, upperBound: true, reservedInput: inputTokenReservation, reservedOutput: outputLimit, reservedCost }));
-            const deadlineSignal = AbortSignal.timeout(Math.max(1, snapshot.expiresAt - Date.now()));
-            const signal = init.signal ? AbortSignal.any([init.signal, deadlineSignal]) : deadlineSignal;
-            return stopExhaustedProviderRetries(await fetch(input, { ...init, body: encoded, signal, redirect: "error" }), config.baseUrl);
+            return fetchReservedProviderRequest(input, { ...init, body: encoded }, snapshot.expiresAt);
           },
         });
         // User-confirmed Codex context capacity; the cumulative analysis budget is separate.

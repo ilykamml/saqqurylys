@@ -19,11 +19,12 @@ export default async function ReportPage({ params, searchParams }: { params: Pro
   const parts = scopeProjects.flatMap(project => project?.identityStatus === "confirmed" && !project.redirectedTo ? project.parts : []);
   const partNames = report.body.scope.partIds.map(id => parts.find(part => part.id === id)?.name ?? t.notEstablished);
   const from = documentReturnLocation(one(query.from));
+  const reportHref = href(`/reports/${encodeURIComponent(report.id)}`, lang, { from: from ?? undefined });
   return <main id="main" className="report-page" lang={lang === "kz" ? "kk" : "ru"}>
-    <BackLink to={from ?? href(`/${subjectPath}/${encodeURIComponent(report.subject.id)}`, lang)}>{subjectName}</BackLink>
+    <BackLink to={from ?? href(`/${subjectPath}/${encodeURIComponent(report.subject.id)}`, lang)}>{from ? (lang === "kz" ? "Артқа" : "Назад") : subjectName}</BackLink>
     <div className="page-heading"><div><p className="eyebrow brand-color">{lang === "kz" ? "Толық есеп" : "Подробный отчёт"}</p><h1>{subjectName}</h1><div className="page-meta"><span>{date(report.publishedAt, lang)}, {t.version.toLocaleLowerCase("ru")} {report.version}</span><span>{partNames.join(", ") || (lang === "kz" ? "Барлық блоктар" : "Все блоки")}</span></div></div><PrintButton label={lang === "kz" ? "Басып шығару және PDF" : "Печать и PDF"} /></div>
     {((lang === "kz" && report.body.language !== "kk") || (lang === "ru" && report.body.language === "kk")) && <p className="muted">{report.body.language === "kk" ? "Отчёт опубликован на казахском языке" : "Есеп орыс тілінде жарияланған"}</p>}
-    <ReportDocument report={report} materials={materials} lang={lang} />
+    <ReportDocument report={report} materials={materials} lang={lang} from={reportHref} />
     <details className="panel"><summary>{lang === "kz" ? "Есеп деректемелері" : "Реквизиты отчёта"}</summary><Metadata rows={[{ label: t.prepared, value: date(report.generatedAt, lang) }, { label: t.published, value: date(report.publishedAt, lang) }, { label: t.cutoff, value: date(report.observationCutoffAt, lang) }, { label: t.reportLanguage, value: report.body.language === "kk" ? "Қазақша" : "Русский" }, { label: t.version, value: report.version }]} /></details>
   </main>;
 }

@@ -364,6 +364,9 @@ test("canceling a capture settles its in-flight mediated request before returnin
   agent.assertNoPendingInterceptors();
 });
 
+// Native component observed in the anonymous KZ Asyl Tau listing at 2026-10-16T20:33:49.571Z.
+// Saved source: /tmp/saq-meta-native-bootstrap-capture.json, facebook.com/ads/library ad 1549679196454906.
+// Dialog placement and the other IDs below are controlled fixtures, not another observed live ad.
 test("Meta details use the disclosed creative inside its own dialog, not retained cards or earlier dialogs", async t => {
   const { agent } = mockPublicHttp(t);
   const path = "/ads/library/?id=424242&country=KZ&view_all_page_id=666666";
@@ -380,10 +383,12 @@ test("Meta details use the disclosed creative inside its own dialog, not retaine
       <p>Показ начат 16 сен 2026 г.</p>
       <p>Последний показ: 15 окт 2026 г.</p>
       <a href="/987654321/">Disclosed advertiser</a>
+      <div data-testid="ad-library-dynamic-content-container">
       <p>Sponsored</p>
       <p>Visible creative text about a residential project.</p>
       <img width="600" height="400" src="https://cdn.example.com/selected-creative.jpg">
       <a href="https://l.facebook.com/l.php?u=${encodeURIComponent(destination)}">Learn More</a>
+      </div>
       <a href="/444444" hidden>Hidden page</a>
       <footer><a href="/555555">Footer noise</a><a href="https://outside.example/footer">Footer destination</a></footer>
     </section></div>

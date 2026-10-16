@@ -147,6 +147,8 @@ test("ad extraction scopes creative cards and captured frames, ignoring other ad
   assert.deepEqual(extractAdvertisementImageCandidates(library, ad.provenance.sourceUrl, ad).map((image) => image.url), ["https://cdn.example.com/selected.jpg"]);
 });
 
+// Native creative wrapper from /tmp/saq-meta-native-bootstrap-capture.json:
+// anonymous KZ Asyl Tau listing, 2026-10-16T20:33:49.571Z, actual native ad 1549679196454906.
 test("Meta image extraction uses only the browser-selected visible native card, never a listing neighbor", () => {
   const metaAd: BrowserAdvertisement = { id: "123456", advertiserId: "987654", url: "https://www.facebook.com/ads/library/?id=123456&country=KZ",
     text: "Library ID: 123456\nSponsored\nЖК Сынақ", creativeText: "ЖК Сынақ", destinationUrls: [],
@@ -157,7 +159,7 @@ test("Meta image extraction uses only the browser-selected visible native card, 
   const candidates = extractAdvertisementImageCandidates(html, metaAd.provenance.sourceUrl, metaAd);
   assert.deepEqual(candidates.map((candidate) => candidate.url), ["https://cdn.example.com/creative.jpg", "https://cdn.example.com/poster.jpg"]);
   assert.ok(candidates.every((candidate) => candidate.placement === "advertisement" && candidate.provenance.locator.startsWith("html:library-id:123456")));
-  assert.deepEqual(extractAdvertisementImageCandidates(html.replace("data-saq-advertisement-id=\"123456\"><span>Library ID: 123456</span>", "data-saq-advertisement-id=\"123456\"><span>Library ID: 654321</span>"), metaAd.provenance.sourceUrl, metaAd), []);
+  assert.deepEqual(extractAdvertisementImageCandidates(html.replace("<article data-saq-advertisement-id=\"123456\"><span>Library ID: 123456</span>", "<article data-saq-advertisement-id=\"123456\"><span>Library ID: 654321</span>"), metaAd.provenance.sourceUrl, metaAd), []);
   assert.deepEqual(extractAdvertisementImageCandidates(`${html}<article data-saq-advertisement-id="123456"><span>Library ID: 123456</span><img src="https://cdn.example.com/ambiguous.jpg"></article>`, metaAd.provenance.sourceUrl, metaAd), []);
   assert.deepEqual(extractAdvertisementImageCandidates(html.replace('data-testid="ad-library-dynamic-content-container"', ""), metaAd.provenance.sourceUrl, metaAd), []);
 });

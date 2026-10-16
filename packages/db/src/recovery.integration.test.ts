@@ -16,7 +16,8 @@ import pg from 'pg';
 import { ANALYSIS_VERSION, RULES_VERSION } from '../../analysis-contracts/src/types.js';
 import type { AnalysisRequest, AnalysisRunner, PreparedAnalysis } from '../../analysis-contracts/src/types.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
-import type { Actor, Source } from '../../domain/src/index.js';
+import type { Actor, DurableJob, Source } from '../../domain/src/index.js';
+import { createRegions } from '../../domain/src/demo.js';
 import { requireDatabaseUrl } from '../../config/src/index.js';
 import type { PipelineResult } from '../../../apps/analysis/src/pipeline.js';
 import { closeDatabase, getPool, transaction } from './client.js';
@@ -121,7 +122,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
     assert.match(port, /^\d+$/);
     process.env.REDIS_URL = `redis://127.0.0.1:${port}/0`;
     // LocalStorage is created at module initialization. Import its consumers only after the isolated environment is set.
-    const [{ processAnalysisJob }, { scheduleDueJobs }, { ingestSourceRecord }, { cancelJob, retryJob }, { LocalStorage, storage }, { analysisRepository }] = await Promise.all([
+    const [{ processAnalysisJob }, { scheduleDueJobs }, { ingestSourceRecord, saveMaterialExtraction }, { cancelJob, retryJob, createProject }, { LocalStorage, storage }, { analysisRepository }] = await Promise.all([
       import('../../../apps/analysis/src/pipeline.js'),
       import('../../../apps/collector/src/worker.js'),
       import('./ingest.js'),
@@ -319,6 +320,223 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         await setJobState(stored.id, { status: 'completed' });
         await (await queue.getJob(stored.id))!.remove();
       } finally { await worker.close(); }
+    });
+
+    await t.test('automatic aggregates wait for current immutable publications', async t => {
+      await mutateState(state => { state.regions.push(...createRegions()); }, { forceDatabase: true });
+      const adminActor: Actor = { id: 'aggregate-readiness-admin', role: 'admin' };
+      async function pair(label: string) {
+        const companyId = `aggregate-company-${label}`;
+        await mutateState(state => {
+          state.companies.push({ id: companyId, name: `Тестовая компания ${label}`, formerNames: [], description: '',
+            legalEntities: [], relations: [], projectIds: [], projects: [], timeline: [], materialIds: [], metrics: [],
+            report: { status: 'missing', lastError: null, report: null, history: [] }, synthetic: false, dataset: 'production' });
+        }, { forceDatabase: true });
+        const project = await createProject(adminActor, { name: `Готовность ${label}`, address: `Тестовый адрес ${label}`,
+          regionId: 'vko', cityId: 'oskemen', companyId, reason: 'Изолированная проверка готовности агрегата' });
+        async function capture(slot: string, revision = 'первая') {
+          const saved = await ingestSourceRecord({ normalized: document(`aggregate-${label}-${slot}`, `Искусственная ${revision} редакция ${slot}.`),
+            projectId: project.id, immediateAnalysis: true });
+          assert.ok(saved.analysisJobId);
+          const request: AnalysisRequest = { jobId: saved.analysisJobId, subject: { type: 'material', id: saved.materialId },
+            sourceVersionIds: [saved.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION };
+          return { ...saved, request };
+        }
+        const left = await capture('left');
+        const right = await capture('right');
+        await mutateState(state => {
+          Object.assign(state.jobs.find(job => job.id === left.request.jobId)!.payload,
+            { critical: true, researchRequestId: `aggregate-research-${label}` });
+        }, { scope: { jobIds: [left.request.jobId] } });
+        const aggregateJobs = async (type: 'project' | 'company' = 'project') => {
+          const id = type === 'project' ? project.id : companyId;
+          const rows = await getPool().query<{ payload: DurableJob }>(
+            "SELECT payload FROM jobs WHERE subject_type=$1 AND subject_id=$2 AND kind='analysis' ORDER BY created_at,id", [type, id]);
+          return rows.rows.map(row => row.payload);
+        };
+        const active = async (type: 'project' | 'company' = 'project') => (await aggregateJobs(type))
+          .filter(job => !job.cancelRequested && ['queued', 'running', 'waiting'].includes(job.status));
+        const requestFor = (job: DurableJob): AnalysisRequest => ({
+          jobId: job.id, subject: job.subject!, sourceVersionIds: job.inputVersionIds, rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION,
+        });
+        const noAggregateFailure = async () => assert.equal(Number((await getPool().query<{ count: string }>(
+          "SELECT count(*) FROM analysis_runs WHERE subject_type IN ('project','company') AND subject_id=ANY($1::text[]) AND status='failed'",
+          [[project.id, companyId]])).rows[0]!.count), 0);
+        t.after(async () => {
+          const jobs = (await readState({ projectIds: [project.id], companyIds: [companyId] })).jobs;
+          for (const job of jobs.filter(job => job.kind === 'analysis')) {
+            if (['queued', 'running', 'waiting'].includes(job.status))
+              await cancelJob(adminActor, job.id, 'Очистка изолированной проверки готовности агрегата');
+            const delivery = await getQueue('analysis').getJob(job.id);
+            if (delivery) await delivery.remove();
+          }
+        });
+        return { project, companyId, left, right, capture, aggregateJobs, active, requestFor, noAggregateFailure };
+      }
+      for (const order of ['left-first', 'right-first'] as const) await t.test(`two leaves publish ${order}, and the last event releases both aggregate levels`, async () => {
+        const fixture = await pair(order);
+        const runner = replayRunner();
+        const first = order === 'left-first' ? fixture.left : fixture.right;
+        const last = order === 'left-first' ? fixture.right : fixture.left;
+        assert.equal((await processRequest(first.request, runner)).status, 'published');
+        const waiting = await fixture.active();
+        assert.equal(waiting.length, 1);
+        assert.equal(waiting[0]!.status, 'waiting');
+        assert.deepEqual(waiting[0]!.inputVersionIds, [fixture.left.sourceVersionId, fixture.right.sourceVersionId].sort());
+        assert.ok(waiting[0]!.dependencies.includes(last.request.jobId));
+        assert.equal((await getPool().query("SELECT id FROM analysis_runs WHERE subject_type='project' AND subject_id=$1", [fixture.project.id])).rowCount, 0);
+        await dispatchPendingJobs();
+        assert.equal(await getQueue('analysis').getJob(waiting[0]!.id), undefined);
+        assert.equal((await processRequest(last.request, runner)).status, 'published');
+        const ready = await fixture.active();
+        assert.equal(ready.length, 1);
+        assert.equal(ready[0]!.status, 'queued');
+        assert.equal(ready[0]!.payload.critical, true);
+        assert.equal(ready[0]!.payload.researchRequestId, `aggregate-research-${order}`);
+        assert.equal((await readJob(waiting[0]!.id))!.payload.supersededByJobId, ready[0]!.id);
+        assert.equal((await processRequest(fixture.requestFor(ready[0]!), runner)).status, 'published');
+        const company = await fixture.active('company');
+        assert.equal(company.length, 1);
+        assert.equal(company[0]!.status, 'queued');
+        assert.equal((await processRequest(fixture.requestFor(company[0]!), runner)).status, 'published');
+        await analysisRepository.enqueueDependentAnalysis(last.request.subject, last.request.sourceVersionIds, RULES_VERSION);
+        assert.equal((await fixture.active()).length, 0, 'a repeated publication event must not reopen completed work');
+        await fixture.noAggregateFailure();
+      });
+      await t.test('a version changed while waiting replaces the snapshot and keeps the last update', async () => {
+        const fixture = await pair('version-change');
+        const runner = replayRunner();
+        assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
+        const old = (await fixture.active())[0]!;
+        const changed = await fixture.capture('left', 'вторая');
+        assert.equal((await processRequest(fixture.right.request, runner)).status, 'published');
+        const waiting = (await fixture.active())[0]!;
+        assert.equal(waiting.status, 'waiting');
+        assert.ok(waiting.inputVersionIds.includes(changed.sourceVersionId));
+        assert.ok(!waiting.inputVersionIds.includes(fixture.left.sourceVersionId));
+        assert.equal((await readJob(old.id))!.status, 'cancelled');
+        assert.equal((await processRequest(changed.request, runner)).status, 'published');
+        const ready = (await fixture.active())[0]!;
+        assert.equal(ready.status, 'queued');
+        assert.equal((await processRequest(fixture.requestFor(ready), runner)).status, 'published');
+        const report = (await readState({ projectIds: [fixture.project.id] })).projects[0]!.report.report!;
+        assert.deepEqual(report.inputVersionIds, [changed.sourceVersionId, fixture.right.sourceVersionId].sort());
+        await fixture.noAggregateFailure();
+      });
+      for (const outcome of ['failed', 'cancelled'] as const) await t.test(`a ${outcome} leaf cannot release an aggregate; explicit recovery can`, async () => {
+        const fixture = await pair(`leaf-${outcome}`);
+        const runner = replayRunner();
+        assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
+        if (outcome === 'cancelled') await cancelJob(adminActor, fixture.right.request.jobId, 'Проверка отмены обязательного листа');
+        else {
+          const failing: AnalysisRunner = { id: 'failed-leaf', version: runner.version, async run() {
+            return { status: 'failed', code: 'synthetic-leaf-failure', message: 'Преднамеренный отказ искусственного листа' };
+          } };
+          assert.equal((await processRequest(fixture.right.request, failing)).status, 'failed');
+        }
+        await analysisRepository.enqueueDependentAnalysis(fixture.left.request.subject, fixture.left.request.sourceVersionIds, RULES_VERSION);
+        const waiting = (await fixture.active())[0]!;
+        assert.equal(waiting.status, 'waiting');
+        await dispatchPendingJobs();
+        assert.equal(await getQueue('analysis').getJob(waiting.id), undefined);
+        await fixture.noAggregateFailure();
+        await retryJob(adminActor, fixture.right.request.jobId, 'Явное восстановление обязательного листа');
+        assert.equal((await processRequest(fixture.right.request, runner)).status, 'published');
+        assert.equal((await fixture.active())[0]!.status, 'queued');
+        await fixture.noAggregateFailure();
+      });
+      await t.test('a prepared leaf is not a publication and a manual request still reports missing data', async () => {
+        const fixture = await pair('prepared-not-published');
+        const runner = replayRunner();
+        let release!: () => void;
+        let entered!: () => void;
+        const running = new Promise<void>(resolve => { entered = resolve; });
+        const finish = new Promise<void>(resolve => { release = resolve; });
+        const paused: AnalysisRunner = { ...runner, async run(request, prepared, options) {
+          entered(); await finish; return runner.run(request, prepared, options);
+        } };
+        const pending = processRequest(fixture.right.request, paused);
+        try {
+          await running;
+          assert.ok((await runFor(fixture.right.request.jobId)).stages.prepared);
+          assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
+          assert.equal((await fixture.active())[0]!.status, 'waiting');
+          const manual = await mutateState(state => createJobInState(state, { kind: 'analysis', key: 'aggregate-manual-with-missing-leaf',
+            subject: { type: 'project', id: fixture.project.id }, inputVersionIds: [fixture.left.sourceVersionId, fixture.right.sourceVersionId] }),
+          { scope: { projectIds: [fixture.project.id] } });
+          const result = await processRequest(fixture.requestFor(manual), runner);
+          assert.equal(result.status, 'failed');
+          assert.ok('code' in result && result.code === 'dependency_missing');
+        } finally { release(); }
+        assert.equal((await pending).status, 'published');
+        assert.ok((await fixture.active()).some(job => job.status === 'queued'));
+      });
+      await t.test('an old report for the same source capture cannot stand in for its new extraction', async () => {
+        const fixture = await pair('extraction-change');
+        const runner = replayRunner();
+        assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
+        const normalized = document('aggregate-extraction-change-left');
+        const replacement = await saveMaterialExtraction({ materialId: fixture.left.materialId, sourceVersionId: fixture.left.sourceVersionId,
+          extraction: { parserVersion: 'recovery-parser-2', status: 'ready', text: normalized.text, pages: normalized.pages,
+            warnings: [], needsOcrPages: [], language: 'ru' } });
+        assert.ok(replacement.analysisJobId);
+        assert.equal((await processRequest(fixture.right.request, runner)).status, 'published');
+        const waiting = (await fixture.active())[0]!;
+        assert.equal(waiting.status, 'waiting');
+        assert.ok(waiting.dependencies.includes(replacement.analysisJobId));
+        assert.equal((await processRequest({ ...fixture.left.request, jobId: replacement.analysisJobId }, runner)).status, 'published');
+        assert.equal((await fixture.active())[0]!.status, 'queued');
+        await fixture.noAggregateFailure();
+      });
+      await t.test('company readiness includes another project without making a dependency cycle', async () => {
+        const fixture = await pair('company-projects');
+        const runner = replayRunner();
+        const other = await createProject(adminActor, { name: 'Второй проект общей компании', address: 'Другой тестовый адрес',
+          regionId: 'vko', cityId: 'oskemen', companyId: fixture.companyId, reason: 'Проверка межпроектной готовности компании' });
+        const saved = await ingestSourceRecord({ normalized: document('aggregate-other-project'), projectId: other.id, immediateAnalysis: true });
+        assert.ok(saved.analysisJobId);
+        assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
+        assert.equal((await processRequest(fixture.right.request, runner)).status, 'published');
+        assert.equal((await processRequest(fixture.requestFor((await fixture.active())[0]!), runner)).status, 'published');
+        const waiting = (await fixture.active('company'))[0]!;
+        assert.equal(waiting.status, 'waiting');
+        const otherJobs = (await readState({ projectIds: [other.id] })).jobs.filter(job => job.subject?.type === 'project'
+          && job.subject.id === other.id && !job.cancelRequested);
+        assert.equal(otherJobs.length, 1);
+        assert.ok(waiting.dependencies.includes(otherJobs[0]!.id));
+        assert.ok(!otherJobs[0]!.dependencies.includes(waiting.id));
+        assert.equal((await processRequest({ jobId: saved.analysisJobId, subject: { type: 'material', id: saved.materialId },
+          sourceVersionIds: [saved.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, runner)).status, 'published');
+        const readyProject = (await readState({ projectIds: [other.id] })).jobs.find(job => job.subject?.type === 'project'
+          && job.subject.id === other.id && job.status === 'queued' && !job.cancelRequested)!;
+        assert.equal((await processRequest(fixture.requestFor(readyProject), runner)).status, 'published');
+        const readyCompany = (await fixture.active('company'))[0]!;
+        assert.equal(readyCompany.status, 'queued');
+        assert.equal((await processRequest(fixture.requestFor(readyCompany), runner)).status, 'published');
+        await fixture.noAggregateFailure();
+      });
+      await t.test('private and AI-ineligible captures are neither prerequisites nor aggregate inputs', async () => {
+        const fixture = await pair('ineligible');
+        const hidden = await fixture.capture('private');
+        const forbidden = await fixture.capture('ai-forbidden');
+        await mutateState(state => {
+          state.materials.find(material => material.id === hidden.materialId)!.rights = 'restricted';
+          state.materials.find(material => material.id === forbidden.materialId)!.metadata.aiUsePermitted = false;
+        }, { scope: { projectIds: [fixture.project.id] } });
+        await cancelJob(adminActor, hidden.request.jobId, 'Закрытый тестовый источник не должен анализироваться');
+        await cancelJob(adminActor, forbidden.request.jobId, 'Тестовый источник запретил передачу в ИИ');
+        const runner = replayRunner();
+        assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
+        const waiting = (await fixture.active())[0]!;
+        assert.deepEqual(waiting.dependencies, [fixture.right.request.jobId]);
+        assert.deepEqual(waiting.inputVersionIds, [fixture.left.sourceVersionId, fixture.right.sourceVersionId].sort());
+        assert.equal((await processRequest(fixture.right.request, runner)).status, 'published');
+        const ready = (await fixture.active())[0]!;
+        assert.equal((await processRequest(fixture.requestFor(ready), runner)).status, 'published');
+        assert.equal(await reportCount(hidden.materialId), 0);
+        assert.equal(await reportCount(forbidden.materialId), 0);
+        await fixture.noAggregateFailure();
+      });
     });
 
     await t.test('dependency completion releases one job, missing dependencies and cancellations stay blocked', async () => {

@@ -47,7 +47,6 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   if (project.identityStatus !== "confirmed" && !(await currentStaff())) notFound();
   if (project.redirectedTo) redirect(href(`/projects/${encodeURIComponent(project.redirectedTo)}`, lang, { from: one(query.from), tab: one(query.tab), part: one(query.part) }));
   const [materials, gallery, neighborhood] = await Promise.all([loadMaterials(project.materialIds, project.report.report?.id), projectGallery(project), readProjectNeighborhood(project.id)]);
-  const evidence = evidenceViews(materials, lang);
   const partId = one(query.part);
   const selectedPart = project.parts.find(part => part.id === partId);
   if (partId && !selectedPart) notFound();
@@ -56,6 +55,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   const catalogueHref = catalogueLocation(from) ?? href("/", lang, project.cityId ? { regionId: project.cityId } : {});
   const path = `/projects/${encodeURIComponent(project.id)}`;
   const projectHref = href(path, lang, { ...(from ? { from: catalogueHref } : {}), ...(partId ? { part: partId } : {}) });
+  const evidence = evidenceViews(materials, lang, undefined, projectHref);
   const report = project.report.report;
   const reportHref = report ? href(`/reports/${encodeURIComponent(report.id)}`, lang, { from: projectHref }) : "#report";
   const geometries = [...project.geometries, ...project.parts.flatMap(part => part.geometries)].filter((item, index, all) => all.findIndex(other => other.id === item.id) === index).map(mapGeometryView);
@@ -64,8 +64,8 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   const scopedMaterials = selectedPart ? currentMaterials.filter(material => materialIds.has(material.id) || material.links.some(link => link.subject.id === project.id && (!link.partIds.length || link.partIds.includes(selectedPart.id)))) : currentMaterials;
   const historyHref = href(path, lang, { tab: "history", ...(from ? { from: catalogueHref } : {}), ...(partId ? { part: partId } : {}) });
   const projectFindingIds = new Set(report?.body.findings.filter(finding => (finding.projectId ?? (finding.subject.type === "project" ? finding.subject.id : null)) === project.id).map(finding => finding.id));
-  const timelineEvidence = [...(report ? (await reportView(report, materials, lang, partId || undefined)).findings.filter(finding => projectFindingIds.has(finding.id)).flatMap(finding => finding.evidence) : []), ...evidence];
-  const events = timelineViews(project.timeline, lang, materials).map((event, index) => {
+  const timelineEvidence = [...(report ? (await reportView(report, materials, lang, partId || undefined, projectHref)).findings.filter(finding => projectFindingIds.has(finding.id)).flatMap(finding => finding.evidence) : []), ...evidence];
+  const events = timelineViews(project.timeline, lang, materials, projectHref).map((event, index) => {
     const stored = project.timeline[index]!;
     return { ...event, year: (stored.eventDate.value ?? stored.publishedAt)?.slice(0, 4) ?? (lang === "kz" ? "Күні белгісіз" : "Дата не установлена"),
       kind: stored.kind, partIds: stored.partIds, scope: stored.partIds.map(id => project.parts.find(part => part.id === id)?.name ?? t.notEstablished).join(", "),
@@ -78,7 +78,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   ] : [];
   return <main id="main" className="project-page" lang={lang === "kz" ? "kk" : "ru"}>
     <BackLink to={catalogueHref}>{t.catalogue}</BackLink>
-    <div className="page-heading"><div><h1>{project.name}</h1><div className="page-meta"><span>{project.address || project.city}</span>{project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang)}>{project.companyName} →</Link> : project.companyName && <span>{project.companyName}</span>}{project.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div>{project.identityStatus === "confirmed" && <CompareToggle id={project.id} name={project.name} lang={lang} />}</div>
+    <div className="page-heading"><div><h1>{project.name}</h1><div className="page-meta"><span>{project.address || project.city}</span>{project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName} →</Link> : project.companyName && <span>{project.companyName}</span>}{project.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div>{project.identityStatus === "confirmed" && <CompareToggle id={project.id} name={project.name} lang={lang} />}</div>
     <div className="project-hero"><ImageGallery projectId={project.id} name={project.name} initial={gallery} lang={lang} /><aside className="project-summary-card">
       {displayStage !== "unknown" && displayStage !== "commissioned" && <Badge>{label(displayStage, lang)}</Badge>}
       <Badge>{displayStage === "commissioned" ? (lang === "kz" ? "Пайдалануға берілген" : "Сдан") : (lang === "kz" ? "Пайдалануға берілмеген" : "Не сдан")}</Badge>
@@ -89,7 +89,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
     <ProjectContentTabs initialTab={one(query.tab)} parts={parts} scopeLabel={t.scope} lang={lang} projectHref={projectHref} tabs={[
       { id: "overview", label: lang === "kz" ? "Шолу" : "Обзор", content: <>
         <div className="project-content-grid"><div><StoredReport state={project.report} materials={materials} partId={partId || undefined} lang={lang} from={projectHref} title={lang === "kz" ? "Жоба туралы не белгілі" : "Что известно о проекте"} /></div>
-          <aside className="project-facts"><Metadata rows={[{ label: t.stage, value: label(selectedPart?.stage ?? project.stage, lang) }, ...(project.parts.length ? [{ label: t.blocks, value: selectedPart?.name ?? project.parts.map(part => part.name).join(", ") }] : []), { label: t.company, value: project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang)}>{project.companyName}</Link> : project.companyName || t.notEstablished }, { label: t.availability, value: label(project.dataAvailability, lang) }]} />{project.description && <p className="muted">{project.description}</p>}{project.formerNames.length > 0 && <p className="muted">{t.aliases}: {project.formerNames.join(", ")}</p>}{project.risk && <details className="map-geometry-details"><summary>{t.factors}</summary>{project.risk.factors.map(factor => <article key={factor.code} className="finding"><p className="eyebrow">{factor.code} — {label(factor.state, lang)}</p><p>{factor.explanation}</p><EvidenceList items={evidence.filter(item => factor.evidenceIds.includes(item.id))} title={t.evidence} /></article>)}<small>{t.version}: {project.risk.rulesVersion}</small></details>}</aside>
+          <aside className="project-facts"><Metadata rows={[{ label: t.stage, value: label(selectedPart?.stage ?? project.stage, lang) }, ...(project.parts.length ? [{ label: t.blocks, value: selectedPart?.name ?? project.parts.map(part => part.name).join(", ") }] : []), { label: t.company, value: project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName}</Link> : project.companyName || t.notEstablished }, { label: t.availability, value: label(project.dataAvailability, lang) }]} />{project.description && <p className="muted">{project.description}</p>}{project.formerNames.length > 0 && <p className="muted">{t.aliases}: {project.formerNames.join(", ")}</p>}{project.risk && <details className="map-geometry-details"><summary>{t.factors}</summary>{project.risk.factors.map(factor => <article key={factor.code} className="finding"><p className="eyebrow">{factor.code} — {label(factor.state, lang)}</p><p>{factor.explanation}</p><EvidenceList items={evidence.filter(item => factor.evidenceIds.includes(item.id))} title={t.evidence} /></article>)}<small>{t.version}: {project.risk.rulesVersion}</small></details>}</aside>
         </div>
         <section className="panel" data-reveal><h2>{lang === "kz" ? "Соңғы өзгерістер" : "Последние изменения"}</h2><Timeline items={scopedEvents.slice(0, 3)} labels={t} /><Link href={historyHref} scroll={false}>{lang === "kz" ? "Жобаның толық тарихы" : "Вся история проекта"} →</Link></section>
       </> },
@@ -99,7 +99,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
       </> },
       { id: "construction", label: lang === "kz" ? "Құрылыс барысы" : "Ход строительства", content: <section id="construction" className="panel" data-reveal><h2>{lang === "kz" ? "Мерзімдер" : "Сроки"}</h2><Deadlines items={selectedPart?.deadlines ?? project.deadlines} evidence={evidence} lang={lang} prefix="project-deadline" /></section> },
       { id: "history", label: t.timeline, content: <section id="history"><h2>{lang === "kz" ? "Жоба тарихы" : "История проекта"}</h2><ProjectTimeline items={scopedEvents} parts={selectedPart ? [selectedPart] : project.parts} lang={lang} reportHref={report ? href(`/reports/${encodeURIComponent(report.id)}`, lang, { from: historyHref }) : undefined} /></section> },
-      { id: "company", label: t.company, content: <section id="participants"><h2>{project.companyName || t.company}</h2>{project.companyId && <p><Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang)}>{lang === "kz" ? "Компания профилі" : "Профиль компании"} →</Link></p>}<ProjectDetails project={selectedPart ? { ...project, parts: [selectedPart] } : project} evidence={evidence} lang={lang} /></section> },
+      { id: "company", label: t.company, content: <section id="participants"><h2>{project.companyName || t.company}</h2>{project.companyId && <p><Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{lang === "kz" ? "Компания профилі" : "Профиль компании"} →</Link></p>}<ProjectDetails project={selectedPart ? { ...project, parts: [selectedPart] } : project} evidence={evidence} lang={lang} /></section> },
       { id: "neighborhood", label: lang === "kz" ? "Аудан" : "Район", content: <ProjectNeighborhood items={[{ id: project.id, name: project.name, point: project.point, image: gallery.items.find(item => item.imageUrl)?.imageUrl, score: project.score, zone: project.zone, unknownCount: project.unknownCount, geometries }]} data={neighborhood} lang={lang} styleUrl={externalUrl(process.env.MAP_STYLE_URL) ?? undefined} /> },
     ]} />
   </main>;

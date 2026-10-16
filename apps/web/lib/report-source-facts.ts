@@ -3,6 +3,7 @@ import type { SourceFact } from "../../../packages/analysis-contracts/src/types"
 import { isReportFactKey, localizedStructuredRows, structuredFactGroupTitle, structuredFactLabel } from "../../../packages/analysis-contracts/src/structured-facts";
 import { href, type Language } from "./i18n";
 import { structuredMaterialFactValue } from "./structured-material";
+import { documentReturnLocation } from "./catalogue-location";
 
 export interface ReportSourceFactView {
   id: string;
@@ -14,7 +15,7 @@ export interface ReportSourceFactView {
 }
 
 /** Display the saved machine snapshot, not reparsed current data or a model's selected prose. */
-export function reportSourceFactViews(report: ReportVersion, materials: readonly Material[], lang: Language, partId?: string): ReportSourceFactView[] {
+export function reportSourceFactViews(report: ReportVersion, materials: readonly Material[], lang: Language, partId?: string, from?: string): ReportSourceFactView[] {
   const language = lang === "kz" ? "kk" : "ru";
   const groups = new Map<string, { view: ReportSourceFactView; facts: Map<string, SourceFact[]> }>();
   for (const fact of report.body.sourceFacts ?? []) {
@@ -33,7 +34,7 @@ export function reportSourceFactViews(report: ReportVersion, materials: readonly
     let group = groups.get(id);
     if (!group) {
       group = { view: { id, title: version.title || material.title, publisher: material.sourceName, version: version.version,
-        href: href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, report: report.id }), sections: [] }, facts: new Map() };
+        href: href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, report: report.id, from: documentReturnLocation(from ?? "", `/materials/${encodeURIComponent(material.id)}`) ?? undefined }), sections: [] }, facts: new Map() };
       groups.set(id, group);
     }
     const sectionId = JSON.stringify([fact.group.kind, fact.group.index]);

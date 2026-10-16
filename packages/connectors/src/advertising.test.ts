@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createAdvertisingAdapter } from "./adapters/browser.js";
 import { parseGoogleCreativePayload } from "./playwright.js";
+import { advertisementCreativeImageIdentity } from "./advertising-image-identity.js";
 import { prepareIdentityInput, validateIdentityDecision } from "../../../apps/analysis/src/identity.js";
 import type { BrowserAdvertisement, BrowserCaptureResult, ConnectorContext, HttpClient, HttpRequestOptions, SourceAccess, SourceTarget } from "./types.js";
 
@@ -64,6 +65,21 @@ test("the actual Kazakhstan filter and unchanged selected search are mandatory",
   }
   const changedSearch = await createAdvertisingAdapter("meta-ads").discover({ query: "Сынақ" }, permittedContext("meta-ads", { finalUrl: "https://www.facebook.com/ads/library/?country=KZ&q=Другое" }));
   assert.equal(changedSearch.access.status, "error");
+});
+
+test("Meta native creative refresh ignores inherited keyword defaults without weakening explicit search or country proof", async () => {
+  const adapter = createAdvertisingAdapter("meta-ads");
+  const url = "https://www.facebook.com/ads/library/?id=123456&country=KZ";
+  const context = permittedContext("meta-ads");
+  context.confirmedAdvertiserIds = [];
+  const result = await adapter.discover({ url, query: "Сынақ" }, context);
+  assert.equal(result.access.status, "available");
+  assert.equal(result.records[0]?.externalId, "123456");
+  const normalized = await adapter.normalize(await adapter.fetch(result.records[0]!, context), context);
+  assert.equal(normalized.text, advertisement("meta-ads").creativeText);
+  assert.equal(normalized.metadata.identityVerification, "candidate");
+  assert.equal((await adapter.discover({ url: `${url}&q=Другое`, query: "Сынақ" }, context)).access.status, "error");
+  assert.equal((await adapter.discover({ url, query: "Сынақ" }, permittedContext("meta-ads", { verifiedFilters: {} }))).access.status, "needs_user_action");
 });
 
 test("blocked access and unrecognized pages never become successful zero-ad collections", async () => {
@@ -433,8 +449,11 @@ test("account metadata never becomes creative text or source passages for projec
     context.permissions!.aiUse = true;
     const adapter = createAdvertisingAdapter(source);
     const discovered = await adapter.discover({ ...(source === "google-ads" ? { domain: "example.com" } : { query: "Сынақ" }), target, limit: 1 }, context);
+    discovered.records[0]!.title = cardText;
     const normalized = await adapter.normalize(await adapter.fetch(discovered.records[0]!, context), context);
     assert.equal(normalized.text, "");
+    assert.doesNotMatch(normalized.title, /Рекламодатель|Астана|Данные рекламного аккаунта/);
+    assert.ok(normalized.title.endsWith(ad.id));
     assert.equal(normalized.pages[0]!.text, "");
     assert.deepEqual(normalized.pages[0]!.fragments, []);
     assert.equal(normalized.metadata.cardText, cardText);
@@ -505,4 +524,48 @@ test("a supplied creative body must occur in the captured native card, not an un
   const result = await createAdvertisingAdapter("meta-ads").discover({ query: "Сынақ" }, permittedContext("meta-ads", { records: [ad] }));
   assert.equal(result.access.status, "error");
   assert.deepEqual(result.records, []);
+});
+
+test("native creative images change ad versions, while refreshes preserve both identity and fresh capture provenance", async () => {
+  const adapter = createAdvertisingAdapter("meta-ads");
+  const file = "/v/t39.35426-6/812132894_4546929872211288_6593756082276322287_n.jpg";
+  const firstUrl = `https://scontent.fala5-2.fna.fbcdn.net${file}?stp=dst-jpg_s600x600_tt6&oh=old-signature&oe=old-expiry&_nc_gid=first-session&_nc_ht=scontent.fala5-2.fna.fbcdn.net`;
+  const refreshedUrl = `https://scontent.fala5-1.fna.fbcdn.net${file}?stp=dst-jpg_s600x600_tt6&oh=new-signature&oe=new-expiry&_nc_gid=next-session&_nc_ht=scontent.fala5-1.fna.fbcdn.net`;
+  const normalizeImage = async (url: string) => {
+    const ad = advertisement("meta-ads");
+    const html = `<article data-saq-advertisement-id="${ad.id}">Library ID: ${ad.id}<div data-testid="ad-library-dynamic-content-container">Sponsored<div>${ad.creativeText}</div><img src="${url.replace(/&/g, "&amp;")}" width="600" height="600"></div></article>`;
+    const context = permittedContext("meta-ads", { html });
+    const discovered = await adapter.discover({ query: "Сынақ" }, context);
+    return adapter.normalize(await adapter.fetch(discovered.records[0]!, context), context);
+  };
+  const first = await normalizeImage(firstUrl);
+  const refreshed = await normalizeImage(refreshedUrl);
+  const changed = await normalizeImage(refreshedUrl.replace("812132894_", "812132895_"));
+  const transformed = await normalizeImage(refreshedUrl.replace("s600x600", "s1200x1200"));
+  assert.equal(first.parserVersion, "advertising-7");
+  assert.equal(first.imageCandidates?.length, 1);
+  assert.notEqual(first.rawHash, refreshed.rawHash);
+  assert.equal(first.significantHash, refreshed.significantHash);
+  assert.deepEqual(first.metadata.creativeImageIdentities, refreshed.metadata.creativeImageIdentities);
+  assert.notEqual(first.significantHash, changed.significantHash);
+  assert.notEqual(first.significantHash, transformed.significantHash);
+  assert.notDeepEqual(first.metadata.creativeImageIdentities, changed.metadata.creativeImageIdentities);
+  assert.equal(refreshed.imageCandidates![0]!.url, refreshedUrl);
+  assert.match(first.imageCandidates![0]!.provenance.locator, new RegExp(`capture-sha256:${first.rawHash}:`));
+  assert.match(refreshed.imageCandidates![0]!.provenance.locator, new RegExp(`capture-sha256:${refreshed.rawHash}:`));
+  assert.equal(refreshed.metadata.publicDisplayPermitted, false);
+});
+
+test("native image identity never folds query-addressed proxies or unknown resource variants", () => {
+  const file = "https://scontent.fala5-2.fna.fbcdn.net/v/t39.35426-6/812132894_4546929872211288_6593756082276322287_n.jpg";
+  for (const [source, first, second] of [
+    ["meta-ads", `${file}?unknown=one&oh=first`, `${file}?unknown=two&oh=second`],
+    ["meta-ads", `${file}?stp=one&oh=first`, `${file}?stp=two&oh=second`],
+    ["meta-ads", `${file}?oh=one&oh=two`, `${file}?oh=three&oh=four`],
+    ["meta-ads", "https://scontent.fala5-2.fna.fbcdn.net/safe_image.php?url=https%3A%2F%2Fexample.com%2Fone.jpg&oh=first", "https://scontent.fala5-2.fna.fbcdn.net/safe_image.php?url=https%3A%2F%2Fexample.com%2Ftwo.jpg&oh=second"],
+    ["meta-ads", "https://scontent.fala5-2.fna.fbcdn.net/image.jpg?id=one", "https://scontent.fala5-2.fna.fbcdn.net/image.jpg?id=two"],
+    ["google-ads", "https://tpc.googlesyndication.com/archive/simgad/123?variant=one", "https://tpc.googlesyndication.com/archive/simgad/123?variant=two"],
+  ] as const) {
+    assert.notEqual(advertisementCreativeImageIdentity(source, first), advertisementCreativeImageIdentity(source, second));
+  }
 });

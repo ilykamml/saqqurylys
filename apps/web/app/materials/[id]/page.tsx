@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getCompany, getMaterial, getProject, getReport, listAcceptedProjectImages, type AcceptedProjectImage } from "@saq/db";
+import { getCompany, getMaterial, getProject, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, type AcceptedProjectImage } from "@saq/db";
 import { Badge, Metadata, Panel, Timeline } from "@saq/ui";
 import { StoredReport } from "../../../components/stored-report";
 import { SourceReader } from "../../../components/source-reader";
@@ -51,7 +51,7 @@ async function materialImages(projectIds: string[], sourceUrls: string[]): Promi
 export default async function MaterialPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const lang = language(query.lang); const t = dictionary(lang); const versionId = one(query.version);
-  const from = documentReturnLocation(one(query.from));
+  const from = documentReturnLocation(one(query.from), `/materials/${encodeURIComponent(id)}`);
   const catalogueFrom = catalogueOrigin(from ?? "");
   const material = await getMaterial(id); if (!material) notFound();
   const version = material.versions.find(item => item.id === (versionId || material.currentVersionId) || (versionId && item.sourceVersionId === versionId));
@@ -81,8 +81,11 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const publicFragments = publicText ? version?.fragments.filter(fragment => fragment.public) ?? [] : [];
   const hasPublicPublicationText = publicText && Boolean(version && (publicFragments.some(fragment => fragment.text.trim()) || version.text.trim()));
   const description = publicText ? saleListing?.description : null;
-  const images = (isListing || material.kind === "advertisement") && !material.synthetic && material.dataset === "production"
+  const images = isListing && !material.synthetic && material.dataset === "production"
     ? await materialImages([...new Set(related.filter(item => item.link.confirmed && item.link.subject.type === "project").map(item => item.link.subject.id))], [original, saleListing?.sourceUrl].filter((url): url is string => Boolean(url)))
+    : [];
+  const advertisementImages = material.kind === "advertisement" && !isListing && version && !material.synthetic && material.dataset === "production"
+    ? await listMaterialAdvertisementImages(material.id, version.id)
     : [];
   const dateSources = [...new Set([version?.publishedAt, version?.sourceCreatedAt].flatMap(value => value?.value ? [...value.provenance.matchAll(/https?:\/\/[^\s,<>"]+/g)].map(match => externalUrl(match[0])).filter((url): url is string => Boolean(url)) : []))].filter(url => url !== original);
   const contexts = materialContextViews(material, version?.id, lang);
@@ -111,9 +114,10 @@ export default async function MaterialPage({ params, searchParams }: { params: P
         : (lang === "kz" ? "Бұл нұсқаның ашық деректерінде мәтін немесе дәйексөз жоқ." : "В публичных данных этой версии нет текста или цитаты.");
   const imageFigures = images.map(image => <figure key={image.id}><img src={image.imageUrl!} alt={version?.title ?? material.title} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} />{image.origins.filter(origin => origin.sourceUrl && [original, saleListing?.sourceUrl].includes(origin.sourceUrl)).map((origin, index) => <figcaption key={`${origin.sourceId}-${index}`}><a href={origin.sourceUrl!} target="_blank" rel="noreferrer">{origin.sourceName} ↗</a></figcaption>)}</figure>);
   return <main id="main" className="source-page" lang={lang === "kz" ? "kk" : "ru"}>
-    <MaterialReturnLink fallback={from ?? reportHref ?? href("/", lang)} lang={lang}>{reportHref ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт") : t.catalogue}</MaterialReturnLink>
+    <MaterialReturnLink fallback={from ?? (contextReport ? href(`/reports/${encodeURIComponent(contextReport.id)}`, lang) : href("/", lang))} lang={lang}>{reportHref ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт") : t.catalogue}</MaterialReturnLink>
     <div className="page-heading source-heading"><div><h1>{attribution?.title ?? version?.title ?? material.title}</h1><div className="page-meta"><span>{isListing ? `${lang === "kz" ? "Жинау көзі" : "Источник сбора"}: ${material.sourceName}` : attribution?.publisher ?? material.sourceName}</span><span>{isListing ? (lang === "kz" ? "Хабарландыру" : "Объявление") : label(material.kind, lang)}</span>{version && <span>{t.version} {version.version}</span>}{material.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div><div className="actions">{fileHref && <a className="button secondary" href={fileHref}>{lang === "kz" ? "Түпнұсқаны жүктеу" : "Скачать оригинал"}</a>}{original && <a className="button secondary" href={original} target="_blank" rel="noreferrer">{t.original} ↗</a>}</div></div>
     {material.versions.length > 1 && <nav className="part-switch" aria-label={t.versions}>{material.versions.map(item => <Link replace key={item.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: item.id, ...(from ? { from } : {}), ...(contextReport?.inputVersionIds.includes(item.sourceVersionId) ? { report: contextReport.id } : {}) })} aria-current={item.id === version?.id ? "page" : undefined}>{t.version} {item.version} — {date(item.fetchedAt, lang)}</Link>)}</nav>}
+    {advertisementImages.length > 0 && <section aria-label={lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}><h2>{lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}</h2>{advertisementImages.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${lang === "kz" ? "Жарнамалық креатив" : "Рекламный креатив"}: ${material.sourceName}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /><figcaption>{material.sourceName}</figcaption></figure>)}</section>}
     {isStructured ? <div className="source-layout"><div>
       {publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
       {imageFigures}
@@ -132,6 +136,6 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     {contexts.map(context => <Panel key={context.title} title={context.title}><Metadata rows={context.rows} />{context.note && <p className="muted">{context.note}</p>}</Panel>)}
     {!!related.length && <Panel title={t.related}>{related.map(({ link, name, scope }) => <article className="finding" key={link.id}><h3><Link href={href(`/${link.subject.type === "company" ? "companies" : link.subject.type === "material" ? "materials" : "projects"}/${encodeURIComponent(link.subject.id)}`, lang, link.subject.type === "project" && catalogueFrom ? { from: catalogueFrom } : link.subject.type === "material" ? { from: materialHref } : {})}>{name} →</Link></h3><Metadata rows={[...(scope ? [{ label: t.scope, value: scope }] : []), { label: t.state, value: label(link.confirmed ? "confirmed" : "unverified", lang) }, ...(link.validFrom || link.validTo ? [{ label: t.period, value: `${link.validFrom ? date(link.validFrom, lang) : t.notEstablished} — ${link.validTo ? date(link.validTo, lang) : t.notEstablished}` }] : [])]} /></article>)}</Panel>}
     {(material.originalPublicationId || material.repostIds.length > 0) && <Panel title={t.attribution}>{material.originalPublicationId && <p>{t.original}: <Link href={href(`/materials/${encodeURIComponent(material.originalPublicationId)}`, lang, { from: materialHref })}>{material.originalPublicationId}</Link></p>}{material.repostIds.length > 0 && <ul>{material.repostIds.map(repost => <li key={repost}><Link href={href(`/materials/${encodeURIComponent(repost)}`, lang, { from: materialHref })}>{repost}</Link></li>)}</ul>}</Panel>}
-    {!!material.timeline.length && <Panel title={t.timeline}><Timeline items={timelineViews(material.timeline, lang, materials)} labels={t} /></Panel>}{selectedReport ? <StoredReport state={material.report} selected={selectedReport} materials={materials} lang={lang} from={materialHref} /> : <Panel title={lang === "kz" ? "Материал бойынша есеп" : "Отчёт по материалу"}><p className="muted">{t.noReport}</p>{material.report.status !== "missing" && <p>{t.state}: {label(material.report.status, lang)}</p>}</Panel>}
+    {!!material.timeline.length && <Panel title={t.timeline}><Timeline items={timelineViews(material.timeline, lang, materials, materialHref)} labels={t} /></Panel>}{selectedReport ? <StoredReport state={material.report} selected={selectedReport} materials={materials} lang={lang} from={materialHref} /> : <Panel title={lang === "kz" ? "Материал бойынша есеп" : "Отчёт по материалу"}><p className="muted">{t.noReport}</p>{material.report.status !== "missing" && <p>{t.state}: {label(material.report.status, lang)}</p>}</Panel>}
   </main>;
 }

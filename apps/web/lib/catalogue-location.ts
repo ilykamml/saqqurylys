@@ -9,13 +9,20 @@ export function catalogueLocation(value: string): string | null {
   } catch { return null; }
 }
 
-/** Only local document pages can be restored through a material or report return link. */
-export function documentReturnLocation(value: string): string | null {
-  if (!value.startsWith("/") || value.includes("\\")) return null;
-  try {
-    const url = new URL(value, localOrigin);
-    return url.origin === localOrigin && /^\/(?:projects|reports|companies|materials)\/[^/]+$/.test(url.pathname) ? `${url.pathname}${url.search}${url.hash}` : null;
-  } catch { return null; }
+/** Restore only the local catalogue or document pages, skipping same-document version hops. */
+export function documentReturnLocation(value: string, excludedPath?: string): string | null {
+  let current = value;
+  for (;;) {
+    if (!current.startsWith("/") || current.includes("\\")) return null;
+    try {
+      const url = new URL(current, localOrigin);
+      if (url.origin !== localOrigin || url.pathname !== "/" && !/^\/(?:projects|reports|companies|materials)\/[^/]+$/.test(url.pathname)) return null;
+      if (url.pathname !== excludedPath) return `${url.pathname}${url.search}${url.hash}`;
+      const from = url.searchParams.get("from");
+      if (!from || from === current) return null;
+      current = from;
+    } catch { return null; }
+  }
 }
 
 /** Follow the explicit document return chain without retaining a global last-used catalogue. */

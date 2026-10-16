@@ -209,13 +209,14 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         if (urlDomain && !context.confirmedDomains?.some((confirmed) => advertiserDomain(confirmed) === advertiserDomain(urlDomain))) {
           return failedDiscovery(sourceAccess("needs_configuration", "Домен поиска не подтвержден в confirmedDomains."), coverage);
         }
-        if ((selectedAdvertiser && urlAdvertiser !== selectedAdvertiser) || (domain && advertiserDomain(urlDomain ?? "") !== advertiserDomain(domain)) || (meta && input.query !== undefined && url.searchParams.get("q") !== input.query.trim())) throw new Error("URL не совпадает с выбранным поиском, рекламодателем или доменом.");
+        // A native creative URL refresh is not a keyword search; inherited target keywords do not add a missing q filter.
+        if ((selectedAdvertiser && urlAdvertiser !== selectedAdvertiser) || (domain && advertiserDomain(urlDomain ?? "") !== advertiserDomain(domain)) || (meta && input.query !== undefined && (!url.searchParams.has("id") || url.searchParams.has("q")) && url.searchParams.get("q") !== input.query.trim())) throw new Error("URL не совпадает с выбранным поиском, рекламодателем или доменом.");
         if (meta ? !urlAdvertiser && !url.searchParams.get("q")?.trim() && !url.searchParams.get("id") : !urlAdvertiser && !urlDomain && !advertiserQuery) {
           return failedDiscovery(sourceAccess("needs_configuration", "Нужен конкретный поиск, домен или рекламодатель, а не общая страница библиотеки."), coverage);
         }
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Недопустимый рекламный URL."), coverage); }
       if (!meta && url.pathname === "/" && (context.http || !context.browser)) {
-        return discoverGoogleAdvertisements({ ...input, query: advertiserQuery, domain: url.searchParams.get("domain") ?? undefined }, context);
+        return discoverGoogleAdvertisements({ ...input, domain: url.searchParams.get("domain") ?? undefined }, context);
       }
       if (!context.browser) return failedDiscovery(sourceAccess("needs_configuration", "Не настроен отдельный разрешенный браузер.", { action: `Установить отдельный Chromium и подключить createPlaywrightBrowserBridge; для диагностической команды задать CONNECTOR_BROWSER=true. ${accessInstructions}` }), coverage);
       if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
@@ -357,7 +358,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         destinations: [...advertisement.destinationUrls].sort(), firstShownAt: advertisement.firstShownAt ?? null, lastShownAt: advertisement.lastShownAt ?? null,
         dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), creativeImageIdentities, ...(apiAd ? { apiFields: apiAd } : {}) };
       const target = sourceTargetFromRecord(fetched.record);
-      return { sourceId: id, externalId: advertisement.id, url: advertisement.url, title: fetched.record.title ?? `${meta ? "Meta Ads Library" : "Google Ads Transparency"} — объявление ${advertisement.id}`,
+      return { sourceId: id, externalId: advertisement.id, url: advertisement.url, title: `${meta ? "Meta Ads Library" : "Google Ads Transparency"} — объявление ${advertisement.id}`,
         kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "advertising-7", text,
         pages: [{ number: 1, text, fragments: text ? [{ text, start: 0, end: text.length, locator: advertisement.provenance.locator }] : [] }],
         extractionStatus: text ? "ready" : "partial", dates, participants: extractedFacts.participants, geometries: [], provenance: [advertisement.provenance],

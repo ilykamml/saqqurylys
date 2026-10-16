@@ -598,8 +598,9 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
               const png = await creative.screenshot({ type: "png", animations: "disabled", timeout: 8_000 });
               if (png.length > 2 * 1024 * 1024) throw new Error("Creative PNG exceeds 2 MiB");
               const languages = options.ocrLanguages ?? "rus+kaz+eng";
+              const pendingOcr = recognizeAdvertisementImage(png, { languages, executablePath: options.ocrExecutablePath, signal });
               visualSnapshot = { mediaType: "image/png", base64: png.toString("base64"), ocrText: "", languages };
-              const ocrText = await recognizeAdvertisementImage(png, { languages, executablePath: options.ocrExecutablePath, signal });
+              const ocrText = await pendingOcr;
               visualSnapshot.ocrText = ocrText;
               if (ocrText) {
                 for (const record of captured.records) {

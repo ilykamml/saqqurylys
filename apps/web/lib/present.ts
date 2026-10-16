@@ -5,6 +5,7 @@ import type { CatalogueItemView, EvidenceView, FindingView, MapGeometryView, Rep
 import { date, dictionary, href, label, type Language } from "./i18n";
 import { isStructuredMaterial } from "./structured-material";
 import { MAX_ARTICLE_QUOTATION_CHARACTERS } from "../../../packages/analysis-contracts/src/types";
+import { documentReturnLocation } from "./catalogue-location";
 
 export function externalUrl(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -37,9 +38,11 @@ export async function loadMaterials(ids: string[], reportId?: string): Promise<M
   const combined = [...results.filter((item): item is Material => item !== null), ...reportMaterials];
   return combined.filter((item, index) => combined.findIndex(other => other.id === item.id) === index);
 }
-export function evidenceViews(materials: Material[], lang: Language, reportId?: string): EvidenceView[] {
+export function evidenceViews(materials: Material[], lang: Language, reportId?: string, from?: string): EvidenceView[] {
   return materials.flatMap(material => material.rights === "public" ? material.versions.flatMap(version => {
     const structured = isStructuredMaterial(material, version);
+    const path = `/materials/${encodeURIComponent(material.id)}`;
+    const returnFrom = documentReturnLocation(from ?? "", path);
     return version.fragments.filter(fragment => fragment.public).map(fragment => ({
       id: fragment.id, quote: structured || fragment.text.length > MAX_ARTICLE_QUOTATION_CHARACTERS ? "" : fragment.text, title: fragment.attribution?.title || version.title || material.title,
       publisher: fragment.attribution?.publisher ?? material.sourceName,
@@ -47,11 +50,11 @@ export function evidenceViews(materials: Material[], lang: Language, reportId?: 
       authors: fragment.attribution?.authors,
       locator: structured ? (lang === "kz" ? "Дереккөз мәліметтері" : "Сведения из источника") : version.contentType.split(";")[0].trim() === "application/pdf" && fragment.page ? `${dictionary(lang).page} ${fragment.page}` : material.kind === "news" || version.metadata?.publicTextOnly === true ? (lang === "kz" ? "Жарияланымнан дәйексөз" : "Цитата из публикации") : (lang === "kz" ? "Дереккөзден үзінді" : "Фрагмент источника"),
       version: `${dictionary(lang).version} ${version.version}`,
-      href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, ...(reportId ? { report: reportId } : {}) })}#fragment-${encodeURIComponent(fragment.id)}`,
+      href: `${href(path, lang, { version: version.id, ...(reportId ? { report: reportId } : {}), ...(returnFrom ? { from: returnFrom } : {}) })}#fragment-${encodeURIComponent(fragment.id)}`,
     }));
   }) : []);
 }
-export function timelineViews(events: TimelineEvent[], lang: Language, materials?: Material[]): TimelineView[] {
+export function timelineViews(events: TimelineEvent[], lang: Language, materials?: Material[], from?: string): TimelineView[] {
   const t = dictionary(lang);
   return events.map(event => {
     let publication: SourcedDate | undefined;
@@ -63,7 +66,10 @@ export function timelineViews(events: TimelineEvent[], lang: Language, materials
       published: event.publishedAt ? publication ? sourcedDate(publication, lang) : date(event.publishedAt, lang) : "",
       observed: event.observedAt ? date(event.observedAt, lang) : "", scope: event.partIds.join(", "), outcome: events.find(other => other.resolvesEventId === event.id)?.id ?? null,
       court: event.court ? [event.court.caseNumber, label(event.court.role, lang), event.court.instance, event.court.subject, `${t.outcome}: ${event.court.outcome ?? t.notEstablished}`, `${t.state}: ${event.court.effective === null ? t.notEstablished : label(event.court.effective ? "effective" : "not_effective", lang)}`].join("\n") : null,
-      links: event.materialIds.map(id => ({ href: href(`/materials/${encodeURIComponent(id)}`, lang), label: `${t.material}: ${id}` })),
+      links: event.materialIds.map(id => {
+        const path = `/materials/${encodeURIComponent(id)}`;
+        return { href: href(path, lang, { from: documentReturnLocation(from ?? "", path) ?? undefined }), label: `${t.material}: ${id}` };
+      }),
     };
   });
 }
@@ -100,8 +106,8 @@ export function projectTimelineSources(event: TimelineEvent, materials: Material
     };
   });
 }
-export async function reportView(report: ReportVersion, materials: Material[], lang: Language, partId?: string): Promise<ReportView & { unknownGroups: { texts: string[]; findingIds: string[]; findings: FindingView[] }[] }> {
-  const evidence = evidenceViews(materials, lang, report.id);
+export async function reportView(report: ReportVersion, materials: Material[], lang: Language, partId?: string, from?: string): Promise<ReportView & { unknownGroups: { texts: string[]; findingIds: string[]; findings: FindingView[] }[] }> {
+  const evidence = evidenceViews(materials, lang, report.id, from);
   const snapshot = report.body.projectSnapshot;
   const scopedFindings = partId ? report.body.findings.filter(finding => !finding.partIds.length || finding.partIds.includes(partId)) : report.body.findings;
   const projectIds = [...new Set(scopedFindings.flatMap(finding => finding.projectId && finding.projectId !== snapshot?.id ? [finding.projectId] : []))];
@@ -137,7 +143,8 @@ export async function reportView(report: ReportVersion, materials: Material[], l
   }), laws: finding.lawReferences.map(law => {
     const material = materials.find(item => item.versions.some(version => version.id === law.lawVersionId || version.sourceVersionId === law.lawVersionId));
     const version = material?.versions.find(item => item.id === law.lawVersionId || item.sourceVersionId === law.lawVersionId);
-    return { label: version ? `${version.title || material?.title}, ${dictionary(lang).version} ${version.version}` : dictionary(lang).applicableLaw, quote: law.quote, href: material && version ? href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id }) : href(`/laws/${encodeURIComponent(law.chunkId ?? law.lawVersionId)}`, lang) };
+    const materialPath = material ? `/materials/${encodeURIComponent(material.id)}` : null;
+    return { label: version ? `${version.title || material?.title}, ${dictionary(lang).version} ${version.version}` : dictionary(lang).applicableLaw, quote: law.quote, href: materialPath && version ? href(materialPath, lang, { version: version.id, from: documentReturnLocation(from ?? "", materialPath) ?? undefined }) : href(`/laws/${encodeURIComponent(law.chunkId ?? law.lawVersionId)}`, lang) };
   }) }));
   const unknownGroups: { texts: string[]; findingIds: string[]; findings: FindingView[] }[] = [];
   for (const statement of unknowns) {
@@ -152,7 +159,7 @@ export async function reportView(report: ReportVersion, materials: Material[], l
   return {
     summary: report.body.summary, strengths: report.body.strengths, concerns: report.body.concerns, unknowns: unknowns.map(statement => statement.text), contradictions: report.body.contradictions, changes: report.body.changes_since_previous,
     findings, unknownGroups,
-    timeline: timelineViews(report.body.timeline, lang, materials).map((event, index) => ({ ...event, scope: report.body.timeline[index]!.partIds.map(id => snapshot?.parts.find(part => part.id === id)?.name ?? dictionary(lang).notEstablished).join(", "), links: event.links.map((link, materialIndex) => ({ ...link, label: materials.find(material => material.id === report.body.timeline[index]!.materialIds[materialIndex])?.title ?? dictionary(lang).material })) })),
+    timeline: timelineViews(report.body.timeline, lang, materials, from).map((event, index) => ({ ...event, scope: report.body.timeline[index]!.partIds.map(id => snapshot?.parts.find(part => part.id === id)?.name ?? dictionary(lang).notEstablished).join(", "), links: event.links.map((link, materialIndex) => ({ ...link, label: materials.find(material => material.id === report.body.timeline[index]!.materialIds[materialIndex])?.title ?? dictionary(lang).material })) })),
     coverage: { period: report.body.coverage.period, checkedAt: date(report.body.coverage.checkedAt, lang), earliest: date(report.body.coverage.earliestEventAt, lang), sources: report.body.coverage.checkedSources, gaps: report.body.coverage.gaps },
   };
 }

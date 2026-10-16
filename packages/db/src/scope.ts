@@ -21,6 +21,7 @@ export interface StateScope {
   identityIds?:string[];
   expandSubjects?:boolean;
   lawChunkIds?:string[];
+  analysisDependents?: boolean;
   bins?: string[];
   record?: { sourceId:string;externalId?:string;recordId?:string;projectId?:string|null;materialId?:string|null };
   namedCompanyProofs?: boolean;
@@ -93,6 +94,15 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
     }
   }
   const rootCompanyIds=scope.expandSubjects?subjects.filter(subject=>subject.type==='company').map(subject=>subject.id):[];
+  if(scope.analysisDependents){
+    // Publication readiness needs the whole downstream aggregate, not just the publishing leaf.
+    const owners=await client.query<{id:string}>(`SELECT DISTINCT c.id FROM companies c
+      WHERE c.dataset='production' AND (c.id=ANY($1::text[]) OR EXISTS(
+        SELECT 1 FROM projects p WHERE p.id=ANY($2::text[]) AND (p.company_id=c.id OR EXISTS(
+          SELECT 1 FROM participations r JOIN brand_relations b ON b.legal_entity_id=r.legal_entity_id
+          WHERE r.project_id=p.id AND r.confirmed AND b.confirmed AND b.company_id=c.id))))`,[[...companyIds],[...projectIds]]);
+    for(const owner of owners.rows){rootCompanyIds.push(owner.id);companyIds.add(owner.id);}
+  }
   const relatedCompanyIds=[...new Set([...rootCompanyIds,...downstreamCompanyIds])];
   if(relatedCompanyIds.length){
     const projects=await client.query<{id:string}>("SELECT p.id FROM projects p WHERE p.dataset='production' AND p.redirected_to IS NULL AND (p.company_id=ANY($1::text[]) OR EXISTS(SELECT 1 FROM participations r JOIN brand_relations b ON b.legal_entity_id=r.legal_entity_id WHERE r.project_id=p.id AND r.confirmed AND b.confirmed AND b.company_id=ANY($1::text[])))",[relatedCompanyIds]);
@@ -109,8 +119,8 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   if(referencedLegalIds.size){const owners=await client.query<{company_id:string}>('SELECT DISTINCT company_id FROM brand_relations WHERE confirmed AND legal_entity_id=ANY($1::text[])',[[...referencedLegalIds]]);for(const row of owners.rows)companyIds.add(row.company_id);}
   if(scope.bins?.length){const owners=await client.query<{company_id:string}>("SELECT DISTINCT b.company_id FROM brand_relations b JOIN legal_entities l ON l.id=b.legal_entity_id WHERE l.dataset='production' AND b.confirmed AND l.bin=ANY($1::text[])",[scope.bins]);for(const row of owners.rows)companyIds.add(row.company_id);}
   if(companyIds.size){state.companies=(await client.query<{payload:Company}>(`SELECT payload FROM companies WHERE dataset='production' AND id=ANY($1::text[]) ORDER BY id${write?' FOR UPDATE':''}`,[[...companyIds]])).rows.map(r=>r.payload);}
-  // A project or company analysis needs its own materials. A material publication only needs direct downstream descriptors.
-  const rootProjectIds=scope.expandSubjects?subjects.filter(s=>s.type==='project').map(s=>s.id):[];
+  // Aggregate analysis and publication readiness load the selected downstream family, never the catalogue.
+  const rootProjectIds=scope.analysisDependents?[...projectIds]:scope.expandSubjects?subjects.filter(s=>s.type==='project').map(s=>s.id):[];
   const materialProjectIds=rootCompanyIds.length?[...projectIds]:rootProjectIds;
   const projectLegalIds=[...new Set(state.projects.filter(project=>materialProjectIds.includes(project.id)).flatMap(project=>project.participants.filter(participant=>participant.confirmed).map(participant=>participant.legalEntityId)))];
   const whollyParticipatingCompanyIds=state.companies.filter(company=>company.relations.some(relation=>relation.confirmed)&&company.relations.every(relation=>!relation.confirmed||projectLegalIds.includes(relation.legalEntityId))).map(company=>company.id);
@@ -182,6 +192,10 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
     `,[reportIds,entitySubjects.map(subject=>subject.type),entitySubjects.map(subject=>subject.id)]);
     state.reportArchive=reports.rows.map(row=>row.payload);
     for(const row of reports.rows)if(row.analysis_body)state.analysisBodies[row.payload.id]=row.analysis_body;
+    if(scope.expandSubjects||scope.analysisDependents){
+      const runs=await client.query<{payload:StoredAnalysisRun}>('SELECT payload FROM analysis_runs WHERE report_id=ANY($1::text[])',[state.reportArchive.map(report=>report.id)]);
+      state.runs=[...new Map([...runs.rows.map(row=>row.payload),...state.runs].map(run=>[run.id,run])).values()];
+    }
   }
   projectStateReports(state);
   if(scope.lawChunkIds?.length)state.lawChunks=(await client.query<{payload:LegalChunk}>('SELECT payload FROM legal_chunks WHERE id=ANY($1::text[])',[scope.lawChunkIds])).rows.map(r=>r.payload);

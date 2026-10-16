@@ -46,7 +46,7 @@ export interface GoogleCreative {
 /** Country is proved by the source's per-region creative statistics, never by the submitted search filter. */
 export function readGoogleCreative(document: FetchedDocument, expected?: { advertiserId: string; id: string }): GoogleCreative {
   const url = validatePublicUrl(document.url, SOURCE_HOSTS);
-  if (url.origin !== ORIGIN || url.pathname !== LOOKUP_PATH || document.status !== 200 || document.contentType !== "application/json" || document.body.byteLength > MAX_BYTES) throw new Error("Не подтверждён исходный Google Lookup JSON.");
+  if (url.origin !== ORIGIN || url.pathname !== LOOKUP_PATH || url.search !== "?authuser=0" || document.status !== 200 || document.contentType !== "application/json" || document.body.byteLength > MAX_BYTES) throw new Error("Не подтверждён исходный Google Lookup JSON.");
   const ad = lookupResponse.parse(JSON.parse(decodeText(document.body)))["1"];
   if (expected && (ad["1"] !== expected.advertiserId || ad["2"] !== expected.id)) throw new Error("Google Lookup вернул другой advertiser/creative ID.");
   const countries = ad["17"].filter(entry => entry["1"] === COUNTRY_ID);
@@ -80,7 +80,7 @@ function recognizedRows(payload: unknown) {
 export async function discoverGoogleAdvertisements(input: DiscoveryInput, context: ConnectorContext): Promise<DiscoveryResult> {
   const coverage = sourceCoverage("Прочитанные нативные Google карточки с независимо проверенной статистикой KZ; поиск по именам рекламодателей/сайтам, не полнотекстовый поиск рекламы.", [
     "Подсказка имени или домена не подтверждает рекламодателя и принадлежность конкретному ЖК.",
-    "Проверяются не более десяти подсказок и двадцати пяти креативов за ограниченный захват; это не полный архив.",
+    "Проверяются не более десяти обычных имён проекта/компаний, десяти нативных кандидатов и двадцати пяти креативов за ограниченный захват; это не полный архив.",
     "Пустые подсказки не доказывают отсутствие объявлений, упоминающих проект.",
   ]);
   if (!context.permissions?.automatedCollection) return failedDiscovery(sourceAccess("permission_required", "Рекламный сбор не разрешён."), coverage);
@@ -108,12 +108,17 @@ export async function discoverGoogleAdvertisements(input: DiscoveryInput, contex
       acceptedMediaTypes: options.image ? IMAGE_MEDIA : SOURCE_MEDIA,
       limits: { maxBytes: Math.min(options.image ? 2 * 1024 * 1024 : MAX_BYTES, MAX_TOTAL_BYTES - bytes), maxRedirects: 3, timeoutMs: 20_000, minIntervalMs: 1200 }, signal });
     if (result.redirect) {
-      const destination = new URL(result.redirect.url);
-      accessFailure = sourceAccess(destination.hostname === "accounts.google.com" ? "needs_authentication" : "needs_user_action",
-        `Google перенаправил запрос на ${destination.hostname}${destination.pathname}; проверка человека, вход и согласие автоматически не выполняются.`, { httpStatus: result.access.httpStatus });
-      throw new Error(accessFailure.message);
+      const destination = validatePublicUrl(result.redirect.url, options.image ? IMAGE_HOSTS : REDIRECT_HOSTS);
+      if (destination.protocol !== "https:") throw new Error("Google redirect не является допустимым публичным HTTPS URL.");
+      const login = destination.hostname === "accounts.google.com" && /^\/(?:ServiceLogin|v\d+\/signin|signin)(?:\/|$)/.test(destination.pathname);
+      const knownGate = login || destination.hostname === "consent.google.com" || destination.hostname === "www.google.com" && /^\/sorry(?:\/|$)/.test(destination.pathname);
+      const access = sourceAccess(login ? "needs_authentication" : "needs_user_action",
+        `Google перенаправил запрос на ${destination.hostname}${destination.pathname}; ${knownGate ? "проверка человека, вход и согласие автоматически не выполняются" : "причина перехода не подтверждена; необходимость аккаунта не установлена"}.`, { httpStatus: result.access.httpStatus });
+      if (!options.image) accessFailure = access;
+      throw new Error(access.message);
     }
-    if (result.access.status !== "available" || !result.document) { accessFailure = result.access; throw new Error(result.access.message); }
+    if (result.access.status !== "available") { if (!options.image) accessFailure = result.access; throw new Error(result.access.message); }
+    if (!result.document) throw new Error("Google HTTP client сообщил об успехе без исходного документа; выдача не подтверждена.");
     const document = result.document;
     bytes += document.body.byteLength;
     if (bytes > MAX_TOTAL_BYTES) throw new Error("Google-захват превысил 32 MiB.");
@@ -145,41 +150,54 @@ export async function discoverGoogleAdvertisements(input: DiscoveryInput, contex
     const requestedDomain = input.domain ?? (input.externalIds?.domain === undefined ? undefined : String(input.externalIds.domain));
     const domain = requestedDomain ? domainName(requestedDomain) : undefined;
     if (domain && !context.confirmedDomains?.some(value => domainName(value) === domain)) return failedDiscovery(sourceAccess("needs_configuration", "Домен поиска не подтверждён независимым источником."), coverage);
-    const query = (input.query ?? input.target?.projectName ?? input.target?.developerNames?.[0] ?? "")
+    const names = input.query?.trim() ? [input.query] : [input.target?.projectName, ...(input.target?.projectAliases ?? []),
+      ...(input.target?.developerNames ?? []), ...(input.target?.companies ?? []).flatMap(company => company.names)];
+    const queries = [...new Set(names.filter((value): value is string => !!value?.trim()).map(value => value
       .replace(/^(?:ЖК|жилой комплекс|тұрғын үй кешені)\s+/iu, "").trim()
-      .replace(/^(?:"(.+)"|«(.+)»|“(.+)”)$/u, (match, straight: string | undefined, angle: string | undefined, curly: string | undefined) => straight ?? angle ?? curly ?? match).trim();
-    if (!domain && (!query || query.length > 200 || /[\u0000-\u001f]/.test(query) || /^(?:AR|CR)\d+$/i.test(query))) return failedDiscovery(sourceAccess("needs_configuration", "Нужно обычное имя проекта/компании или автоматически подтверждённый домен, не ID объявления."), coverage);
+      .replace(/^(?:"(.+)"|«(.+)»|“(.+)”)$/u, (match, straight: string | undefined, angle: string | undefined, curly: string | undefined) => straight ?? angle ?? curly ?? match).trim()))].slice(0, 10);
+    if (!domain && !queries.length || queries.some(query => !query || query.length > 200 || /[\u0000-\u001f]/.test(query) || /^(?:AR|CR)\d+$/i.test(query))) return failedDiscovery(sourceAccess("needs_configuration", "Нужно обычное имя проекта/компании или автоматически подтверждённый домен, не ID объявления."), coverage);
     await request(`${ORIGIN}/?${new URLSearchParams({ region: "KZ", ...(domain ? { domain } : {}) })}`);
     const accounts = new Map<string, string | undefined>();
-    const domains: string[] = domain ? [domain] : [];
-    if (!domain) {
+    const domains = new Set<string>(domain ? [domain] : []);
+    const searchedDomains = new Set<string>();
+    const searchedAccounts = new Set<string>();
+    const rows = new Map<string, z.infer<typeof searchRow>>();
+    const collectRows = async () => {
+      for (const selected of domains) {
+        if (searchedDomains.has(selected)) continue;
+        searchedDomains.add(selected);
+        const found = await rpc("SearchService/SearchCreatives", { "1": selected, "2": 1, "3": { "12": { "1": selected } }, "7": { "1": 1 } });
+        evidence.push(found.proof);
+        for (const row of recognizedRows(found.data)) {
+          if (!row["14"] || domainName(row["14"]) !== selected) throw new Error("Google не подтвердил домен выбранной нативной подсказки.");
+          if (accounts.size < 10 || accounts.has(row["1"])) accounts.set(row["1"], row["12"]);
+        }
+      }
+      for (const account of accounts.keys()) {
+        if (searchedAccounts.has(account) || rows.size >= limit) continue;
+        searchedAccounts.add(account);
+        const found = await rpc("SearchService/SearchCreatives", { "2": limit, "3": { "12": { "1": "", "2": true }, "13": { "1": [account] }, "8": [COUNTRY_ID] }, "7": { "1": 1 } });
+        evidence.push(found.proof);
+        for (const row of recognizedRows(found.data)) {
+          if (row["1"] !== account) throw new Error("Google изменил рекламодателя при поиске креативов.");
+          if (rows.size < limit) rows.set(`${row["1"]}:${row["2"]}`, row);
+        }
+      }
+    };
+    await collectRows();
+    for (const query of queries) {
+      if (rows.size >= limit || accounts.size + domains.size >= 10) break;
       const suggestions = await rpc("SearchService/SearchSuggestions", { "1": query, "2": 10, "3": 10 });
       const parsed = suggestionResponse.parse(suggestions.data);
       if (!parsed["1"] && Object.keys(parsed).length) throw new Error("Google не вернул распознаваемые подсказки или нативное пустое состояние.");
       evidence.push(suggestions.proof);
       for (const suggestion of parsed["1"] ?? []) {
+        if (accounts.size + domains.size >= 10) break;
         if (suggestion["1"]) accounts.set(suggestion["1"]["2"], suggestion["1"]["1"]);
-        else if (suggestion["2"]) domains.push(domainName(suggestion["2"]["1"]));
+        else if (suggestion["2"]) domains.add(domainName(suggestion["2"]["1"]));
         else throw new Error("Нативная подсказка Google не содержит рекламодателя или сайта.");
       }
-    }
-    for (const selected of [...new Set(domains)]) {
-      const found = await rpc("SearchService/SearchCreatives", { "1": selected, "2": 1, "3": { "12": { "1": selected } }, "7": { "1": 1 } });
-      evidence.push(found.proof);
-      for (const row of recognizedRows(found.data)) {
-        if (!row["14"] || domainName(row["14"]) !== selected) throw new Error("Google не подтвердил домен выбранной нативной подсказки.");
-        accounts.set(row["1"], row["12"]);
-      }
-    }
-    const rows = new Map<string, z.infer<typeof searchRow>>();
-    for (const account of accounts.keys()) {
-      const found = await rpc("SearchService/SearchCreatives", { "2": limit, "3": { "12": { "1": "", "2": true }, "13": { "1": [account] }, "8": [COUNTRY_ID] }, "7": { "1": 1 } });
-      evidence.push(found.proof);
-      for (const row of recognizedRows(found.data)) {
-        if (row["1"] !== account) throw new Error("Google изменил рекламодателя при поиске креативов.");
-        if (rows.size < limit) rows.set(`${row["1"]}:${row["2"]}`, row);
-      }
-      if (rows.size >= limit) break;
+      await collectRows();
     }
     const records: SourceRecord[] = [];
     const browserSettings = z.object({ ocr: z.boolean().optional(), ocrLanguages: z.string().optional(), ocrExecutablePath: z.string().optional() }).passthrough().parse(context.settings?.browser ?? {});
@@ -224,8 +242,10 @@ export async function discoverGoogleAdvertisements(input: DiscoveryInput, contex
           googleNative: { lookupResponseSha256: lookup.proof.responseSha256, countryEntry: creative.countryEntry, nativeFormat: creative.nativeFormat, media, discovery: evidence },
           captureLimitations: [...limitations, ...(!creativeText ? ["Текст самого креатива не получен; метаданные аккаунта не заменяют его."] : [])].join(" ") || null } });
     }
-    return { access: sourceAccess("available", records.length ? "Прочитаны нативные Google-креативы; принадлежность ЖК проверяется по их собственному содержимому." :
+    const result = { access: sourceAccess("available", records.length ? "Прочитаны нативные Google-креативы; принадлежность ЖК проверяется по их собственному содержимому." :
       "Нативный поиск рекламодателей/сайтов вернул пустую доступную выдачу; отсутствие рекламы, упоминающей проект, не установлено."), records, coverage };
+    if (Buffer.byteLength(JSON.stringify(result)) > MAX_BYTES) throw new Error("Типизированный результат Google превысил 8 MiB; неполная выдача не подменяет результат.");
+    return result;
   } catch (error) {
     return failedDiscovery(accessFailure ?? sourceAccess("error", error instanceof Error ? error.message : "Google native acquisition не выполнен."), coverage);
   }

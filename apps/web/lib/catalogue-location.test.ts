@@ -30,3 +30,22 @@ test("material versions and reports carry the same catalogue through nested retu
   assert.equal(catalogueOrigin("/materials/id?from=https%3A%2F%2Foutside.example%2F"), null);
   assert.equal(catalogueOrigin("/materials/id"), null);
 });
+
+test("same-material version hops retain the real parent without creating a return loop", () => {
+  const catalogue = "/?lang=ru&regionId=oskemen&view=map&stage=construction&selected=project-a";
+  const project = `/projects/project-a?${new URLSearchParams({ tab: "history", from: catalogue })}#event-source`;
+  const first = `/materials/material-a?${new URLSearchParams({ version: "v1", from: project })}#fragment-one`;
+  const next = `/materials/material-a?${new URLSearchParams({ version: "v2", from: first })}`;
+  assert.equal(documentReturnLocation(catalogue), catalogue);
+  assert.equal(documentReturnLocation(next, "/materials/material-a"), project);
+  assert.equal(catalogueOrigin(documentReturnLocation(next, "/materials/material-a")!), catalogue);
+  assert.equal(documentReturnLocation(next, "/materials/material-b"), next);
+  assert.equal(documentReturnLocation("/materials/material-a?version=v1", "/materials/material-a"), null);
+});
+
+test("unwrapping version returns never admits an external or non-document destination", () => {
+  for (const from of ["https://outside.example/projects/id", "//outside.example/projects/id", "/\\outside.example/projects/id", "/api/admin/jobs"]) {
+    const material = `/materials/material-a?${new URLSearchParams({ from })}`;
+    assert.equal(documentReturnLocation(material, "/materials/material-a"), null);
+  }
+});

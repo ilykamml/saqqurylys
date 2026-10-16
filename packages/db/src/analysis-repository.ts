@@ -4,7 +4,7 @@ import type { AnalysisContext, AnalysisJobClaim, AnalysisReport, AnalysisReposit
 import { articleQuotationSpan, validateReport } from '../../analysis-contracts/src/validation.js';
 import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
 import { deriveVerifiedLegalBasisFactors } from '../../analysis-contracts/src/legal-basis-factors.js';
-import type { Company, Material, MaterialVersion, Project, ReportBody, ReportVersion, RiskAssessment } from '../../domain/src/index.js';
+import type { Company, DurableJob, Material, MaterialVersion, Project, ReportBody, ReportVersion, RiskAssessment } from '../../domain/src/index.js';
 import { getConfig } from '../../config/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
@@ -126,20 +126,29 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
   });
   const versionIds=new Set(sourceVersions.map(v=>v.id));
   const eligibleReport=(report:AnalysisReport)=>subject.type==='material'||report.source_versions.every(id=>versionIds.has(id))&&[...report.findings,...report.source_facts??[]].every(item=>item.evidence.every(citation=>evidence.some(fragment=>fragment.id===citation.evidenceId)));
+  const matchesCapture=(reportId:string,materialId:string):boolean=>{
+    const run=state.runs.find(run=>run.reportId===reportId&&run.status==='published');
+    const prepared=run?.stages.prepared as {context?:{sourceVersions?:SourceVersionInput[]}}|undefined;
+    const snapshot=(run?.stages.__sourceVersions as SourceVersionInput[]|undefined) ?? prepared?.context?.sourceVersions;
+    return !!snapshot&&sourceVersions.filter(version=>version.materialId===materialId).every(version=>
+      snapshot.some(previous=>previous.id===version.id&&previous.materialId===materialId&&previous.contentHash===version.contentHash));
+  };
   const entity=project||company||material!;
   const previous=entity.report.report?state.analysisBodies[entity.report.report.id]||null:null;
   const previousReport=previous&&eligibleReport(previous)?previous:null;
   const materialReports=materials.flatMap(m=>{
     const current=m.report.report?state.analysisBodies[m.report.report.id]:undefined;
-    if(current&&eligibleReport(current))return [current];
+    if(current&&eligibleReport(current)&&matchesCapture(m.report.report!.id,m.id))return [current];
     // A restored extraction can reuse its exact published evidence without waiting for another material run.
     for(let index=m.report.history.length-1;index>=0;index--){
       const previous=state.analysisBodies[m.report.history[index]!.id];
-      if(previous&&eligibleReport(previous))return [previous];
+      if(previous&&eligibleReport(previous)&&matchesCapture(m.report.history[index]!.id,m.id))return [previous];
     }
     return [];
   });
-  const projectReports=involved.flatMap(p=>p.report.report&&state.analysisBodies[p.report.report.id]?[state.analysisBodies[p.report.report.id]!]:[]).filter(eligibleReport);
+  const projectReports=involved.flatMap(p=>p.report.report&&state.analysisBodies[p.report.report.id]
+    &&materials.filter(material=>material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===p.id))
+      .every(material=>matchesCapture(p.report.report!.id,material.id))?[state.analysisBodies[p.report.report.id]!]:[]).filter(eligibleReport);
   const candidates=state.riskFacts.filter(r=>(r.subject.type===subject.type&&r.subject.id===subject.id||r.subject.type==='material'&&materials.some(m=>m.id===r.subject.id))&&r.sourceVersionIds.every(id=>versionIds.has(id))&&r.fact.evidence.every(citation=>evidence.some(fragment=>fragment.id===citation.evidenceId))).sort((a,b)=>Number(b.fact.verifiedBy==='human')-Number(a.fact.verifiedBy==='human')||Number(b.fact.state==='confirmed')-Number(a.fact.state==='confirmed')||a.id.localeCompare(b.id));
   const factors=new Map<string,(typeof candidates)[number]['fact']>();for(const row of candidates)if(!factors.has(row.fact.factor))factors.set(row.fact.factor,row.fact);
   // Automatic R1 is re-evaluated against all selected counterevidence, not kept merely because it once confirmed.
@@ -207,7 +216,7 @@ function fingerprint(context:AnalysisContext):string {
   })).digest('hex');
 }
 
-function enqueueDependentsInState(state:StoreState,subject:Subject,rulesVersion:string,triggerPayload:Record<string,unknown>={}):void {
+async function enqueueDependentsInState(state:StoreState,subject:Subject,rulesVersion:string,triggerPayload:Record<string,unknown>={}):Promise<void> {
   const dependents:Subject[]=[];
   if(subject.type==='material'){
     const material=state.materials.find(m=>m.id===subject.id);
@@ -227,18 +236,56 @@ function enqueueDependentsInState(state:StoreState,subject:Subject,rulesVersion:
   const trigger=owner?.report.report?.id||'manual';
   const inherited=triggerPayload.critical===true?{critical:true,...(typeof triggerPayload.researchRequestId==='string'?{researchRequestId:triggerPayload.researchRequestId}:{})}:{};
   for(const dependent of [...new Map(dependents.map(item=>[`${item.type}:${item.id}`,item])).values()]){
-    const specification={dependent,trigger,rulesVersion,analysisVersion:getConfig().analysisVersion};
-    let key=createHash('sha256').update(JSON.stringify(specification)).digest('hex');
-    let previous=state.jobs.find(job=>job.idempotencyKey===`dependent-${key}`);
-    while(previous?.status==='cancelled'&&typeof previous.payload.supersededByJobId==='string'){
-      key=createHash('sha256').update(JSON.stringify({...specification,replacesJobId:previous.id})).digest('hex');
-      previous=state.jobs.find(job=>job.idempotencyKey===`dependent-${key}`);
-    }
-    const job=createJobInState(state,{kind:'analysis',key:`dependent-${key}`,subject:dependent,inputVersionIds:[],payload:{rulesVersion,analysisVersion:getConfig().analysisVersion,triggerReportId:trigger,...inherited}});
-    if(triggerPayload.critical===true)Object.assign(job.payload,inherited);
-    for(const old of state.jobs)if(old.id!==job.id&&old.kind==='analysis'&&old.subject?.type===dependent.type&&old.subject.id===dependent.id&&old.status==='waiting'){old.status='cancelled';old.cancelRequested=true;old.payload.supersededByJobId=job.id;old.error='Заменено задачей по новой опубликованной версии';}
-    if(!job.cancelRequested&&['waiting','failed','completed'].includes(job.status)){job.status='queued';job.progress=0;job.stage=null;job.startedAt=null;job.error=null;job.finishedAt=null;job.nextRunAt=new Date().toISOString();}
+    await enqueueAggregateInState(state,dependent,rulesVersion,trigger,inherited);
   }
+}
+
+/** A publication is readiness evidence; a completed/prepared job alone never is. */
+async function enqueueAggregateInState(state:StoreState,subject:Subject,rulesVersion:string,trigger:string,inherited:Record<string,unknown>):Promise<DurableJob>{
+  const context=await contextFromState(state,subject);
+  const dependencies:string[]=[];
+  let ready=true;
+  for(const material of context.materials){
+    const versions=context.sourceVersions.filter(version=>version.materialId===material.id).map(version=>version.id).sort();
+    if(context.materialReports.some(report=>report.subject.type==='material'&&report.subject.id===material.id
+      &&JSON.stringify([...report.source_versions].sort())===JSON.stringify(versions)))continue;
+    ready=false;
+    const candidates=state.jobs.filter(job=>job.kind==='analysis'&&job.subject?.type==='material'&&job.subject.id===material.id
+      &&JSON.stringify(job.inputVersionIds)===JSON.stringify(versions)&&job.status!=='completed');
+    const prerequisite=candidates.find(job=>!job.cancelRequested&&['queued','running'].includes(job.status))
+      ?? candidates.at(-1) ?? enqueueAnalysisInState(state,{type:'material',id:material.id},versions,{immediate:true,rulesVersion});
+    // Existing leaf owners retain their cancellation, attempt and priority decisions.
+    if(!candidates.includes(prerequisite))Object.assign(prerequisite.payload,inherited);
+    dependencies.push(prerequisite.id);
+  }
+  if(subject.type==='company')for(const projectId of new Set(context.materials.flatMap(material=>material.projectIds))){
+    const versions=context.sourceVersions.filter(version=>context.materials.some(material=>material.id===version.materialId&&material.projectIds.includes(projectId))).map(version=>version.id);
+    if(context.projectReports?.some(report=>report.subject.type==='project'&&report.subject.id===projectId&&versions.every(id=>report.source_versions.includes(id))))continue;
+    ready=false;
+    dependencies.push((await enqueueAggregateInState(state,{type:'project',id:projectId},rulesVersion,trigger,inherited)).id);
+  }
+  const specification={subject,trigger,rulesVersion,analysisVersion:getConfig().analysisVersion,fingerprint:fingerprint(context)};
+  let key=createHash('sha256').update(JSON.stringify(specification)).digest('hex');
+  let previous=state.jobs.find(job=>job.idempotencyKey===`dependent-${key}`);
+  while(previous?.status==='cancelled'&&typeof previous.payload.supersededByJobId==='string'){
+    key=createHash('sha256').update(JSON.stringify({...specification,replacesJobId:previous.id})).digest('hex');
+    previous=state.jobs.find(job=>job.idempotencyKey===`dependent-${key}`);
+  }
+  const job=createJobInState(state,{kind:'analysis',key:`dependent-${key}`,subject,
+    inputVersionIds:context.sourceVersions.map(version=>version.id),dependencies,
+    payload:{rulesVersion,analysisVersion:getConfig().analysisVersion,triggerReportId:trigger,...inherited}});
+  Object.assign(job.payload,inherited);
+  if(job.cancelRequested)return job;
+  for(const old of state.jobs)if(old.id!==job.id&&old.kind==='analysis'&&old.subject?.type===subject.type&&old.subject.id===subject.id&&old.status==='waiting'){
+    Object.assign(job.payload,old.payload.critical===true?{critical:true,...(typeof old.payload.researchRequestId==='string'?{researchRequestId:old.payload.researchRequestId}:{})}:{});
+    old.status='cancelled';old.cancelRequested=true;old.payload.supersededByJobId=job.id;
+    old.error='Заменено задачей по новой опубликованной версии';
+  }
+  if(['queued','waiting'].includes(job.status)){
+    job.dependencies=dependencies;job.status=ready?'queued':'waiting';job.error=null;job.finishedAt=null;
+    job.nextRunAt=new Date().toISOString();
+  }
+  return job;
 }
 
 function publicReport(body:AnalysisReport,state:StoreState):ReportBody {
@@ -363,7 +410,7 @@ export const analysisRepository:AnalysisRepository={
           entity.report.report=structuredClone(cached);entity.report.status='ready';entity.report.lastError=null;
         }
         job.status='completed';job.progress=100;job.finishedAt=now;job.error=null;job.result={status:'already_published',reportId:existing.reportId};
-        enqueueDependentsInState(state,input.subject,input.rulesVersion,job.payload);
+        await enqueueDependentsInState(state,input.subject,input.rulesVersion,job.payload);
         return {jobId:job.id,runId:existing.id,status:'already_published',stages:existing.stages,reportId:existing.reportId};
       }
       const active=state.runs.find(run=>run.status==='running'&&run.jobId!==job.id&&sameContext(run)&&run.leaseUntil&&new Date(run.leaseUntil).getTime()>Date.now());
@@ -383,13 +430,14 @@ export const analysisRepository:AnalysisRepository={
       if(!existing){
         const context=await contextFromState(state,input.subject,input.sourceVersionIds);
         run.stages.__inputFingerprint=fingerprint(context);
+        run.stages.__sourceVersions=structuredClone(context.sourceVersions);
         run.stages.__registryChecks=structuredClone(context.registryChecks??[]);
         if(runKey!==input.idempotencyKey)run.stages.__contextIdempotencyKey=input.idempotencyKey;
         state.runs.push(run);
       }
       if(entity){entity.report.status='updating';if('updateStatus'in entity)entity.updateStatus='updating';}
       return {jobId:job.id,runId:run.id,status:'claimed',stages:run.stages};
-    },{scope:{subjects:[input.subject],expandSubjects:true,legalFor:input.subject,jobIds:[input.jobId],runKey:input.idempotencyKey}});
+    },{scope:{subjects:[input.subject],expandSubjects:true,analysisDependents:true,legalFor:input.subject,jobIds:[input.jobId],runKey:input.idempotencyKey}});
   },
   async saveAnalysisStage(runId,stage,payload){
     if(!getConfig().demoMode)return saveProductionAnalysisStage(runId,stage,payload);
@@ -433,16 +481,16 @@ export const analysisRepository:AnalysisRepository={
         const {report:currentReport,...snapshot}=entity;report.body.projectSnapshot=structuredClone(snapshot);
       }
       run.status='published';run.reportId=report.id;run.finishedAt=now;run.leaseUntil=null;if(job){job.status='completed';job.progress=100;job.finishedAt=now;job.costUsd=input.usage.costUsd;job.result={status:'published',reportId:report.id,usage:input.usage};}
-      enqueueDependentsInState(state,input.subject,input.rulesVersion,job?.payload);
+      await enqueueDependentsInState(state,input.subject,input.rulesVersion,job?.payload);
       return {reportId:report.id,status:'published'};
-    },{scope:{subjects:[input.subject],expandSubjects:true,legalFor:input.subject,jobIds:[input.jobId],runId:input.runId}});
+    },{scope:{subjects:[input.subject],expandSubjects:true,analysisDependents:true,legalFor:input.subject,jobIds:[input.jobId],runId:input.runId}});
   },
   async failAnalysisJob(runId,status,error){
     if(!getConfig().demoMode)return failProductionAnalysisJob(runId,status,error);
     await mutateState(state=>{const run=state.runs.find(r=>r.id===runId);if(!run)throw new Error('Запуск анализа не найден');if(run.status==='published')return;run.status=status;run.error=error;run.finishedAt=new Date().toISOString();run.leaseUntil=null;const entity=run.subject.type==='project'?state.projects.find(p=>p.id===run.subject.id):run.subject.type==='company'?state.companies.find(c=>c.id===run.subject.id):state.materials.find(m=>m.id===run.subject.id);if(entity){entity.report.status=status==='needs_configuration'?'needs_configuration':'failed';entity.report.lastError=error.message;if('updateStatus'in entity)entity.updateStatus=entity.report.status;}const job=state.jobs.find(j=>j.id===run.jobId);if(job){job.error=`${error.code}: ${error.message}`;job.status=error.code==='dependency_missing'?'waiting':status==='needs_configuration'?'needs_configuration':'failed';}});
   },
   async enqueueDependentAnalysis(subject,_inputVersionIds,rulesVersion){
-    await mutateState(state=>{enqueueDependentsInState(state,subject,rulesVersion);},{scope:{subjects:[subject]}});
+    await mutateState(state=>enqueueDependentsInState(state,subject,rulesVersion),{scope:{subjects:[subject],expandSubjects:true,analysisDependents:true,legalFor:subject}});
   },
 };
 

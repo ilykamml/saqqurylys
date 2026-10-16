@@ -9,11 +9,13 @@ const META_VARIANT = new Set(["stp", "ccb", "_nc_cat", "_nc_map", "_nc_sid", "_n
 export function advertisementCreativeImageIdentity(sourceId: "meta-ads" | "google-ads", value: string): string {
   const url = validatePublicUrl(value);
   url.hash = "";
-  if (sourceId === "meta-ads" && url.protocol === "https:" &&
+  if (sourceId === "meta-ads" && url.protocol === "https:" && !url.port &&
     /^scontent[.-][a-z0-9.-]+\.fbcdn\.net$/.test(url.hostname) && META_FILE.test(url.pathname)) {
     // Unknown/duplicate keys might change the resource; retain that URL without collapsing it.
+    const seen = new Set<string>();
     for (const key of url.searchParams.keys()) {
-      if ((!META_AUTH.has(key) && !META_VARIANT.has(key)) || url.searchParams.getAll(key).length !== 1) return url.toString();
+      if ((!META_AUTH.has(key) && !META_VARIANT.has(key)) || seen.has(key)) return url.toString();
+      seen.add(key);
     }
     // oh/oe and access hashes expire; _nc_gid identifies a request/session, _nc_ht a CDN shard.
     // stp transformations and all other known variant parameters remain part of the identity.

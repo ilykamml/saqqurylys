@@ -107,12 +107,12 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
     const referencePrefix = prefixes.get(fragment.id)!;
     return {
       evidence: referencePrefix, start: 0, end, truncated: end < original.text.length,
-      lines: readStoredEvidence(citation, sources.get(fragment.sourceVersionId)?.kind === 'news' ? MAX_ARTICLE_QUOTATION_CHARACTERS : undefined)
+      lines: /\S/u.test(citation.quote) ? readStoredEvidence(citation, sources.get(fragment.sourceVersionId)?.kind === 'news' ? MAX_ARTICLE_QUOTATION_CHARACTERS : undefined)
         .flatMap((line): WireEvidence[] => {
           if (!line.citation) return [line];
           const citation = line.citation;
           return Array.from(evidenceAnchorLines(citation), span => wireCitation({ ...citation, ...span }));
-        }),
+        }) : [],
     };
   });
   const previousSourceIds = new Set(context.previousReport?.source_versions ?? []);

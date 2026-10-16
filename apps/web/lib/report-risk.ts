@@ -1,5 +1,6 @@
 import { FACTOR_WEIGHTS, type Material, type ReportVersion, type RiskFactor } from "@saq/domain";
 import { href, type Language } from "./i18n";
+import { documentReturnLocation } from "./catalogue-location";
 
 const titles: Record<Language, Record<RiskFactor["code"], string>> = {
   ru: {
@@ -20,7 +21,7 @@ const titles: Record<Language, Record<RiskFactor["code"], string>> = {
   },
 };
 
-export function reportRiskViews(report: ReportVersion, materials: Material[], lang: Language) {
+export function reportRiskViews(report: ReportVersion, materials: Material[], lang: Language, from?: string) {
   const risk = report.body.riskAssessment ?? report.body.projectSnapshot?.risk;
   if (!risk && report.subject.type === "company") return [];
   const factors = risk?.factors ?? Object.entries(FACTOR_WEIGHTS).map(([code, weight]) => ({
@@ -38,7 +39,7 @@ export function reportRiskViews(report: ReportVersion, materials: Material[], la
           id: fragment.id,
           title: version.title,
           publisher: material.sourceName,
-          href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, report: report.id })}#fragment-${encodeURIComponent(fragment.id)}`,
+          href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, report: report.id, from: documentReturnLocation(from ?? "", `/materials/${encodeURIComponent(material.id)}`) ?? undefined })}#fragment-${encodeURIComponent(fragment.id)}`,
         });
       }
     }
