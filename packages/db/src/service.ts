@@ -19,6 +19,7 @@ import { articleAttribution, publicMaterialTitle, publicNativeAdvertisementQuota
 import { publicDocumentPermission } from '../../connectors/src/public-documents.js';
 import { loadTargetWebPresence } from './web-presence.js';
 import { hasNativeAdvertisementQuotationPurpose, type NativeAdvertisementQuotation } from './advertisement-text-publication.js';
+import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, readPublicNativeAdImageQuotations } from './image-repository.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -139,9 +140,12 @@ async function publicMaterial(material: Material): Promise<Material> {
   const result = structuredClone(material);
   const restrictions = await publicDocumentRestrictions(result);
   const nativeQuotations = await publicAdvertisementQuotations(result);
+  const nativeImageQuotations = await readPublicNativeAdImageQuotations(result);
   for (const version of result.versions) {
     const hasNativeQuotation = hasNativeAdvertisementQuotationPurpose(version);
     const nativeQuotation = nativeQuotations.get(version.id);
+    const hasNativeImageQuotation = hasNativeAdImageQuotationPurpose(version);
+    const nativeImageReadings = nativeImageQuotations.get(version.id) ?? [];
     const restriction = restrictions.get(version.id);
     if (restriction) {
       version.publicStorageKey = null;
@@ -150,7 +154,7 @@ async function publicMaterial(material: Material): Promise<Material> {
       version.terms = [];
       version.metadata = { ...version.metadata, publicOriginalRestriction: restriction };
     }
-    version.publicFileAvailable = result.rights === 'public' && !!version.publicStorageKey && !hasNativeQuotation;
+    version.publicFileAvailable = result.rights === 'public' && !!version.publicStorageKey && !hasNativeQuotation && !hasNativeImageQuotation;
     version.storageKey = null;
     version.publicStorageKey = null;
     if (result.rights !== 'public') { version.text = ''; version.fragments = []; version.terms = []; }
@@ -158,13 +162,19 @@ async function publicMaterial(material: Material): Promise<Material> {
       const hasPrivateFragments=version.fragments.some(fragment=>!fragment.public);
       version.fragments=version.fragments.filter(fragment=>fragment.public&&(!fragment.locator?.startsWith('public-native-ad-quotation:')||
         nativeQuotation?.provenance.some(entry=>entry.quote===fragment.text&&fragment.locator===`public-native-ad-quotation:text:${entry.locator.slice('text:offset:'.length)}`)));
+      version.fragments=filterNativeAdImageQuotationFragments(version,nativeImageReadings);
       if(nativeQuotation)version.fragments=version.fragments.map(fragment=>fragment.locator?.startsWith('public-native-ad-quotation:')?{...fragment,
         attribution:{publisher:nativeQuotation.publisher,title:nativeQuotation.title,sourceUrl:nativeQuotation.sourceUrl,authors:[]}}:fragment);
+      version.fragments=version.fragments.map(fragment=>{
+        const reading=nativeImageReadings.find(reading=>reading.quote?.text===fragment.text&&fragment.locator?.startsWith(`public-native-ad-image-quotation:${reading.imageId}:${reading.observedSha256}:`));
+        return reading?{...fragment,attribution:{publisher:reading.sourceId==='meta-ads'?'Meta Ad Library':'Google Ads Transparency',
+          title:`${version.title} — распознанный текст изображения`,sourceUrl:reading.sourceUrl,authors:[]}}:fragment;
+      });
       if(result.kind==='news'){
         const attribution=articleAttribution(version);
         version.fragments=version.fragments.map(fragment=>({...fragment,attribution}));
       }
-      if(hasPrivateFragments||!version.fragments.length||hasNativeQuotation){version.text=version.fragments.map(fragment=>fragment.text).join(hasNativeQuotation?'\n\n':'\n');version.terms=[];}
+      if(hasPrivateFragments||!version.fragments.length||hasNativeQuotation||hasNativeImageQuotation){version.text=version.fragments.map(fragment=>fragment.text).join(hasNativeQuotation||hasNativeImageQuotation?'\n\n':'\n');version.terms=[];}
     }
     version.title = publicMaterialTitle(result.sourceId, version.title, version.text);
     if(version.metadata)version.metadata=publicMetadata(version.metadata,version.text);
@@ -275,7 +285,7 @@ export async function getPublicMaterialFileMetadata(id: string, versionId?: stri
   const material = await readMaterial(id);
   if (!material || material.rights !== 'public') return null;
   const version = material.versions.find(v => v.id === (versionId || material.currentVersionId) || v.sourceVersionId === versionId);
-  if (version && hasNativeAdvertisementQuotationPurpose(version)) return null;
+  if (version && (hasNativeAdvertisementQuotationPurpose(version) || hasNativeAdImageQuotationPurpose(version))) return null;
   const hash = version?.publicStorageKey?.match(/^public\/[a-f0-9]{2}\/([a-f0-9]{64})$/u)?.[1];
   if (!version?.publicStorageKey || !hash) return null;
   if ((await publicDocumentRestrictions(material)).has(version.id)) return null;

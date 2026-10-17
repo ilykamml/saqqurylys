@@ -225,7 +225,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           try {
             return await context.browser.withGoogleAdsHttp({ signal: context.signal }, nativeHttp =>
               discoverGoogleAdvertisements(request, { ...context, http: { request: (value, options) =>
-                (new URL(value).origin === "https://adstransparency.google.com" ? nativeHttp : mediaHttp).request(value, options) } }));
+                (new URL(value).hostname === "adstransparency.google.com" ? nativeHttp : mediaHttp).request(value, options) } }));
           } catch (error) {
             return failedDiscovery(sourceAccess(context.signal?.aborted || error instanceof Error && /AbortError|TimeoutError/.test(error.name) ? "unavailable" : "error",
               error instanceof Error ? error.message : "Нативная Google-сессия не выполнена."), coverage);

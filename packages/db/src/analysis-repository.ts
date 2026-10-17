@@ -20,6 +20,7 @@ import { deriveSelectedCollectiveAppealEvidence } from './collective-appeal-risk
 import { deriveSelectedProgressFactors } from './progress-risk-facts.js';
 import { deriveSelectedOfferFactors } from './offer-facts.js';
 import { isHomeportalRegistryMaterial, snapshotHomeportalRegistryChecks } from './homeportal-registry.js';
+import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, readPublicNativeAdImageQuotations, type NativeAdImageOcrReading } from './image-repository.js';
 
 function companyParticipates(project: Project, company: Company | undefined): boolean {
   return !!company && project.participants.some(participant => participant.confirmed && company.relations.some(relation => relation.confirmed && relation.legalEntityId === participant.legalEntityId));
@@ -76,6 +77,11 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
   // Aggregate dependencies and evidence share the selected capture's publication rights.
   const selected=subject.type==='material'?versions:versions.filter(({m,v})=>mayAnalyzeMaterialVersion(state,m,v));
   const materials=subject.type==='material'?linkedMaterials:linkedMaterials.filter(m=>selected.some(item=>item.m.id===m.id));
+  const imageQuotations=new Map<string,Map<string,NativeAdImageOcrReading[]>>();
+  for(const m of materials){
+    const imageVersions=selected.filter(item=>item.m.id===m.id&&hasNativeAdImageQuotationPurpose(item.v)).map(item=>item.v);
+    if(imageVersions.length)imageQuotations.set(m.id,await readPublicNativeAdImageQuotations(m,imageVersions));
+  }
   for(const {m,v} of selected){
     const source=state.sources.find(item=>item.id===m.sourceId);
     if(!source||m.metadata.aiUsePermitted===false||!mayUseMaterialInAi(source,{...m.metadata,...v.metadata})||(v.metadata?.analysisInput&&source.config.aiUse!==true))throw new Error(`Передача материала ${m.id} в ИИ не разрешена условиями источника.`);
@@ -120,12 +126,16 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
       }
       return true;
     }):[];
-    return [v,...supplements].flatMap(version=>version.fragments.filter(fragment=>fragment.public).map(fragment=>({
-      ...fragment,attribution:fragment.attribution??reading?.quotationPolicy?.attribution,
-    })));
+    return [v,...supplements].flatMap(version=>filterNativeAdImageQuotationFragments(version,imageQuotations.get(m.id)?.get(version.id)??[])
+      .filter(fragment=>fragment.public).map(fragment=>({
+        ...fragment,attribution:fragment.attribution??reading?.quotationPolicy?.attribution,
+      })));
   });
   const versionIds=new Set(sourceVersions.map(v=>v.id));
-  const eligibleReport=(report:AnalysisReport)=>subject.type==='material'||report.source_versions.every(id=>versionIds.has(id))&&[...report.findings,...report.source_facts??[]].every(item=>item.evidence.every(citation=>evidence.some(fragment=>fragment.id===citation.evidenceId)));
+  const imageEvidenceIds=new Set(linkedMaterials.flatMap(material=>material.versions.flatMap(version=>version.fragments
+    .filter(fragment=>fragment.locator?.startsWith('public-native-ad-image-quotation:')).map(fragment=>fragment.id))));
+  const eligibleReport=(report:AnalysisReport)=>(subject.type==='material'||report.source_versions.every(id=>versionIds.has(id))&&[...report.findings,...report.source_facts??[]].every(item=>item.evidence.every(citation=>evidence.some(fragment=>fragment.id===citation.evidenceId))))
+    &&[...report.findings,...report.source_facts??[]].every(item=>item.evidence.every(citation=>!imageEvidenceIds.has(citation.evidenceId)||evidence.some(fragment=>fragment.id===citation.evidenceId)));
   const matchesCapture=(reportId:string,materialId:string):boolean=>{
     const run=state.runs.find(run=>run.reportId===reportId&&run.status==='published');
     const prepared=run?.stages.prepared as {context?:{sourceVersions?:SourceVersionInput[]}}|undefined;

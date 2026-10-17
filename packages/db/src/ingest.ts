@@ -7,7 +7,7 @@ import { getConfig } from '../../config/src/index.js';
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
 import { mutateState, type StoreState } from './state.js';
 import { storage } from './storage.js';
-import { transaction } from './client.js';
+import { getPool, transaction } from './client.js';
 import { recordOfferFactsInState } from './offer-facts.js';
 import { refreshProjectOverdueFacts } from './overdue-facts.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
@@ -23,6 +23,12 @@ import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observe
 import { nativeContactWebsitePresence } from '../../connectors/src/adapters/public-web-links.js';
 import { loadTargetWebPresence } from './web-presence.js';
 import { hasNativeAdvertisementQuotationPurpose, prepareNativeAdvertisementQuotation } from './advertisement-text-publication.js';
+import { findDirectPaymentOffer } from '../../analysis-contracts/src/offer-factors.js';
+import { redactSensitiveText } from '../../analysis-contracts/src/validation.js';
+import { IMAGE_REVIEW_MODEL } from '../../../apps/analysis/src/image-review-contracts.js';
+import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, nativeAdImageOcrReadings, nativeAdImageQuotationBounds,
+  nativeAdImageQuotationLocator, NATIVE_AD_IMAGE_QUOTATION_POLICY, readNativeAdImageOcrContexts, readPublicNativeAdImageQuotations,
+  type NativeAdImageOcrReading } from './image-repository.js';
 
 export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
@@ -394,7 +400,10 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     // Current permission revocation blocks reading, not retention of an already saved private extraction.
     const retainedExtraction=publisherFailed&&normalized.metadata.retainedPublisherCapture&&!allowedAi
       ? material.versions.findLast(v=>v.sourceVersionId===sourceVersionId&&v.text===publishedText&&v.extractionVersion.startsWith(`${publicExtractionVersion}:private-reading-1:`)):undefined;
-    const existingExtraction=retainedExtraction??material.versions.find(v=>v.sourceVersionId===sourceVersionId&&v.extractionVersion===extractionVersion);
+    const baseExtraction=retainedExtraction??material.versions.find(v=>v.sourceVersionId===sourceVersionId&&v.extractionVersion===extractionVersion);
+    // An ordinary unchanged refresh keeps its immutable image derivative rather than downgrading to the caption-only parent.
+    const existingExtraction=baseExtraction&&(material.versions.findLast(version=>version.sourceVersionId===sourceVersionId
+      &&version.metadata?.nativeAdImageBaseVersionId===baseExtraction.id&&nativeAdImageOcrReadings(version.metadata).length>0)??baseExtraction);
     const restoredCurrent=!!existingExtraction&&material.currentVersionId!==existingExtraction.id;
     if(!existing)state.sourceVersions.push({id:sourceVersionId,sourceRecordId:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,rawHash:normalized.rawHash,significantHash:normalized.significantHash,normalizedHash:normalized.normalizedHash,storageKey:original?.key||null,publicStorageKey:publication?.textOnly?null:publicCopy?.key||null,contentType,byteLength:raw.length,fetchedAt:normalized.fetchedAt,sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),sourceModifiedAt:sourcedDate(normalized.dates,['source_modified_at']),status:'available',metadata:{...normalized.metadata,provenance:normalized.provenance,warnings:normalized.warnings}});
     const versionNumber=material.versions.length+1;
@@ -596,9 +605,111 @@ export async function recordSourceAccess(sourceId:string,access:SourceAccess,opt
   });
 }
 
-export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
+interface NativeAdImageExtraction {
+  materialVersionId: string; imageId: string; observedSha256: string; model: string; policyVersion: string; jobId: string;
+}
+
+/** Called under mutateState's existing source-row lock: historical image allowances cannot race. */
+async function saveNativeAdImageExtraction(state: StoreState,material: Material,input: {
+  sourceVersionId: string; extraction: DocumentExtraction; nativeAdImage: NativeAdImageExtraction;
+}): Promise<{materialVersionId:string;analysisJobId:string|null}> {
+  const binding=input.nativeAdImage;
+  const job=state.jobs.find(job=>job.id===binding.jobId);
+  const parent=material.versions.find(version=>version.id===binding.materialVersionId&&version.sourceVersionId===input.sourceVersionId);
+  const current=material.versions.find(version=>version.id===material.currentVersionId);
+  const source=state.sources.find(source=>source.id===material.sourceId);
+  if(!job||job.kind!=='extract'||job.payload.purpose!=='native_ad_image_quotation'||job.subject?.type!=='material'||job.subject.id!==material.id
+    ||job.sourceId!==source?.id||job.payload.materialVersionId!==binding.materialVersionId||job.payload.sourceVersionId!==input.sourceVersionId
+    ||job.payload.imageId!==binding.imageId||job.payload.observedSha256!==binding.observedSha256
+    ||job.payload.model!==binding.model||job.payload.ocrPolicyVersion!==binding.policyVersion
+    ||job.cancelRequested||job.status==='cancelled'||!parent||!current||current.sourceVersionId!==input.sourceVersionId
+    ||!source?.enabled||source.config.aiUse!==true||source.config.publicQuotations!==true||source.config.publicImages===false
+    ||material.metadata.aiUsePermitted===false||!mayUseMaterialInAi(source,{...material.metadata,...parent.metadata})
+    ||binding.model!==IMAGE_REVIEW_MODEL||binding.policyVersion!=='native-ad-image-ocr-1')throw new Error('NATIVE_AD_OCR_NOT_ADMITTED');
+  const context=(await readNativeAdImageOcrContexts({materialId:material.id,sourceVersionId:input.sourceVersionId,
+    materialVersionIds:[parent.id],imageId:binding.imageId,observedSha256:binding.observedSha256,currentOnly:false}))[0];
+  if(!context)throw new Error('NATIVE_AD_OCR_NOT_ADMITTED');
+  const extraction=input.extraction;
+  const page=extraction.pages[0];
+  if(!['ready','partial'].includes(extraction.status)||extraction.parserVersion!==binding.policyVersion||extraction.pages.length!==1
+    ||!page||page.number!==1||page.width!==context.width||page.height!==context.height||page.text!==extraction.text
+    ||!extraction.text.trim()||extraction.text.length>600_000||page.fragments.length>150
+    ||page.fragments.some(fragment=>!fragment.bounds||page.text.slice(fragment.start,fragment.end)!==fragment.text))
+    throw new Error('NATIVE_AD_OCR_INVALID_EXTRACTION');
+  const blocks=page.fragments.map(fragment=>({start:fragment.start,end:fragment.end,bbox:fragment.bounds!}));
+  const rawOcrHash=createHash('sha256').update(extraction.text).digest('hex');
+  const previousReadings=nativeAdImageOcrReadings(current.metadata);
+  if(previousReadings.some(reading=>reading.sourceId===context.sourceId&&reading.nativeId===context.nativeId
+    &&reading.observedSha256===context.observedSha256&&reading.rawOcrHash===rawOcrHash
+    &&reading.model===binding.model&&reading.policyVersion===binding.policyVersion))return {materialVersionId:current.id,analysisJobId:null};
+  const number=Math.max(...material.versions.map(version=>version.version))+1;
+  const id=`${material.id}-v${number}`;
+  const reading:NativeAdImageOcrReading={
+    policyVersion:binding.policyVersion,model:binding.model,status:extraction.status as 'ready'|'partial',
+    sourceId:context.sourceId,nativeId:context.nativeId,imageId:context.imageId,observedSha256:context.observedSha256,
+    materialVersionId:id,parentMaterialVersionId:parent.id,sourceVersionId:input.sourceVersionId,
+    projectId:context.projectId,originId:context.originId,sourceUrl:context.sourceUrl,captureSha256:context.captureSha256,
+    rawOcrHash,storageKey:`private/${rawOcrHash.slice(0,2)}/${rawOcrHash}`,width:context.width,height:context.height,blocks,quote:null,
+  };
+  if(nativeAdImageOcrReadings({nativeAdImageOcr:[reading]}).length!==1)throw new Error('NATIVE_AD_OCR_INVALID_EXTRACTION');
+  const direct=findDirectPaymentOffer(extraction.text);
+  const first=blocks.find(block=>block.end-block.start<=90&&extraction.text.slice(block.start,block.end).trim());
+  const selection=direct??(first?{start:first.start,end:first.end,quote:extraction.text.slice(first.start,first.end)}:undefined);
+  const bbox=selection&&nativeAdImageQuotationBounds(extraction.text,blocks,selection.start,selection.end);
+  if(selection&&selection.quote.length<=90&&bbox&&redactSensitiveText(selection.quote,[])===selection.quote
+    &&(direct||!findDirectPaymentOffer(selection.quote))){
+    // Count public historical fragments, not parser/model/MV grants or ephemeral URLs.
+    const published=(await getPool().query<{locator:string;text:string}>(`SELECT fragment->>'locator' AS locator,fragment->>'text' AS text
+      FROM material_versions mv JOIN materials m ON m.id=mv.material_id JOIN source_versions sv ON sv.id=mv.source_version_id
+      JOIN source_records record ON record.id=sv.source_record_id
+      CROSS JOIN LATERAL jsonb_array_elements(mv.payload->'fragments') fragment
+      WHERE m.dataset='production' AND m.source_id=$1 AND record.external_id=$2 AND fragment->'public'='true'::jsonb
+        AND fragment->>'locator' LIKE 'public-native-ad-image-quotation:%'`,[context.sourceId,context.nativeId])).rows;
+    const byImage=new Map<string,string[]>();
+    for(const fragment of published){
+      const sha=/^public-native-ad-image-quotation:[^:]+:([a-f0-9]{64}):text:/u.exec(fragment.locator)?.[1];
+      if(!sha)throw new Error('NATIVE_AD_OCR_INVALID_HISTORICAL_BUDGET');
+      const quotes=byImage.get(sha)??[];quotes.push(fragment.text);byImage.set(sha,quotes);
+    }
+    const quotes=byImage.get(context.observedSha256)??[];
+    byImage.set(context.observedSha256,[...quotes,selection.quote]);
+    if(quotationPublicationSize('',byImage.get(context.observedSha256)!)<=90
+      &&[...byImage.values()].reduce((total,quotes)=>total+quotationPublicationSize('',quotes),0)<=1000){
+      reading.quote={policyVersion:NATIVE_AD_IMAGE_QUOTATION_POLICY,text:selection.quote,start:selection.start,end:selection.end,bbox};
+    }
+  }
+  const archived=await storeSourceReading({text:extraction.text,sourceVersionId:input.sourceVersionId,
+    rawHash:context.observedSha256,significantHash:context.observedSha256,extractionVersion:binding.policyVersion});
+  if(archived.contentHash!==rawOcrHash||archived.storageKey!==reading.storageKey)throw new Error('NATIVE_AD_OCR_ARCHIVE_HASH');
+  const admitted=(await readPublicNativeAdImageQuotations(material,[current])).get(current.id)??[];
+  const retained=previousReadings.filter(previous=>previous.observedSha256!==context.observedSha256)
+    .map(previous=>({...previous,materialVersionId:id,quote:admitted.some(allowed=>allowed.observedSha256===previous.observedSha256)?previous.quote:null}));
+  const readings=[...retained,reading];
+  const baseVersionId=typeof current.metadata?.nativeAdImageBaseVersionId==='string'?current.metadata.nativeAdImageBaseVersionId:current.id;
+  const base=material.versions.find(version=>version.id===baseVersionId);
+  if(!base||base.sourceVersionId!==input.sourceVersionId)throw new Error('NATIVE_AD_OCR_INVALID_PARENT');
+  const suffix=base.extractionVersion.match(/:private-reading-1:[a-f0-9]{64}$/u)?.[0]??'';
+  const stem=suffix?base.extractionVersion.slice(0,-suffix.length):base.extractionVersion;
+  const extractionVersion=`${stem}:${NATIVE_AD_IMAGE_QUOTATION_POLICY}:${createHash('sha256').update(JSON.stringify(readings)).digest('hex')}${suffix}`;
+  const fragments:Evidence[]=filterNativeAdImageQuotationFragments(current,retained).map((fragment,index)=>({
+    ...fragment,id:`${id}-retained-${index}`,extractionVersion,
+  }));
+  if(reading.quote)fragments.push({id:`${id}-image-quote`,materialId:material.id,sourceVersionId:input.sourceVersionId,extractionVersion,
+    page:1,locator:nativeAdImageQuotationLocator(reading),text:reading.quote.text,bbox:reading.quote.bbox,public:true});
+  material.versions.push({...current,id,version:number,text:fragments.filter(fragment=>fragment.public).map(fragment=>fragment.text).join('\n\n'),
+    extractionVersion,fragments,publicStorageKey:null,createdAt:new Date().toISOString(),
+    metadata:{...current.metadata,publicTextOnly:true,nativeAdImageBaseVersionId:base.id,nativeAdImageOcr:readings}});
+  if(reading.quote)material.rights='public';
+  material.currentVersionId=id;
+  recordOfferFactsInState(state,material);
+  const analysisJob=reading.quote?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;
+  return {materialVersionId:id,analysisJobId:analysisJob?.id??null};
+}
+
+export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
   return mutateState(async state=>{
     const material=state.materials.find(m=>m.id===input.materialId);if(!material)throw new Error('Материал извлечения не найден');
+    if(input.nativeAdImage)return saveNativeAdImageExtraction(state,material,{...input,nativeAdImage:input.nativeAdImage});
     const previous=material.versions.filter(v=>v.sourceVersionId===input.sourceVersionId&&!v.metadata?.publicQuotation).at(-1);if(!previous)throw new Error('Исходная версия извлечения не найдена');
     const extraction=input.extraction;
     const projected=previous.metadata?.publicTextOnly===true;

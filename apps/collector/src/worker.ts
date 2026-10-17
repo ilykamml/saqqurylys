@@ -315,14 +315,14 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       ||ocrPolicyVersion!=='native-ad-image-ocr-1'||model!=='gpt-6-luna'||!job.inputVersionIds.includes(sourceVersionId)){
       throw new Error('NATIVE_AD_OCR_INVALID_JOB');
     }
-    const admitted=await readNativeAdImageOcrContexts({materialId,materialVersionIds:[materialVersionId],sourceVersionId,imageId,observedSha256});
+    const admitted=await readNativeAdImageOcrContexts({materialId,materialVersionIds:[materialVersionId],sourceVersionId,imageId,observedSha256,currentOnly:false});
     const capture=admitted.find(item=>item.sourceId===source.id);
     if(!capture){
       const result={status:'needs_configuration'};
       await setJobState(job.id,{status:'needs_configuration',stage:'image_ocr_permission',error:'NATIVE_AD_OCR_NOT_ADMITTED',result});return result;
     }
     await setJobState(job.id,{status:'running',stage:'image_ocr',progress:10,error:null});
-    const cached=await readCachedNativeAdImageOcr(observedSha256);
+    const cached=await readCachedNativeAdImageOcr(capture);
     let result:OcrResult;
     if(cached){
       if(cached.reading.width!==capture.width||cached.reading.height!==capture.height)throw new Error('NATIVE_AD_OCR_CACHE_DIMENSIONS');
@@ -331,7 +331,8 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     }else{
       const bytes=await storage.get(capture.storageKey);
       if(bytes.byteLength!==capture.byteLength||createHash('sha256').update(bytes).digest('hex')!==observedSha256)throw new Error('NATIVE_AD_OCR_IMAGE_HASH');
-      if(!(await readNativeAdImageOcrContexts({materialId,materialVersionIds:[materialVersionId],sourceVersionId,imageId,observedSha256})).length){
+      if((await readJob(job.id))?.cancelRequested)return {cancelled:true};
+      if(!(await readNativeAdImageOcrContexts({materialId,materialVersionIds:[materialVersionId],sourceVersionId,imageId,observedSha256,currentOnly:false})).length){
         await setJobState(job.id,{status:'needs_configuration',stage:'image_ocr_permission',error:'NATIVE_AD_OCR_NOT_ADMITTED'});return {status:'needs_configuration'};
       }
       result=await new NativeAdImageOcrEngine(capture.width,capture.height).extract({bytes,mediaType:capture.mediaType,pageNumbers:[1],signal});
@@ -347,7 +348,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     }
     const extraction:DocumentExtraction={status:result.status,text,pages:result.pages,needsOcrPages:[],language:'unknown',parserVersion:ocrPolicyVersion,warnings:[]};
     const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,
-      nativeAdImage:{materialVersionId,imageId,observedSha256,model,policyVersion:ocrPolicyVersion}});
+      nativeAdImage:{materialVersionId,imageId,observedSha256,model,policyVersion:ocrPolicyVersion,jobId:job.id}});
     await setJobState(job.id,{status:'completed',stage:'image_ocr_complete',progress:100,error:null,result:saved});return saved;
   }
   await setJobState(job.id,{status:'running',stage:job.kind,progress:0,error:null});

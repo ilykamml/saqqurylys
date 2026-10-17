@@ -456,3 +456,52 @@ test("an HTTP capability returning success without a document cannot invent a su
   assert.equal(result.access.status, "error");
   assert.deepEqual(result.records, []);
 });
+
+test("Google prefers the scoped native capability over an existing HTTP client and keeps creative media on its original 2 MiB transport", async () => {
+  const { context, calls } = nativeTransport();
+  const native = context.http!;
+  const mediaCalls: { url: string; options: HttpRequestOptions }[] = [];
+  const signal = new AbortController().signal;
+  let scopes = 0;
+  context.signal = signal;
+  context.settings = { browser: { ocr: true } };
+  context.http = { async request(url, options = {}) {
+    mediaCalls.push({ url, options });
+    assert.equal(new URL(url).hostname, "tpc.googlesyndication.com", "Root and RPC must never use the media transport");
+    return { access: { status: "forbidden", message: "Fixture media denial; OCR must not start", checkedAt: capturedAt } };
+  } };
+  context.browser = {
+    securityPolicy: "public-network-only",
+    async withGoogleAdsHttp(input, use) { scopes += 1; assert.equal(input.signal, signal); return use(native); },
+    async capture() { throw new Error("Native HTTP must not fall back to source execution"); },
+  };
+  const result = await createAdvertisingAdapter("google-ads").discover({ target, limit: 1 }, context);
+  assert.equal(result.access.status, "available");
+  assert.equal(result.records[0]?.externalId, creativeId);
+  assert.equal(scopes, 1);
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(call => new URL(call.url).hostname === "adstransparency.google.com"));
+  assert.equal(mediaCalls.length, 1);
+  assert.equal(mediaCalls[0]!.url, image);
+  assert.equal(mediaCalls[0]!.options.limits?.maxBytes, 2 * 1024 * 1024);
+  assert.ok(mediaCalls[0]!.options.signal);
+});
+
+test("a native capability refusal or failure ends Google discovery without retrying existing HTTP or browser capture", async () => {
+  for (const failure of ["forbidden", "redirect", "session"] as const) {
+    const { context, calls } = nativeTransport(failure === "forbidden" ? { rootStatus: 403 } : failure === "redirect" ? { redirect: "https://accounts.google.com/ServiceLogin" } : {});
+    const native = context.http!;
+    let fallbacks = 0;
+    context.http = { async request() { fallbacks += 1; throw new Error("Unexpected general HTTP fallback"); } };
+    context.browser = {
+      securityPolicy: "public-network-only",
+      async withGoogleAdsHttp(_input, use) { if (failure === "session") throw new Error("Fixture native session failure"); return use(native); },
+      async capture() { fallbacks += 1; throw new Error("Unexpected source-executing fallback"); },
+    };
+    const result = await createAdvertisingAdapter("google-ads").discover({ target, limit: 1 }, context);
+    assert.equal(result.access.status, failure === "forbidden" ? "forbidden" : failure === "redirect" ? "needs_authentication" : "error");
+    assert.deepEqual(result.records, []);
+    assert.equal(calls.length, failure === "session" ? 0 : 1);
+    assert.equal(fallbacks, 0);
+  }
+});

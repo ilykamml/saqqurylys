@@ -172,11 +172,22 @@ export async function reportView(report: ReportVersion, materials: Material[], l
     coverage: { period: report.body.coverage.period, checkedAt: date(report.body.coverage.checkedAt, lang), earliest: date(report.body.coverage.earliestEventAt, lang), sources: report.body.coverage.checkedSources, gaps: report.body.coverage.gaps },
   };
 }
-export async function materialReport(material: Material, sourceVersionId: string): Promise<ReportVersion | null> {
-  const selected = material.versions.find(version => version.sourceVersionId === sourceVersionId);
+export async function materialReport(material: Material, materialVersionId: string): Promise<ReportVersion | null> {
+  const selected = material.versions.find(version => version.id === materialVersionId);
   if (!selected) return null;
+  const sourceVersionId = selected.sourceVersionId;
   const newerVersions = material.versions.filter(version => version.version > selected.version && version.sourceVersionId !== sourceVersionId && !version.fragments.some(fragment => fragment.origin === "article_quotation")).map(version => version.sourceVersionId);
-  const matches = (report: ReportVersion | null): report is ReportVersion => report !== null && report.inputVersionIds.includes(sourceVersionId) && !newerVersions.some(id => report.inputVersionIds.includes(id));
+  const selectedEvidence = new Set(selected.fragments.map(fragment => fragment.id));
+  const otherExtractionEvidence = new Set<string>();
+  for (const version of material.versions) if (version.sourceVersionId === sourceVersionId) {
+    for (const fragment of version.fragments) if (!selectedEvidence.has(fragment.id)) otherExtractionEvidence.add(fragment.id);
+  }
+  const matches = (report: ReportVersion | null): report is ReportVersion => {
+    if (!report || !report.inputVersionIds.includes(sourceVersionId) || newerVersions.some(id => report.inputVersionIds.includes(id))) return false;
+    if (report.body.sourceFacts?.some(fact => fact.materialId === material.id && fact.sourceVersionId === sourceVersionId
+      && (fact.materialVersionId !== selected.id || fact.extractionVersion !== selected.extractionVersion))) return false;
+    return !report.body.findings.some(finding => finding.evidenceIds.some(id => otherExtractionEvidence.has(id)));
+  };
   if (matches(material.report.report)) return material.report.report;
   const history = await Promise.all(material.report.history.filter(item => item.id !== material.report.report?.id).map(item => getReport(item.id)));
   return history.filter(matches).sort((left, right) => right.version - left.version)[0] ?? null;

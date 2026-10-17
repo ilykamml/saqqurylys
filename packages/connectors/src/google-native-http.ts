@@ -21,7 +21,8 @@ interface PausedRequest {
   responseStatusCode?: number; responseErrorReason?: string; responseHeaders?: { name: string; value: string }[];
 }
 interface PendingRequest {
-  url: string; method: "GET" | "POST"; root: boolean; body?: string; maxBytes: number; interval: number; signal: AbortSignal;
+  url: string; method: "GET" | "POST"; root: boolean; body?: string; headers: Record<string, string>; maxBytes: number; interval: number; signal: AbortSignal;
+  acceptedMediaTypes?: string[];
   networkId?: string; fetchId?: string; result: ReturnType<typeof Promise.withResolvers<HttpResult>>;
   peer: ReturnType<typeof Promise.withResolvers<void>>; settled: boolean;
 }
@@ -35,13 +36,15 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 function admittedRequest(value: string, options: HttpRequestOptions) {
-  const url = validatePublicUrl(value, [HOST], Math.min(2048, options.limits?.maxUrlLength ?? 2048));
-  if (url.origin !== ORIGIN || value.includes("#") || options.authentication || options.browser?.cookie || options.browser && options.browser.origin !== ORIGIN || options.json !== undefined) {
+  const url = validatePublicUrl(value, [HOST], Math.max(1, Math.min(4096, options.limits?.maxUrlLength ?? 2048)));
+  if (url.origin !== ORIGIN || value.includes("#") || options.authentication || options.browser?.cookie !== undefined || options.browser && options.browser.origin !== ORIGIN || options.json !== undefined) {
     throw new SourceHttpError("native_google_scope", "Нативная сессия принимает только фиксированный публичный Google origin без импортированных cookie или авторизации.");
   }
   if (options.allowedHosts?.length && !options.allowedHosts.includes(HOST)) throw new SourceHttpError("unexpected_host", "Google отсутствует в разрешённых узлах запроса.");
+  const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(options.headers ?? {})) {
     if (!["accept", "accept-language", "content-type"].includes(name.toLowerCase()) || /[\r\n\u0000]/u.test(value)) throw new SourceHttpError("unsafe_header", "Нативный Google не принимает подмену браузерных заголовков или авторизацию.");
+    headers[name.toLowerCase()] = value;
   }
   const method = options.method ?? "GET";
   const root = url.pathname === "/";
@@ -56,14 +59,19 @@ function admittedRequest(value: string, options: HttpRequestOptions) {
   } else if (!RPC_PATHS.has(url.pathname) || url.search !== "?authuser=0" || method !== "POST" || typeof options.body !== "string" || !options.body || Buffer.byteLength(options.body) > 64 * 1024) {
     throw new SourceHttpError("native_google_scope", "Нативная сессия допускает только три фиксированных Google POST RPC и тело до 64 KiB.");
   }
-  return { url: url.toString(), method, root, ...(typeof options.body === "string" ? { body: options.body } : {}) };
+  return { url: url.toString(), method, root, headers, ...(typeof options.body === "string" ? { body: options.body } : {}) };
 }
 
-function interactiveGate(body: Buffer): boolean {
+function interactiveGate(body: Buffer): SourceAccess["status"] | undefined {
   const $ = load(body.toString("utf8"));
-  if ($(".g-recaptcha,iframe[src*='recaptcha'],input[name='captcha'],input[type='password'],form[action*='ServiceLogin'],form[action*='consent'],meta[http-equiv='refresh' i]").length) return true;
+  if ($("input[type='password'],input[name='Passwd'],form[action*='ServiceLogin'],form[action*='accounts.google.com']").length) return "needs_authentication";
+  if ($(".g-recaptcha,iframe[src*='recaptcha'],input[name='captcha'],form[action*='consent'],meta[http-equiv='refresh' i]").length) return "needs_user_action";
   $("script,style,noscript,template").remove();
-  return /unusual traffic|not a robot|verify.{0,20}human|не робот|(?:необычн|подозрительн).{0,35}трафик|before you continue to google|прежде чем перейти к google/iu.test($("body").text());
+  const text = $("body").text().replace(/\s+/gu, " ");
+  if (/(?:log in|sign in) to continue|войдите, чтобы продолжить/iu.test(text)) return "needs_authentication";
+  if (/unusual traffic|not a robot|verify.{0,20}human|не робот|(?:необычн|подозрительн).{0,35}трафик|before you continue to google|прежде чем перейти к google/iu.test(text)) return "needs_user_action";
+  if ($("[role='dialog'],dialog,form").toArray().some(node => /cookies|файл.{0,8}cookie/iu.test($(node).text()) &&
+    /accept|reject|consent|agree|принять|отклонить|соглас/iu.test($(node).text()))) return "needs_user_action";
 }
 
 /** Only Google root and three public RPCs use this session; creative bytes keep the existing SafeHTTP path. */
@@ -122,9 +130,9 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
         active.signal.throwIfAborted();
         active.networkId = event.networkId;
         active.fetchId = event.requestId;
-        const headers = Object.entries(event.request.headers).filter(([name]) => name.toLowerCase() !== "accept-encoding").map(([name, value]) => ({ name, value }));
+        const headers = Object.entries(event.request.headers).filter(([name]) => name.toLowerCase() !== "accept-encoding" && !(name.toLowerCase() in active.headers)).map(([name, value]) => ({ name, value }));
+        headers.push(...Object.entries(active.headers).map(([name, value]) => ({ name, value })), { name: "Accept-Encoding", value: "identity" });
         if (headers.reduce((size, header) => size + Buffer.byteLength(header.name) + Buffer.byteLength(header.value) + 4, 2) > 32 * 1024) throw new SourceHttpError("native_google_headers", "Заголовки нативного запроса превышают 32 KiB.");
-        headers.push({ name: "Accept-Encoding", value: "identity" });
         sourceSchedule.startedAt = Date.now();
         await cdp!.send("Fetch.continueRequest", { requestId: event.requestId, headers });
         return;
@@ -140,7 +148,13 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
       if ((status === 429 || status === 503) && retryAfterSeconds !== undefined) sourceSchedule.retryAt = Math.max(sourceSchedule.retryAt, Date.now() + retryAfterSeconds * 1000);
       if (status < 200 || status >= 300) {
         const statuses: Record<number, SourceAccess["status"]> = { 401: "needs_authentication", 403: "forbidden", 404: "not_found", 410: "not_found", 429: "rate_limited", 503: "unavailable" };
-        const access = sourceAccess(status >= 300 && status < 400 ? "needs_user_action" : statuses[status] ?? "error", `Google вернул HTTP ${status}; переходы, CAPTCHA, вход и согласие автоматически не выполняются.`, { httpStatus: status, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) });
+        let statusAccess: SourceAccess["status"] = status >= 300 && status < 400 ? "needs_user_action" : statuses[status] ?? "error";
+        if (status >= 300 && status < 400 && header("location")) {
+          const target = validatePublicUrl(new URL(header("location"), active.url).toString(), [HOST, "www.google.com", "accounts.google.com", "consent.google.com"], 4096);
+          if (target.protocol !== "https:") throw new SourceHttpError("native_google_redirect", "Google перенаправил запрос вне фиксированного HTTPS-доступа.");
+          if (target.hostname === "accounts.google.com") statusAccess = "needs_authentication";
+        }
+        const access = sourceAccess(statusAccess, `Google вернул HTTP ${status}; переходы, CAPTCHA, вход и согласие автоматически не выполняются.`, { httpStatus: status, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) });
         stop(access);
         active.settled = true;
         active.result.resolve({ access });
@@ -150,7 +164,7 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
       const encoding = header("content-encoding").trim().toLowerCase();
       if (encoding && encoding !== "identity") throw new SourceHttpError("unsupported_encoding", "Google не подтвердил identity encoding; сжатое тело нативной сессией не читается.");
       const contentType = header("content-type").split(";")[0]!.trim().toLowerCase();
-      if (contentType !== (active.root ? "text/html" : "application/json")) throw new SourceHttpError("unsupported_media_type", "Нативный Google вернул неподходящий тип исходного документа.");
+      if (active.root ? contentType !== "text/html" : contentType !== "application/json" && contentType !== "text/html") throw new SourceHttpError("unsupported_media_type", "Нативный Google вернул неподходящий тип исходного документа.");
       const length = header("content-length");
       if (length && (!/^\d+$/u.test(length) || Number(length) > active.maxBytes || Number(length) > TOTAL_BYTES - bytes)) throw new SourceHttpError("response_too_large", "Исходный Google-ответ превышает ограничение тела.");
       const { stream } = await cdp!.send("Fetch.takeResponseBodyAsStream", { requestId: event.requestId });
@@ -170,14 +184,20 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
       active.signal.throwIfAborted();
       if (stopped || closed) throw new SourceHttpError("native_google_stopped", "Нативный ответ не передаётся после остановки или отказа peer-проверки.");
       const body = Buffer.concat(chunks, size);
-      if (active.root && interactiveGate(body)) {
-        const access = sourceAccess("needs_user_action", "Нативная страница Google запросила проверку человека, вход или согласие; никакой bootstrap не исполняется.", { httpStatus: status });
+      const gate = contentType === "text/html" ? interactiveGate(body) : undefined;
+      if (gate || header("refresh")) {
+        const access = sourceAccess(gate ?? "needs_user_action", "Нативный Google запросил проверку человека, вход, согласие или переход; исходная программа не исполняется.", { httpStatus: status });
         stop(access); active.settled = true; active.result.resolve({ access });
         await fail(event.requestId); return;
       }
-      const responseHeaders = fields.filter(field => !["content-length", "content-encoding", "transfer-encoding", "alt-svc"].includes(field.name.toLowerCase()));
+      if (!active.root && contentType !== "application/json") throw new SourceHttpError("unsupported_media_type", "Google RPC вернул HTML вместо исходного JSON.");
+      if (active.acceptedMediaTypes?.length && !active.acceptedMediaTypes.includes(contentType)) throw new SourceHttpError("unsupported_media_type", "Тип Google-ответа не разрешён клиентом.");
+      // The original body is returned only to the HTTP consumer, never to Chromium's renderer.
+      // A blank same-origin document permits only our explicit RPC fetch; no source JS/markup is loaded.
+      const responseHeaders = fields.filter(field => field.name.toLowerCase() === "set-cookie");
+      responseHeaders.push({ name: "Content-Type", value: contentType });
       if (active.root) responseHeaders.push({ name: "Content-Security-Policy", value: `default-src 'none'; script-src 'none'; connect-src ${ORIGIN}; worker-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin allow-scripts` });
-      await cdp!.send("Fetch.fulfillRequest", { requestId: event.requestId, responseCode: status, responseHeaders, body: body.toString("base64") });
+      await cdp!.send("Fetch.fulfillRequest", { requestId: event.requestId, responseCode: status, responseHeaders, body: "" });
       const headers: Record<string, string> = {};
       for (const field of fields) if (field.name.toLowerCase() !== "set-cookie") headers[field.name.toLowerCase()] = field.value;
       active.settled = true;
@@ -259,8 +279,10 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
       catch (error) { void previous.finally(next.resolve); throw error; }
       requestSignal.throwIfAborted();
       if (stopped || closed || admitted.root === rootRead) throw new SourceHttpError("native_google_order", "Нативная Google-сессия больше не принимает этот запрос.");
+      if (sourceSchedule.retryAt > Date.now()) return { access: sourceAccess("rate_limited", "Google просит дождаться окончания Retry-After.", { retryAfterSeconds: Math.ceil((sourceSchedule.retryAt - Date.now()) / 1000) }) };
       const active: PendingRequest = { ...admitted, signal: requestSignal, interval: Math.max(250, options.minIntervalMs ?? 250, requestOptions.limits?.minIntervalMs ?? 1200),
-        maxBytes: Math.max(1, Math.min(MAX_BYTES, requestOptions.limits?.maxBytes ?? MAX_BYTES)), result: Promise.withResolvers<HttpResult>(), peer: Promise.withResolvers<void>(), settled: false };
+        maxBytes: Math.max(1, Math.min(MAX_BYTES, requestOptions.limits?.maxBytes ?? MAX_BYTES)), acceptedMediaTypes: requestOptions.acceptedMediaTypes,
+        result: Promise.withResolvers<HttpResult>(), peer: Promise.withResolvers<void>(), settled: false };
       // Both promises are observed even if a CDP command fails before its matching event arrives.
       void active.peer.promise.catch(() => {}); void active.result.promise.catch(() => {});
       ownPending = active;
@@ -268,7 +290,7 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
       const operation = active.root ? page!.goto(active.url, { waitUntil: "domcontentloaded", timeout: 20_000 }).then(() => {}) : page!.evaluate(async input => {
         const response = await fetch(input.url, { method: "POST", credentials: "same-origin", headers: input.headers, body: input.body, redirect: "error" });
         await response.body?.cancel();
-      }, { url: active.url, body: active.body!, headers: requestOptions.headers ?? { "content-type": "application/x-www-form-urlencoded" } });
+      }, { url: active.url, body: active.body!, headers: { "content-type": "application/x-www-form-urlencoded", ...active.headers } });
       void operation.catch(error => { if (!active.settled) active.result.reject(error); });
       const result = await abortable(active.result.promise, requestSignal);
       if (result.access.status === "available") {
@@ -285,7 +307,7 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
       return { access };
     } finally { if (pending === ownPending) pending = undefined; release?.(); requestSignal.removeEventListener("abort", requestAborted); }
   } };
-  try { return await abortable(use(http), signal); }
+  try { signal.throwIfAborted(); return await abortable(use(http), signal); }
   finally {
     signal.removeEventListener("abort", abort);
     lifetime.abort();

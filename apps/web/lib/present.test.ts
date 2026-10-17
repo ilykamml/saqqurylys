@@ -10,12 +10,13 @@ import { MAX_ARTICLE_QUOTATION_CHARACTERS } from "../../../packages/analysis-con
 const dbStubUrl = `data:text/javascript,${encodeURIComponent(`
   export const projects = new Map();
   export const projectReads = [];
+  export const reports = new Map();
   export async function getProject(id) { projectReads.push(id); return projects.get(id) ?? null; }
   export const getMaterial = () => { throw new Error("Unexpected material read"); };
   export const getMaterialsForReport = () => { throw new Error("Unexpected report materials read"); };
-  export const getReport = () => { throw new Error("Unexpected report read"); };
+  export const getReport = id => { if (!reports.has(id)) throw new Error("Unexpected report read"); return reports.get(id); };
 `)}`;
-const { projects: projectFixtures, projectReads } = await import(dbStubUrl);
+const { projects: projectFixtures, projectReads, reports: reportFixtures } = await import(dbStubUrl);
 const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "server-only") return { url: "data:text/javascript,export {}", shortCircuit: true };
   if (specifier === "@saq/db") return { url: dbStubUrl, shortCircuit: true };
@@ -319,6 +320,63 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(publicMaterialCitation(material, version, { ...citation, quote: " ", end: 1 }), null);
   });
 
+  test(`re-extracting one capture cannot replace an older material version's own report (${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    const version = material.versions[0]!;
+    const next = { ...structuredClone(version), id: `${version.id}-next`, version: version.version + 1,
+      extractionVersion: `${version.extractionVersion}-next`,
+      fragments: version.fragments.map(fragment => ({ ...fragment, id: `${fragment.id}-next` })) };
+    material.versions = [version, next];
+    const previous = structuredClone(material.report.report!);
+    previous.inputVersionIds = [version.sourceVersionId];
+    previous.body.sourceFacts = [];
+    previous.body.findings = [{ ...previous.body.findings[0]!, evidenceIds: [version.fragments[0]!.id], evidenceCitations: undefined }];
+    const current = structuredClone(previous);
+    current.id = `${previous.id}-next`; current.version++;
+    current.body.findings[0]!.evidenceIds = [next.fragments[0]!.id];
+    material.report.report = current;
+    material.report.history = [{ id: previous.id, version: previous.version, publishedAt: previous.publishedAt }];
+    reportFixtures.clear(); reportFixtures.set(previous.id, previous);
+    assert.equal((await materialReport(material, version.id))?.id, previous.id);
+    assert.equal((await materialReport(material, next.id))?.id, current.id);
+  });
+
+  test(`a source fact from another extraction cannot label an older material version as analysed (${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    const version = material.versions[0]!;
+    const next = { ...structuredClone(version), id: `${version.id}-next`, version: version.version + 1,
+      extractionVersion: `${version.extractionVersion}-next`,
+      fragments: version.fragments.map(fragment => ({ ...fragment, id: `${fragment.id}-next` })) };
+    material.versions = [version, next];
+    const report = material.report.report!;
+    report.inputVersionIds = [version.sourceVersionId];
+    report.body.findings = [];
+    const fragment = next.fragments[0]!;
+    report.body.sourceFacts = [{ key: "description", value: fragment.text, group: { kind: "source", index: 0 },
+      scope: { projectId: null, partIds: [], companyBins: [] }, sourceId: material.sourceId, materialId: material.id,
+      materialVersionId: next.id, sourceVersionId: next.sourceVersionId, extractionVersion: next.extractionVersion,
+      evidence: [{ evidenceId: fragment.id, sourceVersionId: next.sourceVersionId, quote: fragment.text, start: 0, end: fragment.text.length }] }];
+    material.report.history = [];
+    assert.equal(await materialReport(material, version.id), null);
+    assert.equal((await materialReport(material, next.id))?.id, report.id);
+  });
+
+  test(`a current material report can still compare its evidence with an older independent capture (${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    const older = material.versions[0]!;
+    const current = { ...structuredClone(older), id: `${older.id}-current`, version: older.version + 1,
+      sourceVersionId: `${older.sourceVersionId}-current`, extractionVersion: `${older.extractionVersion}-current`,
+      fragments: older.fragments.map(fragment => ({ ...fragment, id: `${fragment.id}-current` })) };
+    material.versions = [older, current];
+    const report = material.report.report!;
+    report.inputVersionIds = [older.sourceVersionId, current.sourceVersionId];
+    report.body.sourceFacts = [];
+    report.body.findings = [{ ...report.body.findings[0]!, evidenceIds: [older.fragments[0]!.id, current.fragments[0]!.id], evidenceCitations: undefined }];
+    material.report.history = [];
+    assert.equal((await materialReport(material, current.id))?.id, report.id);
+    assert.equal(await materialReport(material, older.id), null);
+  });
+
   test(`a supplementary quote version does not hide the report for its unchanged current capture (${lang})`, async () => {
     const material = createDemoData().materials[0]!;
     const version = material.versions[0]!;
@@ -326,7 +384,7 @@ for (const lang of ["ru", "kz"] as const) {
       fragments: [{ ...version.fragments[0]!, id: "supplementary-evidence", origin: "article_quotation" }] }];
     const report = material.report.report!;
     report.inputVersionIds = [version.sourceVersionId];
-    assert.equal(await materialReport(material, version.sourceVersionId), report);
+    assert.equal((await materialReport(material, version.id))?.id, report.id);
   });
 
   test(`chronology opens the immutable material and literal published quotation rather than another capture (${lang})`, () => {

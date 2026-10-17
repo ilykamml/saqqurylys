@@ -57,7 +57,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const material = await getMaterial(id); if (!material) notFound();
   const version = material.versions.find(item => item.id === (versionId || material.currentVersionId) || (versionId && item.sourceVersionId === versionId));
   if (versionId && !version) notFound();
-  const selectedReport = version ? await materialReport(material, version.sourceVersionId) : null;
+  const selectedReport = version ? await materialReport(material, version.id) : null;
   const linkedReport = one(query.report) ? await getReport(one(query.report)) : null;
   const contextReport = linkedReport && version && linkedReport.inputVersionIds.includes(version.sourceVersionId) ? linkedReport : selectedReport;
   const materials = await loadMaterials([material.id], selectedReport?.id);
