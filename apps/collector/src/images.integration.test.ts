@@ -586,7 +586,7 @@ test('image lifecycle preserves origins, verifies transformations before another
         assert.equal((await listAcceptedProjectImages(canonical.projectId)).total,0);
         assert.deepEqual(await readImageReferenceAssets(canonical.projectId,'not-an-asset'),[]);
       });
-      await t.test('native ad preview binds actual captured creative bytes, rejects private variants and revokes without opening HTML or gallery',async () => {
+      await t.test('native ad preview binds actual captured creative bytes, rejects private variants and revokes without opening HTML or gallery',async t => {
         const { AD_PREVIEW_POLICY_VERSION } = await import('../../analysis/src/ad-preview-contracts.js');
         const { claimNativeAdPreviewReview,completeNativeAdPreviewReview,listMaterialAdvertisementImages,readNativeAdPreviewJobContext } = await import('../../../packages/db/src/image-repository.js');
         const { getPublicMaterialFile } = await import('../../../packages/db/src/service.js');

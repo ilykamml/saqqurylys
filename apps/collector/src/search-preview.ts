@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { getConfig } from '../../../packages/config/src/index.js';
 import { listAdapters, validatePublicUrl } from '../../../packages/connectors/src/index.js';
 import { selectNamedRegistration } from '../../../packages/connectors/src/legal-identity.js';
-import type { AccessStatus, BrowserCaptureInput, ConnectorContext, DiscoveryInput, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceTarget } from '../../../packages/connectors/src/types.js';
+import type { AccessStatus, BrowserCaptureInput, ConnectorContext, DiscoveryInput, HttpClient, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceTarget } from '../../../packages/connectors/src/types.js';
 import { prepareSourcePublication } from '../../../packages/db/src/publication.js';
 import { readState, type StoreState } from '../../../packages/db/src/state.js';
 import type { Region, Source } from '../../../packages/domain/src/index.js';
@@ -99,28 +99,33 @@ function boundedContext(source: Source, adapter: SourceAdapter, parentSignal?: A
   const secrets = Object.values(base.credentials ?? {}).filter((value): value is string => typeof value === 'string' && value.length > 0);
   const requestLimit = Math.max(1, Math.min(SEARCH_PREVIEW_LIMITS.requestsPerSource, source.schedule.maxRequestsPerRun));
   let requests = 0;
-  const context: ConnectorContext = { ...base, signal,
-    // This preview never grants permission to perform AI work.
-    permissions: { ...base.permissions, aiUse: false },
-    http: { async request(url, options = {}) {
+  const budgetedHttp = (http: HttpClient | undefined): HttpClient => ({ async request(url, options = {}) {
       signal.throwIfAborted();
       if (++requests > requestLimit) return { access: { status: 'no_coverage', message: 'Достигнут лимит запросов короткого поиска, полный обход не выполнялся', checkedAt: new Date().toISOString() } };
-      if (!base.http) throw new Error('Общий HTTP-контекст не настроен');
+      if (!http) throw new Error('Общий HTTP-контекст не настроен');
       const maxBytes = Math.min(SEARCH_PREVIEW_LIMITS.maxBytes, adapter.capabilities.limits.maxBytes, options.limits?.maxBytes ?? Infinity);
-      return base.http.request(url, { ...options,
+      return http.request(url, { ...options,
         documentMaxBytes: options.documentMaxBytes === undefined ? undefined : Math.min(options.documentMaxBytes, maxBytes),
         signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
         limits: { ...options.limits,
           timeoutMs: Math.min(SEARCH_PREVIEW_LIMITS.requestTimeoutMs, adapter.capabilities.limits.timeoutMs, options.limits?.timeoutMs ?? Infinity),
           maxBytes,
         } });
-    } },
+    } });
+  const context: ConnectorContext = { ...base, signal,
+    // This preview never grants permission to perform AI work.
+    permissions: { ...base.permissions, aiUse: false },
+    http: budgetedHttp(base.http),
     ...(base.browser ? { browser: { securityPolicy: 'public-network-only' as const, capture: (input: BrowserCaptureInput) => {
       signal.throwIfAborted();
       if (++requests > requestLimit) throw new DOMException('Достигнут лимит обращений короткого поиска', 'QuotaExceededError');
       return base.browser!.capture({ ...input, maxBytes: Math.min(input.maxBytes, SEARCH_PREVIEW_LIMITS.maxBytes),
         timeoutMs: Math.min(input.timeoutMs, SEARCH_PREVIEW_LIMITS.sourceTimeoutMs), signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal });
-    } } } : {}),
+    }, ...(base.browser.withGoogleAdsHttp ? { withGoogleAdsHttp: <T>(input: { signal?: AbortSignal }, use: (http: HttpClient) => Promise<T>) => {
+      signal.throwIfAborted();
+      return base.browser!.withGoogleAdsHttp!({ signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal },
+        http => use(budgetedHttp(http)));
+    } } : {}) } } : {}),
   };
   return { context, secrets, timedOut: () => deadline.signal.aborted, close: () => clearTimeout(timer) };
 }

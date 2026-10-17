@@ -25,10 +25,26 @@ smoke() { runuser -u saq-demo -- "$NODE" "$SMOKE" "$1" "$2"; }
 ready() {
   local port=$1
   for ((i=0; i<30; i++)); do
-    if curl --silent --fail --max-time 2 -H 'Host: saqurylys.help' "http://127.0.0.1:$port/" -o /dev/null; then return 0; fi
+    if curl --silent --fail --max-time 2 -H 'Host: ozek.saqurylys.help' "http://127.0.0.1:$port/login" -o /dev/null; then return 0; fi
     sleep 1
   done
   return 1
+}
+check_candidate() {
+  local release=$1
+  [[ -s $release/apps/web/.next/BUILD_ID && ! -e $release/.env ]]
+  # Do not take over another process or reuse an occupied preview port.
+  [[ -z $(ss -H -ltn 'sport = :18081') ]]
+  candidate=true
+  systemd-run --quiet --collect --unit=saq-demo-candidate --uid=saq-demo --gid=saq-demo \
+    --property="WorkingDirectory=$release" --property=EnvironmentFile=/etc/saq-demo.env \
+    --property=MemoryMax=768M --property=RuntimeMaxSec=180 --property=NoNewPrivileges=true \
+    /usr/bin/env DEMO_MODE=true DATABASE_URL= REDIS_URL= \
+    "$NODE" "$release/scripts/web.mjs" start --port 18081 --experimental-next-config-strip-types
+  ready 18081
+  smoke "$release" 18081
+  systemctl stop saq-demo-candidate.service
+  candidate=false
 }
 cleanup() { if $candidate; then systemctl stop saq-demo-candidate.service || true; fi; }
 failed() {
@@ -36,10 +52,8 @@ failed() {
   trap - ERR INT TERM
   cleanup
   if $switched; then
-    echo "Restoring previous release: $old" >&2
-    link_release "$old" current
-    systemctl restart saq-demo.service
-    ready 18080 || echo 'CRITICAL: previous release did not recover' >&2
+    echo 'Activation failed; stopping demo instead of restoring an unverified, possibly public release' >&2
+    systemctl stop saq-demo.service || echo 'CRITICAL: could not stop the failed demo service' >&2
   fi
   if [[ -n $sha ]]; then printf '%s\n' "$sha" > "$STATE/failed-sha"; fi
   echo "Demo deployment failed (status $result); active=$(readlink -f "$ROOT/current")" >&2
@@ -56,22 +70,7 @@ case "$command" in
     echo "failed_sha=$(cat "$STATE/failed-sha" 2>/dev/null || true)"
     systemctl --no-pager status saq-demo.service saq-demo-update.timer
     exit 0 ;;
-  rollback)
-    old=$(readlink -f "$ROOT/current")
-    target=$(readlink -f "$ROOT/previous")
-    [[ -d $target && $target != "$old" && -f $target/apps/web/.next/BUILD_ID ]]
-    sha=$(revision "$old")
-    link_release "$target" current
-    switched=true
-    systemctl restart saq-demo.service
-    ready 18080
-    smoke "$target" 18080
-    link_release "$old" previous
-    printf '%s\n' "$sha" > "$STATE/failed-sha"
-    switched=false
-    echo "Rolled back to $target; rejected SHA will not auto-redeploy"
-    exit 0 ;;
-  update|retry) ;;
+  update|retry|rollback) ;;
   *) echo 'Usage: saq-demo-deploy [update|retry|status|rollback]' >&2; exit 2 ;;
 esac
 # Root-controlled isolation is also forced in the runtime unit; never import a development .env.
@@ -82,6 +81,33 @@ set +a
 [[ $APP_ORIGIN == https://saqurylys.help && $ADMIN_ORIGIN == https://ozek.saqurylys.help ]]
 [[ $STORAGE_DIR == /var/lib/saq-demo/* && -d $STORAGE_DIR ]]
 [[ -L $ROOT/current ]]
+# Stat-only preflight: deployment never initializes a store or manufactures an account.
+[[ ${INTERNAL_DB_PATH:-} == /var/lib/saq-demo/* && -s ${INTERNAL_DB_PATH:-} && ! -L ${INTERNAL_DB_PATH:-} ]] || {
+  echo 'Initialize the persistent internal auth store explicitly before deployment; see README' >&2
+  false
+}
+auth_db=$(realpath -e "$INTERNAL_DB_PATH")
+[[ $auth_db == /var/lib/saq-demo/* ]]
+[[ $(stat -c '%U:%a' "$auth_db") == saq-demo:600 && -f $auth_db ]]
+[[ $(stat -c '%U:%a' "$(dirname "$auth_db")") == saq-demo:700 ]]
+if [[ $command == rollback ]]; then
+  old=$(readlink -f "$ROOT/current")
+  target=$(readlink -f "$ROOT/previous")
+  [[ -d $target && $target != "$old" ]]
+  smoke "$target" files
+  check_candidate "$target"
+  sha=$(revision "$old")
+  switched=true
+  link_release "$target" current
+  systemctl restart saq-demo.service
+  ready 18080
+  smoke "$target" 18080
+  link_release "$old" previous
+  printf '%s\n' "$sha" > "$STATE/failed-sha"
+  switched=false
+  echo "Rolled back to private-smoke-proven $target; rejected SHA will not auto-redeploy"
+  exit 0
+fi
 install -d -o saq-demo -g saq-demo -m 750 "$HOME_DIR"
 if [[ ! -d $REPO ]]; then
   runuser -u saq-demo -- git init --bare "$REPO"
@@ -92,7 +118,7 @@ timeout 120 runuser -u saq-demo -- env GIT_TERMINAL_PROMPT=0 git --git-dir="$REP
 sha=$(runuser -u saq-demo -- git --git-dir="$REPO" rev-parse refs/heads/main)
 [[ $sha =~ ^[0-9a-f]{40}$ ]]
 old=$(readlink -f "$ROOT/current")
-if [[ $(revision "$old") == "$sha" ]]; then echo "Unchanged main $sha; no build or restart"; exit 0; fi
+if [[ $command != retry && $(revision "$old") == "$sha" ]]; then echo "Unchanged main $sha; no build or restart"; exit 0; fi
 if [[ $command != retry && -f $STATE/failed-sha && $(cat "$STATE/failed-sha") == "$sha" ]]; then
   echo "Skipping failed main $sha; inspect journal, then use retry explicitly"
   exit 0
@@ -115,20 +141,9 @@ systemd-run --quiet --wait --collect --unit=saq-demo-build --uid=saq-demo --gid=
   /usr/bin/env -i HOME="$HOME_DIR" PATH="$PATH" NODE_ENV=production DEMO_MODE=true \
   NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=768 CIRCLE_NODE_TOTAL=2 \
   APP_ORIGIN="$APP_ORIGIN" ADMIN_ORIGIN="$ADMIN_ORIGIN" STORAGE_DIR="$STORAGE_DIR" \
+  INTERNAL_DB_PATH="$INTERNAL_DB_PATH" \
   /bin/bash -ec 'npm ci --include=dev --no-audit --no-fund && npm run build -- --experimental-next-config-strip-types'
-[[ -s $release/apps/web/.next/BUILD_ID ]]
-# Do not take over another process or reuse an occupied preview port.
-[[ -z $(ss -H -ltn 'sport = :18081') ]]
-candidate=true
-systemd-run --quiet --collect --unit=saq-demo-candidate --uid=saq-demo --gid=saq-demo \
-  --property="WorkingDirectory=$release" --property=EnvironmentFile=/etc/saq-demo.env \
-  --property=MemoryMax=768M --property=RuntimeMaxSec=180 --property=NoNewPrivileges=true \
-  /usr/bin/env DEMO_MODE=true DATABASE_URL= REDIS_URL= \
-  "$NODE" "$release/scripts/web.mjs" start --port 18081 --experimental-next-config-strip-types
-ready 18081
-smoke "$release" 18081
-systemctl stop saq-demo-candidate.service
-candidate=false
+check_candidate "$release"
 switched=true
 link_release "$release" current
 systemctl restart saq-demo.service

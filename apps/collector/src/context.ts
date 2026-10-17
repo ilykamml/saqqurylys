@@ -29,7 +29,7 @@ export function createConnectorContext(source: Source, signal?: AbortSignal): Co
     ...(source.config.automatedCollection === true && source.config.aiUse === true ? { selectPageLinks: runEvePageReview } : {}),
     ...((ads || renderedPage || googleSearch) && source.config.automatedCollection === true ? { browser: createPlaywrightBrowserBridge({
       executablePath: typeof browserSettings?.executablePath === 'string' ? browserSettings.executablePath : undefined,
-      ...(source.adapterId === 'google-ads' ? { ocr: browserSettings?.ocr === true,
+      ...(source.adapterId === 'google-ads' ? { googleAdsNativeHttp: true, ocr: browserSettings?.ocr === true,
         ...(typeof browserSettings?.ocrLanguages === 'string' ? { ocrLanguages: browserSettings.ocrLanguages } : {}),
         ...(typeof browserSettings?.ocrExecutablePath === 'string' ? { ocrExecutablePath: browserSettings.ocrExecutablePath } : {}) } : {}),
       ...(googleSearch ? { googleSearch: true } : {}),

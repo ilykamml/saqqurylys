@@ -1032,6 +1032,21 @@ test("generic public Drive anchors download real octet-stream PDFs while retaini
   }
 });
 
+test("retained PDF captures decode the original filename header before creating a normalized title", async () => {
+  const url = "https://example.com/documents/project-booklet.pdf";
+  const originalName = "Каталог Северныи\u0306 берег.pdf";
+  const expectedName = originalName.normalize("NFC");
+  const wireName = Buffer.from(originalName, "utf8").toString("latin1");
+  const disposition = `attachment; filename="${wireName}"`;
+  const document = { ...received(url, pdf(projectText), "application/pdf").document!,
+    filename: wireName, headers: { "content-disposition": disposition } };
+  const context: ConnectorContext = { http: { async request() { throw new Error("The retained PDF must not be downloaded again"); } } };
+  const fetched = await publicWebSearchAdapter.fetch({ externalId: "retained-pdf-name", url, kind: "document", document }, context);
+  const normalized = await publicWebSearchAdapter.normalize(fetched, context);
+  assert.equal(normalized.title, expectedName);
+  assert.equal(normalized.metadata.filename, expectedName);
+});
+
 test("Drive export viewer, login, CAPTCHA and mislabeled HTML never become captured PDFs, including retained viewer snapshots", async () => {
   const share = "https://drive.google.com/file/d/ZyXwVuTsRqPoNmLkJiHgFeDcBa543210/view";
   const exported = "https://drive.google.com/uc?export=download&id=ZyXwVuTsRqPoNmLkJiHgFeDcBa543210";

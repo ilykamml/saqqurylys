@@ -261,6 +261,8 @@ export interface BrowserCaptureResult {
 export interface BrowserBridge {
   securityPolicy: "public-network-only";
   capture(input: BrowserCaptureInput): Promise<BrowserCaptureResult>;
+  /** Anonymous Google root/RPC HTTP. The callback makes every request; the scoped transport closes when it settles. */
+  withGoogleAdsHttp?<T>(input: { signal?: AbortSignal }, use: (http: HttpClient) => Promise<T>): Promise<T>;
 }
 export interface BrowserAdvertisement {
   id: string;

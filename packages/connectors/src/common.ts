@@ -1,4 +1,4 @@
-import { DEFAULT_HTTP_LIMITS, defaultHttpClient } from "./http.js";
+import { DEFAULT_HTTP_LIMITS, defaultHttpClient, responseFilename } from "./http.js";
 import { canonicalUrl, contentHashes, normalizeText } from "./hash.js";
 import { decodeText, extractDocument, extractHtml } from "./extraction.js";
 import { extractStructuredFacts } from "./facts.js";
@@ -37,11 +37,12 @@ export function parseJsonDocument(fetched: FetchResult): Record<string, unknown>
 export async function normalizeFetchedDocument(sourceId: string, fetched: FetchResult, kind: MaterialKind, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
   if (fetched.access.status !== "available" || !fetched.document) throw new Error(`Cannot normalize source access state ${fetched.access.status}`);
   const document = fetched.document;
+  const headerFilename = responseFilename(document.headers["content-disposition"]);
   const htmlSource = document.contentType.includes("html") ? decodeText(document.body) : undefined;
   const html = htmlSource !== undefined ? extractHtml(htmlSource, document.url) : undefined;
   const socialProfiles = html ? extractSocialProfiles(html.links, document.url) : [];
   const socialFacts = socialProfiles.length ? { socialProfiles } : {};
-  const extraction = html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: document.filename,
+  const extraction = html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: headerFilename ?? document.filename,
     sourceUrl: document.url, signal: context?.signal, ...(kind === "document" ? { documentMaxBytes: MAX_DOCUMENT_BYTES } : {}) });
   const facts = extractStructuredFacts({ text: extraction.text, sourceUrl: document.url, pages: extraction.pages });
   if (htmlSource !== undefined) {
@@ -55,7 +56,7 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
       if (/^[^\\/\\\u0000-\u001f\u007f]{1,180}\.[a-z0-9]{1,10}$/iu.test(basename)) urlFilename = basename;
     } catch { /* A malformed URL escape is not a human-readable file name. */ }
   }
-  const filename = document.filename ?? urlFilename;
+  const filename = headerFilename ?? document.filename ?? urlFilename;
   const title = html?.title || filename || fetched.record.title || fetched.record.externalId;
   const paragraphs = extraction.pages.flatMap((page) => page.fragments.map((fragment) => normalizeText(fragment.text)));
   const significant = html ? { title, blocks: paragraphs.sort(), publishedDates: facts.dates.filter((date) => date.kind === "published_at").map(({ value, precision }) => ({ value, precision })),
@@ -65,13 +66,13 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     { title, text: normalizeText(extraction.text).replace(/\s+/g, " "), status: extraction.status };
   const normalized: NormalizedSourceRecord = { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(fetched.record.url), title, kind,
     fetchedAt: document.fetchedAt, ...contentHashes(document.body, { text: extraction.text, dates: facts.dates, participants: facts.participants, ...socialFacts }, significant),
-    parserVersion: `${extraction.parserVersion}${html ? "/source-dates-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
+    parserVersion: `${extraction.parserVersion}${html ? "/source-dates-1" : ""}${!html && headerFilename ? "/source-filename-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
     dates: facts.dates, participants: facts.participants, geometries: [],
     imageCandidates: htmlSource !== undefined ? extractHtmlImageCandidates(htmlSource, document.url, { placement: kind === "project" ? "project_gallery" : kind === "advertisement" ? "advertisement" : kind === "news" ? "article" : "unknown" }) : [],
     provenance: [{ sourceUrl: document.url, locator: document.contentType.includes("html") ? "html:main" : "document" }],
     metadata: { contentType: document.contentType, filename: filename ?? null,
-      ...(filename ? { filenameProvenance: { sourceUrl: document.url, locator: document.filename ? "http:header:content-disposition" : "url:pathname",
-        quote: document.filename ? document.headers["content-disposition"] ?? document.filename : new URL(document.url).pathname } } : {}),
+      ...(filename ? { filenameProvenance: { sourceUrl: document.url, locator: headerFilename || document.filename ? "http:header:content-disposition" : "url:pathname",
+        quote: headerFilename || document.filename ? document.headers["content-disposition"] ?? document.filename : new URL(document.url).pathname } } : {}),
       finalUrl: document.url, requestedUrl: document.requestedUrl,
       responseContentType: document.headers["content-type"] ?? document.contentType,
       language: extraction.language, needsOcrPages: extraction.needsOcrPages, ...(html ? { links: html.links, htmlMetadata: html.metadata, ...socialFacts } : {}) },

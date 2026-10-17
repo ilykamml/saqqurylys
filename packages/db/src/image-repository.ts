@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import { z } from 'zod';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult, type ImageReviewVerdict } from '../../../apps/analysis/src/image-review-contracts.js';
 import { AD_PREVIEW_POLICY_VERSION, adPreviewResultSchema, isSafeAdPreview, type AdPreviewResult } from '../../../apps/analysis/src/ad-preview-contracts.js';
 import { nativeAdvertisementImageCapture } from '../../connectors/src/advertisement-image-publication.js';
 import type { SourceImageCandidate } from '../../connectors/src/types.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
-import type { DurableJob, Project, Source } from '../../domain/src/index.js';
+import type { DurableJob, Material, MaterialVersion, Project, Source } from '../../domain/src/index.js';
 import { computeImageFingerprint, findVisualMatches, verifyVisualDuplicate, type ImageFingerprint } from '../../images/src/index.js';
 import { getPool, transaction } from './client.js';
 import { storage } from './storage.js';
@@ -447,7 +448,8 @@ export async function failNativeAdPreviewReview(projectId: string, assetId: stri
 }
 
 interface NativeAdOriginRow {
-  job_id: string; origin_id: string; source_id: string; source_url: string; material_url: string; image_url: string; observed_at: Date;
+  job_id: string; origin_id: string; material_id: string; material_version_id: string; source_version_id: string; project_id: string;
+  target_city: string | null; project_city: string; source_id: string; source_url: string; material_url: string; image_url: string; observed_at: Date;
   provenance: SourceImageCandidate['provenance']; placement: SourceImageCandidate['placement']; metadata: Record<string,unknown>;
   external_id: string; capture_sha256: string;
   image_id: string | null; observed_sha256: string | null; storage_key: string | null; media_type: ImageAsset['mediaType'] | null;
@@ -457,6 +459,8 @@ interface NativeAdOriginRow {
 // Exact capture bytes are linked through immutable observations, not the first canonical source-version hash.
 // checkedAt and document.fetchedAt can differ; equality of timestamps is not capture identity.
 const nativeAdOriginsSql = `SELECT origin.job_id,origin.id AS origin_id,origin.observed_at,origin.source_id,origin.source_url,origin.image_url,
+    m.id AS material_id,mv.id AS material_version_id,mv.source_version_id,p.id AS project_id,
+    mv.payload#>>'{metadata,target,city}' AS target_city,p.payload->>'city' AS project_city,
     origin.provenance,origin.placement,record.external_id,m.payload->>'url' AS material_url,
     jsonb_build_object('id',mv.payload#>'{metadata,id}','creativeImageStatus',mv.payload#>'{metadata,creativeImageStatus}',
       'creativeImageIdentities',mv.payload#>'{metadata,creativeImageIdentities}','transport',mv.payload#>'{metadata,transport}',
@@ -594,4 +598,133 @@ export async function readPublicMaterialAdvertisementImage(materialId: string,se
     throw new Error('Сохранённые байты рекламного изображения не соответствуют разрешённому исходному варианту');
   }
   return { bytes,mediaType: row.media_type };
+}
+
+export const NATIVE_AD_IMAGE_QUOTATION_POLICY = 'native-ad-image-quotation-1';
+const nativeImageQuotationPrefix = 'public-native-ad-image-quotation:';
+const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+const imageBoundsSchema = z.tuple([z.number().int().nonnegative(),z.number().int().nonnegative(),z.number().int().positive(),z.number().int().positive()]);
+const nativeImageOcrSchema = z.object({
+  policyVersion: z.string().regex(/^native-ad-image-ocr-\d+$/u),model: z.string().min(1).max(100),
+  status: z.enum(['ready','partial']),
+  sourceId: z.enum(['meta-ads','google-ads']),nativeId: z.string().regex(/^(?:\d{3,30}|CR\d+)$/u),
+  imageId: z.string().regex(/^image-[a-f0-9]{64}$/u),observedSha256: digestSchema,
+  parentMaterialVersionId: z.string().min(1),sourceVersionId: z.string().min(1),rawOcrHash: digestSchema,storageKey: z.string(),
+  width: z.number().int().positive().max(16_000),height: z.number().int().positive().max(16_000),
+  blocks: z.array(z.object({ start: z.number().int().nonnegative(),end: z.number().int().positive(),bbox: imageBoundsSchema }).strict()).max(150),
+  quote: z.object({ policyVersion: z.string().regex(/^native-ad-image-quotation-\d+$/u),text: z.string().min(1).max(90),
+    start: z.number().int().nonnegative(),end: z.number().int().positive(),bbox: imageBoundsSchema }).strict().nullable(),
+}).strict();
+export type NativeAdImageOcrReading = z.infer<typeof nativeImageOcrSchema>;
+export interface NativeAdImageOcrContext {
+  materialId: string; materialVersionId: string; sourceVersionId: string; projectId: string;
+  sourceId: 'meta-ads' | 'google-ads'; nativeId: string; imageId: string; observedSha256: string;
+  storageKey: string; mediaType: ImageAsset['mediaType']; byteLength: number; width: number; height: number;
+}
+
+export function hasNativeAdImageQuotationPurpose(version: MaterialVersion): boolean {
+  return version.metadata?.nativeAdImageOcr !== undefined
+    || version.fragments.some(fragment => fragment.locator?.startsWith(nativeImageQuotationPrefix));
+}
+
+export function nativeAdImageQuotationLocator(reading: NativeAdImageOcrReading): string {
+  return `${nativeImageQuotationPrefix}${reading.imageId}:${reading.observedSha256}:text:${reading.quote?.start}-${reading.quote?.end}`;
+}
+
+/** Private metadata only. Literal text and bounds are verified against the archived transcript before writing this descriptor. */
+export function nativeAdImageOcrReadings(metadata: MaterialVersion['metadata']): NativeAdImageOcrReading[] {
+  const values = metadata?.nativeAdImageOcr;
+  if (!Array.isArray(values) || values.length > 100) return [];
+  return values.flatMap(value => {
+    const parsed = nativeImageOcrSchema.safeParse(value);
+    if (!parsed.success) return [];
+    const reading = parsed.data;
+    const bounds = (box: readonly number[]) => box[0]! < box[2]! && box[1]! < box[3]! && box[2]! <= reading.width && box[3]! <= reading.height;
+    if (reading.width * reading.height > 32_000_000 || reading.storageKey !== `private/${reading.rawOcrHash.slice(0,2)}/${reading.rawOcrHash}`
+      || reading.blocks.some((block,index) => block.end <= block.start || !bounds(block.bbox) || index > 0 && block.start < reading.blocks[index-1]!.end)
+      || reading.quote && (reading.quote.end-reading.quote.start !== reading.quote.text.length || !bounds(reading.quote.bbox))) return [];
+    return [reading];
+  });
+}
+
+/** The same metadata-only current grant is used before OCR, before save and by both public and analytical readers. */
+export async function readNativeAdImageOcrContexts(input: {
+  materialId?: string; sourceVersionId?: string; materialVersionIds?: string[]; imageId?: string; observedSha256?: string; currentOnly?: boolean;
+}): Promise<NativeAdImageOcrContext[]> {
+  if (!input.materialId && !input.sourceVersionId) return [];
+  const rows = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql}
+    AND ($1::text IS NULL OR m.id=$1) AND ($2::text IS NULL OR mv.source_version_id=$2) AND ($3::text[] IS NULL OR mv.id=ANY($3))
+    AND ($4::text IS NULL OR a.id=$4) AND ($5::text IS NULL OR origin.observed_sha256=$5)
+    AND (NOT $6::boolean OR mv.id=m.current_version_id)
+    AND source.payload#>>'{config,publicQuotations}'='true' AND source.payload#>>'{config,aiUse}'='true'
+    AND COALESCE(m.payload#>>'{metadata,aiUsePermitted}','true')<>'false'
+    AND COALESCE(mv.payload#>>'{metadata,aiUsePermitted}','true')<>'false'
+    AND COALESCE(mv.payload#>>'{metadata,publicQuotationsPermitted}','true')<>'false'
+    AND NOT EXISTS(SELECT 1 FROM jobs cancelled WHERE cancelled.id=origin.job_id AND (cancelled.cancel_requested OR cancelled.status='cancelled'))
+    AND origin.observed_sha256 IS NOT NULL AND a.id IS NOT NULL
+    AND review.result->>'observedSha256'=origin.observed_sha256
+    AND (origin.observed_sha256=a.sha256 OR variant.storage_key IS NOT NULL)
+    ORDER BY mv.id,origin.observed_at DESC,origin.id LIMIT 1000`,
+  [input.materialId??null,input.sourceVersionId??null,input.materialVersionIds??null,input.imageId??null,input.observedSha256??null,input.currentOnly!==false])).rows;
+  const found = new Map<string,NativeAdImageOcrContext>();
+  for (const row of rows) {
+    const review = adPreviewResultSchema.safeParse(row.review_result);
+    if (!row.image_id || !row.observed_sha256 || !row.storage_key || !row.media_type || !row.width || !row.height || !row.byte_length
+      || !row.target_city || row.target_city.normalize('NFKC').trim().toLowerCase() !== row.project_city.normalize('NFKC').trim().toLowerCase()
+      || !nativeAdOriginProof(row) || !review.success || review.data.observedSha256 !== row.observed_sha256 || !isSafeAdPreview(review.data)) continue;
+    found.set(`${row.material_version_id}:${row.image_id}:${row.observed_sha256}`,{
+      materialId: row.material_id,materialVersionId: row.material_version_id,sourceVersionId: row.source_version_id,projectId: row.project_id,
+      sourceId: row.source_id as NativeAdImageOcrContext['sourceId'],nativeId: row.external_id,imageId: row.image_id,observedSha256: row.observed_sha256,
+      storageKey: row.storage_key,mediaType: row.media_type,byteLength: row.byte_length,width: row.width,height: row.height,
+    });
+  }
+  return [...found.values()];
+}
+
+export async function readCachedNativeAdImageOcr(observedSha256: string): Promise<{ text: string; reading: NativeAdImageOcrReading } | null> {
+  if (!/^[a-f0-9]{64}$/u.test(observedSha256)) return null;
+  const rows = await getPool().query<{ reading: unknown }>(`SELECT reading FROM material_versions mv
+    JOIN materials m ON m.id=mv.material_id CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(mv.payload#>'{metadata,nativeAdImageOcr}')='array' THEN mv.payload#>'{metadata,nativeAdImageOcr}' ELSE '[]'::jsonb END) reading
+    WHERE m.dataset='production' AND m.source_id IN ('meta-ads','google-ads')
+      AND reading->>'observedSha256'=$1 AND reading->>'policyVersion'='native-ad-image-ocr-1' AND reading->>'model'=$2
+    ORDER BY mv.created_at DESC LIMIT 100`,[observedSha256,IMAGE_REVIEW_MODEL]);
+  for (const row of rows.rows) {
+    const reading = nativeAdImageOcrReadings({ nativeAdImageOcr: [row.reading] })[0];
+    if (!reading) continue;
+    const text = Buffer.from(await storage.get(reading.storageKey)).toString('utf8');
+    if (reading.blocks.some(block => block.end > text.length)) continue;
+    return { text,reading };
+  }
+  return null;
+}
+
+/** No private OCR text, archive key or raw proof is returned by the public material DTO. */
+export async function readPublicNativeAdImageQuotations(material: Material,versions = material.versions): Promise<Map<string,NativeAdImageOcrReading[]>> {
+  const selected = versions.filter(hasNativeAdImageQuotationPurpose);
+  const admitted = new Map<string,NativeAdImageOcrReading[]>();
+  if (material.kind !== 'advertisement' || !selected.length) return admitted;
+  const contexts = await readNativeAdImageOcrContexts({ materialId: material.id,materialVersionIds: selected.map(version=>version.id),currentOnly: false });
+  const current = new Map(contexts.map(context=>[`${context.materialVersionId}:${context.imageId}:${context.observedSha256}`,context]));
+  for (const version of selected) {
+    const readings = nativeAdImageOcrReadings(version.metadata).filter(reading => {
+      const context = current.get(`${version.id}:${reading.imageId}:${reading.observedSha256}`);
+      return !!reading.quote && reading.policyVersion==='native-ad-image-ocr-1' && reading.model===IMAGE_REVIEW_MODEL
+        && reading.quote.policyVersion===NATIVE_AD_IMAGE_QUOTATION_POLICY && !!context && context.sourceId===reading.sourceId && context.nativeId===reading.nativeId
+        && context.sourceVersionId===reading.sourceVersionId && reading.sourceVersionId===version.sourceVersionId
+        && context.width===reading.width && context.height===reading.height
+        && material.versions.some(parent=>parent.id===reading.parentMaterialVersionId && parent.sourceVersionId===reading.sourceVersionId)
+        && version.fragments.some(fragment=>fragment.public && fragment.text===reading.quote!.text
+          && fragment.sourceVersionId===reading.sourceVersionId && fragment.extractionVersion===version.extractionVersion
+          && fragment.locator===nativeAdImageQuotationLocator(reading)
+          && fragment.bbox?.every((value,index)=>value===reading.quote!.bbox[index]));
+    });
+    if (readings.length) admitted.set(version.id,readings);
+  }
+  return admitted;
+}
+
+export function filterNativeAdImageQuotationFragments(version: MaterialVersion,readings: readonly NativeAdImageOcrReading[]): MaterialVersion['fragments'] {
+  return version.fragments.filter(fragment=>!fragment.locator?.startsWith(nativeImageQuotationPrefix)
+    || readings.some(reading=>reading.quote?.text===fragment.text && fragment.locator===nativeAdImageQuotationLocator(reading)));
 }

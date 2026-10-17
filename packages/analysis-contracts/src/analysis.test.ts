@@ -134,6 +134,105 @@ test("affirmative conditional and minimum initial-payment offers retain literal 
   }
 });
 
+test("wrapped payment conditions after advertising headings retain literal bytes and source offsets through the real factor consumer", () => {
+  const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
+  const fragment = reportFixture().context.evidence[0]!;
+  const cases = [
+    { prefix: "", quote: "с первоначальным\nвзносом от 30%", suffix: "" },
+    { prefix: "TŪMAR\ngroup\nКВАРТИРА\nС ВИДОМ ★ БИЗНЕС\nКЛАСС\nНА ГОРОД\n", quote: "с первоначальным\nвзносом от 30%", suffix: "" },
+    { prefix: "  🏙 КВАРТИРЫ\r\nС ВИДОМ НА ПАРК\r\n\t", quote: "С первоначальным\r\nвзносом от 17,5\u00a0%", suffix: "\r\nЦена квартиры 42 млн тенге." },
+    { prefix: "РАССРОЧКА\n", quote: "С\nпервоначальным взносом\nот 18%", suffix: "" },
+    { prefix: "УСЛОВИЯ ПОКУПКИ\n", quote: "Минимальный\nпервоначальный взнос —\n12,5%", suffix: "\nОстаток после сдачи" },
+    { prefix: "", quote: "Первоначальный взнос от\n250 000\nтенге.", suffix: "" },
+    { prefix: "", quote: "Предоплата:\n85 тыс.\nтенге.", suffix: "" },
+    { prefix: "", quote: "Депозит —\n0,25 млн\n₸.", suffix: "" },
+    { prefix: "", quote: "Бастапқы\nжарна: 22%.", suffix: "" },
+    { prefix: "", quote: "Алғашқы жарна\n15%.", suffix: "" },
+    { prefix: "", quote: "При первоначальном\nвзносе от 42%\nможно приобрести квартиру в рассрочку.", suffix: "" },
+    { prefix: "", quote: "При первоначальном\nвзносе от 56%\nможно зафиксировать квартиру,", suffix: "\nа оставшуюся сумму не оплачивать ежемесячно." },
+    { prefix: "", quote: "с первоначальным взносом от 45%.", suffix: "" },
+    { prefix: "Первоначальный взнос 0%\n", quote: "Депозит:\n150 000 тенге.", suffix: "" },
+  ];
+  for (const { prefix, quote, suffix } of cases) {
+    const offer = `${prefix}${quote}${suffix}`;
+    for (const text of [offer, JSON.stringify({ paymentOffer: { quote: offer } })]) {
+      const payment = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] }).find(fact => fact.factor === "R2");
+      assert.ok(payment, text);
+      const evidence = payment.evidence[0]!;
+      const expectedQuote = text === offer ? quote : `"quote":${JSON.stringify(offer)}`;
+      assert.equal(evidence.quote, expectedQuote);
+      assert.equal(evidence.start, text.indexOf(expectedQuote));
+      assert.equal(evidence.end, evidence.start + expectedQuote.length);
+      assert.equal(text.slice(evidence.start, evidence.end), expectedQuote);
+      assert.deepEqual(deriveVerifiedOfferFactors({ ...input, bindingVerified: false, fragments: [{ ...fragment, text }] }), []);
+      assert.deepEqual(deriveVerifiedOfferFactors({ ...input, materialKind: "news", fragments: [{ ...fragment, text }] }), []);
+    }
+    assert.equal(deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text: JSON.stringify({ unrelated: offer }) }] }).some(fact => fact.factor === "R2"), false);
+  }
+});
+
+test("line wrapping does not invent payment offers across paragraphs, unrelated clauses or guarded conditions", () => {
+  const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
+  const fragment = reportFixture().context.evidence[0]!;
+  for (const offer of [
+    "взносом от 30%",
+    "Взносом от 19%",
+    "С первоначальным\n\nвзносом от 35%",
+    "Первоначальный взнос\n \t\n19%",
+    "С первоначальным\r\n \t\r\nвзносом от 28%",
+    "Первоначальный взнос.\n25%",
+    "Первоначальный взнос;\n15%",
+    "С первоначальным\nвзносом\nЦена квартиры от 25 млн тенге.",
+    "С первоначальным\nПлатеж по ипотеке: 18%\nвзносом от 32%",
+    "Внесите заявку\nСтоимость квартиры 35 млн тенге.",
+    "С первоначальным\nвзносом от 0%\nСтоимость квартиры 34 млн тенге.",
+    "С первоначальным взносом от\n0,00%\nЦена квартиры 40 млн тенге.",
+    "При первоначальном\nвзносе от 48%\nможно было купить квартиру.",
+    "При первоначальном\nвзносе от 33%\nможно ли купить квартиру?",
+    "С первоначальным\nвзносом от 39%\nможно было купить квартиру.",
+    "С первоначальным\nвзносом от 23%\nможно ли купить квартиру?",
+    "Если бы\nпервоначальный взнос 12%, было бы проще купить квартиру.",
+    "Покупатель внес\nпервоначальный\nвзнос 21%.",
+    "Клиент приобрёл квартиру\nс первоначальным\nвзносом от 23%.",
+    "С первоначальным\nвзносом от 19%\nне требуется.",
+    "Без\nпервоначального взноса 15%.",
+    "Не\nс первоначальным\nвзносом от 10%.",
+    "С первоначальным\nвзносом от 24%,\nно не вносите деньги.",
+    "Предупреждение:\nс первоначальным\nвзносом от 28%.",
+    "С первоначальным\nвзносом от 37%\nостерегайтесь мошенников.",
+    "Пример:\nМинимальный\nпервоначальный взнос: 16%.",
+    "Покупатель сообщил:\nС первоначальным\nвзносом от 32%.",
+    "Архивная акция:\nс первоначальным\nвзносом от 26%.",
+    "Архивное предложение: «УСЛОВИЯ\nс первоначальным\nвзносом от 29%",
+  ]) {
+    for (const text of [offer, JSON.stringify({ paymentOffer: { quote: offer } })]) {
+      assert.deepEqual(deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] }).map(fact => fact.factor), ["R3"], text);
+    }
+  }
+});
+
+test("archived wrapped terms stay inactive without absorbing a separate current wrapped condition", () => {
+  const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
+  const fragment = reportFixture().context.evidence[0]!;
+  const current = "С первоначальным\nвзносом от 41% можно купить квартиру.";
+  for (const [opening, closing] of [["«", "»"], ["“", "”"], ['"', '"']]) {
+    const historical = `Архивное предложение: ${opening}УСЛОВИЯ\nс первоначальным\nвзносом от 29%${closing}`;
+    for (const text of [historical, JSON.stringify({ paymentOffer: { quote: historical } })]) {
+      assert.equal(deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] }).some(fact => fact.factor === "R2"), false, text);
+    }
+    for (const separator of [". ", "\n", "\n\n"]) {
+      const text = `${historical}${separator}${current}`;
+      const payment = deriveVerifiedOfferFactors({ ...input, fragments: [{ ...fragment, text }] }).find(fact => fact.factor === "R2");
+      assert.ok(payment, text);
+      const evidence = payment.evidence[0]!;
+      assert.equal(evidence.quote, current);
+      assert.equal(evidence.start, text.indexOf(current));
+      assert.equal(evidence.end, evidence.start + current.length);
+      assert.equal(text.slice(evidence.start, evidence.end), current);
+    }
+  }
+});
+
 test("explicitly closed offers are not current payment calls, while quotation styling and an old date alone do not negate one", () => {
   const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
   const fragment = reportFixture().context.evidence[0]!;

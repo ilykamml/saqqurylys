@@ -73,7 +73,7 @@ export function parseRetryAfter(value: string | undefined, now = Date.now()): nu
 }
 
 /** RFC 6266/8187 filename* wins over the ASCII fallback; decode bytes before removing controls. */
-function responseFilename(disposition: string | undefined): string | undefined {
+export function responseFilename(disposition: string | undefined): string | undefined {
   if (!disposition) return undefined;
   let plain: string | undefined;
   let extended: string | undefined;

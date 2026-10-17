@@ -34,7 +34,8 @@ export async function runConnectorCli(args = process.argv.slice(2)): Promise<voi
     aiUse: process.env.CONNECTOR_AI_USE_PERMITTED === "true", publicDisplay: process.env.CONNECTOR_PUBLIC_DISPLAY_PERMITTED === "true" },
     confirmedAdvertiserIds: process.env.CONNECTOR_ADVERTISER_IDS?.split(",").map((id) => id.trim()).filter(Boolean),
     confirmedDomains: process.env.CONNECTOR_CONFIRMED_DOMAINS?.split(",").map((domain) => domain.trim()).filter(Boolean),
-    ...(process.env.CONNECTOR_BROWSER === "true" ? { browser: createPlaywrightBrowserBridge({ executablePath: process.env.CONNECTOR_BROWSER_EXECUTABLE }) } : {}) };
+    ...(process.env.CONNECTOR_BROWSER === "true" ? { browser: createPlaywrightBrowserBridge({ executablePath: process.env.CONNECTOR_BROWSER_EXECUTABLE,
+      ...(sourceId === "google-ads" ? { googleAdsNativeHttp: true } : {}) }) } : {}) };
   if (command === "import") {
     const filename = sourceId;
     if (!filename) throw new Error("Usage: import FILE MEDIA_TYPE [SOURCE_URL]");

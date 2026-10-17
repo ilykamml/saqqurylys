@@ -159,7 +159,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       if (!context?.permissions?.automatedCollection) return failedDiscovery(sourceAccess("permission_required", "Рекламный сбор не разрешен в настройках источника."), coverage);
       if (context.settings?.transport === "meta-library-api") return meta ? discoverMetaApi(input, context) :
         failedDiscovery(sourceAccess("unsupported", "Meta Ads Library API неприменим к Google; используйте нативный Google HTTP-коннектор.", { action: accessInstructions }), coverage);
-      if (!meta && !context.http && !input.url && !input.domain && !input.advertiserId && !input.query?.trim() &&
+      if (!meta && !context.http && !context.browser?.withGoogleAdsHttp && !input.url && !input.domain && !input.advertiserId && !input.query?.trim() &&
         input.externalIds?.domain === undefined && input.externalIds?.advertiserId === undefined &&
         Array.isArray(context.settings?.targetDomains) && context.settings.targetDomains.length) {
         try {
@@ -217,8 +217,21 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           return failedDiscovery(sourceAccess("needs_configuration", "Нужен конкретный поиск, домен или рекламодатель, а не общая страница библиотеки."), coverage);
         }
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Недопустимый рекламный URL."), coverage); }
-      if (!meta && url.pathname === "/" && (context.http || !context.browser)) {
-        return discoverGoogleAdvertisements({ ...input, domain: url.searchParams.get("domain") ?? undefined }, context);
+      if (!meta && url.pathname === "/" && (context.http || context.browser?.withGoogleAdsHttp || !context.browser)) {
+        const request = { ...input, domain: url.searchParams.get("domain") ?? undefined };
+        if (context.browser?.withGoogleAdsHttp) {
+          if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
+          const mediaHttp = context.http ?? defaultHttpClient;
+          try {
+            return await context.browser.withGoogleAdsHttp({ signal: context.signal }, nativeHttp =>
+              discoverGoogleAdvertisements(request, { ...context, http: { request: (value, options) =>
+                (new URL(value).origin === "https://adstransparency.google.com" ? nativeHttp : mediaHttp).request(value, options) } }));
+          } catch (error) {
+            return failedDiscovery(sourceAccess(context.signal?.aborted || error instanceof Error && /AbortError|TimeoutError/.test(error.name) ? "unavailable" : "error",
+              error instanceof Error ? error.message : "Нативная Google-сессия не выполнена."), coverage);
+          }
+        }
+        return discoverGoogleAdvertisements(request, context);
       }
       if (!context.browser) return failedDiscovery(sourceAccess("needs_configuration", "Не настроен отдельный разрешенный браузер.", { action: `Установить отдельный Chromium и подключить createPlaywrightBrowserBridge; для диагностической команды задать CONNECTOR_BROWSER=true. ${accessInstructions}` }), coverage);
       if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);

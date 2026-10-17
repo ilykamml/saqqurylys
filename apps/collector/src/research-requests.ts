@@ -4,7 +4,7 @@ import { getConfig } from '../../../packages/config/src/index.js';
 import { documentByteLimit, getAdapter, normalizeText } from '../../../packages/connectors/src/index.js';
 import { cityAliases, matchSourceTarget, projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { legalNameKey, selectNamedRegistration } from '../../../packages/connectors/src/legal-identity.js';
-import type { ConnectorContext, NormalizedSourceRecord, SourceAccess, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
+import type { ConnectorContext, HttpClient, NormalizedSourceRecord, SourceAccess, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import type { DurableJob, Source, SourceVersion } from '../../../packages/domain/src/index.js';
 import { getPool, isDatabaseConnectionError } from '../../../packages/db/src/client.js';
 import { createJobInState, dispatchPendingJobs, setJobState } from '../../../packages/db/src/queue.js';
@@ -313,18 +313,28 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   timer.unref();
   let requests = 0; let processed = 0; let budgetExhausted = false;
   try {
-    const budgetedContext = (base: ConnectorContext): ConnectorContext => ({ ...base, http: { async request(url, options = {}) {
-      signal.throwIfAborted();
-      if (++requests > requestLimit) { budgetExhausted = true; return { access: access('no_coverage', 'Достигнут лимит обращений этого прохода источника') }; }
-      const documentMaxBytes = documentByteLimit(options.documentMaxBytes);
-      return base.http!.request(url, { ...options, documentMaxBytes, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
-        limits: { ...options.limits, timeoutMs: Math.min(options.limits?.timeoutMs ?? Infinity, documentMaxBytes === undefined ? RESEARCH_LIMITS.requestTimeoutMs : RESEARCH_LIMITS.sourceTimeoutMs),
-          maxBytes: Math.min(options.limits?.maxBytes ?? Infinity, 15 * 1024 * 1024) } });
-    } }, ...(base.browser ? { browser: { securityPolicy: 'public-network-only' as const, capture: (input) => {
-      signal.throwIfAborted();
-      if (++requests > requestLimit) { budgetExhausted = true; throw new Error('Достигнут лимит браузерных обращений источника'); }
-      return base.browser!.capture({ ...input, signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal, timeoutMs: Math.min(input.timeoutMs, 20_000) });
-    } } } : {}) });
+    const budgetedContext = (base: ConnectorContext): ConnectorContext => {
+      const budgetedHttp = (http: HttpClient): HttpClient => ({ async request(url, options = {}) {
+        signal.throwIfAborted();
+        if (++requests > requestLimit) { budgetExhausted = true; return { access: access('no_coverage', 'Достигнут лимит обращений этого прохода источника') }; }
+        const documentMaxBytes = documentByteLimit(options.documentMaxBytes);
+        return http.request(url, { ...options, documentMaxBytes, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
+          limits: { ...options.limits, timeoutMs: Math.min(options.limits?.timeoutMs ?? Infinity, documentMaxBytes === undefined ? RESEARCH_LIMITS.requestTimeoutMs : RESEARCH_LIMITS.sourceTimeoutMs),
+            maxBytes: Math.min(options.limits?.maxBytes ?? Infinity, 15 * 1024 * 1024) } });
+      } });
+      return { ...base, http: budgetedHttp(base.http!), ...(base.browser ? { browser: {
+        securityPolicy: 'public-network-only' as const, capture: (input) => {
+          signal.throwIfAborted();
+          if (++requests > requestLimit) { budgetExhausted = true; throw new Error('Достигнут лимит браузерных обращений источника'); }
+          return base.browser!.capture({ ...input, signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal, timeoutMs: Math.min(input.timeoutMs, 20_000) });
+        },
+        ...(base.browser.withGoogleAdsHttp ? { withGoogleAdsHttp: <T>(input: { signal?: AbortSignal }, use: (http: HttpClient) => Promise<T>) => {
+          signal.throwIfAborted();
+          return base.browser!.withGoogleAdsHttp!({ signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal },
+            http => use(budgetedHttp(http)));
+        } } : {}),
+      } } : {}) };
+    };
     let contextTargetIndex = progress.targetIndex;
     let context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, progress.targets[contextTargetIndex] ?? target));
     const resolveNames = async (): Promise<'finished' | 'continue' | SourceAccess> => {

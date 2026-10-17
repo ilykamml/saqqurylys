@@ -124,14 +124,17 @@ INTERNAL_DB_PATH=./storage/internal.sqlite
 
 На fin используются `APP_ORIGIN=https://saqurylys.help` и `ADMIN_ORIGIN=https://ozek.saqurylys.help`. Оба проксируемых адреса должны сохранять настоящий `Host`. Вход, API, файлы и служебные ресурсы доступны только на `ADMIN_ORIGIN`; первый адрес лишь перенаправляет чтение страниц. Перенаправления и проверка WebAuthn не доверяют forwarded-заголовкам. Для ключей нужен HTTPS, кроме разрешённого браузером локального адреса разработки. Обычный HTTP-адрес локальной сети для входа не подходит.
 
-Хранилище SQLite не зависит от PostgreSQL и Redis. Каталог имеет права `0700`, файл — `0600`. Оно не создаётся при обычном запуске приложения: отсутствующее или непригодное хранилище закрывает доступ. Инициализация и приглашение первого администратора выполняются локальным оператором:
+Хранилище SQLite не зависит от PostgreSQL и Redis. Каталог имеет права `0700`, файл — `0600`. Оно не создаётся при обычном запуске приложения: отсутствующее или непригодное хранилище закрывает доступ. Инициализация и приглашение первого администратора выполняются локальным оператором. Для bootstrap сохраните существующие `Actor.id`, имя и внутренний идентификатор в переменных `ACTOR_ID`, `ACTOR_NAME`, `ACTOR_IDENTIFIER`; `INVITATION_FILE` — новый абсолютный путь в закрытом каталоге:
 
 ```sh
 npm run auth -- init
-npm run auth -- bootstrap --id admin-1 --name "Имя администратора" --email admin@example.org --output /private/invitation.txt
+npm run auth -- bootstrap --id "$ACTOR_ID" --name "$ACTOR_NAME" \
+  --email "$ACTOR_IDENTIFIER" --output "$INVITATION_FILE"
 ```
 
-Команда не выводит секретную ссылку; она записывает новый файл `0600` без перезаписи. Откройте ссылку из этого файла на нужном домене и зарегистрируйте свой ключ. Приглашение действует 24 часа и расходуется только после успешной регистрации. После первого пользователя повторный bootstrap запрещён. Следующие одноразовые приглашения создаёт администратор в панели доступа; оператор также может использовать `npm run auth -- invite`. Учётная запись разработчика отдельная, по умолчанию с ролью аналитика, без обхода входа.
+Поле CLI `--email` — уникальный внутренний идентификатор сотрудника, а не требование почтовой доставки или подтверждённого личного адреса. Можно сохранить уже существующий идентификатор с доменом `.local`; придумывать новый адрес не нужно. SMTP не используется.
+
+Команда не выводит секретную ссылку; она записывает новый файл `0600` без перезаписи. Bootstrap создаёт только приглашение: сам пользователь и его ключ появляются после успешной регистрации WebAuthn. Откройте ссылку из файла на нужном домене и зарегистрируйте свой ключ. Приглашение действует 24 часа и расходуется только после успешной регистрации. После первого пользователя повторный bootstrap запрещён. Следующие одноразовые приглашения создаёт администратор в панели доступа; оператор также может использовать `npm run auth -- invite`. Автоматическая учётная запись для smoke не создаётся и не заменяет первый личный ключ владельца. Создание отдельного аккаунта разработчика сейчас отложено; для него требуется собственное приглашение аналитика, без обхода входа.
 
 Сессия хранит в SQLite только хеш случайного токена и действует не более 30 минут без автоматического продления. Cookie имеет `HttpOnly`, `SameSite=Lax`, путь `/`, без `Domain`, `Expires` и срока сохранения; для HTTPS используются `Secure` и имя `__Host-saq_session`. Выход и отзыв доступа прекращают серверную сессию. Закрытие отдельной вкладки не гарантирует немедленного выхода: браузер может сохранять сессионные cookies до закрытия браузера или восстанавливать их до истечения серверного срока. Проверки связи с вкладкой в этом простом варианте нет.
 
@@ -264,11 +267,12 @@ REDIS_URL=
 APP_ORIGIN=https://saqurylys.help
 ADMIN_ORIGIN=https://ozek.saqurylys.help
 STORAGE_DIR=/var/lib/saq-demo/cards-20261016
+INTERNAL_DB_PATH=/var/lib/saq-demo/auth/internal.sqlite
 ```
 
-Хранилище остается вне release. Запуск службы дополнительно принудительно задает `DEMO_MODE=true`, пустые `DATABASE_URL` и `REDIS_URL`, независимо от EnvironmentFile. Обновление отклоняет противоречащую конфигурацию до сборки.
+Оба хранилища остаются вне release. Запуск службы дополнительно принудительно задает `DEMO_MODE=true`, пустые `DATABASE_URL` и `REDIS_URL`, независимо от EnvironmentFile. Обновление отклоняет противоречащую конфигурацию до сборки. Для `INTERNAL_DB_PATH` требуется уже существующий непустой обычный файл внутри `/var/lib/saq-demo`, не symlink, с владельцем `saq-demo` и правами `0600`; его каталог должен принадлежать `saq-demo` с правами `0700`. Это только stat-preflight, не проверка схемы, наличия пользователя или рабочего ключа. Updater не создаёт SQLite, не выполняет init/bootstrap и не создаёт smoke-пользователя.
 
-Установка управляющих файлов выполняется администратором **из уже опубликованного и принятого main**, а не из рабочего `dev`. На fin требуется существующий Node 24 по `/opt/node-v24.21.0-linux-x64/bin`, npm, Git, curl и systemd. Первичная установка для существующего архивного release:
+Установка управляющих файлов выполняется администратором **из уже опубликованного и принятого main**, а не из рабочего `dev`. На fin требуется существующий Node 24 по `/opt/node-v24.21.0-linux-x64/bin`, npm, Git, curl и systemd. **Перед первой публикацией закрытой версии** оператор приостанавливает существующий `saq-demo-update.timer` и убеждается, что update/build/candidate уже не выполняются: остановка таймера не прерывает начатый update. Сам работающий сайт на этом этапе не останавливают. Затем публикуют принятый main, устанавливают новые управляющие файлы, явно готовят постоянное хранилище и bootstrap, вручную активируют проверенный private candidate и только после реального входа возвращают таймер. Ниже команды для существующего fin; ссылка `current` не переустанавливается архивом.
 
 До клонирования создайте `ed25519` key от пользователя `saq-demo` в `/var/lib/saq-demo-deploy/id_ed25519` (private `0600`, никогда не копируется с fin). Только `.pub` добавляется в **Deploy keys** этого репозитория без права записи; рабочий ключ fin называется `fin-saq-demo-main-readonly`. Файл `/var/lib/saq-demo-deploy/known_hosts` содержит ключ `github.com`, полученный из официального HTTPS `https://api.github.com/meta` (`ssh_keys`), а не слепо принятый `ssh-keyscan`. Владелец known_hosts — root, режим `0644`.
 
@@ -316,19 +320,47 @@ sudo install -m 644 /var/lib/saq-demo-deploy/controls/scripts/deploy-demo-smoke.
 sudo install -m 644 /var/lib/saq-demo-deploy/controls/infra/systemd/saq-demo-update.{service,timer} /etc/systemd/system/
 sudo install -m 644 /var/lib/saq-demo-deploy/controls/infra/systemd/saq-demo-git.conf \
   /etc/systemd/system/saq-demo.service.d/git.conf
-sudo ln -s /opt/saq-demo/releases/cards-20261016-mapfit /opt/saq-demo/current
 sudo systemctl daemon-reload
-sudo /usr/local/sbin/saq-demo-deploy update
-sudo systemctl enable --now saq-demo-update.timer
 ```
 
 Повторная установка не должна заменять `current` архивом. Управляющие файлы root-owned; приложение не может менять updater или ссылки активации. При изменении самих deploy scripts администратор обновляет отдельный checkout `controls` через `git pull --ff-only origin main` от `saq-demo` с тем же явным `GIT_SSH_COMMAND`, повторяет команды `install` и `daemon-reload`; автоматический updater меняет только release приложения, не собственный привилегированный код. Updater жестко задает repo-specific key и pinned known_hosts при каждом fetch.
 
-Таймер проверяет `main` раз в пять минут с небольшим jitter. Один `flock` исключает конкурирующие update/rollback. SHA уже активного release — немедленный выход без сборки и перезапуска. SHA неудачной попытки сохраняется и не собирается бесконечно: новый main разрешен автоматически, повтор того же SHA — только явной командой `retry`.
+Первый закрытый переход: сначала добавьте `INTERNAL_DB_PATH` в root-owned `/etc/saq-demo.env` и явно инициализируйте хранилище. Новый CLI берётся из принятого checkout `controls`, а установленный `tsx` — из текущего release; это позволяет выполнить init до первой закрытой сборки, не запуская приложение или установку зависимостей от root. Для уже существующего хранилища bootstrap повторять нельзя; необходимая миграция выполняется оператором отдельно.
+
+```sh
+sudo install -d -o saq-demo -g saq-demo -m 700 /var/lib/saq-demo/auth
+sudo runuser -u saq-demo -- env -i -C /var/lib/saq-demo-deploy/controls \
+  HOME=/var/lib/saq-demo-deploy PATH=/opt/node-v24.21.0-linux-x64/bin:/usr/bin:/bin \
+  /opt/node-v24.21.0-linux-x64/bin/node --env-file=/etc/saq-demo.env \
+  --import=/opt/saq-demo/current/node_modules/tsx/dist/loader.mjs apps/web/scripts/auth.ts init
+
+# Те же проверенные ACTOR_ID, ACTOR_NAME, ACTOR_IDENTIFIER, что указаны выше.
+sudo runuser -u saq-demo -- env -i -C /var/lib/saq-demo-deploy/controls \
+  HOME=/var/lib/saq-demo-deploy PATH=/opt/node-v24.21.0-linux-x64/bin:/usr/bin:/bin \
+  /opt/node-v24.21.0-linux-x64/bin/node --env-file=/etc/saq-demo.env \
+  --import=/opt/saq-demo/current/node_modules/tsx/dist/loader.mjs apps/web/scripts/auth.ts bootstrap \
+  --id "$ACTOR_ID" --name "$ACTOR_NAME" --email "$ACTOR_IDENTIFIER" \
+  --output /var/lib/saq-demo/auth/owner-invitation.txt
+sudo /usr/local/sbin/saq-demo-deploy update
+```
+
+После успешного candidate и активации владелец открывает сохранённое приглашение на **`https://ozek.saqurylys.help`**, регистрирует свой настоящий ключ, проверяет выход и повторный вход, каталог, материалы и управление доступом. Приглашение не публикуется в журнале или переписке. Наличие файла SQLite или успешный guest smoke не доказывает, что первый ключ уже зарегистрирован. Только после этой приёмки возобновляют автоматическое следование main:
+
+```sh
+sudo systemctl enable --now saq-demo-update.timer
+```
+
+Таймер проверяет `main` раз в пять минут с небольшим jitter. Один `flock` исключает конкурирующие update/rollback. Для обычного update SHA уже активного release — немедленный выход без сборки и перезапуска. SHA неудачной попытки сохраняется и не собирается бесконечно: новый main разрешен автоматически, повтор того же SHA — только явной командой `retry`. Retry также пересобирает текущий SHA, если его активация завершилась остановкой службы.
 
 Git fetch, `npm ci` по lockfile и production build выполняются от `saq-demo` в новой директории, пока старый сайт работает. Сборка ограничена 20 минутами, 1400 MiB RAM, без swap, 120% одного CPU и heap 768 MiB; `CIRCLE_NODE_TOTAL=2` задает поддерживаемый Next 16 расчет `experimental.cpus=1`. При свободном месте менее 3 GiB сборка не начинается. OOM завершает собственную группу сборки, а не соседние службы; автоматического повтора того же SHA нет.
 
-Перед переключением проверяются все 8 проектов и 28 фото manifest, размеры и SHA-256 файлов, затем HTTP candidate на свободном loopback `18081`: карточки, галереи, все фото, HTML карты, robots/sitemap и изоляция public/admin. Loopback-запросы используют стандартный `node:http.request` с явным `Host`, поскольку Node 24 `fetch` игнорирует его переопределение; проверка admin-host по-прежнему требует redirect `307` на `/login`, а не public-host `404`. Candidate останавливается перед активацией. После атомарной смены `current` та же служба перезапускается и проверяется повторно; ошибка старта или smoke возвращает прежнюю ссылку и службу. Автоматический smoke не заменяет браузерную проверку карты и overflow.
+Перед переключением проверяются все 8 проектов и 28 фото manifest, размеры и SHA-256 файлов, затем HTTP candidate на свободном loopback `18081`: перенаправления страниц с entry-host на admin-host, закрытые страницы, API, фото, баннеры, PDF/media endpoints, map assets, RSC/prefetch/range и методы без сессии. Проверяются доступные login/invite, их RSC и настоящие технические JS/CSS/fonts, закрытый sitemap, robots без индексации и отказ неизвестному Host. Loopback-запросы используют стандартный `node:http.request` с явным `Host`, поскольку Node 24 `fetch` игнорирует его переопределение. Домены берутся из `APP_ORIGIN` и `ADMIN_ORIGIN`, поэтому тот же smoke применим к изолированному проверочному release с его настроенными origins.
+
+RSC-запросы используют канонический `_rsc`, вычисленный штатным helper установленного Next из проверяемого release. Публичные login/invite обязаны вернуть `200`, `text/x-component` и сохранённый `Vary: rsc`; штатный redirect Next при отсутствующем или неверном cache-busting hash не считается успешной проверкой.
+
+Обычный guest `authentication/options` должен вернуть реальные WebAuthn options с правильным RP ID; он создаёт только короткоживущий challenge и binding cookie, не пользователя, ключ или сессию. Четыре публичных ceremony endpoints должны отвергать чужой Origin, а не быть случайно закрыты общим запретом API. Скрипт не выполняет регистрацию или поддельный вход и не заменяет настоящую браузерную проверку passkey, native POST/logout, прав, карты и материалов.
+
+Candidate останавливается перед активацией. После атомарной смены `current` та же служба перезапускается и проходит private smoke повторно. Ошибка до переключения оставляет действующий сайт как есть; ошибка после переключения **останавливает только `saq-demo.service`, не возвращая старую потенциально открытую сборку**. Поэтому снаружи возможен закрытый `502/503` до исправления и явного retry либо безопасного rollback. Rollback сначала поднимает `previous` на том же candidate-порту `18081` и допускает его к переключению только после полного private smoke. Старый публичный release не является допустимым откатом даже при наличии исправного BUILD_ID.
 
 ```sh
 # Обновить сейчас / посмотреть состояние и журнал
@@ -340,7 +372,7 @@ sudo journalctl -u saq-demo-update -u saq-demo-build -u saq-demo-candidate -u sa
 # Повторить ранее отклоненный main после устранения причины
 sudo /usr/local/sbin/saq-demo-deploy retry
 
-# Одной командой вернуть previous; отклоненный SHA не вернется таймером
+# Проверить previous через private candidate и только затем вернуть; отклоненный SHA не вернется таймером
 sudo /usr/local/sbin/saq-demo-deploy rollback
 
 # Приостановить / возобновить автоматическое следование main
@@ -348,7 +380,7 @@ sudo systemctl stop saq-demo-update.timer
 sudo systemctl start saq-demo-update.timer
 ```
 
-Идентичность сборки: `/opt/saq-demo/current/REVISION` и `apps/web/.next/BUILD_ID`; активный/предыдущий release — ссылки `/opt/saq-demo/{current,previous}`, отклоненный SHA — `/opt/saq-demo/state/failed-sha`. Блокировка — `state/update.lock`, Git object store — `/var/lib/saq-demo-deploy/repository.git`. Успешная активация удаляет только более старые **собственные** `releases/git-<40hex>-<UTC>` директории, на которые не ссылаются `current` и `previous`. Оба рабочих release и все прежние архивные release сохраняются; общей очистки диска нет. Неудачные build artifacts остаются для диагностики до следующей успешной активации.
+Идентичность сборки: `/opt/saq-demo/current/REVISION` и `apps/web/.next/BUILD_ID`; активный/предыдущий release — ссылки `/opt/saq-demo/{current,previous}`, отклоненный SHA — `/opt/saq-demo/state/failed-sha`. Блокировка — `state/update.lock`, Git object store — `/var/lib/saq-demo-deploy/repository.git`. Успешная активация удаляет только более старые **собственные** `releases/git-<40hex>-<UTC>` директории, на которые не ссылаются `current` и `previous`. Оба release и все прежние архивные release сохраняются; наличие старого архива или ссылки `previous` само по себе не разрешает откат к нему. Общей очистки диска нет. Неудачные build artifacts остаются для диагностики до следующей успешной активации.
 
 ## Структура
 

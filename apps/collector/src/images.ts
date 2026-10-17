@@ -11,10 +11,10 @@ import { mayUseMaterialInAi } from '../../../packages/db/src/ai-permissions.js';
 import type { IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { claimImageReview, completeImageReview, failImageReview, persistImageCandidateJob, readImageCollectionContext,
   readImageJobOrigins, readImageReferenceAssets, saveCanonicalImage, setImageOriginStatus,
-  claimNativeAdPreviewReview, completeNativeAdPreviewReview, failNativeAdPreviewReview, readNativeAdPreviewJobContext } from '../../../packages/db/src/image-repository.js';
+  claimNativeAdPreviewReview, completeNativeAdPreviewReview, failNativeAdPreviewReview, readNativeAdPreviewJobContext, readNativeAdImageOcrContexts } from '../../../packages/db/src/image-repository.js';
 import { createJobInState, IMAGES_QUEUE, setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
-import { emptyState } from '../../../packages/db/src/state.js';
+import { emptyState, mutateState } from '../../../packages/db/src/state.js';
 import { storage } from '../../../packages/db/src/storage.js';
 import { isDatabaseConnectionError } from '../../../packages/db/src/client.js';
 import { enqueuePublicDocumentPreview } from '../../../packages/db/src/document-previews.js';
@@ -44,12 +44,36 @@ function collectionImageUrl(value: string): string {
 
 const imageCollectionVersion = 'observed-public-bytes-1';
 
+/** A refresh, a cached image job and a new privacy review all use this same terminal-safe durable enqueue. */
+export async function enqueueNativeAdImageOcr(materialId: string|null,sourceVersionId: string,imageId?: string): Promise<number> {
+  const contexts = await readNativeAdImageOcrContexts({ ...(materialId?{materialId}:{}),sourceVersionId,...(imageId?{imageId}:{}) });
+  if (!contexts.length) return 0;
+  return mutateState(state => {
+    let added = 0;
+    for (const context of contexts) {
+      const key = `native-ad-image-ocr-${createHash('sha256').update(JSON.stringify([
+        context.sourceId,context.nativeId,context.sourceVersionId,context.observedSha256,IMAGE_REVIEW_MODEL,'native-ad-image-ocr-1',
+      ])).digest('hex')}`;
+      if (state.jobs.some(job=>job.idempotencyKey===key)) continue;
+      createJobInState(state,{ kind: 'extract',key,sourceId: context.sourceId,subject: { type: 'material',id: context.materialId },
+        regionId: state.projects.find(project=>project.id===context.projectId)?.cityId,inputVersionIds: [sourceVersionId],
+        payload: { purpose: 'native_ad_image_quotation',materialId: context.materialId,materialVersionId: context.materialVersionId,sourceVersionId,
+          imageId: context.imageId,observedSha256: context.observedSha256,ocrPolicyVersion: 'native-ad-image-ocr-1',model: IMAGE_REVIEW_MODEL } });
+      added++;
+    }
+    return added;
+  },{ scope: { materialIds: [...new Set(contexts.map(context=>context.materialId))] } });
+}
+
 /** Only enqueue SQL work here: collection never waits for binary derivatives or visual review. */
 export async function enqueueImageCandidates(input: { normalized: NormalizedSourceRecord; saved: IngestSourceResult; target?: SourceTarget }): Promise<number> {
   const { normalized, saved, target } = input;
   if (normalized.identity?.status === 'unrelated') return 0;
   if (!getConfig().demoMode && (normalized.kind === 'document' || normalized.metadata.publicDocument)) {
     await enqueuePublicDocumentPreview(saved.materialId,saved.sourceVersionId);
+  }
+  if (!getConfig().demoMode && (normalized.sourceId==='meta-ads'||normalized.sourceId==='google-ads')) {
+    await enqueueNativeAdImageOcr(saved.materialId,saved.sourceVersionId);
   }
   if (!normalized.imageCandidates?.length) return 0;
   if (getConfig().demoMode) throw new Error('Сбор изображений запрещён в DEMO_MODE');
@@ -115,7 +139,12 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
   const result = job.result;
   if (job.status === 'completed' && result && typeof result === 'object' && !Array.isArray(result)
     && 'model' in result && result.model === IMAGE_REVIEW_MODEL
-    && 'policyVersion' in result && result.policyVersion === reviewPolicy) return result;
+    && 'policyVersion' in result && result.policyVersion === reviewPolicy) {
+    if (advertisementPreview && typeof job.payload.sourceVersionId==='string') {
+      await enqueueNativeAdImageOcr(null,job.payload.sourceVersionId);
+    }
+    return result;
+  }
   let review: { projectId: string; assetId: string; token: string; advertisementPreview?: boolean } | undefined;
   try {
     signal?.throwIfAborted();
@@ -200,6 +229,9 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
         reviewCached: claim.status === 'cached',model: result.model,policyVersion: result.policyVersion };
       await setJobState(job.id,{ status: 'completed',stage: 'image_complete',progress: 100,error: null,result: completed,
         costUsd: claim.status === 'cached' ? 0 : result.usage.costUsd });
+      if (completed.accepted) {
+        await enqueueNativeAdImageOcr(null,origin.sourceVersionId,canonical.asset.id);
+      }
       return completed;
     }
     const referenceAssets = await readImageReferenceAssets(context.project.id,canonical.asset.id);

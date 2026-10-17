@@ -3,12 +3,15 @@ import { load } from "cheerio";
 import { parseCookie } from "undici";
 import { SafeHttpClient, SourceHttpError, validatePublicUrl } from "./http.js";
 import { sourceAccess } from "./common.js";
-import type { BrowserBridge, BrowserCaptureResult, SourceAccess } from "./types.js";
+import type { BrowserBridge, BrowserCaptureResult, HttpClient, SourceAccess } from "./types.js";
 import { recognizeAdvertisementImage } from "./advertising-ocr.js";
+import { withNativeGoogleAdsHttp } from "./google-native-http.js";
 
 export interface PlaywrightBridgeOptions {
   executablePath?: string;
   minIntervalMs?: number;
+  /** Google root and three public RPCs only; general capture remains SafeHTTP-mediated. */
+  googleAdsNativeHttp?: boolean;
   /** Exact approved CDN hostnames, not wildcard suffixes. No personal browser profile is loaded. */
   resourceHosts?: string[];
   /** Exact approved page hosts for developer/official HTML rendering. No wildcard or personal session. */
@@ -266,11 +269,15 @@ export function extractAdvertisingPage(isAdvertisement: boolean) {
     challenge, authentication, consent };
 }
 
-/** All browser requests are fulfilled by the bounded, DNS-pinned HTTP client; the browser has no direct source transport. */
+/** General capture remains SafeHTTP-mediated; the separately opted-in Google HTTP scope uses pinned native HTTPS. */
 export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions = {}): BrowserBridge {
   const http = new SafeHttpClient();
   return {
     securityPolicy: "public-network-only",
+    ...(options.googleAdsNativeHttp === true ? {
+      withGoogleAdsHttp: <T>(input: { signal?: AbortSignal }, use: (http: HttpClient) => Promise<T>) =>
+        withNativeGoogleAdsHttp({ executablePath: options.executablePath, minIntervalMs: options.minIntervalMs, signal: input.signal }, use),
+    } : {}),
     async capture(input) {
       const advertisement = input.purpose === "advertisement";
       const googleSearch = options.googleSearch === true;

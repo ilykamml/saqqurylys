@@ -10,6 +10,7 @@ import { isPdfDocument, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/
 import { publicAttributedQuotation } from '../../../packages/connectors/src/quotations.js';
 import type { DurableJob, Source, Subject } from '../../../packages/domain/src/index.js';
 import { preprocessDocument } from '../../analysis/src/preprocess.js';
+import { NativeAdImageOcrEngine, type OcrResult } from '../../analysis/src/ocr.js';
 import { resolveSourceIdentity } from '../../analysis/src/identity.js';
 import { ingestSourceRecord, RedirectedProjectError, recordSourceAccess, saveMaterialExtraction, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { readState, mutateState } from '../../../packages/db/src/state.js';
@@ -18,6 +19,7 @@ import { closeDatabase, isDatabaseConnectionError } from '../../../packages/db/s
 import { readJob } from '../../../packages/db/src/reads.js';
 import { refreshDueOverdueProjects } from '../../../packages/db/src/overdue-facts.js';
 import { storage } from '../../../packages/db/src/storage.js';
+import { readCachedNativeAdImageOcr, readNativeAdImageOcrContexts } from '../../../packages/db/src/image-repository.js';
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
@@ -306,6 +308,48 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     await setJobState(job.id,{status:'cancelled',error:'Региональное обнаружение выключено или город не поддерживается'});return {cancelled:true};
   }
   if(isImageCollectionJob(job))return collectImageJob(job,signal);
+  if(job.kind==='extract'&&job.payload.purpose==='native_ad_image_quotation'){
+    const {materialId,materialVersionId,sourceVersionId,imageId,observedSha256,model,ocrPolicyVersion}=job.payload;
+    if(typeof materialId!=='string'||typeof materialVersionId!=='string'||typeof sourceVersionId!=='string'
+      ||typeof imageId!=='string'||typeof observedSha256!=='string'||job.subject?.type!=='material'||job.subject.id!==materialId
+      ||ocrPolicyVersion!=='native-ad-image-ocr-1'||model!=='gpt-6-luna'||!job.inputVersionIds.includes(sourceVersionId)){
+      throw new Error('NATIVE_AD_OCR_INVALID_JOB');
+    }
+    const admitted=await readNativeAdImageOcrContexts({materialId,materialVersionIds:[materialVersionId],sourceVersionId,imageId,observedSha256});
+    const capture=admitted.find(item=>item.sourceId===source.id);
+    if(!capture){
+      const result={status:'needs_configuration'};
+      await setJobState(job.id,{status:'needs_configuration',stage:'image_ocr_permission',error:'NATIVE_AD_OCR_NOT_ADMITTED',result});return result;
+    }
+    await setJobState(job.id,{status:'running',stage:'image_ocr',progress:10,error:null});
+    const cached=await readCachedNativeAdImageOcr(observedSha256);
+    let result:OcrResult;
+    if(cached){
+      if(cached.reading.width!==capture.width||cached.reading.height!==capture.height)throw new Error('NATIVE_AD_OCR_CACHE_DIMENSIONS');
+      result={status:cached.reading.status,parserVersion:ocrPolicyVersion,warnings:[],pages:[{number:1,text:cached.text,width:capture.width,height:capture.height,
+        fragments:cached.reading.blocks.map(block=>({text:cached.text.slice(block.start,block.end),start:block.start,end:block.end,bounds:block.bbox}))}]};
+    }else{
+      const bytes=await storage.get(capture.storageKey);
+      if(bytes.byteLength!==capture.byteLength||createHash('sha256').update(bytes).digest('hex')!==observedSha256)throw new Error('NATIVE_AD_OCR_IMAGE_HASH');
+      if(!(await readNativeAdImageOcrContexts({materialId,materialVersionIds:[materialVersionId],sourceVersionId,imageId,observedSha256})).length){
+        await setJobState(job.id,{status:'needs_configuration',stage:'image_ocr_permission',error:'NATIVE_AD_OCR_NOT_ADMITTED'});return {status:'needs_configuration'};
+      }
+      result=await new NativeAdImageOcrEngine(capture.width,capture.height).extract({bytes,mediaType:capture.mediaType,pageNumbers:[1],signal});
+    }
+    if((await readJob(job.id))?.cancelRequested)return {cancelled:true};
+    if(result.status==='failed'||result.status==='needs_configuration'){
+      await setJobState(job.id,{status:result.status,stage:'image_ocr',error:result.message,result:{status:result.status}});return {status:result.status};
+    }
+    const text=result.pages.map(page=>page.text).join('\n\n');
+    if(!text.trim()){
+      const completed={materialVersionId,analysisJobId:null,ocrStatus:'unreadable'};
+      await setJobState(job.id,{status:'completed',stage:'image_ocr_complete',progress:100,error:null,result:completed});return completed;
+    }
+    const extraction:DocumentExtraction={status:result.status,text,pages:result.pages,needsOcrPages:[],language:'unknown',parserVersion:ocrPolicyVersion,warnings:[]};
+    const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,
+      nativeAdImage:{materialVersionId,imageId,observedSha256,model,policyVersion:ocrPolicyVersion}});
+    await setJobState(job.id,{status:'completed',stage:'image_ocr_complete',progress:100,error:null,result:saved});return saved;
+  }
   await setJobState(job.id,{status:'running',stage:job.kind,progress:0,error:null});
   const adapter=getAdapter(source.adapterId);if(!adapter)throw new Error(`Адаптер ${source.adapterId} отсутствует`);
   const input=collectionRequestSchema.parse({sourceId:source.id,regionId:job.regionId??undefined,
