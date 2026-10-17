@@ -5,6 +5,9 @@ import { projectReport } from "../../../packages/db/src/report-projection";
 import test from "node:test";
 import { date, dictionary } from "./i18n";
 import { MAX_ARTICLE_QUOTATION_CHARACTERS } from "../../../packages/analysis-contracts/src/types";
+import { snapshotSourceFacts } from "../../../packages/analysis-contracts/src/structured-facts";
+import { groupReportEvidence } from "./report-evidence";
+import { reportSourceFactViews } from "./report-source-facts";
 
 // Presentation functions run on the server; isolate indexed project reads without loading a database.
 const dbStubUrl = `data:text/javascript,${encodeURIComponent(`
@@ -196,10 +199,9 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(evidenceViews([material], lang, "historical-report")[0]!.locator, item.locator);
     version.contentType = "application/json";
     version.metadata = { ...version.metadata, publicTextOnly: false };
-    const structured = evidenceViews([material], lang, "historical-report")[0]!;
-    assert.equal(structured.quote, "");
-    assert.equal(structured.href, item.href);
-    assert.equal(structured.id, item.id);
+    const jsonMedia = evidenceViews([material], lang, "historical-report")[0]!;
+    assert.equal(jsonMedia.href, item.href);
+    assert.equal(jsonMedia.id, item.id);
     version.contentType = "application/pdf";
     assert.match(evidenceViews([material], lang, "historical-report")[0]!.locator, /\b1\b/);
     assert.equal(sourcedDate(version.publishedAt, lang, false), date(version.publishedAt.value, lang));
@@ -262,7 +264,7 @@ for (const lang of ["ru", "kz"] as const) {
     const before = JSON.stringify(material);
     const view = await reportView(report, [material], lang);
     const selections = view.findings[0]!.evidence;
-    assert.deepEqual(selections.map(item => item.quote), quotes);
+    assert.deepEqual(selections.map(item => item.quote), ["", ""]);
     assert.equal(new Set(selections.map(item => item.href)).size, quotes.length);
     for (const [index, citation] of citations.entries()) {
       const visible = publicMaterialCitation(material, version, citation)!;
@@ -274,7 +276,7 @@ for (const lang of ["ru", "kz"] as const) {
     }
     assert.equal(evidenceViews([material], lang)[0]!.quote, "");
     const event = { ...projects[0]!.timeline[0]!, id: version.sourceVersionId, materialIds: [material.id], evidenceIds: [fragment.id] };
-    assert.equal(projectTimelineSources(event, [material], selections, lang, "/projects/project-a?tab=history")[0]!.quote, quotes[0]);
+    assert.equal(projectTimelineSources(event, [material], selections, lang, "/projects/project-a?tab=history")[0]!.quote, undefined);
     assert.equal(JSON.stringify(material), before);
     const citation = citations[0]!;
     for (const invalid of [
@@ -290,6 +292,87 @@ for (const lang of ["ru", "kz"] as const) {
     fragment.public = true;
     material.rights = "metadata_only";
     assert.equal(publicMaterialCitation(material, version, citation), null);
+  });
+
+  test(`structured report quotations stay hidden while readable saved facts and exact historical links remain (${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    material.kind = "official_notice"; material.sourceId = "homeportal-detail"; material.rights = "public";
+    const version = material.versions[0]!;
+    version.contentType = "text/plain; charset=utf-8";
+    version.extractionVersion = "homeportal-json-2:public-facts-1:historical";
+    version.metadata = { publicTextOnly: true };
+    version.text = "basicData.address: Не выбранный адрес\nobjectData.no_of_houses: 1\nobjectData.no_of_floors: 9\napartmentData[0].no_of_apartments: 112\nobjectData.internal_payload: Неизвестное техническое значение";
+    const fragment = { ...version.fragments[0]!, materialId: material.id, text: version.text, public: true,
+      sourceVersionId: version.sourceVersionId, extractionVersion: version.extractionVersion, locator: "public-facts:text" };
+    version.fragments = [fragment];
+    material.versions = [version, { ...version, id: `${version.id}-later`, extractionVersion: "new-extraction", text: "objectData.no_of_floors: 30", fragments: [] }];
+    material.currentVersionId = material.versions[1]!.id;
+    const report = material.report.report!;
+    report.inputVersionIds = [version.sourceVersionId];
+    const finding = report.body.findings[0]!;
+    report.body.findings = [finding];
+    finding.evidenceIds = [fragment.id];
+    const quotes = ["objectData.no_of_houses: 1\nobjectData.no_of_floors: 9", "apartmentData[0].no_of_apartments: 112"];
+    finding.evidenceCitations = quotes.map(quote => ({ evidenceId: fragment.id, sourceVersionId: version.sourceVersionId,
+      quote, start: version.text.indexOf(quote), end: version.text.indexOf(quote) + quote.length }));
+    report.body.sourceFacts = snapshotSourceFacts({ sourceId: material.sourceId, contentType: version.contentType, extractionVersion: version.extractionVersion,
+      text: version.text, metadata: version.metadata, materialId: material.id, materialVersionId: version.id, sourceVersionId: version.sourceVersionId,
+      scope: { projectId: finding.projectId, partIds: finding.partIds, companyBins: [] }, evidence: [fragment], companyBins: [] });
+    assert.ok(report.body.sourceFacts.length);
+    for (const legacy of [false, true]) {
+      const captured = structuredClone(report);
+      if (legacy) delete captured.body.sourceFacts;
+      const before = JSON.stringify({ captured, material });
+      const view = await reportView(captured, [material], lang);
+      const selections = groupReportEvidence(view.findings[0]!.evidence).flatMap(group => group.selections);
+      assert.equal(selections.length, 2);
+      assert.deepEqual(selections.map(item => item.quote), ["", ""]);
+      assert.deepEqual(captured.body.findings[0]!.evidenceCitations!.map(citation => citation.quote), quotes);
+      const facts = reportSourceFactViews(captured, [material], lang);
+      const rows = facts.flatMap(item => item.sections.flatMap(section => section.rows));
+      if (legacy) assert.deepEqual(rows, [], "Never invent an immutable report's missing factual snapshot from current data");
+      else for (const value of ["1", "9", "112"]) assert.ok(rows.some(row => row.value === value));
+      assert.doesNotMatch(JSON.stringify(rows), /objectData|apartmentData|new-extraction|Неизвестное техническое значение/u);
+      for (const [index, citation] of finding.evidenceCitations.entries()) {
+        const target = new URL(selections[index]!.href, "https://example.test");
+        assert.equal(target.searchParams.get("version"), version.id);
+        assert.equal(target.searchParams.get("report"), report.id);
+        assert.equal(decodeURIComponent(target.hash.slice(1)), publicMaterialCitation(material, version, citation)!.anchor);
+      }
+      assert.equal(JSON.stringify({ captured, material }), before);
+    }
+    for (const invalid of [{ ...fragment, materialId: "another-material" }, { ...fragment, extractionVersion: "another-extraction" }]) {
+      assert.equal(publicMaterialCitation(material, { ...version, fragments: [invalid] }, finding.evidenceCitations[0]!), null);
+    }
+  });
+
+  for (const sourceId of ["meta-ads", "google-ads"]) test(`separately admitted native caption and image quotations remain literal beside API facts (${sourceId}, ${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    material.sourceId = sourceId; material.kind = "advertisement"; material.rights = "public";
+    const version = material.versions[0]!;
+    version.contentType = "application/json"; version.metadata = { publicTextOnly: true };
+    const factText = '{"creativeId":"12345","country":"KZ"}';
+    const caption = "Авторская подпись рекламодателя.";
+    const imageQuote = "Фрагмент, подтверждённый изображением.";
+    const original = { ...version.fragments[0]!, materialId: material.id, sourceVersionId: version.sourceVersionId,
+      extractionVersion: version.extractionVersion, public: true };
+    const facts = { ...original, text: factText, locator: "public-facts:text" };
+    const captionFragment = { ...original, id: `${original.id}-caption`, text: caption, locator: `public-native-ad-quotation:text:0-${caption.length}` };
+    const imageFragment = { ...original, id: `${original.id}-image`, text: imageQuote, locator: `public-native-ad-image-quotation:image:observed-sha:text:0-${imageQuote.length}` };
+    version.fragments = [facts, captionFragment, imageFragment]; version.text = `${factText}\n\n${caption}\n\n${imageQuote}`;
+    material.versions = [version]; material.currentVersionId = version.id;
+    const report = material.report.report!;
+    report.inputVersionIds = [version.sourceVersionId];
+    const finding = report.body.findings[0]!;
+    report.body.findings = [finding];
+    finding.evidenceIds = version.fragments.map(fragment => fragment.id);
+    finding.evidenceCitations = version.fragments.map(fragment => ({ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId,
+      quote: fragment.text, start: 0, end: fragment.text.length }));
+    const before = JSON.stringify(material);
+    assert.deepEqual(evidenceViews([material], lang).map(item => item.quote), ["", caption, imageQuote]);
+    const view = await reportView(report, [material], lang);
+    assert.deepEqual(view.findings[0]!.evidence.map(item => item.quote), ["", caption, imageQuote]);
+    assert.equal(JSON.stringify(material), before);
   });
 
   test(`HTML news quotations respect the shared policy boundary and reject empty selections (${lang})`, () => {
@@ -339,6 +422,36 @@ for (const lang of ["ru", "kz"] as const) {
     reportFixtures.clear(); reportFixtures.set(previous.id, previous);
     assert.equal((await materialReport(material, version.id))?.id, previous.id);
     assert.equal((await materialReport(material, next.id))?.id, current.id);
+  });
+
+  test(`an empty latest extraction never inherits a historical article quote or its report (${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    material.kind = "news"; material.sourceId = "fixture-news"; material.rights = "public";
+    const historical = material.versions[0]!;
+    historical.contentType = "text/plain; charset=utf-8";
+    const mention = "По его данным, речь идет о ЖК «Первый», «Второй» и «Третий».";
+    const cause = "По жилищному комплексу «Второй» вынесено решение первой судебной инстанции о запрете рекламировать продажу и бронирование квартир.";
+    historical.text = `${mention}\n\n${cause}`;
+    historical.fragments = [{ ...historical.fragments[0]!, materialId: material.id, sourceVersionId: historical.sourceVersionId,
+      extractionVersion: historical.extractionVersion, text: historical.text, public: true, origin: "article_quotation" }];
+    const latest = { ...historical, id: `${historical.id}-empty`, version: historical.version + 1, extractionVersion: "new-programmatic-extraction", text: "", fragments: [] };
+    material.versions = [historical, latest]; material.currentVersionId = latest.id;
+    const citation = { evidenceId: historical.fragments[0]!.id, sourceVersionId: historical.sourceVersionId,
+      quote: cause, start: mention.length + 2, end: historical.text.length };
+    const report = material.report.report!;
+    report.inputVersionIds = [historical.sourceVersionId]; report.body.sourceFacts = [];
+    report.body.findings = [{ ...report.body.findings[0]!, evidenceIds: [citation.evidenceId], evidenceCitations: [citation] }];
+    material.report.history = [];
+    const before = JSON.stringify(material);
+    assert.equal(await materialReport(material, latest.id), null);
+    assert.equal(publicMaterialCitation(material, latest, citation), null);
+    assert.equal((await materialReport(material, historical.id))?.id, report.id);
+    assert.equal(publicMaterialCitation(material, historical, citation)?.quote, cause);
+    const view = await reportView(report, [material], lang);
+    assert.equal(view.findings[0]!.evidence[0]!.quote, cause);
+    assert.equal(new URL(view.findings[0]!.evidence[0]!.href, "https://example.test").searchParams.get("version"), historical.id);
+    assert.equal(evidenceViews([{ ...material, versions: [latest] }], lang, report.id).length, 0);
+    assert.equal(JSON.stringify(material), before);
   });
 
   test(`a source fact from another extraction cannot label an older material version as analysed (${lang})`, async () => {

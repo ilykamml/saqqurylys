@@ -17,7 +17,7 @@ export function groupReportEvidence(items: readonly EvidenceView[]): ReportEvide
       groups.set(key, value);
     }
     if (value.group.source.id !== item.id && value.group.source.href.includes("#")) value.group.source = { ...value.group.source, href };
-    const selection = JSON.stringify([item.id, item.quote, item.locator]);
+    const selection = JSON.stringify([item.id, item.quote, item.locator, item.href]);
     if (!value.seen.has(selection)) {
       value.seen.add(selection);
       value.group.selections.push(item);

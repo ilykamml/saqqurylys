@@ -387,23 +387,22 @@ test('identical saved reading text is delivered once, without replacing a differ
   assert.equal(distinct.privateReadingContexts[0].textFromEvidence, undefined);
 });
 
-test('model output inherits the exact task subject, restores canonical tool references and aliases, and accepts an empty substantive report', async () => {
+test('model output restores task identity and exact references, but cannot publish a silent empty narrative', async () => {
   const context = articleContext();
   const source = context.evidence[0]!;
   const prepared: PreparedAnalysis = { context, facts: [], excerpts: [source], readingContexts: [], relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
   const request = { jobId: 'job', subject: context.subject, sourceVersionIds: [source.sourceVersionId], rulesVersion: 'rules', analysisVersion: 'analysis' };
   const emptyNarrative = { findings: [], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
-    coverage: { checked_source_version_ids: [source.sourceVersionId], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+    coverage: { checked_source_version_ids: ['s0'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
   const empty = { ...emptyNarrative, quotations: { q0: [] } };
   const { outputSchema } = buildAnalysisTurn(request, prepared);
   assert.equal(outputSchema.safeParse(empty).success, true);
   const emptyResult = await restoreAnalysisNarrative(request, prepared, empty, undefined);
-  assert.equal(emptyResult.success, true);
-  if (emptyResult.success) assert.deepEqual(emptyResult.data, emptyNarrative);
+  assert.equal(emptyResult.success, false);
   for (const selected of [reference(source, 0, source.text.length), `e0:0:${source.text.length}`]) {
     const finding = { id: 'source', type: 'source_fact', event_at: null, title: 'Сообщение редакции', explanation: source.text,
       legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: [{ reference: selected, quote: source.text }] } };
-    const wire = { ...empty, findings: [finding] };
+    const wire = { ...empty, findings: [finding], summary: [{ text: source.text, finding_ids: [finding.id] }] };
     assert.equal(outputSchema.safeParse(wire).success, true);
     const result = await restoreAnalysisNarrative(request, prepared, wire, undefined);
     assert.equal(result.success, true);
@@ -432,8 +431,8 @@ test('a model cannot request more than four new article quotations across findin
   const wire = { quotations: { q0: selected }, findings: [
     { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
       legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
-  ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
-  coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  ], summary: [{ text: 'Редакция сообщает об ответе управления.', finding_ids: ['fact'] }], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  coverage: { checked_source_version_ids: ['s0'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
   const restored = await restoreAnalysisNarrative(request, prepared, wire, async () => {
     assert.fail('Invalid quotation plans must be rejected before any publication');
   });
@@ -450,8 +449,8 @@ test('a model can allocate the remaining article allowance to one sufficient quo
   const wire = { quotations: { q0: [{ readingReference: articleReadingReference(reading), quote: meaningfulQuote }] }, findings: [
     { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
       legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
-  ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
-  coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  ], summary: [{ text: 'Редакция сообщает об ответе управления.', finding_ids: ['fact'] }], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  coverage: { checked_source_version_ids: ['s0'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
   const saved = { ...context.evidence[0]!, id: 'admitted-quotation', text: meaningfulQuote };
   const expected = { evidenceId: saved.id, sourceVersionId: saved.sourceVersionId, quote: meaningfulQuote, start: 0, end: meaningfulQuote.length };
   const restored = await restoreAnalysisNarrative(request, prepared, wire, async () => {
@@ -472,8 +471,8 @@ test('a model quotation within its individual limit cannot exceed the cumulative
   const wire = { quotations: { q0: [{ readingReference: articleReadingReference(reading), quote: meaningfulQuote }] }, findings: [
     { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
       legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
-  ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
-  coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  ], summary: [{ text: 'Редакция сообщает об ответе управления.', finding_ids: ['fact'] }], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  coverage: { checked_source_version_ids: ['s0'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
   await assert.rejects(restoreAnalysisNarrative(request, prepared, wire, async () => {
     assert.fail('An over-budget quotation must never reach publication');
   }), error => error instanceof ArticleQuotationLimitError && error.observed === meaningfulQuote.length + 2 && error.limit === meaningfulQuote.length + 1);
@@ -487,8 +486,8 @@ test('a finding cannot cite an unselected quotation slot even when the article i
   const wire = { quotations: { q0: [] }, findings: [
     { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
       legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
-  ], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
-  coverage: { checked_source_version_ids: ['capture'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  ], summary: [{ text: 'Редакция сообщает об ответе управления.', finding_ids: ['fact'] }], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+  coverage: { checked_source_version_ids: ['s0'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
   await assert.rejects(restoreAnalysisNarrative(request, prepared, wire, async () => {
     assert.fail('An unselected quotation cannot be published');
   }), /Quotation q0:0 was not selected/);
@@ -503,12 +502,68 @@ function publicModelCase(text: string) {
   const prepared: PreparedAnalysis = { context, facts: [], excerpts: [source], readingContexts: [],
     relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
   const request = { jobId: 'job', subject: context.subject, sourceVersionIds: [source.sourceVersionId], rulesVersion: 'rules', analysisVersion: 'analysis' };
-  const empty = { quotations: {}, findings: [], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
-    coverage: { checked_source_version_ids: request.sourceVersionIds, earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
+  const empty = { quotations: {}, findings: [], summary: [{ text: 'В источнике приведены сведения об объекте.', finding_ids: ['source'] }], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+    coverage: { checked_source_version_ids: ['s0'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
   const finding = { id: 'source', type: 'source_fact', event_at: null, title: 'Сведения источника', explanation: text,
     legal: [], legal_conclusion: false, extraction_confidence: 'high' };
   return { context, source, prepared, request, empty, finding };
 }
+
+test('a coverage-ID correction retains facts instead of accepting the observed all-empty repair', async () => {
+  const text = 'Параметры здания: количество этажей — 5.';
+  const { context, source, prepared, request, empty, finding } = publicModelCase(text);
+  const canonical = 'sv-c1cdd8eb38ea25ccc5d1d5d1fbd12d4267560a2196e5b32f4421a61f72afd539';
+  source.sourceVersionId = canonical;
+  const originalSource = context.sourceVersions[0]!;
+  context.sourceVersions = Array.from({ length: 19 }, (_, index) => ({ ...originalSource,
+    id: index === 17 ? canonical : `sv-${index.toString(16).padStart(64, '0')}` }));
+  request.sourceVersionIds = context.sourceVersions.map(source => source.id).reverse();
+  context.materials[0]!.sourceVersionIds = [...request.sourceVersionIds];
+  context.sourceFacts = [{ key: 'no_of_floors', value: '5', group: { kind: 'building', index: 0 }, sourceId: 'test-homeportal',
+    materialId: source.materialId, materialVersionId: 'test-material-v2', sourceVersionId: canonical, extractionVersion: 'test-parser',
+    scope: context.scope, evidence: [{ evidenceId: source.id, sourceVersionId: canonical, quote: text, start: 0, end: text.length }] }];
+  const input = JSON.parse(buildAnalysisInput(request, prepared));
+  assert.equal(input.sourceVersions[17].reference, 's17');
+  assert.equal(input.sourceVersions[17].id, canonical);
+  const anchor = Object.keys(input.evidenceText)[0]!;
+  const valid = { ...empty, findings: [{ ...finding, support: { scope: context.scope, evidence: [{ reference: anchor, quote: text }] } }],
+    coverage: { ...empty.coverage, checked_source_version_ids: ['s17', 's2'] } };
+  const { outputSchema } = buildAnalysisTurn(request, prepared);
+  const misspelled = { ...valid, coverage: { ...valid.coverage, checked_source_version_ids: [`${canonical}0`] } };
+  assert.equal(outputSchema.safeParse(misspelled).success, false);
+  const emptyRepair = { ...empty, findings: [], summary: [], coverage: { ...empty.coverage,
+    checked_source_version_ids: [], extraction_complete: false } };
+  assert.equal(outputSchema.safeParse(emptyRepair).success, false);
+  assert.equal((await restoreAnalysisNarrative(request, prepared, emptyRepair, undefined)).success, false);
+  const concealedFacts = { ...emptyRepair, coverage: { ...emptyRepair.coverage,
+    checked_source_version_ids: ['s17'], gaps: ['Для выводов якобы недостаточно сведений.'] } };
+  assert.equal((await restoreAnalysisNarrative(request, prepared, concealedFacts, undefined)).success, false);
+  const before = JSON.stringify(prepared);
+  const restored = await restoreAnalysisNarrative(request, prepared, valid, undefined);
+  assert.equal(restored.success, true);
+  if (restored.success) {
+    assert.deepEqual(restored.data.coverage.checked_source_version_ids, [canonical, context.sourceVersions[2]!.id]);
+    assert.equal(restored.data.findings[0]!.explanation, text);
+    assert.deepEqual(restored.data.findings[0]!.evidence, context.sourceFacts[0]!.evidence);
+    assert.deepEqual(restored.data.summary, valid.summary);
+  }
+  assert.equal(JSON.stringify(prepared), before);
+});
+
+test('a genuine no-facts response may abstain with an explicit incomplete-data explanation, not invented findings', async () => {
+  const { context, prepared, request, empty } = publicModelCase('По запросу реестра сведения об объекте не возвращены.');
+  const gap = 'Реестр не вернул сведения об объекте; установить его параметры по этому ответу нельзя.';
+  const wire = { ...empty, findings: [], summary: [], coverage: { ...empty.coverage, gaps: [gap], extraction_complete: false } };
+  const restored = await restoreAnalysisNarrative(request, prepared, wire, undefined);
+  assert.equal(restored.success, true);
+  if (restored.success) {
+    assert.deepEqual(restored.data.findings, []);
+    assert.deepEqual(restored.data.summary, []);
+    assert.deepEqual(restored.data.coverage.gaps, [gap]);
+    assert.equal(restored.data.coverage.extraction_complete, false);
+    assert.deepEqual(restored.data.coverage.checked_source_version_ids, [context.sourceVersions[0]!.id]);
+  }
+});
 
 test('the observed in-bounds wrong-range attempt is rejected while literal JSON evidence works across layouts', async () => {
   const names = ['КГП на ПХВ "Городская больница №4 города Усть-Каменогорска"',
@@ -600,7 +655,7 @@ test('corporate facts retain their own sources and scopes when a combined findin
   const findings = texts.map((text, index) => ({ ...finding, id: `company-${index}`, explanation: text,
     support: { scope: scopes[index]!, evidence: [{ reference: anchors[index]!, quote: text }] } }));
   const wire = { ...empty, findings, summary: [{ text: texts.join(' '), finding_ids: findings.map(finding => finding.id) }],
-    coverage: { ...empty.coverage, checked_source_version_ids: request.sourceVersionIds } };
+    coverage: { ...empty.coverage, checked_source_version_ids: context.sourceVersions.map((_source, index) => `s${index}`) } };
   const mixed = { ...wire, findings: [{ ...findings[0]!, explanation: texts.join(' '),
     support: { scope: scopes[0]!, evidence: findings.flatMap(finding => finding.support.evidence) } }] };
   assert.equal((await restoreAnalysisNarrative(request, prepared, mixed, undefined)).success, false);

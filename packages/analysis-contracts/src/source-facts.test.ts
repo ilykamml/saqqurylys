@@ -215,9 +215,14 @@ test("an empty registry response may publish no substantive findings or manufact
   const { report, context } = reportInput(input, facts);
   report.findings = [];
   report.summary = [];
+  assert.throws(() => validateReport(report, context), /no findings or explicit incomplete-data explanation/);
+  report.coverage.extraction_complete = false;
+  report.coverage.gaps = ["Реестр вернул пустой набор данных; установить сведения о компании по этому ответу нельзя."];
   const accepted = validateReport(report, context);
   assert.deepEqual(accepted.findings, []);
   assert.deepEqual(accepted.summary, []);
   assert.deepEqual(accepted.strengths, []);
   assert.deepEqual(accepted.source_facts, []);
+  assert.equal(accepted.coverage.extraction_complete, false);
+  assert.deepEqual(accepted.coverage.gaps, report.coverage.gaps);
 });

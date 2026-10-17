@@ -11,7 +11,7 @@ import { safeAccessDestination } from "../../lib/private-perimeter";
 import type { AccessIdentity } from "./access-client";
 import styles from "./access.module.css";
 
-export function PrivateShell({ children, identity, demo }: { children: ReactNode; identity: AccessIdentity; demo: boolean }) {
+export function PrivateShell({ children, identity, adminHost, demo }: { children: ReactNode; identity: AccessIdentity; adminHost: boolean; demo: boolean }) {
   const pathname = usePathname();
   const authPage = pathname === "/login" || pathname === "/invite";
   const shell = useRef<HTMLDivElement>(null);
@@ -63,10 +63,10 @@ export function PrivateShell({ children, identity, demo }: { children: ReactNode
   if (authPage) return children;
   return <div ref={shell} className={styles.privateShell}><ComparisonProvider>
     <a className="skip-link" href="#main">К содержимому — Мазмұнға өту</a>
-    <header className="site-header"><div className="shell header-inner"><Suspense fallback={<a className="brand" href="/">saq qurylys</a>}><Navigation adminHost staff={{ name: identity.name, csrf: identity.csrf }} /></Suspense></div>
-      <nav className={`shell ${styles.accessLinks}`} aria-label="Управление доступом"><Link href="/account/passkeys">Мои ключи доступа</Link>{identity.role === "admin" && <Link href="/admin/access">Пользователи и приглашения</Link>}</nav>
+    <header className="site-header"><div className="shell header-inner"><Suspense fallback={<a className="brand" href="/">saq qurylys</a>}><Navigation adminHost={adminHost} staff={{ name: identity.name, csrf: identity.csrf }} /></Suspense></div>
+      <nav className={`shell ${styles.accessLinks}`} aria-label="Управление доступом"><Link href="/account/passkeys">Мои ключи доступа</Link>{adminHost && identity.role === "admin" && <Link href="/admin/access">Пользователи и приглашения</Link>}</nav>
     </header>
     <div className="shell content-shell"><Suspense fallback={null}><DemoNotice demo={demo} /></Suspense><MotionRegion>{children}</MotionRegion></div>
-    <Suspense fallback={null}><Footer adminHost /></Suspense>
+    <Suspense fallback={null}><Footer adminHost={adminHost} /></Suspense>
   </ComparisonProvider></div>;
 }

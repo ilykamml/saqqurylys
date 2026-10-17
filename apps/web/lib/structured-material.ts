@@ -1,4 +1,4 @@
-import type { Material, MaterialVersion } from "@saq/domain";
+import type { Evidence, Material, MaterialVersion } from "@saq/domain";
 import { isDocumentContentType, isStructuredFactInput, isStructuredDateKey, localizedStructuredRows, readStructuredFacts, structuredFactGroupTitle, structuredFactLabel, structuredFactValue, type StructuredFactRow } from "../../../packages/analysis-contracts/src/structured-facts";
 import { date, type Language } from "./i18n";
 
@@ -20,8 +20,13 @@ export function isDocumentMedia(version: Pick<MaterialVersion, "contentType">): 
   return isDocumentContentType(version.contentType);
 }
 
-export function isStructuredMaterial(material: Pick<Material, "sourceId">, version: Pick<MaterialVersion, "contentType" | "extractionVersion" | "text" | "metadata">): boolean {
-  return isStructuredFactInput({ sourceId: material.sourceId, ...version });
+export function isStructuredMaterial(material: Pick<Material, "sourceId"> & Partial<Pick<Material, "kind">>, version: Pick<MaterialVersion, "contentType" | "extractionVersion" | "text" | "metadata">): boolean {
+  return material.kind !== "news" && material.kind !== "telegram" && isStructuredFactInput({ sourceId: material.sourceId, ...version });
+}
+
+/** A factual API projection is not a verbatim quote; separately admitted literal quotes keep their origin. */
+export function isStructuredMaterialFragment(material: Pick<Material, "sourceId" | "kind">, version: MaterialVersion, fragment: Evidence): boolean {
+  return fragment.origin !== "article_quotation" && !fragment.locator.startsWith("public-native-ad-") && isStructuredMaterial(material, version);
 }
 
 /** The same public value formatting is used by material pages and immutable report facts. */

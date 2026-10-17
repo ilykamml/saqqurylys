@@ -1,7 +1,7 @@
 type Origins = { public: URL; admin: URL };
-export type PerimeterPolicy = "not-found" | "entry-redirect" | "public" | "private-page" | "private-resource";
+export type PerimeterPolicy = "not-found" | "public" | "private-page" | "private-resource";
 
-// Add new browser pages here for entry redirects and safe post-login return URLs.
+// Add new browser pages here for private login redirects and safe post-login return URLs.
 // Unlisted paths still require a real session; they never become anonymous resources.
 const pages: Readonly<Record<string, true>> = {
   "/": true, "/login": true, "/invite": true, "/compare": true, "/methodology": true, "/demo": true,
@@ -39,7 +39,7 @@ export function perimeterPolicy(request: Pick<Request, "headers" | "method">, pa
   if (host !== origins.admin.host && host !== origins.public.host) return "not-found";
   const read = request.method === "GET" || request.method === "HEAD";
   if (read && pathname === "/robots.txt") return "public";
-  if (host === origins.public.host) return read && isApplicationPage(pathname) ? "entry-redirect" : "not-found";
+  if (host === origins.public.host && /^\/(?:admin(?:\/|$)|api\/admin(?:\/|$))/.test(pathname)) return "not-found";
   if (read && (pathname === "/login" || pathname === "/invite" || isLoginAsset(pathname))) return "public";
   if (request.method === "POST" && ceremonies[pathname] === true) return "public";
   return read && isApplicationPage(pathname) ? "private-page" : "private-resource";

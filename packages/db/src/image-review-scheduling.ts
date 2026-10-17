@@ -1,0 +1,86 @@
+import { createHash } from 'node:crypto';
+import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION } from '../../../apps/analysis/src/image-review-contracts.js';
+import { getConfig } from '../../config/src/index.js';
+import type { DurableJob } from '../../domain/src/index.js';
+import { getPool } from './client.js';
+import { readImageJobOrigins } from './image-repository.js';
+import type { ImageAsset, ImageOrigin } from './image-repository.js';
+import { createJobInState } from './queue.js';
+import { mutateState } from './state.js';
+
+interface SavedGalleryRow {
+  origin_id: string; origin_job_id: string; project_id: string; asset_id: string; source_id: string; source_version_id: string; city_id: string;
+  sequence: string; sha256: string; storage_key: string; media_type: ImageAsset['mediaType']; byte_length: number;
+  width: number; height: number; fingerprint: ImageAsset['fingerprint'];
+}
+
+// A policy update is not a new source observation or a new publication grant.
+// Only an already stored photo on the currently selected, confirmed native card can be revisited.
+const savedNativeGallerySql = `SELECT origin.id AS origin_id,origin.job_id AS origin_job_id,origin.project_id,origin.asset_id,
+    origin.source_id,origin.source_version_id,project.city_id,asset.sequence::text,asset.sha256,asset.storage_key,
+    asset.media_type,asset.byte_length,asset.width,asset.height,asset.fingerprint
+  FROM image_origins origin JOIN image_assets asset ON asset.id=origin.asset_id
+  JOIN jobs original_job ON original_job.id=origin.job_id
+  JOIN source_versions capture ON capture.id=origin.source_version_id AND capture.source_id=origin.source_id
+  JOIN material_versions version ON version.source_version_id=capture.id
+  JOIN materials material ON material.current_version_id=version.id AND material.source_id=origin.source_id
+  JOIN material_links link ON link.material_id=material.id AND link.subject_type='project' AND link.subject_id=origin.project_id AND link.confirmed
+  JOIN projects project ON project.id=origin.project_id
+  JOIN sources source ON source.id=origin.source_id
+  JOIN regions city ON city.id=project.city_id AND city.public_enabled
+  JOIN regions region ON region.id=project.region_id AND region.public_enabled
+  WHERE origin.native_project_gallery AND origin.placement='project_gallery' AND origin.identity_status='matched'
+    AND origin.ai_use_permitted AND origin.public_display_permitted
+    AND original_job.dataset='production' AND original_job.kind='fetch' AND original_job.status='completed' AND NOT original_job.cancel_requested
+    AND original_job.subject_type='project' AND original_job.subject_id=origin.project_id AND original_job.source_id=origin.source_id
+    AND original_job.payload#>>'{payload,operation}'='image' AND origin.source_version_id=ANY(original_job.input_version_ids)
+    AND project.dataset='production' AND project.redirected_to IS NULL AND project.payload->>'identityStatus'='confirmed'
+    AND COALESCE(project.payload->>'synthetic','false') <> 'true' AND material.dataset='production'
+    AND COALESCE(material.payload->>'synthetic','false') <> 'true' AND capture.status='available' AND source.enabled
+    AND source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
+    AND COALESCE(source.payload#>>'{config,publicImages}','true') <> 'false'
+    AND COALESCE(source.payload#>>'{config,aiUse}','true') <> 'false'
+    AND COALESCE(capture.payload#>>'{metadata,publicImagesPermitted}','true') <> 'false'
+    AND COALESCE(capture.payload#>>'{metadata,aiUsePermitted}','true') <> 'false'
+    AND COALESCE(version.payload#>>'{metadata,publicImagesPermitted}','true') <> 'false'
+    AND COALESCE(version.payload#>>'{metadata,aiUsePermitted}','true') <> 'false'`;
+
+/** Bounded bootstrap/tick work only; the ordinary image worker owns all visual review and leases. */
+export async function enqueueSavedNativeGalleryPolicyReviews(): Promise<number> {
+  if (getConfig().demoMode) throw new Error('Повторная оценка изображений запрещена в DEMO_MODE');
+  const rows = await getPool().query<SavedGalleryRow & { review_key: string }>(`WITH eligible AS (${savedNativeGallerySql})
+    SELECT DISTINCT ON (photo.project_id,photo.asset_id) photo.*,
+      'image-policy-review-' || $1 || '-' || $2 || '-' || photo.project_id || '-' || photo.asset_id AS review_key
+    FROM eligible photo
+    WHERE NOT EXISTS(SELECT 1 FROM image_reviews review WHERE review.project_id=photo.project_id AND review.asset_id=photo.asset_id
+      AND review.model=$1 AND review.policy_version=$2)
+      AND NOT EXISTS(SELECT 1 FROM jobs job WHERE job.idempotency_key=
+        'image-policy-review-' || $1 || '-' || $2 || '-' || photo.project_id || '-' || photo.asset_id)
+    ORDER BY photo.project_id,photo.asset_id,photo.origin_id LIMIT 25`, [IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION]);
+  if (!rows.rows.length) return 0;
+  return mutateState(state => {
+    const before = state.jobs.length;
+    for (const photo of rows.rows) createJobInState(state,{ kind: 'fetch',key: photo.review_key,
+      subject: { type: 'project',id: photo.project_id },sourceId: photo.source_id,regionId: photo.city_id,inputVersionIds: [photo.source_version_id],
+      payload: { operation: 'image',purpose: 'image_policy_review',projectId: photo.project_id,sourceVersionId: photo.source_version_id,
+        assetId: photo.asset_id,originId: photo.origin_id,reviewModel: IMAGE_REVIEW_MODEL,reviewPolicyVersion: IMAGE_REVIEW_POLICY_VERSION } });
+    return state.jobs.length-before;
+  },{ scope: { jobIds: rows.rows.map(photo => `job-${createHash('sha256').update(photo.review_key).digest('hex').slice(0,40)}`) } });
+}
+
+/** Revalidate the original current-card permission at execution; a job payload alone cannot supply provenance. */
+export async function readSavedNativeGalleryPolicyReview(job: DurableJob): Promise<{ asset: ImageAsset; origins: ImageOrigin[] } | null> {
+  if (job.kind !== 'fetch' || job.payload.operation !== 'image' || job.payload.purpose !== 'image_policy_review'
+    || job.subject?.type !== 'project' || job.payload.projectId !== job.subject.id || !job.sourceId
+    || typeof job.payload.originId !== 'string' || typeof job.payload.assetId !== 'string' || typeof job.payload.sourceVersionId !== 'string'
+    || !job.inputVersionIds.includes(job.payload.sourceVersionId)
+    || job.payload.reviewModel !== IMAGE_REVIEW_MODEL || job.payload.reviewPolicyVersion !== IMAGE_REVIEW_POLICY_VERSION) return null;
+  const row = (await getPool().query<SavedGalleryRow>(`${savedNativeGallerySql}
+    AND origin.id=$1 AND origin.asset_id=$2 AND origin.project_id=$3 AND origin.source_id=$4 AND origin.source_version_id=$5 LIMIT 1`,
+    [job.payload.originId,job.payload.assetId,job.subject.id,job.sourceId,job.payload.sourceVersionId])).rows[0];
+  if (!row) return null;
+  const origins = (await readImageJobOrigins(row.origin_job_id)).filter(origin => origin.id === row.origin_id);
+  if (!origins.length) return null;
+  return { asset: { id: row.asset_id,sequence: row.sequence,sha256: row.sha256,storageKey: row.storage_key,mediaType: row.media_type,
+    byteLength: row.byte_length,width: row.width,height: row.height,fingerprint: row.fingerprint },origins };
+}

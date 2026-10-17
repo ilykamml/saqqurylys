@@ -17,7 +17,7 @@ export function createInternalAuthFixture(directory: string) {
     const browserHash = hashAccessToken(`fixture-${randomUUID()}`);
     const challenge = store.createChallenge({ purpose: 'registration', challenge: randomUUID(), browserHash, userId, invitationId: invitation.invitation.id, sessionHash: null });
     // Domain-route tests exercise durable session validation, not WebAuthn. Auth tests independently execute real attestation/signature verification.
-    return store.completeRegistration({ challengeId: challenge.id, browserHash, credential: { id: `fixture-key-${randomUUID()}`, publicKey: new Uint8Array([1]), counter: 0, transports: [], deviceType: 'singleDevice', backedUp: false, label: 'Domain route test fixture' } });
+    return store.completeRegistration({ challengeId: challenge.id, browserHash, origin, credential: { id: `fixture-key-${randomUUID()}`, rpId: new URL(origin).hostname, publicKey: new Uint8Array([1]), counter: 0, transports: [], deviceType: 'singleDevice', backedUp: false, label: 'Domain route test fixture' } });
   }, path);
   process.env.INTERNAL_DB_PATH = path;
   process.env.APP_ORIGIN = 'https://entry-fixture.example.test';

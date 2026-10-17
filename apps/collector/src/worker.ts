@@ -20,6 +20,7 @@ import { readJob } from '../../../packages/db/src/reads.js';
 import { refreshDueOverdueProjects } from '../../../packages/db/src/overdue-facts.js';
 import { storage } from '../../../packages/db/src/storage.js';
 import { readCachedNativeAdImageOcr, readNativeAdImageOcrContexts } from '../../../packages/db/src/image-repository.js';
+import { enqueueSavedNativeGalleryPolicyReviews } from '../../../packages/db/src/image-review-scheduling.js';
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
@@ -483,6 +484,7 @@ export async function enqueueCollection(request:AutomaticCollectionRequest,now=n
 export async function scheduleDueJobs(now=new Date()):Promise<number>{
   if(getConfig().demoMode)throw new Error('Планировщик реального сбора требует DEMO_MODE=false');
   const calendarJobs=await refreshDueOverdueProjects(now);
+  const photoReviewJobs=await enqueueSavedNativeGalleryPolicyReviews();
   return mutateState(state=>{
     const count=state.jobs.length;
     const origins=new Set<string>();
@@ -535,7 +537,7 @@ export async function scheduleDueJobs(now=new Date()):Promise<number>{
         createJobInState(state,{kind:'fetch',key:`scheduled-record-${record.id}-${slot}`,sourceId:source.id,regionId,payload:{record:{externalId:record.externalId,url:record.url},recordId:record.id,projectId:record.projectId,materialId:record.materialId},nextRunAt:scheduledAt(source,record.id,now)});
       }
     }
-    return calendarJobs+state.jobs.length-count;
+    return calendarJobs+photoReviewJobs+state.jobs.length-count;
   },{scope:{schedulerAt:now.toISOString()}});
 }
 

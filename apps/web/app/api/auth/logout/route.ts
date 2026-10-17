@@ -11,6 +11,7 @@ export async function POST(request: Request) {
     const json = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "application/json";
     const tokenHash = requestSessionHash(request);
     const session = tokenHash ? withInternalStore(store => store.readSession(tokenHash)) : null;
+    if (session && session.origin !== requestOrigin(request)) throw new AccessError("Требуется вход", 401);
     if (session) {
       let csrf: FormDataEntryValue | null;
       if (json) {
@@ -30,8 +31,8 @@ export async function POST(request: Request) {
       : NextResponse.redirect(new URL("/login", requestOrigin(request)), 303);
     response.headers.set("Cache-Control", "private, no-store");
     response.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
-    setAuthCookie(response, "session", null);
-    setAuthCookie(response, "binding", null);
+    setAuthCookie(request, response, "session", null);
+    setAuthCookie(request, response, "binding", null);
     return response;
   } catch (error) { return authFailure(error); }
 }

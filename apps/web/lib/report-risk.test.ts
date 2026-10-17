@@ -161,3 +161,37 @@ test("refutation is not presented as an independently confirmed construction sta
   assert.equal(factor.explanation, stored.explanation);
   assert.equal(factor.evidence.length, 1);
 });
+
+test("one source heading retains every historical R4 fragment without merging a different article with the same title", () => {
+  const { report, material, saved, risk } = fixture();
+  saved.version = 1;
+  saved.fragments.push({ ...saved.fragments[0]!, id: "second-proof" });
+  const newer = structuredClone(saved);
+  newer.id = "second-extraction";
+  newer.version = 2;
+  newer.fragments = [{ ...newer.fragments[0]!, id: "third-proof" }];
+  material.versions.push(newer);
+  const other = structuredClone(material);
+  other.id = "different-article";
+  other.versions = [{ ...structuredClone(saved), id: "other-extraction", sourceVersionId: "other-capture", fragments: [{ ...saved.fragments[0]!, id: "other-proof", sourceVersionId: "other-capture" }] }];
+  report.inputVersionIds.push("other-capture");
+  risk.score = 15;
+  risk.factors.find(factor => factor.code === "R3")!.state = "unknown";
+  const stored = risk.factors.find(factor => factor.code === "R4")!;
+  stored.state = "confirmed";
+  stored.evidenceIds = ["saved-proof", "second-proof", "third-proof", "saved-proof", "other-proof"];
+  const before = JSON.stringify({ report, material, other });
+  const factor = reportRiskViews(report, [material, other], "ru").find(factor => factor.code === "R4")!;
+  assert.deepEqual(factor.evidence.map(source => source.materialId), [material.id, other.id]);
+  assert.deepEqual(factor.evidence.map(source => source.title), [saved.title, saved.title]);
+  assert.deepEqual(factor.evidence[0]!.selections.map(selection => {
+    const target = new URL(selection.href, "https://example.test");
+    return [target.searchParams.get("version"), target.hash];
+  }), [
+    [saved.id, "#fragment-saved-proof"],
+    [saved.id, "#fragment-second-proof"],
+    [newer.id, "#fragment-third-proof"],
+  ]);
+  assert.equal(factor.points, 15);
+  assert.equal(JSON.stringify({ report, material, other }), before);
+});

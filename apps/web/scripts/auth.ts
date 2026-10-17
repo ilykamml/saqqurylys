@@ -21,8 +21,8 @@ function main(): void {
   if (command === "--help" || command === "help") { process.stdout.write(usage); return; }
   if (command === "init" || command === "migrate") {
     if (args.length) throw new AccessError("Инициализация не принимает дополнительные аргументы");
-    initializeInternalStore();
-    process.stdout.write("Внутреннее хранилище доступа инициализировано; пользователи не созданы.\n");
+    initializeInternalStore(undefined, { legacyAdminOrigin: webOrigins().admin.origin });
+    process.stdout.write("Внутреннее хранилище доступа инициализировано/мигрировано; существующие пользователи и ключи сохранены.\n");
     return;
   }
   if (command !== "bootstrap" && command !== "invite" && command !== "re-enrol") throw new AccessError(usage);
@@ -36,7 +36,7 @@ function main(): void {
   }
   if (!flags.id || !flags.output || (command !== "re-enrol" && (!flags.name || !flags.email))) throw new AccessError("Явно задайте id, output и для нового пользователя name/email.");
   if (flags.role !== undefined && flags.role !== "admin" && flags.role !== "analyst") throw new AccessError("Роль должна быть analyst или admin");
-  const origin = webOrigins().admin;
+  const origins = webOrigins();
   const output = resolve(flags.output);
   // Reserve the caller-selected file before issuing a secret; never overwrite a file or print the URL.
   const fd = openSync(output, "wx", 0o600);
@@ -46,7 +46,7 @@ function main(): void {
     const purpose: InvitationPurpose = command === "re-enrol" ? "re-enrolment" : command === "bootstrap" ? "bootstrap" : "signup";
     const issued = withInternalStore(store => store.createOperatorInvitation({ purpose, id: flags.id!, name: flags.name, email: flags.email, role: flags.role as AccessRole | undefined }));
     invitationId = issued.invitation.id;
-    const invitationURL = new URL("/invite", origin);
+    const invitationURL = new URL("/invite", issued.invitation.role === "admin" ? origins.admin : origins.public);
     invitationURL.hash = new URLSearchParams({ token: issued.token }).toString();
     writeFileSync(fd, `${invitationURL.href}\n`, "utf8");
     fsyncSync(fd);

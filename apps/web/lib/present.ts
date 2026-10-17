@@ -3,7 +3,7 @@ import { getMaterial, getMaterialsForReport, getProject, getReport } from "@saq/
 import type { Geometry, Material, Project, ProjectSummary, ReportVersion, SourcedDate, TimelineEvent } from "@saq/domain";
 import type { CatalogueItemView, EvidenceView, FindingView, MapGeometryView, ReportView, TimelineView } from "@saq/ui";
 import { date, dictionary, href, label, type Language } from "./i18n";
-import { isStructuredMaterial } from "./structured-material";
+import { isStructuredMaterialFragment } from "./structured-material";
 import { MAX_ARTICLE_QUOTATION_CHARACTERS } from "../../../packages/analysis-contracts/src/types";
 import { documentReturnLocation } from "./catalogue-location";
 
@@ -40,24 +40,27 @@ export async function loadMaterials(ids: string[], reportId?: string): Promise<M
 }
 export function evidenceViews(materials: Material[], lang: Language, reportId?: string, from?: string): EvidenceView[] {
   return materials.flatMap(material => material.rights === "public" ? material.versions.flatMap(version => {
-    const structured = isStructuredMaterial(material, version);
     const path = `/materials/${encodeURIComponent(material.id)}`;
     const returnFrom = documentReturnLocation(from ?? "", path);
-    return version.fragments.filter(fragment => fragment.public).map(fragment => ({
-      id: fragment.id, quote: structured || fragment.text.length > MAX_ARTICLE_QUOTATION_CHARACTERS ? "" : fragment.text, title: fragment.attribution?.title || version.title || material.title,
-      publisher: fragment.attribution?.publisher ?? material.sourceName,
-      sourceUrl: externalUrl(fragment.attribution?.sourceUrl ?? material.url) ?? undefined,
-      authors: fragment.attribution?.authors,
-      locator: structured ? (lang === "kz" ? "Дереккөз мәліметтері" : "Сведения из источника") : version.contentType.split(";")[0].trim() === "application/pdf" && fragment.page ? `${dictionary(lang).page} ${fragment.page}` : material.kind === "news" || version.metadata?.publicTextOnly === true ? (lang === "kz" ? "Жарияланымнан дәйексөз" : "Цитата из публикации") : (lang === "kz" ? "Дереккөзден үзінді" : "Фрагмент источника"),
-      version: `${dictionary(lang).version} ${version.version}`,
-      href: `${href(path, lang, { version: version.id, ...(reportId ? { report: reportId } : {}), ...(returnFrom ? { from: returnFrom } : {}) })}#fragment-${encodeURIComponent(fragment.id)}`,
-    }));
+    return version.fragments.filter(fragment => fragment.public).map(fragment => {
+      const structured = isStructuredMaterialFragment(material, version, fragment);
+      return {
+        id: fragment.id, quote: structured || fragment.text.length > MAX_ARTICLE_QUOTATION_CHARACTERS ? "" : fragment.text, title: fragment.attribution?.title || version.title || material.title,
+        publisher: fragment.attribution?.publisher ?? material.sourceName,
+        sourceUrl: externalUrl(fragment.attribution?.sourceUrl ?? material.url) ?? undefined,
+        authors: fragment.attribution?.authors,
+        locator: structured ? (lang === "kz" ? "Дереккөз мәліметтері" : "Сведения из источника") : version.contentType.split(";")[0].trim() === "application/pdf" && fragment.page ? `${dictionary(lang).page} ${fragment.page}` : material.kind === "news" || version.metadata?.publicTextOnly === true ? (lang === "kz" ? "Жарияланымнан дәйексөз" : "Цитата из публикации") : (lang === "kz" ? "Дереккөзден үзінді" : "Фрагмент источника"),
+        version: `${dictionary(lang).version} ${version.version}`,
+        href: `${href(path, lang, { version: version.id, ...(reportId ? { report: reportId } : {}), ...(returnFrom ? { from: returnFrom } : {}) })}#fragment-${encodeURIComponent(fragment.id)}`,
+      };
+    });
   }) : []);
 }
 export interface PublicMaterialCitation { anchor: string; quote: string }
 export function publicMaterialCitation(material: Material, version: Material["versions"][number], citation: NonNullable<ReportVersion["body"]["findings"][number]["evidenceCitations"]>[number]): PublicMaterialCitation | null {
   const fragment = version.fragments.find(item => item.public && item.id === citation.evidenceId);
-  if (material.rights !== "public" || !fragment || citation.sourceVersionId !== version.sourceVersionId || citation.sourceVersionId !== fragment.sourceVersionId
+  if (material.rights !== "public" || !fragment || fragment.materialId !== material.id || fragment.extractionVersion !== version.extractionVersion
+    || citation.sourceVersionId !== version.sourceVersionId || citation.sourceVersionId !== fragment.sourceVersionId
     || !Number.isSafeInteger(citation.start) || !Number.isSafeInteger(citation.end) || citation.start < 0 || citation.end <= citation.start || citation.end > fragment.text.length
     || !citation.quote.trim() || citation.quote.length > MAX_ARTICLE_QUOTATION_CHARACTERS || fragment.text.slice(citation.start, citation.end) !== citation.quote) return null;
   return { anchor: `citation-${fragment.id}-${citation.start}-${citation.end}`, quote: citation.quote };
@@ -142,12 +145,14 @@ export async function reportView(report: ReportVersion, materials: Material[], l
     if (!selected?.length) return [item];
     const material = materials.find(material => material.versions.some(version => version.fragments.some(fragment => fragment.id === id)));
     const version = material?.versions.find(version => version.fragments.some(fragment => fragment.id === id));
-    const structured = material && version ? isStructuredMaterial(material, version) : false;
+    const fragment = version?.fragments.find(fragment => fragment.id === id);
+    const structured = material && version && fragment ? isStructuredMaterialFragment(material, version, fragment) : false;
     const sourceHref = structured ? item.href.split("#", 1)[0]! : item.href;
     const capturedVersion = version && report.inputVersionIds.includes(version.sourceVersionId) ? version : null;
     return selected.map(citation => {
       const visible = material && capturedVersion ? publicMaterialCitation(material, capturedVersion, citation) : null;
-      return { ...item, quote: visible?.quote ?? "", href: visible && structured ? `${sourceHref}#${encodeURIComponent(visible.anchor)}` : item.href };
+      return { ...item, quote: structured ? "" : visible?.quote ?? "",
+        href: visible && structured ? `${sourceHref}#${encodeURIComponent(visible.anchor)}` : item.href };
     });
   }), laws: finding.lawReferences.map(law => {
     const material = materials.find(item => item.versions.some(version => version.id === law.lawVersionId || version.sourceVersionId === law.lawVersionId));

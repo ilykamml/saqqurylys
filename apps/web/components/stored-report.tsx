@@ -29,7 +29,15 @@ function RiskBreakdown({ report, materials, lang, from }: { report: ReportVersio
         </summary>
         <div className="report-risk-detail">
           <p>{factor.explanation}</p>
-          {!!factor.evidence.length && <ul>{factor.evidence.map(source => <li key={source.id}><Link href={source.href}>{source.title}</Link> — {source.publisher}</li>)}</ul>}
+          {!!factor.evidence.length && <ul>{factor.evidence.map(source => <li key={source.materialId}>
+            <Link href={source.href}>{source.title}</Link> — {source.publisher}
+            {source.selections.length > 1 && <div className="muted">
+              {source.selections.map((selection, index) => <span key={selection.id}>
+                {index > 0 && ", "}
+                <Link href={selection.href}>{lang === "kz" ? "Нұсқа" : "Версия"} {selection.version}, {lang === "kz" ? "үзінді" : "фрагмент"} {selection.fragmentNumber}</Link>
+              </span>)}
+            </div>}
+          </li>)}</ul>}
           {!factor.evidence.length && <p className="muted">{lang === "kz" ? "Негіздеме дереккөзі ашық көрсетілім үшін қолжетімсіз" : "Источник основания недоступен для публичного показа"}</p>}
         </div>
       </details>}

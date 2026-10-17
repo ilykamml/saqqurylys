@@ -49,7 +49,7 @@ export function reportRiskViews(report: ReportVersion, materials: Material[], la
     code: code as RiskFactor["code"], weight, state: "unknown" as const, explanation: "", evidenceIds: [] as string[],
   }));
   const versions = new Set(report.inputVersionIds);
-  const sources = new Map<string, { id: string; title: string; publisher: string; href: string; constructionClaim?: string }>();
+  const sources = new Map<string, { id: string; materialId: string; version: number; fragmentNumber: number; title: string; publisher: string; href: string; constructionClaim?: string }>();
   for (const material of materials) {
     if (material.rights !== "public") continue;
     for (const version of material.versions) {
@@ -58,10 +58,13 @@ export function reportRiskViews(report: ReportVersion, materials: Material[], la
         ? readStructuredFacts({ sourceId: material.sourceId, ...version }).flatMap(group => group.rows)
           .find(row => row.key === "stateText" && ["Строящийся", "Приостановлен"].includes(row.value))?.value
         : undefined;
-      for (const fragment of version.fragments) {
+      for (const [fragmentIndex, fragment] of version.fragments.entries()) {
         if (!fragment.public || fragment.sourceVersionId !== version.sourceVersionId) continue;
         sources.set(fragment.id, {
           id: fragment.id,
+          materialId: material.id,
+          version: version.version,
+          fragmentNumber: fragmentIndex + 1,
           title: version.title,
           publisher: material.sourceName,
           href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, report: report.id, from: documentReturnLocation(from ?? "", `/materials/${encodeURIComponent(material.id)}`) ?? undefined })}#fragment-${encodeURIComponent(fragment.id)}`,
@@ -77,6 +80,12 @@ export function reportRiskViews(report: ReportVersion, materials: Material[], la
     });
     const noData = lang === "kz" ? "Деректер жоқ" : "Нет данных";
     const constructionClaim = evidence.find(source => source.constructionClaim)?.constructionClaim;
+    const grouped = new Map<string, typeof evidence[number] & { selections: typeof evidence }>();
+    for (const source of evidence) {
+      const group = grouped.get(source.materialId);
+      if (group) group.selections.push(source);
+      else grouped.set(source.materialId, { ...source, selections: [source] });
+    }
     let microReason = noData;
     if (factor.state !== "unknown" && !evidence.length) {
       microReason = lang === "kz" ? "Негіздеме дереккөзі көрсету үшін қолжетімсіз" : "Источник основания недоступен для показа";
@@ -94,7 +103,7 @@ export function reportRiskViews(report: ReportVersion, materials: Material[], la
       points: factor.state === "unknown" ? null : factor.state === "confirmed" ? factor.weight : 0,
       microReason,
       explanation: factor.state === "unknown" ? noData : factor.explanation,
-      evidence,
+      evidence: [...grouped.values()],
     };
   });
 }

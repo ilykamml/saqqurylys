@@ -1,5 +1,5 @@
 import { reportSchema } from "./schema.js";
-import type { AnalysisContext, AnalysisReport, AnalysisScope, ArticleQuotationSelection, EvidenceCitation, EvidenceFragment, Finding, LegalChunk, LegalCitation, SourceReadingContext, Subject } from "./types.js";
+import type { AnalysisContext, AnalysisReport, AnalysisScope, ArticleQuotationSelection, EvidenceCitation, EvidenceFragment, Finding, LegalChunk, LegalCitation, ReportNarrative, SourceReadingContext, Subject } from "./types.js";
 
 /** Snapshot values are JSON; object key order is not part of their meaning. */
 function sameJsonValue(left: unknown, right: unknown): boolean {
@@ -129,12 +129,39 @@ export function articleQuotationSpan(selection: ArticleQuotationSelection, readi
   return { start, end };
 }
 
+/** Only current, exactly cited input establishes that an aggregate has facts to retain. */
+export function hasReportableFacts(context: AnalysisContext): boolean {
+  if (context.sourceFacts?.length) return true;
+  const citedFinding = (report: AnalysisReport) => report.findings.some(finding => finding.type !== "uncertainty"
+    && finding.evidence.length > 0 && finding.evidence.every(citation => !validateEvidenceCitation(citation, context.evidence)));
+  return context.materialReports.some(citedFinding) || !!context.projectReports?.some(citedFinding);
+}
+
+/** Abstention needs a concrete explanation; known facts cannot disappear behind an empty success. */
+export function reportContentIssues(report: ReportNarrative, context: AnalysisContext): string[] {
+  const issues: string[] = [];
+  const hasSummary = report.summary.some(statement => statement.text.trim());
+  const hasGap = report.coverage.gaps.some(gap => gap.trim());
+  if (hasReportableFacts(context) && !report.findings.some(finding => finding.type !== "uncertainty" && finding.evidence.length))
+    issues.push("report omits available cited source facts");
+  if (report.findings.length && !hasSummary) issues.push("report findings have no substantive summary");
+  if (!report.findings.length && (!hasGap || report.coverage.extraction_complete))
+    issues.push("report has no findings or explicit incomplete-data explanation");
+  if (!report.coverage.extraction_complete && !hasGap && !report.unknowns.some(statement => statement.text.trim()))
+    issues.push("incomplete extraction has no missing-data explanation");
+  const checked = new Set(report.coverage.checked_source_version_ids);
+  if (context.sourceVersions.length && !checked.size) issues.push("report does not identify checked sources");
+  if (report.findings.some(finding => finding.evidence.some(citation => !checked.has(citation.sourceVersionId))))
+    issues.push("cited source is missing from checked coverage");
+  return issues;
+}
+
 /** All checks run before a single publication transaction. The model never authorizes publication itself. */
 export function validateReport(value: unknown, context: AnalysisContext): AnalysisReport {
   const parsed = reportSchema.safeParse(value);
   if (!parsed.success) throw new ReportValidationError(parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`));
   const report = parsed.data as AnalysisReport;
-  const issues: string[] = [];
+  const issues: string[] = reportContentIssues(report, context);
   if (!sameSubject(report.subject, context.subject) || !sameScope(report.scope, context.scope)) issues.push("report subject or scope differs from the trusted snapshot");
   if (report.authored_fixture) issues.push("runner output may not masquerade as an authored demo fixture");
   const sourceIds = context.sourceVersions.map((entry) => entry.id).sort();

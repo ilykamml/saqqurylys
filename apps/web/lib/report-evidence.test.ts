@@ -33,3 +33,13 @@ test("different pages of one version share attribution without losing their quot
   assert.equal(groups[2]!.source.href, otherSource.href);
   assert.deepEqual(groupReportEvidence([]), []);
 });
+
+test("structured selections retain separate exact range links without quotation previews", () => {
+  const first: EvidenceView = { ...source, quote: "", href: "/materials/document?version=v1&report=report#citation-fragment-v1-page1-10-20" };
+  const second: EvidenceView = { ...first, href: "/materials/document?version=v1&report=report#citation-fragment-v1-page1-30-40" };
+  const before = JSON.stringify([first, second]);
+  const groups = groupReportEvidence([first, second, first]);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0]!.selections, [first, second]);
+  assert.equal(JSON.stringify([first, second]), before);
+});

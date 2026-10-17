@@ -39,7 +39,7 @@ interface PendingRequest {
   url: string; method: "GET" | "POST"; root: boolean; body?: string; headers: Record<string, string>; maxBytes: number; interval: number; signal: AbortSignal;
   acceptedMediaTypes?: string[];
   networkId?: string; fetchId?: string; result: ReturnType<typeof Promise.withResolvers<HttpResult>>;
-  settled: boolean;
+  settled: boolean; networkFailurePending?: boolean;
 }
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -147,12 +147,19 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
     try {
       if (!active || closed || stopped || active.signal.aborted) { await fail(event.requestId); return; }
       const requestUrl = validatePublicUrl(event.request.url, [HOST], 4096);
-      const rootDocument = event.resourceType === "Document" && event.frameId === frameId;
-      if (requestUrl.toString() !== active.url || event.request.method !== active.method || active.root !== rootDocument ||
-        !active.root && event.resourceType !== "Fetch" || !event.networkId || active.networkId && active.networkId !== event.networkId) {
+      const rootDocument = event.resourceType === "Document";
+      // Fetch.requestPaused calls Chromium fetch() "XHR" even when Network calls it "Fetch".
+      if (requestUrl.toString() !== active.url || event.request.method !== active.method || event.frameId !== frameId || active.root !== rootDocument ||
+        !active.root && event.resourceType !== "Fetch" && event.resourceType !== "XHR" || !event.networkId || active.networkId && active.networkId !== event.networkId) {
         await fail(event.requestId); return;
       }
-      if (event.responseErrorReason) throw new SourceHttpError("native_google_network", "Chromium сообщил об ошибке исходного Google-ответа.");
+      if (event.responseErrorReason) {
+        // Resume the already-failed load, not a new request: failRequest would replace the
+        // original Chromium cause with ERR_BLOCKED_BY_CLIENT before loadingFailed arrives.
+        active.networkFailurePending = true;
+        await cdp!.send("Fetch.continueRequest", { requestId: event.requestId });
+        return;
+      }
       if (event.responseStatusCode === undefined) {
         if (active.fetchId || (active.body ?? "") !== (event.request.postData ?? "") ||
           event.request.postDataEntries?.some(entry => entry.bytes && Buffer.byteLength(entry.bytes, "base64") > 64 * 1024)) throw new SourceHttpError("native_google_request", "Нативный запрос не совпал с ограниченным запросом клиента.");
@@ -282,7 +289,8 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
     if (!proxyAddress || typeof proxyAddress === "string") throw new SourceHttpError("native_google_proxy", "Не удалось открыть локальный Google tunnel.");
     browser = await chromium.launch({ headless: true, executablePath: options.executablePath, timeout: 20_000,
       proxy: { server: `http://127.0.0.1:${proxyAddress.port}` },
-      args: ["--disable-background-networking", "--disable-quic", "--disable-component-update", "--disable-sync", `--disable-features=${DISABLED_FEATURES}`, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", `--host-resolver-rules=MAP ${HOST} ${pinned.includes(":") ? `[${pinned}]` : pinned},MAP * ~NOTFOUND`] });
+      // Only the literal loopback proxy is resolved by Chromium; the tunnel owns Google's DNS pin.
+      args: ["--disable-background-networking", "--disable-quic", "--disable-component-update", "--disable-sync", `--disable-features=${DISABLED_FEATURES}`, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1"] });
     if (closed || requestSignal.aborted) { await browser.close(); requestSignal.throwIfAborted(); throw new Error("Нативная сессия закрыта до запуска."); }
     context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false, permissions: [], locale: "ru-RU", timezoneId: "Asia/Almaty" });
     await context.routeWebSocket("**/*", socket => socket.close());
@@ -311,6 +319,12 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
     frameId = (await cdp.send("Page.getFrameTree")).frameTree.frame.id;
     await cdp.send("Network.enable", { maxPostDataSize: 64 * 1024 });
     await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+    cdp.on("Network.loadingFailed", event => {
+      const active = pending;
+      if (!active || closed || stopped || active.settled || event.requestId !== active.networkId) return;
+      active.settled = true;
+      reject(new SourceHttpError("native_google_network", `Chromium не выполнил Google-запрос: ${event.errorText}`));
+    });
     cdp.on("Fetch.requestPaused", event => {
       const task = pause(event); routes.add(task);
       void task.finally(() => routes.delete(task));
@@ -352,7 +366,7 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
         const response = await fetch(input.url, { method: "POST", credentials: "same-origin", headers: input.headers, body: input.body, redirect: "error" });
         await response.body?.cancel();
       }, { url: active.url, body: active.body!, headers: { "content-type": "application/x-www-form-urlencoded", ...active.headers } });
-      void operation.catch(error => { if (!active.settled) active.result.reject(error); });
+      void operation.catch(error => { if (!active.settled && !active.networkFailurePending) active.result.reject(error); });
       const result = await abortable(active.result.promise, requestSignal);
       if (result.access.status === "available") {
         if (!peerVerified) throw new SourceHttpError("native_google_peer", "Фактический Google peer не подтверждён локальным tunnel.");

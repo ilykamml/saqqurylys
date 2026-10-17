@@ -20,7 +20,7 @@ export interface AccessUser {
   disabledAt: number | null; createdAt: number; updatedAt: number;
 }
 export interface AccessCredential {
-  id: string; userId: string; publicKey: Uint8Array<ArrayBuffer>; counter: number; transports: string[];
+  id: string; userId: string; rpId: string; publicKey: Uint8Array<ArrayBuffer>; counter: number; transports: string[];
   deviceType: 'singleDevice' | 'multiDevice'; backedUp: boolean; label: string;
   createdAt: number; lastUsedAt: number | null; revokedAt: number | null;
 }
@@ -36,11 +36,11 @@ export interface AccessChallenge {
 }
 export interface AccessSession {
   tokenHash: string; credentialId: string; id: string; email: string; name: string; role: AccessRole;
-  csrf: string; issuedAt: number;
+  csrf: string; origin: string; issuedAt: number;
 }
 export interface IssuedSession { token: string; session: AccessSession }
 export interface VerifiedCredential {
-  id: string; publicKey: Uint8Array<ArrayBuffer>; counter: number; transports: string[];
+  id: string; rpId: string; publicKey: Uint8Array<ArrayBuffer>; counter: number; transports: string[];
   deviceType: 'singleDevice' | 'multiDevice'; backedUp: boolean; label: string;
 }
 export interface AccessProfile { id: string; name: string; email: string; role: AccessRole }
@@ -60,10 +60,18 @@ export function validateAccessProfile(input: { id: string; name: string; email: 
   return { id, name, email, role: input.role };
 }
 
+function canonicalAccessOrigin(value: string): URL {
+  let origin: URL;
+  try { origin = new URL(value); }
+  catch { throw new AccessError('Некорректный origin доступа'); }
+  if (!['http:', 'https:'].includes(origin.protocol) || origin.origin !== value) throw new AccessError('Требуется точный HTTP(S) origin доступа');
+  return origin;
+}
+
 const userColumns = `id, email, name, role, user_handle AS userHandle, disabled_at AS disabledAt, created_at AS createdAt, updated_at AS updatedAt`;
 const invitationColumns = `id, token_hash AS tokenHash, user_id AS userId, email, name, role, user_handle AS userHandle, purpose, issued_by AS issuedBy, created_at AS createdAt, expires_at AS expiresAt, consumed_at AS consumedAt, revoked_at AS revokedAt`;
 const challengeColumns = `id, purpose, challenge, browser_hash AS browserHash, user_id AS userId, invitation_id AS invitationId, session_hash AS sessionHash, created_at AS createdAt, expires_at AS expiresAt, consumed_at AS consumedAt`;
-const credentialColumns = `id, user_id AS userId, public_key AS publicKey, counter, transports, device_type AS deviceType, backed_up AS backedUp, label, created_at AS createdAt, last_used_at AS lastUsedAt, revoked_at AS revokedAt`;
+const credentialColumns = `id, user_id AS userId, rp_id AS rpId, public_key AS publicKey, counter, transports, device_type AS deviceType, backed_up AS backedUp, label, created_at AS createdAt, last_used_at AS lastUsedAt, revoked_at AS revokedAt`;
 
 const schema = `
 CREATE TABLE users (
@@ -72,7 +80,7 @@ CREATE TABLE users (
   disabled_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE credentials (
-  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), public_key BLOB NOT NULL,
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), rp_id TEXT NOT NULL, public_key BLOB NOT NULL,
   counter INTEGER NOT NULL CHECK(counter >= 0), transports TEXT NOT NULL,
   device_type TEXT NOT NULL CHECK(device_type IN ('singleDevice','multiDevice')),
   backed_up INTEGER NOT NULL CHECK(backed_up IN (0,1)), label TEXT NOT NULL,
@@ -90,7 +98,7 @@ CREATE INDEX invitations_user ON invitations(user_id);
 CREATE TABLE sessions (
   token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
   credential_id TEXT NOT NULL REFERENCES credentials(id), csrf TEXT NOT NULL,
-  issued_at INTEGER NOT NULL, revoked_at INTEGER
+  origin TEXT NOT NULL, issued_at INTEGER NOT NULL, revoked_at INTEGER
 ) STRICT;
 CREATE INDEX sessions_user ON sessions(user_id);
 CREATE TABLE challenges (
@@ -105,11 +113,11 @@ CREATE INDEX challenges_expiry ON challenges(expires_at);
 CREATE TABLE access_audit (
   id INTEGER PRIMARY KEY, actor_id TEXT, action TEXT NOT NULL, target_id TEXT NOT NULL, at INTEGER NOT NULL
 ) STRICT;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 `;
 
 /** Explicit operator action only. Runtime constructors never create or migrate a store. */
-export function initializeInternalStore(path = getInternalDbPath()): void {
+export function initializeInternalStore(path = getInternalDbPath(), options: { legacyAdminOrigin?: string } = {}): void {
   const parent = dirname(path);
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   chmodSync(parent, 0o700);
@@ -127,12 +135,21 @@ export function initializeInternalStore(path = getInternalDbPath()): void {
         const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get();
         if (table) throw new InternalStoreUnavailable();
         db.exec(schema);
-      } else if (version === 1) {
-        const now = Date.now();
-        // Preserve live sessions, but never revive a cookie that had already expired.
-        db.prepare('UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND expires_at<=?').run(now, now);
-        db.exec('ALTER TABLE sessions DROP COLUMN expires_at; PRAGMA user_version = 2;');
-      } else if (version !== 2) throw new InternalStoreUnavailable();
+      } else if (version === 1 || version === 2) {
+        if (!options.legacyAdminOrigin) throw new AccessError('Для миграции явно укажите прежний доверенный ADMIN_ORIGIN');
+        const legacyOrigin = canonicalAccessOrigin(options.legacyAdminOrigin);
+        if (version === 1) {
+          const now = Date.now();
+          // Preserve live sessions, but never revive a cookie that had already expired.
+          db.prepare('UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND expires_at<=?').run(now, now);
+          db.exec('ALTER TABLE sessions DROP COLUMN expires_at;');
+        }
+        // Before the host split every credential and session was issued on the configured admin origin.
+        db.exec("ALTER TABLE credentials ADD COLUMN rp_id TEXT NOT NULL DEFAULT ''; ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT '';");
+        db.prepare('UPDATE credentials SET rp_id=?').run(legacyOrigin.hostname);
+        db.prepare('UPDATE sessions SET origin=?').run(legacyOrigin.origin);
+        db.exec('PRAGMA user_version = 3;');
+      } else if (version !== 3) throw new InternalStoreUnavailable();
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   } finally { db.close(); }
@@ -147,13 +164,13 @@ export class InternalAccessStore {
       if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) throw new InternalStoreUnavailable();
       db = new DatabaseSync(path, { timeout: 3000, enableForeignKeyConstraints: true });
       db.exec('PRAGMA synchronous = FULL;');
-      if (db.prepare('PRAGMA user_version').get()?.user_version !== 2 || db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') throw new InternalStoreUnavailable();
+      if (db.prepare('PRAGMA user_version').get()?.user_version !== 3 || db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') throw new InternalStoreUnavailable();
       // Validate the complete auth schema without scanning data or running domain migrations.
       db.prepare(`SELECT ${userColumns} FROM users LIMIT 0`);
       db.prepare(`SELECT ${credentialColumns} FROM credentials LIMIT 0`);
       db.prepare(`SELECT ${invitationColumns} FROM invitations LIMIT 0`);
       db.prepare(`SELECT ${challengeColumns} FROM challenges LIMIT 0`);
-      db.prepare('SELECT token_hash,user_id,credential_id,csrf,issued_at,revoked_at FROM sessions LIMIT 0');
+      db.prepare('SELECT token_hash,user_id,credential_id,csrf,origin,issued_at,revoked_at FROM sessions LIMIT 0');
       db.prepare('SELECT id,actor_id,action,target_id,at FROM access_audit LIMIT 0');
       this.db = db;
     } catch { db?.close(); throw new InternalStoreUnavailable(); }
@@ -191,7 +208,7 @@ export class InternalAccessStore {
 
   readSession(tokenHash: string): AccessSession | null {
     return this.db.prepare(`SELECT s.token_hash AS tokenHash, s.credential_id AS credentialId, u.id, u.email, u.name, u.role,
-      s.csrf, s.issued_at AS issuedAt
+      s.csrf, s.origin, s.issued_at AS issuedAt
       FROM sessions s JOIN users u ON u.id=s.user_id JOIN credentials c ON c.id=s.credential_id AND c.user_id=u.id
       WHERE s.token_hash=? AND s.revoked_at IS NULL AND u.disabled_at IS NULL AND c.revoked_at IS NULL`).get(tokenHash) as unknown as AccessSession | undefined ?? null;
   }
@@ -243,16 +260,18 @@ export class InternalAccessStore {
     if (result.changes !== 1) throw new AccessError('Проверка уже использована', 409);
   }
 
-  private issueSession(user: AccessUser, credentialId: string, now: number, replacedHash?: string | null): IssuedSession {
-    if (replacedHash) this.db.prepare('UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL').run(now, replacedHash);
+  private issueSession(user: AccessUser, credentialId: string, origin: string, now: number, replacedHash?: string | null): IssuedSession {
+    if (replacedHash) this.db.prepare('UPDATE sessions SET revoked_at=? WHERE token_hash=? AND origin=? AND revoked_at IS NULL').run(now, replacedHash, origin);
     const token = randomBytes(32).toString('base64url');
-    const session: AccessSession = { tokenHash: hashAccessToken(token), credentialId, id: user.id, email: user.email, name: user.name, role: user.role, csrf: randomBytes(32).toString('base64url'), issuedAt: now };
-    this.db.prepare('INSERT INTO sessions(token_hash,user_id,credential_id,csrf,issued_at) VALUES (?,?,?,?,?)').run(session.tokenHash, user.id, credentialId, session.csrf, now);
+    const session: AccessSession = { tokenHash: hashAccessToken(token), credentialId, id: user.id, email: user.email, name: user.name, role: user.role, csrf: randomBytes(32).toString('base64url'), origin, issuedAt: now };
+    this.db.prepare('INSERT INTO sessions(token_hash,user_id,credential_id,csrf,origin,issued_at) VALUES (?,?,?,?,?,?)').run(session.tokenHash, user.id, credentialId, session.csrf, origin, now);
     return { token, session };
   }
 
-  completeRegistration(input: { challengeId: string; browserHash: string; credential: VerifiedCredential; sessionHash?: string | null }, now = Date.now()): IssuedSession {
+  completeRegistration(input: { challengeId: string; browserHash: string; origin: string; credential: VerifiedCredential; sessionHash?: string | null }, now = Date.now()): IssuedSession {
     return this.transaction(() => {
+      const origin = canonicalAccessOrigin(input.origin);
+      if (input.credential.rpId !== origin.hostname) throw new AccessError('RP ключа не соответствует origin');
       const challenge = this.getChallenge(input.challengeId, input.browserHash, 'registration', now);
       let user: AccessUser;
       if (challenge.invitationId) {
@@ -274,31 +293,32 @@ export class InternalAccessStore {
       } else {
         if (!challenge.sessionHash || challenge.sessionHash !== input.sessionHash) throw new AccessError('Требуется исходная сессия', 401);
         const actor = this.requiredSession(challenge.sessionHash);
-        if (actor.id !== challenge.userId) throw new AccessError('Недействительная сессия', 401);
+        if (actor.id !== challenge.userId || actor.origin !== origin.origin) throw new AccessError('Недействительная сессия', 401);
         user = this.getUser(actor.id)!;
       }
       if (this.getCredential(input.credential.id)) throw new AccessError('Этот ключ уже зарегистрирован', 409);
       const credential = input.credential;
-      this.db.prepare('INSERT INTO credentials(id,user_id,public_key,counter,transports,device_type,backed_up,label,created_at,last_used_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
-        .run(credential.id, user.id, credential.publicKey, credential.counter, JSON.stringify(credential.transports), credential.deviceType, Number(credential.backedUp), credential.label, now, now);
+      this.db.prepare('INSERT INTO credentials(id,user_id,rp_id,public_key,counter,transports,device_type,backed_up,label,created_at,last_used_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+        .run(credential.id, user.id, credential.rpId, credential.publicKey, credential.counter, JSON.stringify(credential.transports), credential.deviceType, Number(credential.backedUp), credential.label, now, now);
       this.consumeChallenge(challenge, now);
-      const issued = this.issueSession(user, credential.id, now, input.sessionHash);
+      const issued = this.issueSession(user, credential.id, origin.origin, now, input.sessionHash);
       this.audit(user.id, challenge.invitationId ? 'invitation.accepted' : 'passkey.added', credential.id, now);
       return issued;
     });
   }
 
-  completeAuthentication(input: { challengeId: string; browserHash: string; credentialId: string; previousCounter: number; newCounter: number; backedUp: boolean; deviceType: AccessCredential['deviceType']; sessionHash?: string | null }, now = Date.now()): IssuedSession {
+  completeAuthentication(input: { challengeId: string; browserHash: string; origin: string; credentialId: string; previousCounter: number; newCounter: number; backedUp: boolean; deviceType: AccessCredential['deviceType']; sessionHash?: string | null }, now = Date.now()): IssuedSession {
     return this.transaction(() => {
+      const origin = canonicalAccessOrigin(input.origin);
       const challenge = this.getChallenge(input.challengeId, input.browserHash, 'authentication', now);
       const credential = this.getCredential(input.credentialId);
       const user = credential ? this.getUser(credential.userId) : null;
-      if (!credential || credential.revokedAt !== null || !user || user.disabledAt !== null) throw new AccessError('Ключ недоступен', 401);
+      if (!credential || credential.revokedAt !== null || credential.rpId !== origin.hostname || !user || user.disabledAt !== null) throw new AccessError('Ключ недоступен', 401);
       // Verification used this exact counter outside the transaction; a concurrent update must retry a new ceremony.
       if (credential.counter !== input.previousCounter) throw new AccessError('Ключ уже использован в другой проверке. Начните заново.', 409);
       this.db.prepare('UPDATE credentials SET counter=?,backed_up=?,device_type=?,last_used_at=? WHERE id=?').run(input.newCounter, Number(input.backedUp), input.deviceType, now, credential.id);
       this.consumeChallenge(challenge, now);
-      const issued = this.issueSession(user, credential.id, now, input.sessionHash);
+      const issued = this.issueSession(user, credential.id, origin.origin, now, input.sessionHash);
       this.audit(user.id, 'session.created', credential.id, now);
       return issued;
     });
@@ -368,11 +388,13 @@ export class InternalAccessStore {
       (SELECT COUNT(*) FROM credentials c WHERE c.user_id=u.id AND c.revoked_at IS NULL) AS credentialCount FROM users u ORDER BY u.created_at,u.id`).all() as unknown as (AccessUser & { credentialCount: number })[];
   }
 
-  private protectLastAdmin(userId: string, credentialId?: string): void {
+  private protectLastAdmin(userId: string, credential?: AccessCredential): void {
     const user = this.getUser(userId);
     if (!user || user.role !== 'admin' || user.disabledAt !== null) return;
+    const adminRpId = canonicalAccessOrigin(process.env.ADMIN_ORIGIN ?? '').hostname;
+    if (credential ? credential.rpId !== adminRpId : !this.db.prepare('SELECT id FROM credentials WHERE user_id=? AND rp_id=? AND revoked_at IS NULL LIMIT 1').get(userId, adminRpId)) return;
     const other = this.db.prepare(`SELECT u.id FROM users u JOIN credentials c ON c.user_id=u.id
-      WHERE u.role='admin' AND u.disabled_at IS NULL AND c.revoked_at IS NULL AND (u.id<>? OR (? IS NOT NULL AND c.id<>?)) LIMIT 1`).get(userId, credentialId ?? null, credentialId ?? null);
+      WHERE u.role='admin' AND u.disabled_at IS NULL AND c.rp_id=? AND c.revoked_at IS NULL AND (u.id<>? OR (? IS NOT NULL AND c.id<>?)) LIMIT 1`).get(adminRpId, userId, credential?.id ?? null, credential?.id ?? null);
     if (!other) throw new AccessError('Нельзя отозвать последний действующий ключ последнего администратора', 409);
   }
 
@@ -382,7 +404,7 @@ export class InternalAccessStore {
       const credential = this.getCredential(credentialId);
       if (!credential || credential.userId !== actor.id) throw new AccessError('Ключ не найден', 404);
       if (credential.revokedAt !== null) return;
-      this.protectLastAdmin(actor.id, credential.id);
+      this.protectLastAdmin(actor.id, credential);
       this.db.prepare('UPDATE credentials SET revoked_at=? WHERE id=?').run(now, credential.id);
       this.db.prepare('UPDATE sessions SET revoked_at=? WHERE credential_id=? AND revoked_at IS NULL').run(now, credential.id);
       this.audit(actor.id, 'passkey.revoked', credential.id, now);

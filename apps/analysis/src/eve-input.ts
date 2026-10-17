@@ -123,7 +123,7 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
     subject: request.subject, scope: scopeReference(context.scope), scopes,
     projects: context.projects,
     // Machine identity allowlists stay in the snapshot and publication validator, not in model prose.
-    sourceVersions: context.sourceVersions.map(({ contentHash: _contentHash, mediaType: _mediaType, subjects: _subjects, scope, ...source }) => ({ ...source, scope: scopeReference(scope) })),
+    sourceVersions: context.sourceVersions.map(({ contentHash: _contentHash, mediaType: _mediaType, subjects: _subjects, scope, ...source }, index) => ({ ...source, reference: `s${index}`, scope: scopeReference(scope) })),
     materials: context.materials.map(({ sourceVersionIds: _sourceVersionIds, ...material }) => material),
     privateReadingContexts: prepared.readingContexts.map(completeReading => {
       const { text, ...reading } = completeReading;

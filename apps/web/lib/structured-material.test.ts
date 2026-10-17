@@ -3,7 +3,7 @@ import test from "node:test";
 import type { MaterialVersion } from "@saq/domain";
 import { createDemoData } from "../../../packages/domain/src/demo";
 import { date } from "./i18n";
-import { isDocumentMedia, isStructuredMaterial, mapStructuredMaterialFields } from "./structured-material";
+import { isDocumentMedia, isStructuredMaterial, isStructuredMaterialFragment, mapStructuredMaterialFields } from "./structured-material";
 
 function version(overrides: Partial<MaterialVersion>): MaterialVersion {
   return { ...createDemoData().materials[0]!.versions[0]!, contentType: "text/plain; charset=utf-8", extractionVersion: "homeportal-json-2:public-facts-1:test", metadata: { publicTextOnly: true }, ...overrides };
@@ -154,3 +154,22 @@ for (const sourceId of ["google-ads", "meta-ads"]) {
     assert.deepEqual(mapStructuredMaterialFields({ sourceId }, source, "ru"), []);
   });
 }
+
+test("structured factual evidence suppresses quotes without reinterpreting publication or separately admitted literal origins", () => {
+  const material = createDemoData().materials[0]!;
+  material.kind = "official_notice"; material.sourceId = "homeportal-detail";
+  const source = version({ text: "objectData.no_of_floors: 9" });
+  const fragment = { ...source.fragments[0]!, text: source.text, locator: "public-facts:text" };
+  assert.equal(isStructuredMaterialFragment(material, source, fragment), true);
+  for (const kind of ["news", "telegram"] as const) {
+    const publication = { ...material, kind, sourceId: "publication" };
+    const json = { ...source, contentType: "application/json", text: '{"name":"Обычный текст публикации"}' };
+    assert.equal(isStructuredMaterial(publication, json), false);
+    assert.equal(isStructuredMaterialFragment(publication, json, { ...fragment, text: json.text }), false);
+  }
+  assert.equal(isStructuredMaterialFragment(material, source, { ...fragment, origin: "article_quotation" }), false);
+  for (const locator of ["public-native-ad-quotation:text:0-24", "public-native-ad-image-quotation:image:sha:text:0-24"]) {
+    assert.equal(isStructuredMaterialFragment({ ...material, kind: "advertisement", sourceId: "meta-ads" },
+      { ...source, contentType: "application/json" }, { ...fragment, locator }), false);
+  }
+});

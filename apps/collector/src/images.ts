@@ -12,6 +12,8 @@ import type { IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { claimImageReview, completeImageReview, failImageReview, persistImageCandidateJob, readImageCollectionContext,
   readImageJobOrigins, readImageReferenceAssets, saveCanonicalImage, setImageOriginStatus,
   claimNativeAdPreviewReview, completeNativeAdPreviewReview, failNativeAdPreviewReview, readNativeAdPreviewJobContext, readNativeAdImageOcrContexts } from '../../../packages/db/src/image-repository.js';
+import type { CanonicalImageResult } from '../../../packages/db/src/image-repository.js';
+import { readSavedNativeGalleryPolicyReview } from '../../../packages/db/src/image-review-scheduling.js';
 import { createJobInState, IMAGES_QUEUE, setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
 import { emptyState, mutateState } from '../../../packages/db/src/state.js';
@@ -149,7 +151,14 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
   try {
     signal?.throwIfAborted();
     await setJobState(job.id,{ status: 'running', stage: 'image_download', progress: 5, error: null });
-    const origins = await readImageJobOrigins(job.id);
+    const savedReview = job.payload.purpose === 'image_policy_review' ? await readSavedNativeGalleryPolicyReview(job) : null;
+    if (job.payload.purpose === 'image_policy_review' && !savedReview) {
+      const result = { status: 'needs_configuration',purpose: 'image_policy_review' };
+      await setJobState(job.id,{ status: 'needs_configuration',stage: 'image_review_origin',
+        error: 'Сохранённая фотография больше не принадлежит текущей разрешённой native-галерее ЖК',result });
+      return result;
+    }
+    const origins = savedReview?.origins ?? await readImageJobOrigins(job.id);
     const origin = origins[0];
     if (!origin || !job.sourceId || job.subject?.type !== 'project' || origin.projectId !== job.subject.id
       || origins.some(item => item.projectId !== origin.projectId || item.sourceVersionId !== origin.sourceVersionId || item.imageUrl !== origin.imageUrl)) {
@@ -165,40 +174,50 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       await setJobState(job.id,{ status: 'needs_configuration',stage: 'image_ad_origin',error: message,result });
       return result;
     }
-    const connector = createConnectorContext(context.source,signal);
-    if (!connector.http) throw new Error('HTTP-клиент источника не настроен');
-    const imageUrl = collectionImageUrl(origin.imageUrl);
-    const url = new URL(imageUrl);
-    const sourceOrigin = context.source.baseUrl ? new URL(context.source.baseUrl).origin : null;
-    const privateHeaders: Record<string,string> = {};
-    // A source credential is scoped to its exact HTTPS origin, never to an image CDN or a redirect there.
-    if (url.protocol === 'https:' && url.origin === sourceOrigin) {
-      if (connector.credentials?.bearerToken) privateHeaders.authorization = `Bearer ${connector.credentials.bearerToken}`;
-      if (connector.credentials?.apiKey) privateHeaders['x-api-key'] = connector.credentials.apiKey;
-      if (connector.credentials?.cookie) privateHeaders.cookie = connector.credentials.cookie;
+    let bytes: Uint8Array;
+    let canonical: CanonicalImageResult;
+    if (savedReview) {
+      bytes = await storage.get(savedReview.asset.storageKey);
+      if (bytes.byteLength !== savedReview.asset.byteLength || createHash('sha256').update(bytes).digest('hex') !== savedReview.asset.sha256) {
+        throw new Error('Сохранённые байты изображения не соответствуют исходному SHA-256 и размеру');
+      }
+      canonical = { asset: savedReview.asset,duplicate: true,method: 'stored-sha256',score: 1 };
+    } else {
+      const connector = createConnectorContext(context.source,signal);
+      if (!connector.http) throw new Error('HTTP-клиент источника не настроен');
+      const imageUrl = collectionImageUrl(origin.imageUrl);
+      const url = new URL(imageUrl);
+      const sourceOrigin = context.source.baseUrl ? new URL(context.source.baseUrl).origin : null;
+      const privateHeaders: Record<string,string> = {};
+      // A source credential is scoped to its exact HTTPS origin, never to an image CDN or a redirect there.
+      if (url.protocol === 'https:' && url.origin === sourceOrigin) {
+        if (connector.credentials?.bearerToken) privateHeaders.authorization = `Bearer ${connector.credentials.bearerToken}`;
+        if (connector.credentials?.apiKey) privateHeaders['x-api-key'] = connector.credentials.apiKey;
+        if (connector.credentials?.cookie) privateHeaders.cookie = connector.credentials.cookie;
+      }
+      const authenticated = Object.keys(privateHeaders).length > 0;
+      const fetched = await connector.http.request(imageUrl,{ signal, headers: { accept: imageTypes.join(', ') }, acceptedMediaTypes: [...imageTypes],
+        limits: { maxBytes: maxImageBytes, timeoutMs: 45_000, maxRedirects: 3 },
+        ...(authenticated ? { allowedHosts: [url.hostname], authentication: { origin: url.origin, headers: privateHeaders } } : {}) });
+      signal?.throwIfAborted();
+      if (fetched.access.status !== 'available' || !fetched.document) throw new Error(`Изображение недоступно: ${fetched.access.message}`);
+      bytes = fetched.document.body;
+      const mime = fetched.document.contentType;
+      const jpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+      const png = bytes.length >= 8 && Buffer.from(bytes.buffer,bytes.byteOffset,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+      const webp = bytes.length >= 12 && Buffer.from(bytes.buffer,bytes.byteOffset,4).toString('ascii') === 'RIFF'
+        && Buffer.from(bytes.buffer,bytes.byteOffset+8,4).toString('ascii') === 'WEBP';
+      if (!bytes.length || bytes.length > maxImageBytes || !(mime === 'image/jpeg' && jpeg || mime === 'image/png' && png || mime === 'image/webp' && webp)) {
+        throw new Error('MIME и сигнатура изображения не совпадают либо превышен лимит размера');
+      }
+      await setJobState(job.id,{ stage: 'image_deduplication', progress: 20 });
+      canonical = await saveCanonicalImage({ bytes, mediaType: mime as typeof imageTypes[number], originIds: origins.map(item => item.id), anonymous: !authenticated,
+        deduplication: adContext && !authenticated ? 'exact-sha256' : undefined },signal);
     }
-    const authenticated = Object.keys(privateHeaders).length > 0;
-    const fetched = await connector.http.request(imageUrl,{ signal, headers: { accept: imageTypes.join(', ') }, acceptedMediaTypes: [...imageTypes],
-      limits: { maxBytes: maxImageBytes, timeoutMs: 45_000, maxRedirects: 3 },
-      ...(authenticated ? { allowedHosts: [url.hostname], authentication: { origin: url.origin, headers: privateHeaders } } : {}) });
-    signal?.throwIfAborted();
-    if (fetched.access.status !== 'available' || !fetched.document) throw new Error(`Изображение недоступно: ${fetched.access.message}`);
-    const bytes = fetched.document.body;
-    const mime = fetched.document.contentType;
-    const jpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-    const png = bytes.length >= 8 && Buffer.from(bytes.buffer,bytes.byteOffset,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
-    const webp = bytes.length >= 12 && Buffer.from(bytes.buffer,bytes.byteOffset,4).toString('ascii') === 'RIFF'
-      && Buffer.from(bytes.buffer,bytes.byteOffset+8,4).toString('ascii') === 'WEBP';
-    if (!bytes.length || bytes.length > maxImageBytes || !(mime === 'image/jpeg' && jpeg || mime === 'image/png' && png || mime === 'image/webp' && webp)) {
-      throw new Error('MIME и сигнатура изображения не совпадают либо превышен лимит размера');
-    }
-    await setJobState(job.id,{ stage: 'image_deduplication', progress: 20 });
-    const canonical = await saveCanonicalImage({ bytes, mediaType: mime as typeof imageTypes[number], originIds: origins.map(item => item.id), anonymous: !authenticated,
-      deduplication: adContext && !authenticated ? 'exact-sha256' : undefined },signal);
     const permittedOrigins = origins.filter(item => item.aiUsePermitted);
     if (!permittedOrigins.length || !mayUseMaterialInAi(context.source,context.metadata ?? {})) {
       const message = 'Использование изображения в ИИ не разрешено настройками источника';
-      await setImageOriginStatus(job.id,'blocked',message);
+      if (!savedReview) await setImageOriginStatus(job.id,'blocked',message);
       const result = { status: 'needs_configuration', assetId: canonical.asset.id, duplicate: canonical.duplicate };
       await setJobState(job.id,{ status: 'needs_configuration', stage: 'image_ai_permission', progress: 40, error: message, result });
       return result;
@@ -245,7 +264,8 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       ...(caption ? { caption } : {}), ...(alt ? { alt } : {}) };
     // A binary-verified CDN variant is not new identity evidence; captions and reference photos are.
     const contextHash = createHash('sha256').update(JSON.stringify({ project: projectContext, origin: originEvidence, references: referenceAssets.map(asset => asset.sha256) })).digest('hex');
-    const claim = await claimImageReview(origin.projectId,canonical.asset.id,reviewOrigin.id,contextHash);
+    const claim = await claimImageReview(origin.projectId,canonical.asset.id,reviewOrigin.id,contextHash,
+      savedReview ? { reopenChangedContext: false } : undefined);
     if (claim.status === 'busy') {
       await setJobState(job.id,{ status: 'queued', stage: 'image_review_waiting', nextRunAt: claim.retryAt });
       return { status: 'waiting', retryAt: claim.retryAt, assetId: canonical.asset.id };
@@ -254,7 +274,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     if (claim.status === 'cached') result = claim.result;
     else {
       review = { projectId: origin.projectId, assetId: canonical.asset.id, token: claim.token };
-      const original = canonical.duplicate ? await storage.get(canonical.asset.storageKey) : bytes;
+      const original = savedReview || !canonical.duplicate ? bytes : await storage.get(canonical.asset.storageKey);
       const prepared = await prepareImageForReview(original,signal);
       const references: { bytes: Uint8Array; mediaType: 'image/jpeg' }[] = [];
       for (const reference of referenceAssets) {
@@ -267,7 +287,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       await completeImageReview(origin.projectId,canonical.asset.id,claim.token,result);
       review = undefined;
     }
-    await setImageOriginStatus(job.id,'reviewed');
+    if (!savedReview) await setImageOriginStatus(job.id,'reviewed');
     const completed = { status: 'completed', assetId: canonical.asset.id, duplicate: canonical.duplicate, matchMethod: canonical.method,
       accepted: result.verdict.relevance === 'project', category: result.verdict.category, beautyScore: result.verdict.beautyScore,
       relevance: result.verdict.relevance, reviewCached: claim.status === 'cached', model: result.model, policyVersion: result.policyVersion };
@@ -282,7 +302,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     const interrupted = signal?.aborted || imageDependencyUnavailable(error);
     if (review?.advertisementPreview) await failNativeAdPreviewReview(review.projectId,review.assetId,review.token,message);
     else if (review) await failImageReview(review.projectId,review.assetId,review.token,message);
-    if (!interrupted || cancelled) await setImageOriginStatus(job.id,'failed',message);
+    if ((!interrupted || cancelled) && job.payload.purpose !== 'image_policy_review') await setImageOriginStatus(job.id,'failed',message);
     await setJobState(job.id,{ status: cancelled ? 'cancelled' : interrupted ? 'queued' : 'failed', error: message,
       ...(interrupted && !cancelled ? { nextRunAt: new Date(Date.now()+15_000).toISOString() } : {}) });
     throw error;

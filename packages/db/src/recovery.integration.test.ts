@@ -23,7 +23,6 @@ import type { PipelineResult } from '../../../apps/analysis/src/pipeline.js';
 import { closeDatabase, getPool, transaction } from './client.js';
 import type { IngestSourceResult } from './ingest.js';
 import { migrate } from './migrate.js';
-import { COLLECTOR_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, getQueue, setJobState } from './queue.js';
 import { readJob } from './reads.js';
 import { mutateState, readState, type StoredAnalysisRun } from './state.js';
 import { recordedResult, recoveryLimits } from './test-support/recovery-fixture.js';
@@ -105,6 +104,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
   let databaseCreated = false;
   let redisCreated = false;
   let connection: Redis | undefined;
+  let closeQueueConnections: (() => Promise<void>) | undefined;
   const children: ChildProcess[] = [];
   try {
     await admin.connect();
@@ -121,15 +121,17 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
     const port = (await execute('docker', ['inspect', '--format', '{{(index (index .NetworkSettings.Ports "6379/tcp") 0).HostPort}}', redisName])).stdout.trim();
     assert.match(port, /^\d+$/);
     process.env.REDIS_URL = `redis://127.0.0.1:${port}/0`;
-    // LocalStorage is created at module initialization. Import its consumers only after the isolated environment is set.
-    const [{ processAnalysisJob }, { scheduleDueJobs }, { ingestSourceRecord, saveMaterialExtraction }, { cancelJob, retryJob, createProject }, { LocalStorage, storage }, { analysisRepository }] = await Promise.all([
+    // Queue admission imports image storage too; all storage consumers must follow STORAGE_DIR.
+    const [{ processAnalysisJob }, { scheduleDueJobs }, { ingestSourceRecord, saveMaterialExtraction }, { cancelJob, retryJob, createProject, getProject }, { LocalStorage, storage }, { analysisRepository }, { COLLECTOR_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, getQueue, setJobState }] = await Promise.all([
       import('../../../apps/analysis/src/pipeline.js'),
       import('../../../apps/collector/src/worker.js'),
       import('./ingest.js'),
       import('./service.js'),
       import('./storage.js'),
       import('./analysis-repository.js'),
+      import('./queue.js'),
     ]);
+    closeQueueConnections = closeQueues;
     assert.ok(storage instanceof LocalStorage);
     assert.equal(storage.root, directory);
     const processRequest = (request: AnalysisRequest, runner: AnalysisRunner) => processAnalysisJob(request, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
@@ -402,6 +404,60 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         await analysisRepository.enqueueDependentAnalysis(last.request.subject, last.request.sourceVersionIds, RULES_VERSION);
         assert.equal((await fixture.active()).length, 0, 'a repeated publication event must not reopen completed work');
         await fixture.noAggregateFailure();
+      });
+      await t.test('an empty aggregate replacement fails truthfully, retains the useful report, and can regenerate normally', async () => {
+        const fixture = await pair('empty-replacement');
+        const runner = replayRunner();
+        assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
+        assert.equal((await processRequest(fixture.right.request, runner)).status, 'published');
+        const originalRequest = fixture.requestFor((await fixture.active())[0]!);
+        assert.equal((await processRequest(originalRequest, runner)).status, 'published');
+        const original = await getProject(fixture.project.id);
+        assert.ok(original?.report.report?.body.summary);
+        assert.ok(original.report.report.body.findings.length);
+        const previous = structuredClone(original.report.report);
+        const previousHistory = structuredClone(original.report.history);
+        const immutable = (await getPool().query('SELECT payload,analysis_body FROM report_versions WHERE id=$1', [previous.id])).rows[0];
+
+        const changed = await fixture.capture('left', 'вторая содержательная');
+        assert.equal((await processRequest(changed.request, runner)).status, 'published');
+        const request = fixture.requestFor((await fixture.active())[0]!);
+        const replacement = replayRunner();
+        replacement.version = 'recorded-recovery-empty-replacement-2';
+        const originalRun = replacement.run;
+        replacement.run = async function (...args) {
+          const result = await originalRun.apply(this, args);
+          if (this.invocations === 1) result.narrative = {
+            findings: [], summary: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
+            coverage: { checked_source_version_ids: [], earliest_event_at: null, gaps: [], extraction_complete: false, legal_corpus_complete: false },
+          };
+          return result;
+        };
+        assert.equal((await processRequest(request, replacement)).status, 'failed');
+        const failed = await getProject(fixture.project.id);
+        assert.equal(failed?.report.status, 'failed');
+        assert.match(failed?.report.lastError ?? '', /report omits available cited source facts/);
+        assert.deepEqual(failed?.report.report, previous);
+        assert.deepEqual(failed?.report.history, previousHistory);
+        assert.equal((await getPool().query("SELECT id FROM report_versions WHERE subject_type='project' AND subject_id=$1", [fixture.project.id])).rowCount, 1);
+        const rejected = await runFor(request.jobId);
+        assert.equal(rejected.stages.narrative, null);
+        assert.equal(rejected.stages.invocation, null);
+        assert.deepEqual((await getPool().query('SELECT payload,analysis_body FROM report_versions WHERE id=$1', [previous.id])).rows[0], immutable);
+
+        await retryJob(adminActor, request.jobId, 'Повтор содержательного разбора после отклонённого пустого результата');
+        assert.equal((await processRequest(request, replacement)).status, 'published');
+        assert.equal(replacement.invocations, 2);
+        const regenerated = await getProject(fixture.project.id);
+        assert.equal(regenerated?.report.status, 'ready');
+        assert.notEqual(regenerated?.report.report?.id, previous.id);
+        assert.ok(regenerated?.report.report?.body.summary);
+        assert.ok(regenerated.report.report.body.findings.length);
+        assert.deepEqual([...regenerated.report.report.inputVersionIds].sort(), [...request.sourceVersionIds].sort());
+        assert.equal(regenerated.score, 0);
+        assert.equal(regenerated.unknownCount, 6);
+        assert.equal(regenerated.dataAvailability, 'partial');
+        assert.deepEqual((await getPool().query('SELECT payload,analysis_body FROM report_versions WHERE id=$1', [previous.id])).rows[0], immutable);
       });
       await t.test('a version changed while waiting replaces the snapshot and keeps the last update', async () => {
         const fixture = await pair('version-change');
@@ -959,7 +1015,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
     });
   } finally {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) { const exited = once(child, 'exit'); child.kill('SIGKILL'); await exited; }
-    await closeQueues();
+    await closeQueueConnections?.();
     if (connection) await connection.quit();
     await closeDatabase();
     if (databaseCreated) await admin.query(`DROP DATABASE ${databaseName} WITH (FORCE)`);

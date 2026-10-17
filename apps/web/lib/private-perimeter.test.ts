@@ -31,30 +31,39 @@ test("every app page and data/media surface requires a session regardless of RSC
   }
 });
 
-test("anonymous allowlist contains only exact auth ceremonies and login technical assets", () => {
-  for (const path of ["/login", "/invite", "/robots.txt", "/identity/saq-qurylys-crest.svg", "/identity/saq-qurylys-mark.svg", "/identity/favicon.ico", "/fonts/fonts.css", "/fonts/font-02.woff2", "/_next/static/chunks/app/login/page-123.js", "/_next/static/chunks/%5Broot-of-the-server%5D__123.js", "/_next/static/css/123.css", "/_next/static/media/font.woff2"]) {
-    for (const method of ["GET", "HEAD"]) assert.equal(perimeterPolicy(request(method, origins.admin.host), path, origins), "public", path);
-  }
-  for (const path of ["/api/auth/authentication/options", "/api/auth/authentication/verify", "/api/auth/registration/options", "/api/auth/registration/verify"]) {
-    assert.equal(perimeterPolicy(request("POST", origins.admin.host), path, origins), "public");
-    for (const method of ["GET", "HEAD", "PUT", "DELETE"]) assert.equal(perimeterPolicy(request(method, origins.admin.host), path, origins), "private-resource");
-    assert.equal(perimeterPolicy(request("POST", origins.admin.host), `${path}/extra`, origins), "private-resource");
-  }
-  for (const path of ["/login/extra", "/invite/extra", "/identity/private.svg", "/fonts/font-99.woff2", "/_next/static/chunks/%2e%2e/private.js", "/_next/static/chunks/../private.js", "/_next/static/chunks%2fprivate.js", "/_next/static/chunks/private.json"]) {
-    assert.equal(perimeterPolicy(request("GET", origins.admin.host), path, origins), "private-resource", path);
+test("both hosts anonymously allow only exact auth ceremonies and login technical assets", () => {
+  for (const host of [origins.public.host, origins.admin.host]) {
+    for (const path of ["/login", "/invite", "/robots.txt", "/identity/saq-qurylys-crest.svg", "/identity/saq-qurylys-mark.svg", "/identity/favicon.ico", "/fonts/fonts.css", "/fonts/font-02.woff2", "/_next/static/chunks/app/login/page-123.js", "/_next/static/chunks/%5Broot-of-the-server%5D__123.js", "/_next/static/css/123.css", "/_next/static/media/font.woff2"]) {
+      for (const method of ["GET", "HEAD"]) assert.equal(perimeterPolicy(request(method, host), path, origins), "public", path);
+    }
+    for (const path of ["/api/auth/authentication/options", "/api/auth/authentication/verify", "/api/auth/registration/options", "/api/auth/registration/verify"]) {
+      assert.equal(perimeterPolicy(request("POST", host), path, origins), "public");
+      for (const method of ["GET", "HEAD", "PUT", "DELETE"]) assert.equal(perimeterPolicy(request(method, host), path, origins), "private-resource");
+      assert.equal(perimeterPolicy(request("POST", host), `${path}/extra`, origins), "private-resource");
+    }
+    for (const path of ["/login/extra", "/invite/extra", "/identity/private.svg", "/fonts/font-99.woff2", "/_next/static/chunks/%2e%2e/private.js", "/_next/static/chunks/../private.js", "/_next/static/chunks%2fprivate.js", "/_next/static/chunks/private.json"]) {
+      assert.equal(perimeterPolicy(request("GET", host), path, origins), "private-resource", path);
+    }
   }
 });
 
-test("entry host redirects only page reads and serves neither data nor technical assets", () => {
-  for (const method of ["GET", "HEAD"]) {
-    for (const path of [...pages, "/login", "/invite"]) assert.equal(perimeterPolicy(request(method, origins.public.host), path, origins), "entry-redirect", path);
-    for (const path of [...resources, "/identity/saq-qurylys-crest.svg", "/fonts/fonts.css", "/_next/static/chunks/login.js"]) {
+test("ordinary app host protects its own pages and data while management remains on the admin host", () => {
+  const appPages = pages.filter(path => !path.startsWith("/admin"));
+  const appResources = resources.filter(path => !path.startsWith("/api/admin"));
+  const variants: Record<string, string>[] = [{}, { rsc: "1", "next-router-prefetch": "1", purpose: "prefetch", range: "bytes=0-100" }];
+  for (const headers of variants) {
+    for (const method of ["GET", "HEAD"]) {
+      for (const path of appPages) assert.equal(perimeterPolicy(request(method, origins.public.host, headers), path, origins), "private-page", path);
+      for (const path of appResources) assert.equal(perimeterPolicy(request(method, origins.public.host, headers), path, origins), "private-resource", path);
+    }
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      for (const path of [...appPages, ...appResources, "/login", "/invite"]) assert.equal(perimeterPolicy(request(method, origins.public.host, headers), path, origins), "private-resource");
+    }
+  }
+  for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE"]) {
+    for (const path of ["/admin", "/admin/access", "/admin/signals/signal/print", "/api/admin/research", "/api/admin/access/users", "/api/admin/source"]) {
       assert.equal(perimeterPolicy(request(method, origins.public.host), path, origins), "not-found", path);
     }
-    assert.equal(perimeterPolicy(request(method, origins.public.host), "/robots.txt", origins), "public");
-  }
-  for (const method of ["POST", "PUT", "DELETE"]) {
-    for (const path of [...pages, "/api/auth/authentication/options", "/robots.txt"]) assert.equal(perimeterPolicy(request(method, origins.public.host), path, origins), "not-found");
   }
 });
 

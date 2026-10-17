@@ -348,6 +348,42 @@ test("source-fact snapshots ignore nested object key order but preserve nested v
   changedOrder.source_facts![0]!.evidence.reverse();
   assert.throws(() => validateReport(changedOrder, context), /source facts differ from the trusted machine snapshot/);
 });
+
+test("publication rejects an empty repair and cannot disguise current source or dependency facts as abstention", () => {
+  for (const inputKind of ["source", "material", "project"] as const) {
+    const { report, context } = reportFixture();
+    if (inputKind === "source") {
+      context.sourceFacts = [{ key: "payment_offer", value: citation.quote, group: { kind: "source", index: 0 }, sourceId: "test-source",
+        materialId: "m1", materialVersionId: "m1-v1", sourceVersionId: "v1", extractionVersion: "parser-1", scope, evidence: [citation] }];
+      report.source_facts = structuredClone(context.sourceFacts);
+    } else if (inputKind === "material") context.materialReports = [structuredClone(report)];
+    else context.projectReports = [structuredClone(report)];
+    report.findings = [];
+    report.summary = [];
+    report.concerns = [];
+    report.coverage.checked_source_version_ids = [];
+    report.coverage.extraction_complete = false;
+    assert.throws(() => validateReport(report, context), /report omits available cited source facts/);
+    report.coverage.checked_source_version_ids = ["v1"];
+    report.coverage.gaps = ["Нет оснований для содержательного разбора."];
+    assert.throws(() => validateReport(report, context), /report omits available cited source facts/);
+  }
+});
+
+test("publication requires a substantive summary, explicit missing-data explanations and checked citation versions", () => {
+  const { report, context } = reportFixture();
+  const noSummary = structuredClone(report);
+  noSummary.summary = [{ text: " ", finding_ids: ["f1"] }];
+  assert.throws(() => validateReport(noSummary, context), /no substantive summary/);
+  const noExplanation = structuredClone(report);
+  noExplanation.coverage.extraction_complete = false;
+  assert.throws(() => validateReport(noExplanation, context), /no missing-data explanation/);
+  noExplanation.coverage.gaps = ["Условия возврата требуют отсутствующего приложения к договору."];
+  assert.equal(validateReport(noExplanation, context).coverage.extraction_complete, false);
+  const unchecked = structuredClone(report);
+  unchecked.coverage.checked_source_version_ids = [];
+  assert.throws(() => validateReport(unchecked, context), /cited source is missing from checked coverage/);
+});
 test("summary and unresolved questions cannot cite findings absent from the same report", () => {
   const { report, context } = reportFixture();
   report.unknowns = [{ text: "Для вывода о возврате требуется приложение.", finding_ids: ["f3"] }];

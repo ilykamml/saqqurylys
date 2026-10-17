@@ -118,8 +118,12 @@ export async function readImageJobOrigins(jobId: string): Promise<ImageOrigin[]>
 
 /** Prioritize confirmed native galleries before news that need their reference photographs, not before interactive work. */
 export async function readPriorityNativeGalleryJobs(): Promise<Set<string>> {
-  const result = await getPool().query<{ job_id: string }>(`SELECT DISTINCT origin.job_id,job.next_run_at
-    FROM image_origins origin JOIN jobs job ON job.id=origin.job_id
+  const result = await getPool().query<{ job_id: string }>(`SELECT DISTINCT job.id AS job_id,job.next_run_at
+    FROM image_origins origin JOIN jobs job ON job.id=origin.job_id OR (
+      job.payload#>>'{payload,purpose}'='image_policy_review' AND origin.id=job.payload#>>'{payload,originId}'
+      AND origin.asset_id=job.payload#>>'{payload,assetId}' AND job.payload#>>'{payload,projectId}'=origin.project_id
+      AND job.payload#>>'{payload,sourceVersionId}'=origin.source_version_id
+      AND job.payload#>>'{payload,reviewModel}'=$1 AND job.payload#>>'{payload,reviewPolicyVersion}'=$2)
     JOIN source_versions capture ON capture.id=origin.source_version_id AND capture.source_id=origin.source_id
     JOIN material_versions version ON version.source_version_id=capture.id
     JOIN materials material ON material.current_version_id=version.id
@@ -142,7 +146,7 @@ export async function readPriorityNativeGalleryJobs(): Promise<Set<string>> {
       AND COALESCE(source.payload#>>'{config,aiUse}','true') <> 'false'
       AND COALESCE(version.payload#>>'{metadata,publicImagesPermitted}','true') <> 'false'
       AND COALESCE(version.payload#>>'{metadata,aiUsePermitted}','true') <> 'false'
-    ORDER BY job.next_run_at,origin.job_id LIMIT 1000`);
+    ORDER BY job.next_run_at,job.id LIMIT 1000`, [IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION]);
   return new Set(result.rows.map(row => row.job_id));
 }
 
@@ -249,7 +253,8 @@ export async function setImageOriginStatus(jobId: string, status: 'reviewed' | '
 
 export type ImageReviewClaim = { status: 'cached'; result: ImageReviewResult }
   | { status: 'busy'; retryAt: string } | { status: 'claimed'; token: string };
-export async function claimImageReview(projectId: string, assetId: string, originId: string, contextHash: string): Promise<ImageReviewClaim> {
+export async function claimImageReview(projectId: string, assetId: string, originId: string, contextHash: string,
+  options?: { reopenChangedContext?: boolean }): Promise<ImageReviewClaim> {
   if (!/^[a-f0-9]{64}$/.test(contextHash)) throw new Error('Некорректное проверочное значение контекста изображения');
   return transaction(async client => {
     const token = randomUUID();
@@ -258,9 +263,9 @@ export async function claimImageReview(projectId: string, assetId: string, origi
       ON CONFLICT(project_id,asset_id,model,policy_version) DO UPDATE SET status='reviewing',origin_id=EXCLUDED.origin_id,
         claim_token=EXCLUDED.claim_token,lease_until=EXCLUDED.lease_until,context_hash=EXCLUDED.context_hash,error=NULL,updated_at=now()
       WHERE image_reviews.status='failed' OR (image_reviews.status='reviewing' AND image_reviews.lease_until<=now())
-        OR (image_reviews.status='completed' AND image_reviews.relevance<>'project' AND image_reviews.context_hash IS DISTINCT FROM EXCLUDED.context_hash)
+        OR ($9 AND image_reviews.status='completed' AND image_reviews.relevance<>'project' AND image_reviews.context_hash IS DISTINCT FROM EXCLUDED.context_hash)
       RETURNING claim_token`,
-    [projectId,assetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,originId,token,reviewLeaseMs,contextHash]);
+    [projectId,assetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,originId,token,reviewLeaseMs,contextHash,options?.reopenChangedContext !== false]);
     if (claim.rowCount) return { status: 'claimed', token };
     const row = (await client.query<{ status: string; result: ImageReviewResult | null; lease_until: Date }>(
       'SELECT status,result,lease_until FROM image_reviews WHERE project_id=$1 AND asset_id=$2 AND model=$3 AND policy_version=$4',

@@ -20,7 +20,16 @@ export function isAdminHost(headers: Pick<Headers, "get">, origins = webOrigins(
   return headers.get("host")?.toLowerCase() === origins.admin.host;
 }
 
-export function isAdminMutation(headers: Pick<Headers, "get">, origins = webOrigins()): boolean {
+/** Resolve only an explicit browser origin; the backend URL and forwarded headers are not authority. */
+export function requestWebOrigin(headers: Pick<Headers, "get">, origins = webOrigins()): URL | null {
+  const host = headers.get("host")?.toLowerCase();
+  if (host === origins.public.host) return origins.public;
+  if (host === origins.admin.host) return origins.admin;
+  return null;
+}
+
+export function isWebMutation(headers: Pick<Headers, "get">, origins = webOrigins()): boolean {
   const fetchSite = headers.get("sec-fetch-site");
-  return isAdminHost(headers, origins) && headers.get("origin") === origins.admin.origin && (!fetchSite || fetchSite === "same-origin" || fetchSite === "none");
+  const origin = requestWebOrigin(headers, origins);
+  return origin !== null && headers.get("origin") === origin.origin && (!fetchSite || fetchSite === "same-origin" || fetchSite === "none");
 }

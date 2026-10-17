@@ -12,20 +12,20 @@ import {
   AccessError, InternalStoreUnavailable, hashAccessToken, withInternalStore,
 } from "../../../packages/db/src/internal-store";
 import type { AccessInvitation, AccessSession, IssuedSession } from "../../../packages/db/src/internal-store";
-import { isAdminHost, isAdminMutation, webOrigins } from "./host-policy";
+import { isAdminHost, isWebMutation, requestWebOrigin, webOrigins } from "./host-policy";
 
 export interface StaffIdentity extends Actor { email: string; name: string; csrf: string }
 
 const privateHeaders = { "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex, nofollow, noarchive" };
 
-export function authCookiePolicy() {
-  const secure = webOrigins().admin.protocol === "https:";
+export function authCookiePolicy(request: Request) {
+  const secure = new URL(requestOrigin(request)).protocol === "https:";
   return { session: secure ? "__Host-saq_session" : "saq_session", binding: secure ? "__Host-saq_challenge" : "saq_challenge", secure };
 }
 
 /** No Domain or issuance expiry: session-only cookie, with immediate server-side revocation. */
-export function setAuthCookie(response: Response, kind: "session" | "binding", token: string | null): void {
-  const policy = authCookiePolicy();
+export function setAuthCookie(request: Request, response: Response, kind: "session" | "binding", token: string | null): void {
+  const policy = authCookiePolicy(request);
   if (token !== null && !/^[A-Za-z0-9_-]{43}$/u.test(token)) throw new Error("Invalid access cookie");
   response.headers.append("Set-Cookie", `${policy[kind]}=${token ?? ""}; Path=/; HttpOnly; SameSite=Lax${policy.secure ? "; Secure" : ""}${token === null ? "; Max-Age=0" : ""}`);
 }
@@ -38,8 +38,8 @@ function requestCookie(request: Request, name: string): string | null {
 }
 
 export function requestSessionHash(request: Request): string | null {
-  if (!isAdminHost(request.headers)) return null;
-  const token = requestCookie(request, authCookiePolicy().session);
+  if (!requestWebOrigin(request.headers)) return null;
+  const token = requestCookie(request, authCookiePolicy(request).session);
   return token ? hashAccessToken(token) : null;
 }
 
@@ -53,7 +53,7 @@ export async function readRequestSession(request: Request): Promise<StaffIdentit
     const tokenHash = requestSessionHash(request);
     if (!tokenHash) return null;
     const session = withInternalStore(store => store.readSession(tokenHash));
-    return session ? staffIdentity(session) : null;
+    return session && session.origin === requestOrigin(request) && (!isAdminHost(request.headers) || session.role === "admin") ? staffIdentity(session) : null;
   } catch { return null; }
 }
 
@@ -64,24 +64,32 @@ export function authConfigured(): boolean {
 
 export async function currentStaff(): Promise<StaffIdentity | null> {
   const requestHeaders = await headers();
-  return readRequestSession(new Request(webOrigins().admin, { headers: requestHeaders }));
+  const origin = requestWebOrigin(requestHeaders);
+  return origin ? readRequestSession(new Request(origin, { headers: requestHeaders })) : null;
 }
 
 export async function requireStaff(role?: Role): Promise<StaffIdentity> {
-  if (!isAdminHost(await headers())) notFound();
-  const identity = await currentStaff();
-  if (!identity) redirect(new URL("/login", webOrigins().admin).href);
-  if (role === "admin" && identity.role !== "admin") redirect(new URL("/admin?notice=forbidden", webOrigins().admin).href);
+  const requestHeaders = await headers();
+  const origin = requestWebOrigin(requestHeaders);
+  if (!origin || (role === "admin" && !isAdminHost(requestHeaders))) notFound();
+  const identity = await readRequestSession(new Request(origin, { headers: requestHeaders }));
+  if (!identity) redirect(new URL("/login", origin).href);
+  if (role === "admin" && identity.role !== "admin") notFound();
   return identity;
 }
 
 export function requestOrigin(request: Request): string {
-  if (!isAdminHost(request.headers)) throw new AccessError("Требуется служебный адрес платформы", 403);
-  return webOrigins().admin.origin;
+  const origin = requestWebOrigin(request.headers);
+  if (!origin) throw new AccessError("Требуется настроенный адрес платформы", 403);
+  return origin.origin;
+}
+
+function assertHostRole(request: Request, role: Role): void {
+  if (isAdminHost(request.headers) && role !== "admin") throw new AccessError("Для аналитика используйте основной адрес платформы", 403);
 }
 
 export function assertSameOrigin(request: Request): void {
-  if (!isAdminMutation(request.headers)) throw new AccessError("Запрос с другого адреса отклонён", 403);
+  if (!isWebMutation(request.headers)) throw new AccessError("Запрос с другого адреса отклонён", 403);
 }
 
 export function assertCsrf(value: FormDataEntryValue | null, identity: StaffIdentity): void {
@@ -134,8 +142,8 @@ export function requireRequestSession(request: Request, role?: "admin"): AccessS
   const tokenHash = requestSessionHash(request);
   if (!tokenHash) throw new AccessError("Требуется вход", 401);
   const session = withInternalStore(store => store.readSession(tokenHash));
-  if (!session) throw new AccessError("Требуется вход", 401);
-  if (role === "admin" && session.role !== "admin") throw new AccessError("Недостаточно прав", 403);
+  if (!session || session.origin !== requestOrigin(request) || (isAdminHost(request.headers) && session.role !== "admin")) throw new AccessError("Требуется вход", 401);
+  if (role === "admin" && (session.role !== "admin" || !isAdminHost(request.headers))) throw new AccessError("Недостаточно прав", 403);
   return session;
 }
 
@@ -144,16 +152,17 @@ export function assertManagementCsrf(body: Record<string, unknown>, session: Acc
 }
 
 function browserBinding(request: Request, required: boolean): { token: string; hash: string } {
-  const existing = requestCookie(request, authCookiePolicy().binding);
+  const existing = requestCookie(request, authCookiePolicy(request).binding);
   if (!existing && required) throw new AccessError("Проверка не привязана к этому браузеру. Начните заново.");
   const token = existing ?? randomBytes(32).toString("base64url");
-  return { token, hash: hashAccessToken(token) };
+  return { token, hash: hashAccessToken(`${requestOrigin(request)}\0${token}`) };
 }
 
-function successfulCeremony(issued: IssuedSession): Response {
+function successfulCeremony(request: Request, issued: IssuedSession): Response {
+  assertHostRole(request, issued.session.role);
   const { csrf: _csrf, ...identity } = staffIdentity(issued.session);
   const response = authJson({ ok: true, identity });
-  setAuthCookie(response, "session", issued.token);
+  setAuthCookie(request, response, "session", issued.token);
   return response;
 }
 
@@ -161,15 +170,16 @@ export async function authenticationOptions(request: Request): Promise<Response>
   assertSameOrigin(request);
   await readAuthJson(request, 4096);
   const binding = browserBinding(request, false);
-  const options = await generateAuthenticationOptions({ rpID: webOrigins().admin.hostname, userVerification: "required", timeout: 60_000 });
+  const options = await generateAuthenticationOptions({ rpID: new URL(requestOrigin(request)).hostname, userVerification: "required", timeout: 60_000 });
   const challenge = withInternalStore(store => store.createChallenge({ purpose: "authentication", challenge: options.challenge, browserHash: binding.hash, userId: null, invitationId: null, sessionHash: null }));
   const response = authJson({ challengeId: challenge.id, options });
-  setAuthCookie(response, "binding", binding.token);
+  setAuthCookie(request, response, "binding", binding.token);
   return response;
 }
 
 export async function authenticationVerify(request: Request): Promise<Response> {
   assertSameOrigin(request);
+  const origin = new URL(requestOrigin(request));
   const body = await readAuthJson(request);
   const challengeId = authString(body, "challengeId");
   const binding = browserBinding(request, true);
@@ -180,20 +190,22 @@ export async function authenticationVerify(request: Request): Promise<Response> 
     const credential = store.getCredential(response.id);
     const user = credential ? store.getUser(credential.userId) : null;
     if (!credential || credential.revokedAt !== null || !user || user.disabledAt !== null || response.response.userHandle !== user.userHandle) throw new AccessError("Ключ недоступен", 401);
+    assertHostRole(request, user.role);
     return { challenge, credential };
   });
   let verified;
   try {
-    verified = await verifyAuthenticationResponse({ response, expectedChallenge: context.challenge.challenge, expectedOrigin: webOrigins().admin.origin, expectedRPID: webOrigins().admin.hostname, credential: context.credential, requireUserVerification: true });
+    verified = await verifyAuthenticationResponse({ response, expectedChallenge: context.challenge.challenge, expectedOrigin: origin.origin, expectedRPID: origin.hostname, credential: context.credential, requireUserVerification: true });
   } catch { throw new AccessError("Не удалось проверить ключ. Начните вход заново."); }
   if (!verified.verified || !verified.authenticationInfo.userVerified) throw new AccessError("Подтвердите вход на вашем устройстве");
   const info = verified.authenticationInfo;
-  const issued = withInternalStore(store => store.completeAuthentication({ challengeId, browserHash: binding.hash, credentialId: context.credential.id, previousCounter: context.credential.counter, newCounter: info.newCounter, backedUp: info.credentialBackedUp, deviceType: info.credentialDeviceType, sessionHash: requestSessionHash(request) }));
-  return successfulCeremony(issued);
+  const issued = withInternalStore(store => store.completeAuthentication({ challengeId, browserHash: binding.hash, origin: origin.origin, credentialId: context.credential.id, previousCounter: context.credential.counter, newCounter: info.newCounter, backedUp: info.credentialBackedUp, deviceType: info.credentialDeviceType, sessionHash: requestSessionHash(request) }));
+  return successfulCeremony(request, issued);
 }
 
 export async function registrationOptions(request: Request): Promise<Response> {
   assertSameOrigin(request);
+  const origin = new URL(requestOrigin(request));
   const body = await readAuthJson(request, 4096);
   const binding = browserBinding(request, false);
   const context = withInternalStore(store => {
@@ -201,24 +213,26 @@ export async function registrationOptions(request: Request): Promise<Response> {
       const token = authString(body, "token", 100);
       if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) throw new AccessError("Приглашение недействительно");
       const invitation = store.invitationByToken(hashAccessToken(token));
+      assertHostRole(request, invitation.role);
       // Name/email/role are invitation authority, never caller-controlled identity fields.
       return { user: { id: invitation.userId, name: invitation.name, email: invitation.email, userHandle: invitation.userHandle }, invitationId: invitation.id, sessionHash: null, credentials: [] };
     }
     const tokenHash = requestSessionHash(request);
     const session = tokenHash ? store.readSession(tokenHash) : null;
-    if (!session) throw new AccessError("Требуется вход", 401);
+    if (!session || session.origin !== origin.origin || (isAdminHost(request.headers) && session.role !== "admin")) throw new AccessError("Требуется вход", 401);
     assertManagementCsrf(body, session);
     return { user: store.getUser(session.id)!, invitationId: null, sessionHash: session.tokenHash, credentials: store.listCredentials(session.id) };
   });
-  const options = await generateRegistrationOptions({ rpName: "saq qurylys", rpID: webOrigins().admin.hostname, userID: Buffer.from(context.user.userHandle, "base64url"), userName: context.user.email, userDisplayName: context.user.name, timeout: 60_000, attestationType: "none", authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "required" }, excludeCredentials: context.credentials.map(credential => ({ id: credential.id, transports: credential.transports })) });
+  const options = await generateRegistrationOptions({ rpName: "saq qurylys", rpID: origin.hostname, userID: Buffer.from(context.user.userHandle, "base64url"), userName: context.user.email, userDisplayName: context.user.name, timeout: 60_000, attestationType: "none", authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "required" }, excludeCredentials: context.credentials.map(credential => ({ id: credential.id, transports: credential.transports })) });
   const challenge = withInternalStore(store => store.createChallenge({ purpose: "registration", challenge: options.challenge, browserHash: binding.hash, userId: context.user.id, invitationId: context.invitationId, sessionHash: context.sessionHash }));
   const response = authJson({ challengeId: challenge.id, options });
-  setAuthCookie(response, "binding", binding.token);
+  setAuthCookie(request, response, "binding", binding.token);
   return response;
 }
 
 export async function registrationVerify(request: Request): Promise<Response> {
   assertSameOrigin(request);
+  const origin = new URL(requestOrigin(request));
   const body = await readAuthJson(request);
   const challengeId = authString(body, "challengeId");
   const binding = browserBinding(request, true);
@@ -229,12 +243,12 @@ export async function registrationVerify(request: Request): Promise<Response> {
   const label = body.label === undefined ? "Ключ доступа" : authString(body, "label", 100);
   let verified;
   try {
-    verified = await verifyRegistrationResponse({ response, expectedChallenge: challenge.challenge, expectedOrigin: webOrigins().admin.origin, expectedRPID: webOrigins().admin.hostname, requireUserVerification: true, requireUserPresence: true });
+    verified = await verifyRegistrationResponse({ response, expectedChallenge: challenge.challenge, expectedOrigin: origin.origin, expectedRPID: origin.hostname, requireUserVerification: true, requireUserPresence: true });
   } catch { throw new AccessError("Не удалось зарегистрировать ключ. Начните заново."); }
   if (!verified.verified || !verified.registrationInfo.userVerified) throw new AccessError("Подтвердите регистрацию на вашем устройстве");
   const info = verified.registrationInfo;
-  const issued = withInternalStore(store => store.completeRegistration({ challengeId, browserHash: binding.hash, credential: { id: info.credential.id, publicKey: info.credential.publicKey, counter: info.credential.counter, transports: info.credential.transports ?? [], deviceType: info.credentialDeviceType, backedUp: info.credentialBackedUp, label }, sessionHash: requestSessionHash(request) }));
-  return successfulCeremony(issued);
+  const issued = withInternalStore(store => store.completeRegistration({ challengeId, browserHash: binding.hash, origin: origin.origin, credential: { id: info.credential.id, rpId: origin.hostname, publicKey: info.credential.publicKey, counter: info.credential.counter, transports: info.credential.transports ?? [], deviceType: info.credentialDeviceType, backedUp: info.credentialBackedUp, label }, sessionHash: requestSessionHash(request) }));
+  return successfulCeremony(request, issued);
 }
 
 export function invitationDto(invitation: AccessInvitation) {

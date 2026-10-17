@@ -1,5 +1,6 @@
 import { withInternalStore } from "../../../../../../../packages/db/src/internal-store";
-import { assertManagementCsrf, assertSameOrigin, authFailure, authJson, authString, invitationDto, readAuthJson, requestOrigin, requireRequestSession, staffIdentity } from "../../../../../lib/auth";
+import { assertManagementCsrf, assertSameOrigin, authFailure, authJson, authString, invitationDto, readAuthJson, requireRequestSession, staffIdentity } from "../../../../../lib/auth";
+import { webOrigins } from "../../../../../lib/host-policy";
 
 export const runtime = "nodejs";
 export async function GET(request: Request) {
@@ -20,7 +21,8 @@ export async function POST(request: Request) {
     const email = authString(body, "email", 254);
     const role = authString(body, "role");
     const issued = withInternalStore(store => store.createAdminInvitation(session.tokenHash, { name, email, role }));
-    const invitationURL = new URL("/invite", requestOrigin(request));
+    const origins = webOrigins();
+    const invitationURL = new URL("/invite", issued.invitation.role === "admin" ? origins.admin : origins.public);
     invitationURL.hash = new URLSearchParams({ token: issued.token }).toString();
     return authJson({ invitationURL: invitationURL.href, invitation: invitationDto(issued.invitation) });
   } catch (error) { return authFailure(error); }

@@ -10,10 +10,14 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { isoCBOR } from "@simplewebauthn/server/helpers";
 import type { AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
+import { NextRequest } from "next/server";
 import { hashAccessToken, withInternalStore } from "../../../packages/db/src/internal-store";
 
 const origin = "https://ozek.example.test";
 const hostname = "ozek.example.test";
+const appOrigin = "https://entry.example.test";
+const appHostname = "entry.example.test";
+const appHeaders = { host: appHostname, origin: appOrigin };
 
 interface TestKey { id: string; handle: string; privateKey: KeyObject; cose: Uint8Array<ArrayBuffer> }
 interface RegistrationOptions { challengeId: string; options: PublicKeyCredentialCreationOptionsJSON }
@@ -27,21 +31,21 @@ function testKey(handle: string): TestKey {
 }
 
 /** Test authenticator data, not a verifier mock: production SimpleWebAuthn parses and verifies it. */
-function registrationResponse(key: TestKey, challenge: string, responseOrigin = origin, flags = 0x5d): RegistrationResponseJSON {
+function registrationResponse(key: TestKey, challenge: string, responseOrigin = origin, flags = 0x5d, rpId = new URL(responseOrigin).hostname): RegistrationResponseJSON {
   const clientData = Buffer.from(JSON.stringify({ type: "webauthn.create", challenge, origin: responseOrigin, crossOrigin: false }));
   const credentialId = Buffer.from(key.id, "base64url");
   const length = Buffer.alloc(2);
   length.writeUInt16BE(credentialId.length);
-  const authData = Buffer.concat([createHash("sha256").update(hostname).digest(), Buffer.from([flags]), Buffer.alloc(4), Buffer.alloc(16), length, credentialId, key.cose]);
+  const authData = Buffer.concat([createHash("sha256").update(rpId).digest(), Buffer.from([flags]), Buffer.alloc(4), Buffer.alloc(16), length, credentialId, key.cose]);
   const attestation = isoCBOR.encode(new Map<string, string | Uint8Array<ArrayBuffer> | Map<string, never>>([["fmt", "none"], ["attStmt", new Map<string, never>()], ["authData", authData]]));
   return { id: key.id, rawId: key.id, type: "public-key", clientExtensionResults: {}, response: { clientDataJSON: clientData.toString("base64url"), attestationObject: Buffer.from(attestation).toString("base64url"), transports: ["internal"] } };
 }
 
-function authenticationResponse(key: TestKey, challenge: string, responseOrigin = origin, flags = 0x1d, counter = 0): AuthenticationResponseJSON {
+function authenticationResponse(key: TestKey, challenge: string, responseOrigin = origin, flags = 0x1d, counter = 0, rpId = new URL(responseOrigin).hostname): AuthenticationResponseJSON {
   const clientData = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin: responseOrigin, crossOrigin: false }));
   const count = Buffer.alloc(4);
   count.writeUInt32BE(counter);
-  const authData = Buffer.concat([createHash("sha256").update(hostname).digest(), Buffer.from([flags]), count]);
+  const authData = Buffer.concat([createHash("sha256").update(rpId).digest(), Buffer.from([flags]), count]);
   const signature = sign("sha256", Buffer.concat([authData, createHash("sha256").update(clientData).digest()]), key.privateKey);
   return { id: key.id, rawId: key.id, type: "public-key", clientExtensionResults: {}, response: { clientDataJSON: clientData.toString("base64url"), authenticatorData: authData.toString("base64url"), signature: signature.toString("base64url"), userHandle: key.handle } };
 }
@@ -78,8 +82,8 @@ test("private auth executes real registration/login, atomic invitations, managem
     return nextResolve(specifier, specifier === "server-only" ? { ...context, conditions: [...context.conditions, "react-server"] } : context);
   } });
   // Dynamic imports are intentional: they must occur after the server-only module-loading boundary is registered.
-  const [auth, registrationOptionsRoute, registrationVerifyRoute, authenticationOptionsRoute, authenticationVerifyRoute, sessionRoute, logoutRoute, passkeysRoute, revokePasskeyRoute, profileRoute, invitationsRoute, revokeInvitationRoute, usersRoute, revokeUserRoute, updateUserRoute] = await Promise.all([
-    import("./auth"), import("../app/api/auth/registration/options/route"), import("../app/api/auth/registration/verify/route"),
+  const [auth, proxyModule, registrationOptionsRoute, registrationVerifyRoute, authenticationOptionsRoute, authenticationVerifyRoute, sessionRoute, logoutRoute, passkeysRoute, revokePasskeyRoute, profileRoute, invitationsRoute, revokeInvitationRoute, usersRoute, revokeUserRoute, updateUserRoute] = await Promise.all([
+    import("./auth"), import("../proxy"), import("../app/api/auth/registration/options/route"), import("../app/api/auth/registration/verify/route"),
     import("../app/api/auth/authentication/options/route"), import("../app/api/auth/authentication/verify/route"), import("../app/api/auth/session/route"), import("../app/api/auth/logout/route"),
     import("../app/api/account/passkeys/route"), import("../app/api/account/passkeys/revoke/route"), import("../app/api/account/profile/route"),
     import("../app/api/admin/access/invitations/route"), import("../app/api/admin/access/invitations/revoke/route"), import("../app/api/admin/access/users/route"), import("../app/api/admin/access/users/revoke/route"), import("../app/api/admin/access/users/update/route"),
@@ -87,7 +91,7 @@ test("private auth executes real registration/login, atomic invitations, managem
   const saved = { ...process.env };
   const directory = mkdtempSync(join(tmpdir(), "saq-auth-api-"));
   process.env.INTERNAL_DB_PATH = join(directory, "auth", "internal.sqlite");
-  process.env.APP_ORIGIN = "https://entry.example.test";
+  process.env.APP_ORIGIN = appOrigin;
   process.env.ADMIN_ORIGIN = origin;
   delete process.env.DATABASE_URL;
   delete process.env.REDIS_URL;
@@ -122,6 +126,34 @@ test("private auth executes real registration/login, atomic invitations, managem
     for (const result of results) assert.equal(`${result.stdout}${result.stderr}`.includes(invitationToken), false);
     assert.equal(withInternalStore(store => store.listUsers()).length, 0);
     assert.equal(auth.authConfigured(), true);
+  });
+
+  await t.test("ordinary catalogue redirects to its own private login, never ozek, including canonical localhost", async () => {
+    for (const browserOrigin of [appOrigin, origin]) {
+      const host = new URL(browserOrigin).host;
+      const page = await proxyModule.proxy(new NextRequest("http://127.0.0.1:18080/?lang=ru&view=catalogue", { headers: { host, "x-forwarded-host": "untrusted.example" } }));
+      assert.equal(page.status, 307);
+      const location = new URL(page.headers.get("location")!);
+      assert.equal(location.origin, browserOrigin);
+      assert.equal(location.pathname, "/login");
+      assert.equal(location.searchParams.get("next"), "/?lang=ru&view=catalogue");
+      assert.equal(page.headers.get("cache-control"), "private, no-store");
+      const login = await proxyModule.proxy(new NextRequest("http://127.0.0.1:18080/login", { headers: { host } }));
+      assert.equal(login.headers.get("x-middleware-next"), "1");
+      const data = await proxyModule.proxy(new NextRequest("http://127.0.0.1:18080/api/public/projects", { headers: { host, range: "bytes=0-100", rsc: "1" } }));
+      assert.equal(data.status, 401);
+    }
+    const savedApp = process.env.APP_ORIGIN;
+    const savedAdmin = process.env.ADMIN_ORIGIN;
+    process.env.APP_ORIGIN = "http://localhost:3300";
+    process.env.ADMIN_ORIGIN = "http://ozek.localhost:3300";
+    try {
+      const page = await proxyModule.proxy(new NextRequest("http://localhost:3300/?lang=ru&view=catalogue", { headers: { host: "localhost:3300" } }));
+      assert.equal(page.status, 307);
+      assert.equal(new URL(page.headers.get("location")!).origin, "http://localhost:3300");
+      const alias = await proxyModule.proxy(new NextRequest("http://127.0.0.1:3300/", { headers: { host: "127.0.0.1:3300", "x-forwarded-host": "localhost:3300" } }));
+      assert.equal(alias.status, 404);
+    } finally { process.env.APP_ORIGIN = savedApp; process.env.ADMIN_ORIGIN = savedAdmin; }
   });
 
   let ownerKey: TestKey;
@@ -178,7 +210,7 @@ test("private auth executes real registration/login, atomic invitations, managem
     ownerCsrf = (await session.json()).identity.csrf;
     assert.ok(ownerCsrf);
     assert.equal((await auth.readRequestSession(get("/", ownerCookie)))?.id, "owner-existing-actor");
-    assert.equal(await auth.readRequestSession(get("/", ownerCookie, { host: "entry.example.test", "x-forwarded-host": hostname })), null);
+    assert.equal(await auth.readRequestSession(get("/", ownerCookie, { host: "untrusted.example.test", "x-forwarded-host": hostname })), null);
     assert.equal(await auth.readRequestSession(get("/", ownerCookie.replace("__Host-saq_session", "saq_staff"))), null);
     assert.equal(await auth.readRequestSession(get("/", `${ownerCookie}; ${ownerCookie}`)), null);
   });
@@ -235,21 +267,31 @@ test("private auth executes real registration/login, atomic invitations, managem
     const invitationURL = new URL(dto.invitationURL);
     const token = new URLSearchParams(invitationURL.hash.slice(1)).get("token")!;
     assert.equal(invitationURL.search, "");
+    assert.equal(invitationURL.origin, appOrigin);
     devId = dto.invitation.userId;
     const list = await invitationsRoute.GET(get("/api/admin/access/invitations", ownerCookie));
     const text = await list.text();
     assert.equal(text.includes(token), false);
     assert.equal(text.includes("tokenHash"), false);
-    const optionResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }));
+    assert.equal((await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }))).status, 403);
+    const optionResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }, "", appHeaders));
     const options = await optionResponse.json() as RegistrationOptions;
+    assert.equal(options.options.rp.id, appHostname);
     devBinding = cookiePair(optionResponse, "challenge");
     devKey = testKey(options.options.user.id);
-    const registered = await registrationVerifyRoute.POST(post("/api/auth/registration/verify", { challengeId: options.challengeId, response: registrationResponse(devKey, options.options.challenge) }, devBinding));
+    const wrongHost = await registrationVerifyRoute.POST(post("/api/auth/registration/verify", { challengeId: options.challengeId, response: registrationResponse(devKey, options.options.challenge) }, devBinding));
+    assert.equal(wrongHost.status, 400);
+    const wrongRp = await registrationVerifyRoute.POST(post("/api/auth/registration/verify", { challengeId: options.challengeId, response: registrationResponse(devKey, options.options.challenge, appOrigin, 0x5d, hostname) }, devBinding, appHeaders));
+    assert.equal(wrongRp.status, 400);
+    const registered = await registrationVerifyRoute.POST(post("/api/auth/registration/verify", { challengeId: options.challengeId, response: registrationResponse(devKey, options.options.challenge, appOrigin) }, devBinding, appHeaders));
     assert.equal(registered.status, 200);
     devCookie = cookiePair(registered, "session");
-    devCsrf = (await (await sessionRoute.GET(get("/api/auth/session", devCookie))).json()).identity.csrf;
-    assert.equal((await usersRoute.GET(get("/api/admin/access/users", devCookie))).status, 403);
-    assert.equal((await revokeUserRoute.POST(post("/api/admin/access/users/revoke", { userId: "owner-existing-actor", csrf: devCsrf }, devCookie))).status, 403);
+    assert.doesNotMatch(registered.headers.getSetCookie().join(";"), /Domain=|Max-Age=|Expires=/iu);
+    devCsrf = (await (await sessionRoute.GET(get("/api/auth/session", devCookie, appHeaders))).json()).identity.csrf;
+    assert.equal((await usersRoute.GET(get("/api/admin/access/users", devCookie, appHeaders))).status, 403);
+    assert.equal((await revokeUserRoute.POST(post("/api/admin/access/users/revoke", { userId: "owner-existing-actor", csrf: devCsrf }, devCookie, appHeaders))).status, 403);
+    assert.equal(await auth.readRequestSession(get("/", devCookie)), null);
+    assert.equal((await usersRoute.GET(get("/api/admin/access/users", devCookie))).status, 401);
     const userList = await usersRoute.GET(get("/api/admin/access/users", ownerCookie));
     assert.equal(userList.status, 200);
     assert.equal((await userList.json()).users.find((user: { id: string }) => user.id === devId).credentialCount, 1);
@@ -259,6 +301,7 @@ test("private auth executes real registration/login, atomic invitations, managem
     const adminInviteResponse = await invitationsRoute.POST(post("/api/admin/access/invitations", { name: "Second Admin", email: "admin2@example.test", role: "admin", csrf: ownerCsrf }, ownerCookie));
     const adminInvite = await adminInviteResponse.json();
     const adminToken = new URLSearchParams(new URL(adminInvite.invitationURL).hash.slice(1)).get("token");
+    assert.equal(new URL(adminInvite.invitationURL).origin, origin);
     const adminOptionsResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token: adminToken }));
     const adminOptions = await adminOptionsResponse.json() as RegistrationOptions;
     const adminKey = testKey(adminOptions.options.user.id);
@@ -271,31 +314,97 @@ test("private auth executes real registration/login, atomic invitations, managem
     assert.equal(withInternalStore(store => store.getUser(adminInvite.invitation.userId))?.role, "analyst");
   });
 
+  await t.test("ordinary analyst login verifies its RP and serves private APIs without opening admin management", async () => {
+    const optionsResponse = await authenticationOptionsRoute.POST(post("/api/auth/authentication/options", {}, devBinding, appHeaders));
+    assert.equal(optionsResponse.status, 200);
+    const options = await optionsResponse.json() as AuthenticationOptions;
+    assert.equal(options.options.rpId, appHostname);
+    const body = { challengeId: options.challengeId, response: authenticationResponse(devKey!, options.options.challenge, appOrigin) };
+    const crossHost = await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", { ...body, response: authenticationResponse(devKey!, options.options.challenge) }, devBinding));
+    assert.equal(crossHost.status, 400);
+    const oldAdminRp = await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", { ...body, response: authenticationResponse(ownerKey!, options.options.challenge, appOrigin, 0x1d, 0, hostname) }, devBinding, appHeaders));
+    assert.equal(oldAdminRp.status, 400);
+    const loggedIn = await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", body, `${devBinding}; ${devCookie}`, appHeaders));
+    assert.equal(loggedIn.status, 200);
+    assert.equal(await auth.readRequestSession(get("/", devCookie, appHeaders)), null);
+    devCookie = cookiePair(loggedIn, "session");
+    devCsrf = (await (await sessionRoute.GET(get("/api/auth/session", devCookie, appHeaders))).json()).identity.csrf;
+    assert.equal((await auth.readRequestSession(get("/", devCookie, appHeaders)))?.role, "analyst");
+    for (const path of ["/?lang=ru&view=catalogue", "/api/public/projects", "/api/images/image", "/api/materials/material/file", "/account/passkeys"]) {
+      const response = await proxyModule.proxy(new NextRequest(`http://127.0.0.1:18080${path}`, { headers: { ...appHeaders, cookie: devCookie, rsc: "1", range: "bytes=0-100" } }));
+      assert.equal(response.headers.get("x-middleware-next"), "1", path);
+    }
+    for (const path of ["/admin", "/admin/access", "/api/admin/access/users", "/api/admin/research"]) {
+      const response = await proxyModule.proxy(new NextRequest(`http://127.0.0.1:18080${path}`, { headers: { ...appHeaders, cookie: devCookie } }));
+      assert.equal(response.status, 404, path);
+    }
+    const adminOptionsResponse = await authenticationOptionsRoute.POST(post("/api/auth/authentication/options", {}));
+    const adminOptions = await adminOptionsResponse.json() as AuthenticationOptions;
+    const denied = await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", { challengeId: adminOptions.challengeId, response: authenticationResponse(devKey!, adminOptions.options.challenge) }, cookiePair(adminOptionsResponse, "challenge")));
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.getSetCookie().length, 0);
+  });
+
+  await t.test("an admin may use the ordinary app with an actual app RP passkey but management still requires its host", async () => {
+    const created = await invitationsRoute.POST(post("/api/admin/access/invitations", { name: "App Admin", email: "app-admin@example.test", role: "admin", csrf: ownerCsrf }, ownerCookie));
+    assert.equal(created.status, 200);
+    const issued = await created.json();
+    const invitationURL = new URL(issued.invitationURL);
+    assert.equal(invitationURL.origin, origin);
+    const token = new URLSearchParams(invitationURL.hash.slice(1)).get("token");
+    const optionsResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }, "", appHeaders));
+    assert.equal(optionsResponse.status, 200);
+    const options = await optionsResponse.json() as RegistrationOptions;
+    assert.equal(options.options.rp.id, appHostname);
+    const key = testKey(options.options.user.id);
+    const binding = cookiePair(optionsResponse, "challenge");
+    const registered = await registrationVerifyRoute.POST(post("/api/auth/registration/verify", { challengeId: options.challengeId, response: registrationResponse(key, options.options.challenge, appOrigin) }, binding, appHeaders));
+    assert.equal(registered.status, 200);
+    const appCookie = cookiePair(registered, "session");
+    assert.equal((await auth.readRequestSession(get("/", appCookie, appHeaders)))?.role, "admin");
+    assert.equal((await usersRoute.GET(get("/api/admin/access/users", appCookie, appHeaders))).status, 403);
+    const adminOptionsResponse = await authenticationOptionsRoute.POST(post("/api/auth/authentication/options", {}));
+    const adminOptions = await adminOptionsResponse.json() as AuthenticationOptions;
+    const wrongRp = await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", { challengeId: adminOptions.challengeId, response: authenticationResponse(key, adminOptions.options.challenge, origin, 0x1d, 0, appHostname) }, cookiePair(adminOptionsResponse, "challenge")));
+    assert.equal(wrongRp.status, 400);
+    const session = await (await sessionRoute.GET(get("/api/auth/session", appCookie, appHeaders))).json();
+    assert.equal((await logoutRoute.POST(post("/api/auth/logout", { csrf: "wrong" }, appCookie, appHeaders))).status, 403);
+    const form = new Request("http://127.0.0.1:18080/api/auth/logout", { method: "POST", headers: { ...appHeaders, cookie: appCookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf: session.identity.csrf }) });
+    const loggedOut = await logoutRoute.POST(form);
+    assert.equal(loggedOut.status, 303);
+    assert.equal(loggedOut.headers.get("location"), `${appOrigin}/login`);
+    assert.equal(loggedOut.headers.getSetCookie().filter(cookie => cookie.includes("Max-Age=0")).length, 2);
+    assert.equal((await sessionRoute.GET(get("/api/auth/session", appCookie, appHeaders))).status, 401);
+    assert.equal((await auth.readRequestSession(get("/", ownerCookie)))?.role, "admin");
+  });
+
   await t.test("profile and own passkey APIs work; adding a key needs its original session and revocation invalidates only that identity", async () => {
-    const profile = await profileRoute.POST(post("/api/account/profile", { name: "Developer Updated", email: "updated-dev@example.test", csrf: devCsrf, userId: "owner-existing-actor", role: "admin" }, devCookie));
+    assert.equal((await profileRoute.POST(post("/api/account/profile", { name: "Denied", email: "denied@example.test", csrf: "wrong" }, devCookie, appHeaders))).status, 403);
+    assert.equal((await profileRoute.POST(post("/api/account/profile", { name: "Denied", email: "denied@example.test", csrf: devCsrf }, devCookie, { ...appHeaders, origin }))).status, 403);
+    const profile = await profileRoute.POST(post("/api/account/profile", { name: "Developer Updated", email: "updated-dev@example.test", csrf: devCsrf, userId: "owner-existing-actor", role: "admin" }, devCookie, appHeaders));
     assert.equal(profile.status, 200);
-    const identity = await auth.readRequestSession(get("/", devCookie));
+    const identity = await auth.readRequestSession(get("/", devCookie, appHeaders));
     assert.equal(identity?.name, "Developer Updated");
     assert.equal(identity?.role, "analyst");
     assert.equal(identity?.id, devId);
-    const listed = await passkeysRoute.GET(get("/api/account/passkeys", devCookie));
+    const listed = await passkeysRoute.GET(get("/api/account/passkeys", devCookie, appHeaders));
     assert.equal(listed.status, 200);
     assert.equal((await listed.json()).credentials[0].id, devKey!.id);
-    const optionsResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { csrf: devCsrf }, `${devBinding}; ${devCookie}`));
+    const optionsResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { csrf: devCsrf }, `${devBinding}; ${devCookie}`, appHeaders));
     assert.equal(optionsResponse.status, 200);
     const options = await optionsResponse.json() as RegistrationOptions;
     const key = testKey(options.options.user.id);
-    const body = { challengeId: options.challengeId, response: registrationResponse(key, options.options.challenge), label: "Second developer key", userId: "owner-existing-actor" };
-    assert.equal((await registrationVerifyRoute.POST(post("/api/auth/registration/verify", body, devBinding))).status, 401);
-    const registered = await registrationVerifyRoute.POST(post("/api/auth/registration/verify", body, `${devBinding}; ${devCookie}`));
+    const body = { challengeId: options.challengeId, response: registrationResponse(key, options.options.challenge, appOrigin), label: "Second developer key", userId: "owner-existing-actor" };
+    assert.equal((await registrationVerifyRoute.POST(post("/api/auth/registration/verify", body, devBinding, appHeaders))).status, 401);
+    const registered = await registrationVerifyRoute.POST(post("/api/auth/registration/verify", body, `${devBinding}; ${devCookie}`, appHeaders));
     assert.equal(registered.status, 200);
-    assert.equal(await auth.readRequestSession(get("/", devCookie)), null);
+    assert.equal(await auth.readRequestSession(get("/", devCookie, appHeaders)), null);
     devCookie = cookiePair(registered, "session");
-    devCsrf = (await (await sessionRoute.GET(get("/api/auth/session", devCookie))).json()).identity.csrf;
-    assert.equal((await revokePasskeyRoute.POST(post("/api/account/passkeys/revoke", { credentialId: ownerKey!.id, csrf: devCsrf }, devCookie))).status, 404);
+    devCsrf = (await (await sessionRoute.GET(get("/api/auth/session", devCookie, appHeaders))).json()).identity.csrf;
+    assert.equal((await revokePasskeyRoute.POST(post("/api/account/passkeys/revoke", { credentialId: ownerKey!.id, csrf: devCsrf }, devCookie, appHeaders))).status, 404);
     assert.equal((await revokePasskeyRoute.POST(post("/api/account/passkeys/revoke", { credentialId: ownerKey!.id, csrf: ownerCsrf }, ownerCookie))).status, 409);
-    assert.equal((await revokePasskeyRoute.POST(post("/api/account/passkeys/revoke", { credentialId: key.id, csrf: devCsrf }, devCookie))).status, 200);
-    assert.equal((await sessionRoute.GET(get("/api/auth/session", devCookie))).status, 401);
+    assert.equal((await revokePasskeyRoute.POST(post("/api/account/passkeys/revoke", { credentialId: key.id, csrf: devCsrf }, devCookie, appHeaders))).status, 200);
+    assert.equal((await sessionRoute.GET(get("/api/auth/session", devCookie, appHeaders))).status, 401);
     assert.equal((await auth.readRequestSession(get("/", ownerCookie)))?.role, "admin");
     assert.equal((await revokeUserRoute.POST(post("/api/admin/access/users/revoke", { userId: devId, csrf: ownerCsrf }, ownerCookie))).status, 200);
     assert.notEqual(withInternalStore(store => store.getUser(devId))?.disabledAt, null);
@@ -306,7 +415,7 @@ test("private auth executes real registration/login, atomic invitations, managem
     const issued = await created.json();
     assert.equal((await revokeInvitationRoute.POST(post("/api/admin/access/invitations/revoke", { invitationId: issued.invitation.id, csrf: ownerCsrf }, ownerCookie))).status, 200);
     const token = new URLSearchParams(new URL(issued.invitationURL).hash.slice(1)).get("token");
-    assert.equal((await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }))).status, 400);
+    assert.equal((await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }, "", appHeaders))).status, 400);
     const badLogout = await logoutRoute.POST(post("/api/auth/logout", { csrf: "wrong" }, ownerCookie));
     assert.equal(badLogout.status, 403);
     const form = new Request(`http://127.0.0.1:18080/api/auth/logout`, { method: "POST", headers: { host: hostname, origin, cookie: ownerCookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf: ownerCsrf }) });
@@ -321,13 +430,17 @@ test("private auth executes real registration/login, atomic invitations, managem
     assert.deepEqual(await jsonLogout.json(), { ok: true });
     const secure = process.env.ADMIN_ORIGIN;
     const entry = process.env.APP_ORIGIN;
-    process.env.ADMIN_ORIGIN = "http://ozek.localhost:3300";
-    process.env.APP_ORIGIN = "http://127.0.0.1:3300";
+    process.env.ADMIN_ORIGIN = origin;
+    process.env.APP_ORIGIN = "http://localhost:3300";
     try {
       const response = auth.authJson({ ok: true });
-      auth.setAuthCookie(response, "session", randomBytes(32).toString("base64url"));
+      auth.setAuthCookie(post("/", {}, "", { host: "localhost:3300", origin: "http://localhost:3300" }), response, "session", randomBytes(32).toString("base64url"));
       assert.match(response.headers.getSetCookie()[0]!, /^saq_session=/u);
       assert.doesNotMatch(response.headers.getSetCookie()[0]!, /; Secure|Domain=|Max-Age=|Expires=/iu);
+      const adminResponse = auth.authJson({ ok: true });
+      auth.setAuthCookie(post("/", {}), adminResponse, "session", randomBytes(32).toString("base64url"));
+      assert.match(adminResponse.headers.getSetCookie()[0]!, /^__Host-saq_session=.*; Secure$/u);
+      assert.doesNotMatch(adminResponse.headers.getSetCookie()[0]!, /Domain=|Max-Age=|Expires=/iu);
     } finally { process.env.ADMIN_ORIGIN = secure; process.env.APP_ORIGIN = entry; }
   });
 
@@ -335,7 +448,9 @@ test("private auth executes real registration/login, atomic invitations, managem
     const developerOutput = join(directory, "operator-developer.txt");
     const developerResult = await runCli(["invite", "--id", "operator-developer", "--name", "CLI Developer", "--email", "cli-dev@example.test", "--output", developerOutput]);
     assert.equal(developerResult.code, 0, developerResult.stderr);
-    const developerToken = new URLSearchParams(new URL(readFileSync(developerOutput, "utf8").trim()).hash.slice(1)).get("token")!;
+    const developerURL = new URL(readFileSync(developerOutput, "utf8").trim());
+    assert.equal(developerURL.origin, appOrigin);
+    const developerToken = new URLSearchParams(developerURL.hash.slice(1)).get("token")!;
     assert.equal(`${developerResult.stdout}${developerResult.stderr}`.includes(developerToken), false);
     assert.equal(statSync(developerOutput).mode & 0o777, 0o600);
     assert.equal(withInternalStore(store => store.invitationByToken(hashAccessToken(developerToken))).role, "analyst");
@@ -344,7 +459,9 @@ test("private auth executes real registration/login, atomic invitations, managem
     assert.equal(result.code, 0, result.stderr);
     assert.equal(withInternalStore(store => store.listCredentials("owner-existing-actor")).length, 0);
     assert.equal(withInternalStore(store => store.getCredential(ownerKey!.id))?.revokedAt === null, false);
-    const token = new URLSearchParams(new URL(readFileSync(recoveryOutput, "utf8").trim()).hash.slice(1)).get("token")!;
+    const recoveryURL = new URL(readFileSync(recoveryOutput, "utf8").trim());
+    assert.equal(recoveryURL.origin, origin);
+    const token = new URLSearchParams(recoveryURL.hash.slice(1)).get("token")!;
     assert.equal(`${result.stdout}${result.stderr}`.includes(token), false);
     assert.equal(statSync(recoveryOutput).mode & 0o777, 0o600);
     const optionsResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }));
