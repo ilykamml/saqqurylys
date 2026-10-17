@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import dns from "node:dns/promises";
 import { EventEmitter } from "node:events";
+import http from "node:http";
+import net from "node:net";
+import { Duplex } from "node:stream";
 import { syncBuiltinESMExports } from "node:module";
 import timers from "node:timers/promises";
 import { chromium, type Browser } from "playwright";
@@ -545,18 +548,24 @@ test("localized and non-ad empty-state markers finish a capture without waiting 
 
 interface NativeGoogleReply {
   status?: number; body?: string | Buffer; contentType?: string; headers?: Record<string, string>;
-  peer?: string | null; peerPort?: number; peerAfterFulfill?: boolean; hang?: boolean; additionalTarget?: boolean; onRead?: () => void;
+  peer?: string | null; peerPort?: number; hang?: boolean; additionalTarget?: boolean; onRead?: () => void;
+  connectError?: boolean; connectHang?: boolean; proxyTarget?: string;
+  restart?: boolean; requestBody?: string;
 }
 let nativeTestClock = Date.now();
 
-/** Fake only Chromium's network boundary; the real native admission, streamed reader and Google consumer run unchanged. */
+/** Fake Chromium and TCP boundaries; real CONNECT admission, peer checks, streamed reader and consumer run unchanged. */
 function nativeGoogleFixture(t: TestContext, reply: (url: URL) => NativeGoogleReply = () => ({}),
   answers: (call: number) => { address: string; family: number }[] = () => [{ address: "8.8.8.8", family: 4 }], clockStep = 5000) {
   const launches: unknown[] = [];
   const continued: { url: string; headers: { name: string; value: string }[]; at: number }[] = [];
   const fulfilled: { url: string; headers: { name: string; value: string }[]; body: string }[] = [];
   const closedTargets: string[] = [];
-  let dnsCalls = 0, streamReads = 0, streamCloses = 0, browserCloses = 0;
+  const proxyServers: http.Server[] = [], proxySockets: Duplex[] = [], sourceSockets: Duplex[] = [];
+  const proxyBinds: { host: string; port: number }[] = [], sourceTargets: net.NetConnectOpts[] = [];
+  const tunnelEvents: { kind: "connect" | "to-browser" | "to-source"; data?: Buffer }[] = [];
+  let activeReply: NativeGoogleReply = {};
+  let dnsCalls = 0, streamReads = 0, streamCloses = 0, browserCloses = 0, proxyCloses = 0;
   const streamReadSizes: number[] = [], delays: number[] = [];
   const lookup = t.mock.method(dns, "lookup", async () => answers(++dnsCalls));
   const forbidUndici = t.mock.method(SafeHttpClient.prototype, "request", async () => { throw new Error("Native Google must not fall back to an unconfigured Node request"); });
@@ -564,20 +573,40 @@ function nativeGoogleFixture(t: TestContext, reply: (url: URL) => NativeGoogleRe
   const timer = t.mock.method(timers, "setTimeout", async (ms: number = 1, value?: unknown, options: { signal?: AbortSignal } = {}) => {
     options.signal?.throwIfAborted(); delays.push(ms); nativeTestClock += ms; return value;
   });
+  const server = t.mock.method(http, "createServer", (_options: http.ServerOptions) => {
+    const value = Object.assign(new EventEmitter(), {
+      listen(options: { host: string; port: number }, ready: () => void) { proxyBinds.push(options); queueMicrotask(ready); return value; },
+      address() { return { address: "127.0.0.1", family: "IPv4", port: 43117 + proxyServers.length }; },
+      close(done: () => void) { proxyCloses += 1; queueMicrotask(done); return value; },
+    }) as unknown as http.Server;
+    proxyServers.push(value);
+    return value;
+  });
+  const sourceConnect = t.mock.method(net, "connect", (options: net.NetConnectOpts) => {
+    sourceTargets.push(options);
+    const response = activeReply;
+    const socket = Object.assign(new Duplex({
+      read() {},
+      write(chunk: Buffer, _encoding, done) { tunnelEvents.push({ kind: "to-source", data: Buffer.from(chunk) }); done(); },
+    }), { remoteAddress: response.peer === null ? undefined : response.peer ?? "8.8.8.8", remotePort: response.peerPort ?? 443 });
+    sourceSockets.push(socket);
+    if (!response.connectHang) queueMicrotask(() => {
+      if (response.connectError) socket.destroy(new Error("Fixture upstream TCP rejected"));
+      else { tunnelEvents.push({ kind: "connect" }); socket.emit("connect"); }
+    });
+    return socket as unknown as net.Socket;
+  });
   syncBuiltinESMExports();
-  const launch = t.mock.method(chromium, "launch", async options => {
+  const launch = t.mock.method(chromium, "launch", async (options: Parameters<typeof chromium.launch>[0]) => {
     launches.push(options);
+    const proxy = proxyServers.at(-1)!;
     const frame = `native-frame-${launches.length}`, target = `native-page-${launches.length}`, tab = `native-tab-${launches.length}`, contextId = `native-context-${launches.length}`;
     let closed = false, sequence = 0;
     const states = new Map<string, { id: string; url: string; method: string; body?: string; headers: Record<string, string>;
       reply: NativeGoogleReply; bytes: Buffer; offset: number; command: ReturnType<typeof Promise.withResolvers<null>> }>();
-    const peer = (state: ReturnType<typeof states.get>) => {
-      if (state) pageSession.emit("Network.responseReceived", { requestId: state.id, response: {
-        remoteIPAddress: state.reply.peer === null ? undefined : state.reply.peer ?? "8.8.8.8", remotePort: state.reply.peerPort ?? 443 } });
-    };
     const event = (state: NonNullable<ReturnType<typeof states.get>>) => ({ requestId: state.id, networkId: state.id, frameId: frame,
       resourceType: state.method === "GET" ? "Document" : "Fetch", request: { url: state.url, method: state.method, headers: state.headers,
-        ...(state.body !== undefined ? { postData: state.body, hasPostData: true } : {}) } });
+        ...(state.body !== undefined ? { postData: state.reply.requestBody ?? state.body, hasPostData: true } : {}) } });
     const session = () => Object.assign(new EventEmitter(), { async send(method: string, input: Record<string, unknown> = {}): Promise<any> {
       if (method === "Target.getTargetInfo") return { targetInfo: { targetId: target, type: "page", browserContextId: contextId } };
       if (method === "Target.getTargets") return { targetInfos: [{ targetId: target, type: "page", browserContextId: contextId },
@@ -589,9 +618,29 @@ function nativeGoogleFixture(t: TestContext, reply: (url: URL) => NativeGoogleRe
       if (method === "Fetch.continueRequest") {
         const state = states.get(String(input.requestId))!;
         continued.push({ url: state.url, headers: input.headers as { name: string; value: string }[], at: Date.now() });
+        const ready = Promise.withResolvers<void>();
+        const client = new Duplex({
+          read() {},
+          write(chunk: Buffer, _encoding, done) {
+            tunnelEvents.push({ kind: "to-browser", data: Buffer.from(chunk) });
+            if (chunk.toString().startsWith("HTTP/1.1 200")) ready.resolve();
+            done();
+          },
+        });
+        proxySockets.push(client);
+        client.once("close", () => state.command.reject(new Error("Fixture native tunnel closed")));
+        activeReply = state.reply;
+        proxy.emit("connection", client);
+        proxy.emit("connect", { url: state.reply.proxyTarget ?? "adstransparency.google.com:443" }, client, Buffer.from("fixture-native-TLS-prefix"));
         if (state.reply.additionalTarget) browserSession.emit("Target.attachedToTarget", { targetInfo: { targetId: "unapproved-worker", type: "service_worker" } });
-        if (!state.reply.hang) queueMicrotask(() => {
-          if (!state.reply.peerAfterFulfill) peer(state);
+        void ready.promise.then(() => {
+          if (closed || state.reply.hang) return;
+          if (state.reply.restart) {
+            const restarted = event(state);
+            pageSession.emit("Fetch.requestPaused", { ...restarted, requestId: `${state.id}-restart`,
+              request: { ...restarted.request, headers: { ...state.headers, "sec-ch-ua-arch": "x86" } } });
+            return;
+          }
           pageSession.emit("Fetch.requestPaused", { ...event(state), responseStatusCode: state.reply.status ?? 200,
             responseHeaders: Object.entries({ "content-type": state.reply.contentType ?? (state.method === "GET" ? "text/html" : "application/json"), ...state.reply.headers })
               .map(([name, value]) => ({ name, value })) });
@@ -609,7 +658,8 @@ function nativeGoogleFixture(t: TestContext, reply: (url: URL) => NativeGoogleRe
         const state = states.get(String(input.requestId))!;
         fulfilled.push({ url: state.url, headers: input.responseHeaders as { name: string; value: string }[], body: String(input.body) });
         state.command.resolve(null);
-        if (state.reply.peerAfterFulfill) queueMicrotask(() => peer(state));
+        queueMicrotask(() => pageSession.emit("Network.responseReceived", { requestId: state.id,
+          response: { remoteIPAddress: "", remotePort: 0, connectionId: 0 } }));
       } else if (method === "Fetch.failRequest") states.get(String(input.requestId))?.command.reject(new Error("net::ERR_BLOCKED_BY_CLIENT"));
       return {};
     } });
@@ -629,9 +679,13 @@ function nativeGoogleFixture(t: TestContext, reply: (url: URL) => NativeGoogleRe
     return { async newContext() { return context; }, async newBrowserCDPSession() { return browserSession; },
       async close() { browserCloses += 1; await context.close(); } } as unknown as Browser;
   });
-  t.after(() => { launch.mock.restore(); clock.mock.restore(); timer.mock.restore(); forbidUndici.mock.restore(); lookup.mock.restore(); syncBuiltinESMExports(); });
-  return { launches, continued, fulfilled, closedTargets, streamReadSizes, delays, get dnsCalls() { return dnsCalls; },
-    get streamReads() { return streamReads; }, get streamCloses() { return streamCloses; }, get browserCloses() { return browserCloses; } };
+  t.after(() => {
+    launch.mock.restore(); sourceConnect.mock.restore(); server.mock.restore(); clock.mock.restore(); timer.mock.restore();
+    forbidUndici.mock.restore(); lookup.mock.restore(); syncBuiltinESMExports();
+  });
+  return { launches, continued, fulfilled, closedTargets, streamReadSizes, delays, proxyServers, proxySockets, sourceSockets, proxyBinds, sourceTargets, tunnelEvents,
+    get dnsCalls() { return dnsCalls; }, get streamReads() { return streamReads; }, get streamCloses() { return streamCloses; },
+    get browserCloses() { return browserCloses; }, get proxyCloses() { return proxyCloses; } };
 }
 
 const nativeRoot = "https://adstransparency.google.com/?region=KZ";
@@ -639,9 +693,9 @@ const nativeRpc = "https://adstransparency.google.com/anji/_/rpc/SearchService/S
 const nativePost = { method: "POST" as const, body: "f.req=%7B%221%22%3A%22ordinary-name%22%7D", headers: { "content-type": "application/x-www-form-urlencoded" } };
 const nativeBridge = () => createPlaywrightBrowserBridge({ ...bridgeOptions, googleAdsNativeHttp: true });
 
-test("scoped native Google preserves actual response bytes, late peer proof and private source cookies without executing the root", async t => {
+test("scoped native Google verifies TCP before CONNECT or TLS and preserves bytes despite the synthetic empty CDP peer", async t => {
   const original = "<main>Public shell</main><script>fetch('/must-not-execute')</script>";
-  const fixture = nativeGoogleFixture(t, url => ({ body: url.pathname === "/" ? original : '{"1":[]}', peerAfterFulfill: true,
+  const fixture = nativeGoogleFixture(t, url => ({ body: url.pathname === "/" ? original : '{"1":[]}',
     headers: { "set-cookie": "NID=source-owned; Path=/; Secure", "content-encoding": "identity" } }));
   await nativeBridge().withGoogleAdsHttp!({}, async http => {
     const root = await http.request(nativeRoot);
@@ -663,6 +717,21 @@ test("scoped native Google preserves actual response bytes, late peer proof and 
   assert.ok(fixture.browserCloses > 0);
 });
 
+test("native Google denies a browser-internal root restart and changed RPC bytes instead of weakening the exact request guard", async t => {
+  for (const restart of [true, false]) await t.test(restart ? "same-network client-hint restart" : "changed RPC body", async sub => {
+    const fixture = nativeGoogleFixture(sub, url => restart ? { restart: true } : url.pathname === "/" ? {} : { requestBody: "source-changed-body" });
+    await nativeBridge().withGoogleAdsHttp!({}, async http => {
+      if (!restart) assert.equal((await http.request(nativeRoot)).access.status, "available");
+      const failed = await http.request(restart ? nativeRoot : nativeRpc, restart ? {} : nativePost);
+      assert.equal(failed.access.status, "error");
+      assert.equal(failed.document, undefined);
+      assert.deepEqual((await http.request(nativeRpc, nativePost)).access, failed.access);
+    });
+    assert.equal(fixture.continued.length, 1);
+    assert.equal(fixture.fulfilled.length, restart ? 0 : 1);
+  });
+});
+
 test("native Google capability is explicit and startup consumes no root request before the callback", async t => {
   const fixture = nativeGoogleFixture(t);
   assert.equal(createPlaywrightBrowserBridge(bridgeOptions).withGoogleAdsHttp, undefined);
@@ -682,6 +751,7 @@ test("native Google rejects unrelated hosts, paths, methods, imported authentica
     [`${nativeRoot}&extra=${"x".repeat(2048)}`, {}], [nativeRoot, { method: "POST", body: "x" }], [nativeRpc, {}],
     [nativeRoot, { authentication: { origin: "https://adstransparency.google.com", headers: { authorization: "must-not-import" } } }],
     [nativeRoot, { browser: { origin: "https://adstransparency.google.com", cookie: "must-not-import=yes" } }],
+    [nativeRoot, { browser: { origin: "https://adstransparency.google.com", cookie: "" } }],
     [nativeRoot, { headers: { "user-agent": "must-not-spoof" } }],
     [nativeRpc, { ...nativePost, body: "x".repeat(64 * 1024 + 1) }],
   ];
@@ -707,15 +777,45 @@ test("native Google rejects mixed public/private DNS and a private rebinding bef
   });
 });
 
-test("native Google refuses absent, private and mismatched peers even after receiving a valid body", async t => {
+test("native Google refuses absent, private and mismatched TCP peers before CONNECT 200 or TLS forwarding", async t => {
   for (const reply of [{ peer: null }, { peer: "127.0.0.1" }, { peer: "8.8.4.4" }, { peer: "8.8.8.8", peerPort: 80 }]) await t.test(JSON.stringify(reply), async sub => {
-    const fixture = nativeGoogleFixture(sub, () => ({ ...reply, peerAfterFulfill: true }));
+    const fixture = nativeGoogleFixture(sub, () => reply);
     const result = await nativeBridge().withGoogleAdsHttp!({}, http => http.request(nativeRoot, { limits: { timeoutMs: 1000 } }));
     assert.equal(result.access.status, "error");
     assert.equal(result.document, undefined);
     assert.match(result.access.message, /peer/);
     assert.ok(fixture.browserCloses > 0);
   });
+});
+
+test("native Google pins an approved answer among all public DNS answers and rechecks every later RPC", async t => {
+  const fixture = nativeGoogleFixture(t, undefined, call => call <= 2 ?
+    [{ address: "2606:4700:4700::1111", family: 6 }, { address: "8.8.8.8", family: 4 }] :
+    [{ address: "8.8.8.8", family: 4 }, { address: "10.0.0.1", family: 4 }]);
+  await nativeBridge().withGoogleAdsHttp!({}, async http => {
+    assert.equal((await http.request(nativeRoot)).access.status, "available");
+    const denied = await http.request(nativeRpc, nativePost);
+    assert.equal(denied.access.status, "error");
+    assert.equal(denied.document, undefined);
+  });
+  assert.equal(fixture.dnsCalls, 3);
+  assert.equal(fixture.continued.length, 1);
+  const launch = fixture.launches[0] as { args: string[] };
+  assert.ok(launch.args.includes("--host-resolver-rules=MAP adstransparency.google.com 8.8.8.8,MAP * ~NOTFOUND"));
+});
+
+test("native Google keeps the default 2048 URL limit, honors a larger caller limit and never exceeds 4096", async t => {
+  const fixture = nativeGoogleFixture(t);
+  // The encoded domain filter remains query data; only the fixed Google hostname is resolved.
+  const longer = `${nativeRoot}&domain=${"%61".repeat(700)}.example`;
+  const excessive = `${nativeRoot}&domain=${"%61".repeat(1400)}.example`;
+  assert.ok(longer.length > 2048 && longer.length < 4096);
+  assert.ok(excessive.length > 4096);
+  assert.equal((await nativeBridge().withGoogleAdsHttp!({}, http => http.request(longer))).access.status, "error");
+  assert.equal((await nativeBridge().withGoogleAdsHttp!({}, http => http.request(longer, { limits: { maxUrlLength: 4096 } }))).access.status, "available");
+  assert.equal((await nativeBridge().withGoogleAdsHttp!({}, http => http.request(excessive, { limits: { maxUrlLength: 8192 } }))).access.status, "error");
+  assert.equal(fixture.continued.length, 1);
+  assert.equal(fixture.launches.length, 1);
 });
 
 test("native Google stops response headers, compressed bodies and incorrect MIME before reading the stream", async t => {
@@ -741,6 +841,17 @@ test("native Google enforces per-response streaming bytes and the session's comb
     assert.equal(result.document, undefined);
     assert.equal(fixture.streamCloses, 1);
     assert.equal(fixture.fulfilled.length, 0);
+  });
+  await t.test("a larger caller allowance cannot exceed the native 8 MiB response cap", async sub => {
+    const fixture = nativeGoogleFixture(sub, url => url.pathname === "/" ? {} : { body: Buffer.alloc(8 * 1024 * 1024 + 1, 32) });
+    await nativeBridge().withGoogleAdsHttp!({}, async http => {
+      assert.equal((await http.request(nativeRoot)).access.status, "available");
+      const result = await http.request(nativeRpc, { ...nativePost, limits: { maxBytes: 32 * 1024 * 1024 } });
+      assert.equal(result.access.status, "error");
+      assert.equal(result.document, undefined);
+    });
+    assert.equal(fixture.streamCloses, 2);
+    assert.equal(fixture.fulfilled.length, 1);
   });
   await t.test("the fourth 8 MiB RPC does not borrow the root allowance", async sub => {
     const large = Buffer.alloc(8 * 1024 * 1024, 32);
@@ -871,16 +982,22 @@ test("native Google cancellation during a body read closes the stream and never 
   for (const scope of ["request", "session"] as const) await t.test(scope, async sub => {
     const controller = new AbortController();
     const fixture = nativeGoogleFixture(sub, () => ({ onRead: () => controller.abort(new Error("Fixture native cancellation")) }));
-    const operation = nativeBridge().withGoogleAdsHttp!(scope === "session" ? { signal: controller.signal } : {}, http =>
-      http.request(nativeRoot, scope === "request" ? { signal: controller.signal } : {}));
+    let scoped: HttpClient | undefined;
+    const operation = nativeBridge().withGoogleAdsHttp!(scope === "session" ? { signal: controller.signal } : {}, http => {
+      scoped = http;
+      return http.request(nativeRoot, scope === "request" ? { signal: controller.signal } : {});
+    });
     if (scope === "session") await assert.rejects(operation, error => error === controller.signal.reason);
     else {
       const result = await operation;
       assert.equal(result.access.status, "unavailable");
       assert.equal(result.document, undefined);
+      assert.ok(result.access.message.includes(controller.signal.reason.message), "Cancellation keeps its primary cause, not a CDP teardown failure");
+      assert.deepEqual((await scoped!.request(nativeRpc, nativePost)).access, result.access, "The stopped scope retains its cancellation instead of retrying");
     }
     assert.equal(fixture.streamCloses, 1);
     assert.equal(fixture.fulfilled.length, 0);
+    assert.equal(fixture.continued.length, 1);
     assert.ok(fixture.browserCloses > 0);
   });
 });

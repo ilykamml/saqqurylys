@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import pg from 'pg';
 import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
-import type { HttpRequestOptions, NormalizedSourceRecord, SourceImageCandidate } from '../../../packages/connectors/src/types.js';
+import type { DocumentExtraction, HttpRequestOptions, NormalizedSourceRecord, SourceImageCandidate } from '../../../packages/connectors/src/types.js';
 import { SafeHttpClient } from '../../../packages/connectors/src/http.js';
 import { contentHashes } from '../../../packages/connectors/src/hash.js';
 import { extractAdvertisementImageCandidates } from '../../../packages/connectors/src/image-candidates.js';
@@ -20,6 +20,7 @@ import { createSources } from '../../../packages/domain/src/sources.js';
 import type { DurableJob } from '../../../packages/domain/src/index.js';
 import { createInternalAuthFixture } from '../../../packages/db/src/test-support/internal-auth-fixture.js';
 import type { ImageReviewResult, ImageReviewVerdict } from '../../analysis/src/image-review-contracts.js';
+import type { OcrEngine } from '../../analysis/src/ocr.js';
 
 interface PersistedFixtureImage extends CanonicalImageResult { origins: ImageOrigin[] }
 
@@ -602,23 +603,24 @@ test('image lifecycle preserves origins, verifies transformations before another
           state.sources.push(source);
           for (const region of state.regions) if (region.id === 'oskemen' || region.id === 'east-kazakhstan') region.publicEnabled = true;
         },{ forceDatabase: true });
-        const imageUrl = (id: string) => `https://scontent.example.fbcdn.net/v/t39.35426-6/${id}_456_789_n.jpg?oh=synthetic`;
-        const capture = async (id: string,nonce: string,legacy = false,textSuffix = '') => {
+        const imageUrl = (id: string,signature = 'synthetic') => `https://scontent.example.fbcdn.net/v/t39.35426-6/${id}_456_789_n.jpg?oh=${signature}`;
+        const capture = async (id: string,nonce: string,legacy = false,textSuffix = '',signature = 'synthetic') => {
           const url = `https://www.facebook.com/ads/library/?id=${id}&country=KZ`;
           const text = `${nativeProject.project!.name}, Оскемен. Synthetic public advertisement.${textSuffix}`;
-          const html = `<html><body><div data-saq-advertisement-id="${id}" data-capture="${nonce}">Library ID: ${id}<div data-testid="ad-library-dynamic-content-container"><p>${text}</p><img src="${imageUrl(id)}"></div></div></body></html>`;
+          const html = `<html><body><div data-saq-advertisement-id="${id}" data-capture="${nonce}">Library ID: ${id}<div data-testid="ad-library-dynamic-content-container"><p>${text}</p><img src="${imageUrl(id,signature)}"></div></div></body></html>`;
           const ad = { id,url,text,creativeText: text,advertiserId: 'synthetic-advertiser',destinationUrls: [],provenance: { sourceUrl: url,locator: `html:library-id:${id}`,quote: text } };
           const candidates = extractAdvertisementImageCandidates(html,url,ad).map(candidate => legacy
             ? { ...candidate,provenance: { ...candidate.provenance,locator: candidate.provenance.locator.replace(/:native-creative:capture-sha256:[a-f0-9]{64}/u,'') } }
             : candidate);
           assert.equal(candidates.length,1);
-          const identities = [advertisementCreativeImageIdentity('meta-ads',imageUrl(id))];
+          const identities = [advertisementCreativeImageIdentity('meta-ads',imageUrl(id,signature))];
           const normalized: NormalizedSourceRecord = { sourceId: 'meta-ads',externalId: id,url,title: 'Synthetic native creative',kind: 'advertisement',
             fetchedAt: new Date().toISOString(),...contentHashes(Buffer.from(html),legacy ? { id,text } : { id,text,creativeImageIdentities: identities }),parserVersion: legacy ? 'advertising-6' : 'advertising-7',
             text,pages: [{ number: 1,text,fragments: [{ text,start: 0,end: text.length,locator: ad.provenance.locator }] }],
             extractionStatus: 'ready',dates: [],participants: [],geometries: [],provenance: [ad.provenance],warnings: [],imageCandidates: candidates,
             identity: { status: 'matched',subject: { type: 'project',id: adProjectId },method: 'programmatic',evidence: [ad.provenance],reasons: [] },
             metadata: { id,...(legacy ? {} : { creativeImageIdentities: identities }),creativeImageStatus: 'source_candidates',transport: 'browser',verifiedFilters: { country: 'KZ' },
+              target: {projectId:adProjectId,projectName:nativeProject.project!.name,city:'Оскемен'},
               aiUsePermitted: true,publicDisplayPermitted: false } };
           const saved = await ingestSourceRecord({ normalized,regionId: 'oskemen',
             target: { projectId: adProjectId,projectName: nativeProject.project!.name,city: 'Оскемен' },
@@ -786,6 +788,302 @@ test('image lifecycle preserves origins, verifies transformations before another
               await mutateState(state => {
                 const source = state.sources.find(source => source.id === 'meta-ads')!;source.config.aiUse = true;delete source.config.publicImages;
               },{ scope: { sourceIds: ['meta-ads'] } });
+            }
+          });
+          await t.test('ordinary cached native images ingest the recorded actual OCR as a private reading and an exact bounded R2 report, with live revocation and historical allowances',async () => {
+            // Dynamic imports preserve this test's isolated DB/storage module-loading boundary.
+            const { NativeAdImageOcrEngine } = await import('../../analysis/src/ocr.js');
+            const { getAdapter } = await import('../../../packages/connectors/src/index.js');
+            const { collectOnce } = await import('./worker.js');
+            const { saveMaterialExtraction } = await import('../../../packages/db/src/ingest.js');
+            const { analysisRepository } = await import('../../../packages/db/src/analysis-repository.js');
+            const { getMaterial,getReport } = await import('../../../packages/db/src/service.js');
+            const { readJob,readMaterial } = await import('../../../packages/db/src/reads.js');
+            const { processAnalysisJob } = await import('../../analysis/src/pipeline.js');
+            const { recordedResult,recoveryLimits } = await import('../../../packages/db/src/test-support/recovery-fixture.js');
+            const { RULES_VERSION,ANALYSIS_VERSION } = await import('../../../packages/analysis-contracts/src/types.js');
+            const { readNativeAdImageOcrContexts,nativeAdImageOcrReadings } = await import('../../../packages/db/src/image-repository.js');
+            const { enqueueNativeAdImageOcr } = await import('./images.js');
+            const sourceBefore=(await getPool().query("SELECT payload FROM sources WHERE id='meta-ads'")).rows[0]!.payload;
+            await mutateState(state=>{
+              const source=state.sources.find(source=>source.id==='meta-ads')!;
+              source.config.publicQuotations=true;source.config.aiUse=true;delete source.config.publicImages;
+            },{scope:{sourceIds:['meta-ads']}});
+            // Exact unmodified 84-character transcription from the blind 2026-10-17 receipt.
+            // Transport uses a generated JPEG; this is a regression fixture, not live-image/model acceptance.
+            const text='TŪMAR\ngroup\nКВАРТИРА\nС ВИДОМ ★ БИЗНЕС\nКЛАСС\nНА ГОРОД\nс первоначальным\nвзносом от 30%';
+            assert.equal(text.length,84);
+            assert.equal(createHash('sha256').update(text).digest('hex'),'2e43b162bc4823b26668f20fc7302c1eef53e864b4955c3ab1f3ca6bba9e38ec');
+            const quote=text.slice(53,84);
+            const bounds:[number,number,number,number][]=[
+              [37,51,99,66],[81,65,101,71],[38,133,208,160],[38,163,281,190],
+              [225,178,278,193],[38,192,198,220],[38,233,170,246],[38,250,152,263],
+            ];
+            let offset=0;
+            const fragments=text.split('\n').map((line,index)=>{
+              const start=offset;offset+=line.length+1;
+              return {text:line,start,end:start+line.length,bounds:bounds[index]!};
+            });
+            const fixture=await capture('123466','cached-before-image-ocr');
+            const binary=images.beautiful!;
+            const sha=createHash('sha256').update(binary).digest('hex');
+            const image=await saveCanonicalImage({bytes:binary,mediaType:'image/jpeg',originIds:fixture.origins.map(origin=>origin.id),anonymous:true,deduplication:'exact-sha256'});
+            await finish(fixture,image.asset.id,sha,true);
+            await setImageOriginStatus(fixture.job.id,'reviewed');
+            const cachedImageResult={status:'completed',purpose:'advertisement_preview',assetId:image.asset.id,observedSha256:sha,
+              accepted:true,model:IMAGE_REVIEW_MODEL,policyVersion:AD_PREVIEW_POLICY_VERSION};
+            await setJobState(fixture.job.id,{status:'completed',result:cachedImageResult});
+            const original=(await readMaterial(fixture.saved.materialId))!;
+            const historical=structuredClone(original.versions);
+            const extraction:DocumentExtraction={status:'ready',text,pages:[{number:1,width:image.asset.width,height:image.asset.height,text,fragments}],
+              needsOcrPages:[],language:'unknown',parserVersion:'native-ad-image-ocr-1',warnings:[]};
+            let revokeDuringOcr=false;
+            const extract:OcrEngine['extract']=async input=>{
+              assert.equal(createHash('sha256').update(input.bytes).digest('hex'),sha);
+              if(revokeDuringOcr)await mutateState(state=>{state.sources.find(source=>source.id==='google-ads')!.config.publicImages=false;},
+                {scope:{sourceIds:['google-ads']}});
+              return {status:'ready' as const,parserVersion:'native-ad-image-ocr-1',warnings:[],pages:extraction.pages};
+            };
+            const engine=t.mock.method(NativeAdImageOcrEngine.prototype,'extract',extract);
+            const adapter=getAdapter('meta-ads')!;
+            const sourceDocument={url:fixture.normalized.url,requestedUrl:fixture.normalized.url,status:200,headers:{},contentType:'text/html',
+              body:await storage.get(`private/${fixture.normalized.rawHash.slice(0,2)}/${fixture.normalized.rawHash}`),fetchedAt:fixture.normalized.fetchedAt};
+            const sourceRecord={externalId:fixture.normalized.externalId,url:fixture.normalized.url,kind:'advertisement' as const};
+            const accessResult={status:'available' as const,message:'Recorded native refresh, no external request',checkedAt:fixture.normalized.fetchedAt};
+            const discover=t.mock.method(adapter,'discover',async()=>({access:accessResult,records:[sourceRecord]}));
+            const fetchSource=t.mock.method(adapter,'fetch',async()=>({access:accessResult,record:sourceRecord,document:sourceDocument}));
+            const normalize=t.mock.method(adapter,'normalize',async()=>structuredClone(fixture.normalized));
+            const ocrJobs=async(materialId:string)=>(await getPool().query<{payload:DurableJob}>(
+              "SELECT payload FROM jobs WHERE kind='extract' AND payload#>>'{payload,purpose}'='native_ad_image_quotation' AND subject_id=$1 ORDER BY created_at,id",[materialId])).rows.map(row=>row.payload);
+            try{
+              const refreshed=await collectOnce({sourceId:'meta-ads',projectId:adProjectId,limit:1});
+              assert.equal(refreshed.changed,0);assert.equal(refreshed.unchanged,1);
+              const queued=(await ocrJobs(fixture.saved.materialId))[0]!;
+              assert.ok(queued);assert.equal(queued.status,'queued');assert.equal(engine.mock.callCount(),0);
+              assert.equal(await enqueueNativeAdImageOcr(fixture.saved.materialId,fixture.saved.sourceVersionId),0);
+              assert.deepEqual(await collectImageJob(fixture.job),cachedImageResult);
+              assert.equal(transport.mock.callCount(),1,'Refreshing a completed image uses its reviewed bytes without another download');
+              // A wrong observed image is stopped before transcription, not accepted by visual similarity.
+              await mutateState(state=>{state.jobs.find(job=>job.id===queued.id)!.payload.imageId='image-'+'0'.repeat(64);},
+                {scope:{materialIds:[fixture.saved.materialId]}});
+              assert.deepEqual(await runCollectionJob(queued.id),{status:'needs_configuration'});
+              assert.equal(engine.mock.callCount(),0);
+              await mutateState(state=>{state.jobs.find(job=>job.id===queued.id)!.payload.imageId=image.asset.id;},
+                {scope:{materialIds:[fixture.saved.materialId]}});
+              await mutateState(state=>{state.sources.find(source=>source.id==='meta-ads')!.config.publicQuotations=false;},{scope:{sourceIds:['meta-ads']}});
+              assert.deepEqual(await runCollectionJob(queued.id),{status:'needs_configuration'});
+              assert.equal(engine.mock.callCount(),0,'Revoked quotation permission stops before transcription');
+              await mutateState(state=>{state.sources.find(source=>source.id==='meta-ads')!.config.publicQuotations=true;},{scope:{sourceIds:['meta-ads']}});
+              await setJobState(queued.id,{status:'queued'});
+              const saved=await runCollectionJob(queued.id) as {materialVersionId:string;analysisJobId:string|null};
+              assert.equal(engine.mock.callCount(),1);assert.ok(saved.analysisJobId);
+              const internal=(await readMaterial(fixture.saved.materialId))!;
+              assert.deepEqual(internal.versions.slice(0,historical.length),historical);
+              assert.notEqual(saved.materialVersionId,original.currentVersionId);
+              const derived=internal.versions.find(version=>version.id===saved.materialVersionId)!;
+              const reading=nativeAdImageOcrReadings(derived.metadata)[0]!;
+              assert.equal(reading.materialVersionId,derived.id);assert.equal(reading.parentMaterialVersionId,queued.payload.materialVersionId);
+              assert.equal(reading.observedSha256,sha);assert.equal(reading.rawOcrHash,createHash('sha256').update(text).digest('hex'));
+              assert.deepEqual(reading.quote,{policyVersion:'native-ad-image-quotation-1',text:quote,start:53,end:84,bbox:[38,233,170,263]});
+              assert.equal(Buffer.from(await storage.get(reading.storageKey)).toString('utf8'),text);
+              assert.equal(derived.publicStorageKey,null);assert.equal(derived.text.includes(text),false);
+              const publicMaterial=(await getMaterial(internal.id,{versionId:derived.id}))!;
+              const publicVersion=publicMaterial.versions.find(version=>version.id===derived.id)!;
+              assert.ok(publicVersion.fragments.some(fragment=>fragment.text===quote&&fragment.attribution?.title.includes('распознанный')));
+              for(const hidden of [text,'nativeAdImageOcr','rawOcrHash','private/'])assert.equal(JSON.stringify(publicMaterial).includes(hidden),false);
+              assert.equal(await getPublicMaterialFile(internal.id,derived.id),null);
+              assert.equal(JSON.stringify(await readJob(queued.id)).includes(text),false);
+              const subject={type:'material' as const,id:internal.id};
+              const context=await analysisRepository.readAnalysisContext(subject);
+              const factor=context.riskFacts.find(fact=>fact.factor==='R2')!;
+              assert.ok(factor);assert.equal(factor.criterion,'direct_payment_offer');assert.equal(factor.evidence[0]!.quote,quote);
+              assert.ok(context.evidence.some(fragment=>fragment.id===factor.evidence[0]!.evidenceId&&fragment.bbox?.join(',')==='38,233,170,263'));
+              let reportCalls=0;
+              const published=await processAnalysisJob({jobId:saved.analysisJobId!,subject,sourceVersionIds:[fixture.saved.sourceVersionId],
+                rulesVersion:RULES_VERSION,analysisVersion:ANALYSIS_VERSION},{repository:analysisRepository,model:IMAGE_REVIEW_MODEL,limits:recoveryLimits,
+                runner:{id:'recorded-native-image-quotation',version:'recorded-native-image-quotation-1',async run(_request,prepared){
+                  reportCalls++;return recordedResult(prepared);
+                }}});
+              assert.equal(published.status,'published');assert.equal(reportCalls,1);
+              assert.ok('reportId'in published);
+              const report=await getReport(published.reportId);
+              assert.equal(report?.body.riskAssessment?.factors.find(factor=>factor.code==='R2')?.weight,25);
+              assert.equal(report?.body.riskAssessment?.factors.find(factor=>factor.code==='R2')?.state,'confirmed');
+              const count=internal.versions.length;
+              assert.equal((await collectOnce({sourceId:'meta-ads',projectId:adProjectId,limit:1})).unchanged,1);
+              assert.equal((await readMaterial(internal.id))!.currentVersionId,derived.id);
+              assert.equal((await readMaterial(internal.id))!.versions.length,count);
+              assert.equal((await ocrJobs(internal.id)).length,1);assert.equal(engine.mock.callCount(),1);
+              assert.deepEqual(await runCollectionJob(queued.id),saved);
+              const binding={materialVersionId:String(queued.payload.materialVersionId),imageId:image.asset.id,observedSha256:sha,
+                model:IMAGE_REVIEW_MODEL,policyVersion:'native-ad-image-ocr-1',jobId:queued.id};
+              assert.deepEqual(await saveMaterialExtraction({materialId:internal.id,sourceVersionId:fixture.saved.sourceVersionId,extraction,nativeAdImage:binding}),
+                {materialVersionId:derived.id,analysisJobId:null});
+              // All four independently revocable grants are checked after save, for public and R2 consumers.
+              for(const flag of ['publicImages','publicQuotations','aiUse'] as const){
+                await mutateState(state=>{state.sources.find(source=>source.id==='meta-ads')!.config[flag]=false;},{scope:{sourceIds:['meta-ads']}});
+                assert.equal((await getMaterial(internal.id))!.versions.find(version=>version.id===derived.id)!.fragments.some(fragment=>fragment.text===quote),false);
+                if(flag==='aiUse')await assert.rejects(analysisRepository.readAnalysisContext(subject),/ИИ|разреш/);
+                else{
+                  const denied=await analysisRepository.readAnalysisContext(subject);
+                  assert.equal(denied.evidence.some(fragment=>fragment.text===quote),false);
+                  assert.equal(denied.riskFacts.some(fact=>fact.factor==='R2'),false);
+                  assert.equal(denied.previousReport,null,'A revoked image citation must not re-enter through a previous report');
+                }
+                await assert.rejects(saveMaterialExtraction({materialId:internal.id,sourceVersionId:fixture.saved.sourceVersionId,extraction,nativeAdImage:binding}),/NOT_ADMITTED/);
+                await mutateState(state=>{state.sources.find(source=>source.id==='meta-ads')!.config[flag]=true;},{scope:{sourceIds:['meta-ads']}});
+              }
+              const nativeOrigin=(await getPool().query<{provenance:SourceImageCandidate['provenance']}>(
+                'SELECT provenance FROM image_origins WHERE id=$1',[reading.originId])).rows[0];
+              assert.ok(nativeOrigin);
+              assert.match(nativeOrigin.provenance.locator,/^html:library-id:123466:/u);
+              for(const revoke of ['native','review'] as const){
+                if(revoke==='native')await getPool().query('UPDATE image_origins SET provenance=jsonb_set(provenance,\'{locator}\',to_jsonb($2::text)) WHERE id=$1',
+                  [reading.originId,nativeOrigin.provenance.locator.replace('123466','999999')]);
+                else await getPool().query("UPDATE image_reviews SET result=jsonb_set(result,'{verdict,safeForPublicAdPreview}','false'::jsonb) WHERE project_id=$1 AND asset_id=$2 AND policy_version=$3",
+                  [adProjectId,image.asset.id,AD_PREVIEW_POLICY_VERSION]);
+                assert.deepEqual(await readNativeAdImageOcrContexts({materialId:internal.id,sourceVersionId:fixture.saved.sourceVersionId,
+                  materialVersionIds:[derived.id]}),[],'The persisted wrong native ID or revoked privacy review must fail actual origin admission');
+                assert.equal((await getMaterial(internal.id))!.versions.find(version=>version.id===derived.id)!.fragments.some(fragment=>fragment.text===quote),false);
+                assert.equal((await analysisRepository.readAnalysisContext(subject)).riskFacts.some(fact=>fact.factor==='R2'),false);
+                if(revoke==='native')await getPool().query('UPDATE image_origins SET provenance=$2::jsonb WHERE id=$1',[reading.originId,JSON.stringify(nativeOrigin.provenance)]);
+                else await getPool().query("UPDATE image_reviews SET result=jsonb_set(result,'{verdict,safeForPublicAdPreview}','true'::jsonb) WHERE project_id=$1 AND asset_id=$2 AND policy_version=$3",
+                  [adProjectId,image.asset.id,AD_PREVIEW_POLICY_VERSION]);
+              }
+              // Historical accounting uses public fragments even when a later model/policy descriptor is absent or obsolete.
+              await mutateState(state=>{
+                const material=state.materials.find(material=>material.id===internal.id)!;
+                const version=material.versions.find(version=>version.id===derived.id)!;
+                const number=material.versions.length+1;const id=`${material.id}-v${number}`;
+                material.versions.push({...structuredClone(version),id,version:number,extractionVersion:'historical-image-model-policy-99',
+                  metadata:{...version.metadata,nativeAdImageOcr:[]},fragments:Array.from({length:10},(_,index)=>{
+                    const historicalSha=createHash('sha256').update(`historical-image-${index}`).digest('hex');
+                    return {id:`${id}-history-${index}`,materialId:material.id,sourceVersionId:version.sourceVersionId,extractionVersion:'historical-image-model-policy-99',
+                      page:1,locator:`public-native-ad-image-quotation:image-${historicalSha}:${historicalSha}:text:0-90`,text:String(index).repeat(90),public:true};
+                  })});
+              },{scope:{materialIds:[internal.id]}});
+              const otherText='Первоначальный взнос от 45% при покупке квартиры по действующему договору.';
+              assert.ok(otherText.length<=90&&otherText.length+quote.length+2>90);
+              const changedExtraction:DocumentExtraction={...extraction,text:otherText,pages:[{...extraction.pages[0]!,text:otherText,
+                fragments:[{text:otherText,start:0,end:otherText.length,bounds:[1,1,300,40] as [number,number,number,number]}]}]};
+              const exhausted=await saveMaterialExtraction({materialId:internal.id,sourceVersionId:fixture.saved.sourceVersionId,extraction:changedExtraction,nativeAdImage:binding});
+              assert.equal(nativeAdImageOcrReadings((await readMaterial(internal.id))!.versions.find(version=>version.id===exhausted.materialVersionId)!.metadata)[0]!.quote,null,
+                'A changed raw OCR hash or MV does not reset the same-image lifetime allowance');
+              const next=await capture('123466','later-signed-native-refresh',false,' Later native observation.');
+              const nextBinary=images['beautiful-tie']!;const nextSha=createHash('sha256').update(nextBinary).digest('hex');
+              const nextAsset=await saveCanonicalImage({bytes:nextBinary,mediaType:'image/jpeg',originIds:next.origins.map(origin=>origin.id),anonymous:true,deduplication:'exact-sha256'});
+              await finish(next,nextAsset.asset.id,nextSha,true);await setImageOriginStatus(next.job.id,'reviewed');
+              await setJobState(next.job.id,{status:'completed',result:{...cachedImageResult,assetId:nextAsset.asset.id,observedSha256:nextSha}});
+              assert.equal((await getMaterial(internal.id,{versionId:derived.id}))!.versions.find(version=>version.id===derived.id)!.fragments.some(fragment=>fragment.text===quote),false,
+                'Historical image quotations stay archived but a different current native source capture cannot authorize them');
+              await enqueueImageCandidates({normalized:next.normalized,saved:next.saved,target:{projectId:adProjectId}});
+              const nextJob=(await ocrJobs(internal.id)).find(job=>job.inputVersionIds.includes(next.saved.sourceVersionId))!;
+              assert.ok(nextJob);assert.ok(900+quote.length+otherText.length>1000);
+              const totalExhausted=await saveMaterialExtraction({materialId:internal.id,sourceVersionId:next.saved.sourceVersionId,extraction:changedExtraction,
+                nativeAdImage:{materialVersionId:String(nextJob.payload.materialVersionId),imageId:nextAsset.asset.id,observedSha256:nextSha,
+                  model:IMAGE_REVIEW_MODEL,policyVersion:'native-ad-image-ocr-1',jobId:nextJob.id}});
+              assert.equal(nativeAdImageOcrReadings((await readMaterial(internal.id))!.versions.find(version=>version.id===totalExhausted.materialVersionId)!.metadata)[0]!.quote,null,
+                'A later source version/image URL does not reset the native-ad lifetime allowance');
+              const beforeSigned=(await readMaterial(internal.id))!.versions.length;
+              const rotated=await capture('123466','rotated-signature',false,' Later native observation.','synthetic-refreshed');
+              assert.equal(rotated.saved.sourceVersionId,next.saved.sourceVersionId);
+              assert.notEqual(rotated.normalized.rawHash,next.normalized.rawHash);
+              assert.equal((await readMaterial(internal.id))!.versions.length,beforeSigned);
+              await saveCanonicalImage({bytes:nextBinary,mediaType:'image/jpeg',originIds:rotated.origins.map(origin=>origin.id),anonymous:true,deduplication:'exact-sha256'});
+              await setImageOriginStatus(rotated.job.id,'reviewed');
+              await setJobState(rotated.job.id,{status:'completed',result:{...cachedImageResult,assetId:nextAsset.asset.id,observedSha256:nextSha}});
+              await enqueueImageCandidates({normalized:rotated.normalized,saved:rotated.saved,target:{projectId:adProjectId}});
+              assert.equal((await ocrJobs(internal.id)).length,2,'Signed URL rotation retains the source/native/image work key and consumed historical allowance');
+              const cancelled=await capture('123467','cancelled-ocr-never-resurrected');
+              const cancelledAsset=await saveCanonicalImage({bytes:binary,mediaType:'image/jpeg',originIds:cancelled.origins.map(origin=>origin.id),anonymous:true,deduplication:'exact-sha256'});
+              // Reuse a valid exact-SHA review; no new visual or transcription model is called.
+              await setImageOriginStatus(cancelled.job.id,'reviewed');
+              await setJobState(cancelled.job.id,{status:'completed',result:cachedImageResult});
+              await enqueueImageCandidates({normalized:cancelled.normalized,saved:cancelled.saved,target:{projectId:adProjectId}});
+              const cancelledJob=(await ocrJobs(cancelled.saved.materialId))[0]!;
+              assert.ok(cancelledJob);assert.equal(cancelledAsset.asset.id,image.asset.id);
+              await getPool().query("UPDATE jobs SET cancel_requested=true,status='cancelled',payload=jsonb_set(jsonb_set(payload,'{cancelRequested}','true'::jsonb),'{status}','\"cancelled\"'::jsonb) WHERE id=$1",[cancelledJob.id]);
+              await enqueueImageCandidates({normalized:cancelled.normalized,saved:cancelled.saved,target:{projectId:adProjectId}});
+              assert.equal((await ocrJobs(cancelled.saved.materialId)).length,1);
+              const cancelledState=(await readJob(cancelledJob.id))!;
+              assert.equal(cancelledState.status,'cancelled');
+              assert.equal(cancelledState.cancelRequested,true);
+              assert.deepEqual(await runCollectionJob(cancelledJob.id),{cancelled:true});
+              assert.equal((await readJob(cancelledJob.id))!.status,'cancelled','An ordinary refresh and worker attempt must not resurrect a cancelled durable OCR job');
+              assert.equal(engine.mock.callCount(),1);assert.equal(noRemote.mock.callCount(),0);
+              assert.ok((await readNativeAdImageOcrContexts({materialId:next.saved.materialId,sourceVersionId:next.saved.sourceVersionId})).length);
+              // The same image-purpose path admits a Google native Lookup observation, not only Meta HTML.
+              await mutateState(state=>{
+                const source=createSources().find(source=>source.id==='google-ads')!;
+                source.enabled=true;source.coverage=[];source.config={...source.config,aiUse:true,publicQuotations:true,publicDisplay:false};
+                delete source.config.credentialsEnv;delete source.config.publicImages;state.sources.push(source);
+              },{scope:{sourceIds:['google-ads']}});
+              const googleId='CR998877',googleUrl=`https://adstransparency.google.com/advertiser/AR776655/creative/${googleId}?region=KZ`;
+              const lookupUrl='https://adstransparency.google.com/anji/_/rpc/LookupService/GetCreativeById?authuser=0';
+              const googleImage='https://tpc.googlesyndication.com/simgad/998877';
+              const googleBody=Buffer.from(JSON.stringify({'1':{'1':'AR776655','2':googleId,'5':[{'3':{'2':`<img src="${googleImage}">`}}],'17':[{'1':2398}]}}));
+              const hashes=contentHashes(googleBody,{id:googleId,image:googleImage});
+              const candidate:SourceImageCandidate={url:googleImage,placement:'advertisement',provenance:{sourceUrl:lookupUrl,quote:googleImage,
+                locator:`json:creative:${googleId}:native-creative:1.5[*].3.2:capture-sha256:${hashes.rawHash}:[data-saq-image-region]:0:img`}};
+              const googleNormalized:NormalizedSourceRecord={...structuredClone(fixture.normalized),...hashes,sourceId:'google-ads',externalId:googleId,url:googleUrl,
+                imageCandidates:[candidate],metadata:{...fixture.normalized.metadata,id:googleId,transport:'google-native-http',
+                  creativeImageIdentities:[advertisementCreativeImageIdentity('google-ads',googleImage)]}};
+              const googleSaved=await ingestSourceRecord({normalized:googleNormalized,regionId:'oskemen',target:{projectId:adProjectId},
+                document:{url:lookupUrl,requestedUrl:lookupUrl,contentType:'application/json',status:200,headers:{},body:googleBody,fetchedAt:googleNormalized.fetchedAt}});
+              await enqueueImageCandidates({normalized:googleNormalized,saved:googleSaved,target:{projectId:adProjectId}});
+              const googleImageJob=(await getPool().query<{payload:DurableJob}>(
+                "SELECT payload FROM jobs WHERE source_id='google-ads' AND payload#>>'{payload,operation}'='image' AND $1=ANY(input_version_ids)",[googleSaved.sourceVersionId])).rows[0]!.payload;
+              const googleOrigins=await readImageJobOrigins(googleImageJob.id);
+              await saveCanonicalImage({bytes:binary,mediaType:'image/jpeg',originIds:googleOrigins.map(origin=>origin.id),anonymous:true,deduplication:'exact-sha256'});
+              await setImageOriginStatus(googleImageJob.id,'reviewed');
+              await setJobState(googleImageJob.id,{status:'completed',result:cachedImageResult});
+              await enqueueImageCandidates({normalized:googleNormalized,saved:googleSaved,target:{projectId:adProjectId}});
+              const googleJob=(await ocrJobs(googleSaved.materialId))[0]!;
+              assert.ok(googleJob);
+              const googleGrant=(await readNativeAdImageOcrContexts({materialId:googleSaved.materialId,sourceVersionId:googleSaved.sourceVersionId}))[0];
+              assert.ok(googleGrant);
+              assert.equal(googleOrigins[0]!.sourceUrl,lookupUrl,'The stored origin URL identifies the native RPC capture');
+              assert.equal(googleGrant.sourceUrl,googleUrl,'OCR attribution identifies the native creative, not its different capture RPC URL');
+              const beforeGoogle=(await readMaterial(googleSaved.materialId))!.versions.length;
+              revokeDuringOcr=true;
+              await assert.rejects(runCollectionJob(googleJob.id),/NOT_ADMITTED/);
+              assert.equal((await readMaterial(googleSaved.materialId))!.versions.length,beforeGoogle,'Revocation during OCR prevents saving or publishing its output');
+              assert.equal(JSON.stringify(await readJob(googleJob.id)).includes(text),false);
+              revokeDuringOcr=false;
+              await mutateState(state=>{state.sources.find(source=>source.id==='google-ads')!.config.publicImages=true;},{scope:{sourceIds:['google-ads']}});
+              await setJobState(googleJob.id,{status:'queued'});
+              const googleResult=await runCollectionJob(googleJob.id) as {materialVersionId:string};
+              const googleVersion=(await readMaterial(googleSaved.materialId))!.versions.find(version=>version.id===googleResult.materialVersionId)!;
+              assert.equal(nativeAdImageOcrReadings(googleVersion.metadata)[0]!.nativeId,googleId);
+              assert.equal(nativeAdImageOcrReadings(googleVersion.metadata)[0]!.sourceId,'google-ads');
+              assert.equal((await analysisRepository.readAnalysisContext({type:'material',id:googleSaved.materialId})).riskFacts.find(fact=>fact.factor==='R2')?.evidence[0]!.quote,quote);
+              assert.ok((await getMaterial(googleSaved.materialId))!.versions.find(version=>version.id===googleVersion.id)!.fragments.some(fragment=>fragment.text===quote));
+              assert.equal(engine.mock.callCount(),3);assert.equal(noRemote.mock.callCount(),0);
+              const refreshedBody=Buffer.from(JSON.stringify({revision:2,creative:JSON.parse(googleBody.toString('utf8'))}));
+              const refreshedHashes=contentHashes(refreshedBody,{id:googleId,image:googleImage,revision:2});
+              const refreshedGoogle={...googleNormalized,...refreshedHashes,imageCandidates:[{...candidate,provenance:{...candidate.provenance,
+                locator:candidate.provenance.locator.replace(hashes.rawHash,refreshedHashes.rawHash)}}]};
+              const cachedSource=await ingestSourceRecord({normalized:refreshedGoogle,regionId:'oskemen',target:{projectId:adProjectId},
+                document:{url:lookupUrl,requestedUrl:lookupUrl,contentType:'application/json',status:200,headers:{},body:refreshedBody,fetchedAt:googleNormalized.fetchedAt}});
+              await enqueueImageCandidates({normalized:refreshedGoogle,saved:cachedSource,target:{projectId:adProjectId}});
+              const cachedImageJob=(await getPool().query<{payload:DurableJob}>(
+                "SELECT payload FROM jobs WHERE source_id='google-ads' AND payload#>>'{payload,operation}'='image' AND $1=ANY(input_version_ids)",[cachedSource.sourceVersionId])).rows[0]!.payload;
+              const cachedOrigins=await readImageJobOrigins(cachedImageJob.id);
+              await saveCanonicalImage({bytes:binary,mediaType:'image/jpeg',originIds:cachedOrigins.map(origin=>origin.id),anonymous:true,deduplication:'exact-sha256'});
+              await setImageOriginStatus(cachedImageJob.id,'reviewed');await setJobState(cachedImageJob.id,{status:'completed',result:cachedImageResult});
+              await enqueueImageCandidates({normalized:refreshedGoogle,saved:cachedSource,target:{projectId:adProjectId}});
+              const cachedOcrJob=(await ocrJobs(googleSaved.materialId)).find(job=>job.inputVersionIds.includes(cachedSource.sourceVersionId))!;
+              assert.ok(cachedOcrJob);
+              const cachedOcrResult=await runCollectionJob(cachedOcrJob.id) as {materialVersionId:string};
+              const cachedVersion=(await readMaterial(googleSaved.materialId))!.versions.find(version=>version.id===cachedOcrResult.materialVersionId)!;
+              assert.equal(nativeAdImageOcrReadings(cachedVersion.metadata)[0]!.rawOcrHash,reading.rawOcrHash);
+              assert.equal(nativeAdImageOcrReadings(cachedVersion.metadata)[0]!.quote?.text,quote);
+              assert.equal(engine.mock.callCount(),3,'A new source observation with the same native ID/image SHA reuses the archived OCR without a model call or renewed quote allowance');
+              assert.equal((await getMaterial(googleSaved.materialId,{versionId:googleVersion.id}))!.versions.find(version=>version.id===googleVersion.id)!.fragments.some(fragment=>fragment.text===quote),false);
+            }finally{
+              discover.mock.restore();fetchSource.mock.restore();normalize.mock.restore();engine.mock.restore();
+              await mutateState(state=>{const source=state.sources.find(source=>source.id==='meta-ads')!;source.config=sourceBefore.config;},
+                {scope:{sourceIds:['meta-ads']}});
             }
           });
           await t.test('verified native ad dispatch reaches the shared thousand-job batch past stale and private native origins without promoting blocked or terminal jobs',async () => {

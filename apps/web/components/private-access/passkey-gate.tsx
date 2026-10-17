@@ -116,7 +116,7 @@ export function PasskeyGate({ mode, configured, next = "/", lang: initialLang = 
     <div className={styles.gateBrand}><span>saq qurylys</span><span>{t.private}</span></div>
     <div className={styles.gateGrid}>
       <div className={styles.lock} data-unlocked={phase === "success" || undefined} aria-hidden="true">
-        <svg ref={shackle} className={styles.shackle} viewBox="0 0 180 140" fill="none"><path d="M34 131V65a56 56 0 0 1 112 0v66" stroke="currentColor" strokeWidth="13" strokeLinecap="round" /></svg>
+        <svg ref={shackle} className={styles.shackle} viewBox="0 0 180 140" fill="none"><path d="M34 131V65a56 56 0 0 1 112 0v66" stroke="currentColor" strokeWidth="18" strokeLinecap="round" /></svg>
         <img className={styles.crest} src="/identity/saq-qurylys-crest.svg" alt="" width={300} height={360} fetchPriority="high" />
       </div>
       <div className={styles.divider} aria-hidden="true" />

@@ -1,4 +1,7 @@
 import { lookup } from "node:dns/promises";
+import { createServer, type Server } from "node:http";
+import { connect } from "node:net";
+import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from "playwright";
 import { load } from "cheerio";
@@ -11,6 +14,18 @@ const HOST = "adstransparency.google.com";
 const RPC_PATHS = new Set(["/anji/_/rpc/SearchService/SearchSuggestions", "/anji/_/rpc/SearchService/SearchCreatives", "/anji/_/rpc/LookupService/GetCreativeById"]);
 const MAX_BYTES = 8 * 1024 * 1024;
 const TOTAL_BYTES = 32 * 1024 * 1024;
+// Chromium's Accept-CH/Critical-CH negotiation can restart one navigation with a second
+// Fetch id and extra native client hints. That is not an explicit, caller-budgeted request.
+// Disable only those automatic restarts; never admit a duplicate through the body/URL guard.
+// --disable-features overrides the launcher switch: retain Playwright 1.64.1's defaults.
+// Reconcile this list when upgrading that pinned dependency, not by removing network guards.
+const DISABLED_FEATURES = [
+  "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "DialMediaRouteProvider", "GlobalMediaControls",
+  "HttpsUpgrades", "LensOverlay", "MediaRouter", "PaintHolding", "ThirdPartyStoragePartitioning",
+  "BlockOriginHeaderModificationOnRedirect", "AvoidCorsURLLoaderRestartOnRedirect", "Translate", "AutoDeElevate",
+  "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled", "msForceBrowserSignIn", "msEdgeUpdateLaunchServicesPreferredVersion",
+  "AcceptCHFrame", "CriticalClientHint",
+].join(",");
 // Shared by fresh contexts, including concurrent collector and preview operations.
 const sourceSchedule = { tail: Promise.resolve(), startedAt: 0, retryAt: 0 };
 
@@ -24,7 +39,7 @@ interface PendingRequest {
   url: string; method: "GET" | "POST"; root: boolean; body?: string; headers: Record<string, string>; maxBytes: number; interval: number; signal: AbortSignal;
   acceptedMediaTypes?: string[];
   networkId?: string; fetchId?: string; result: ReturnType<typeof Promise.withResolvers<HttpResult>>;
-  peer: ReturnType<typeof Promise.withResolvers<void>>; settled: boolean;
+  settled: boolean;
 }
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -84,6 +99,10 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
   let cdp: CDPSession | undefined;
   let browserCdp: CDPSession | undefined;
   let initialization: Promise<void> | undefined;
+  let proxy: Server | undefined;
+  let peerVerified = false;
+  let closing: Promise<void> | undefined;
+  const sockets = new Set<Duplex>();
   let pinned = "";
   let frameId = "";
   let ownTargetId = "";
@@ -94,24 +113,40 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
   let requests = 0;
   let bytes = 0;
   const routes = new Set<Promise<void>>();
-  const close = async () => {
+  const close = () => {
     closed = true;
-    await context?.close().catch(() => {});
-    await browser?.close().catch(() => {});
+    return closing ??= (async () => {
+      for (const socket of sockets) socket.destroy();
+      const proxyClosed = proxy ? new Promise<void>(resolve => { proxy!.close(() => resolve()); }) : undefined;
+      await context?.close().catch(() => {});
+      await browser?.close().catch(() => {});
+      await proxyClosed;
+    })();
   };
-  const abort = () => { pending?.result.reject(signal.reason); void close(); };
-  signal.addEventListener("abort", abort, { once: true });
   const stop = (access: SourceAccess) => { stopped ??= access; };
+  const cancel = (reason: unknown) => {
+    // Record the primary cause before closing CDP: teardown can synchronously reject pending work.
+    stop(sourceAccess("unavailable", `Нативный Google HTTP отменён: ${reason instanceof Error ? reason.message : "отмена или истечение срока"}`));
+    pending?.result.reject(reason);
+    void close();
+  };
+  const abort = () => cancel(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
   const fail = (id: string) => cdp!.send("Fetch.failRequest", { requestId: id, errorReason: "BlockedByClient" }).catch(() => {});
   const reject = (error: unknown) => {
     stop(sourceAccess("error", `Нативный Google HTTP не выполнен: ${error instanceof Error ? error.message : "ошибка транспорта"}`));
     pending?.result.reject(error);
   };
+  const trackSocket = (socket: Duplex) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.on("error", error => { if (!closed) { reject(error); void close(); } });
+  };
   const pause = async (event: PausedRequest) => {
     const active = pending;
     try {
       if (!active || closed || stopped || active.signal.aborted) { await fail(event.requestId); return; }
-      const requestUrl = validatePublicUrl(event.request.url, [HOST]);
+      const requestUrl = validatePublicUrl(event.request.url, [HOST], 4096);
       const rootDocument = event.resourceType === "Document" && event.frameId === frameId;
       if (requestUrl.toString() !== active.url || event.request.method !== active.method || active.root !== rootDocument ||
         !active.root && event.resourceType !== "Fetch" || !event.networkId || active.networkId && active.networkId !== event.networkId) {
@@ -210,8 +245,44 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
     if (!addresses.length || addresses.some(address => !isPublicAddress(address.address))) throw new SourceHttpError("unsafe_dns", "Google DNS содержит непубличный адрес.");
     pinned = (addresses.find(address => address.family === 4) ?? addresses[0]!).address;
     requestSignal.throwIfAborted();
+    // Fetch.fulfillRequest replaces the network response's CDP peer with an empty synthetic
+    // peer. Validate the actual upstream socket instead, before Chromium receives CONNECT
+    // 200 or any TLS bytes. Chromium still owns end-to-end Google TLS and HTTP unchanged.
+    proxy = createServer({ maxHeaderSize: 32 * 1024, headersTimeout: 20_000, requestTimeout: 20_000 });
+    proxy.on("request", (_request, response) => { response.writeHead(403, { Connection: "close" }); response.end(); });
+    proxy.on("clientError", (_error, socket) => socket.destroy());
+    proxy.on("connection", trackSocket);
+    proxy.on("connect", (request, socket, head) => {
+      const active = pending;
+      if (closed || stopped || !active || active.signal.aborted || request.url !== `${HOST}:443`) { socket.destroy(); return; }
+      const upstream = connect({ host: pinned, port: 443, family: pinned.includes(":") ? 6 : 4 });
+      trackSocket(upstream);
+      socket.once("close", () => upstream.destroy());
+      upstream.once("close", () => { if (!socket.destroyed) socket.end(); });
+      upstream.once("connect", () => {
+        if (closed || stopped || active.signal.aborted || socket.destroyed) { upstream.destroy(); socket.destroy(); return; }
+        if (!upstream.remoteAddress || !isPublicAddress(upstream.remoteAddress) || upstream.remoteAddress !== pinned || upstream.remotePort !== 443) {
+          reject(new SourceHttpError("native_google_peer", "Фактический Google peer не совпал с закреплённым публичным адресом."));
+          void close(); return;
+        }
+        peerVerified = true;
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length) upstream.write(head);
+        upstream.pipe(socket);
+        socket.pipe(upstream);
+      });
+    });
+    proxy.on("error", error => { if (!closed) { reject(error); void close(); } });
+    await abortable(new Promise<void>((resolve, failed) => {
+      proxy!.once("error", failed);
+      proxy!.listen({ host: "127.0.0.1", port: 0 }, () => { proxy!.removeListener("error", failed); resolve(); });
+    }), requestSignal);
+    if (closed || requestSignal.aborted) { requestSignal.throwIfAborted(); throw new Error("Нативная сессия закрыта до запуска."); }
+    const proxyAddress = proxy.address();
+    if (!proxyAddress || typeof proxyAddress === "string") throw new SourceHttpError("native_google_proxy", "Не удалось открыть локальный Google tunnel.");
     browser = await chromium.launch({ headless: true, executablePath: options.executablePath, timeout: 20_000,
-      args: ["--disable-background-networking", "--disable-quic", "--disable-component-update", "--disable-sync", "--no-proxy-server", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", `--host-resolver-rules=MAP ${HOST} ${pinned.includes(":") ? `[${pinned}]` : pinned},MAP * ~NOTFOUND`] });
+      proxy: { server: `http://127.0.0.1:${proxyAddress.port}` },
+      args: ["--disable-background-networking", "--disable-quic", "--disable-component-update", "--disable-sync", `--disable-features=${DISABLED_FEATURES}`, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", `--host-resolver-rules=MAP ${HOST} ${pinned.includes(":") ? `[${pinned}]` : pinned},MAP * ~NOTFOUND`] });
     if (closed || requestSignal.aborted) { await browser.close(); requestSignal.throwIfAborted(); throw new Error("Нативная сессия закрыта до запуска."); }
     context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false, permissions: [], locale: "ru-RU", timezoneId: "Asia/Almaty" });
     await context.routeWebSocket("**/*", socket => socket.close());
@@ -240,16 +311,6 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
     frameId = (await cdp.send("Page.getFrameTree")).frameTree.frame.id;
     await cdp.send("Network.enable", { maxPostDataSize: 64 * 1024 });
     await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
-    cdp.on("Network.responseReceived", event => {
-      const active = pending;
-      if (!active || event.requestId !== active.networkId) return;
-      const peer = event.response.remoteIPAddress;
-      if (!peer || !isPublicAddress(peer) || peer !== pinned || event.response.remotePort !== 443) {
-        const error = new SourceHttpError("native_google_peer", "Фактический Google peer не совпал с закреплённым публичным адресом.");
-        active.peer.reject(error); reject(error); void close(); return;
-      }
-      active.peer.resolve();
-    });
     cdp.on("Fetch.requestPaused", event => {
       const task = pause(event); routes.add(task);
       void task.finally(() => routes.delete(task));
@@ -261,7 +322,7 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
     if (stopped) return { access: stopped };
     if (closed || signal.aborted) return { access: sourceAccess("unavailable", "Нативная Google-сессия закрыта или остановлена по сроку.") };
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.min(20_000, requestOptions.limits?.timeoutMs ?? 20_000))), ...(requestOptions.signal ? [requestOptions.signal] : [])]);
-    const requestAborted = () => { pending?.result.reject(requestSignal.reason); void close(); };
+    const requestAborted = () => cancel(requestSignal.reason);
     requestSignal.addEventListener("abort", requestAborted, { once: true });
     let release: (() => void) | undefined;
     let ownPending: PendingRequest | undefined;
@@ -282,9 +343,9 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
       if (sourceSchedule.retryAt > Date.now()) return { access: sourceAccess("rate_limited", "Google просит дождаться окончания Retry-After.", { retryAfterSeconds: Math.ceil((sourceSchedule.retryAt - Date.now()) / 1000) }) };
       const active: PendingRequest = { ...admitted, signal: requestSignal, interval: Math.max(250, options.minIntervalMs ?? 250, requestOptions.limits?.minIntervalMs ?? 1200),
         maxBytes: Math.max(1, Math.min(MAX_BYTES, requestOptions.limits?.maxBytes ?? MAX_BYTES)), acceptedMediaTypes: requestOptions.acceptedMediaTypes,
-        result: Promise.withResolvers<HttpResult>(), peer: Promise.withResolvers<void>(), settled: false };
-      // Both promises are observed even if a CDP command fails before its matching event arrives.
-      void active.peer.promise.catch(() => {}); void active.result.promise.catch(() => {});
+        result: Promise.withResolvers<HttpResult>(), settled: false };
+      // Observe rejection even if a CDP command fails before its matching event arrives.
+      void active.result.promise.catch(() => {});
       ownPending = active;
       pending = active;
       const operation = active.root ? page!.goto(active.url, { waitUntil: "domcontentloaded", timeout: 20_000 }).then(() => {}) : page!.evaluate(async input => {
@@ -294,7 +355,7 @@ export async function withNativeGoogleAdsHttp<T>(options: NativeOptions, use: (h
       void operation.catch(error => { if (!active.settled) active.result.reject(error); });
       const result = await abortable(active.result.promise, requestSignal);
       if (result.access.status === "available") {
-        await abortable(active.peer.promise, requestSignal);
+        if (!peerVerified) throw new SourceHttpError("native_google_peer", "Фактический Google peer не подтверждён локальным tunnel.");
         await abortable(operation, requestSignal);
         const cookies = await context!.cookies();
         if (cookies.length > 32 || cookies.reduce((size, cookie) => size + cookie.name.length + cookie.value.length + 2, 0) > 8192) throw new SourceHttpError("native_google_cookies", "Source-owned Google cookie превысили ограничение свежей сессии.");

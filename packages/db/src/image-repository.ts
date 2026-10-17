@@ -681,6 +681,9 @@ export async function readNativeAdImageOcrContexts(input: {
     AND COALESCE(mv.payload#>>'{metadata,aiUsePermitted}','true')<>'false'
     AND COALESCE(mv.payload#>>'{metadata,publicQuotationsPermitted}','true')<>'false'
     AND origin.status='reviewed'
+    AND mv.payload#>>'{metadata,target,projectId}'=p.id
+    AND NOT EXISTS(SELECT 1 FROM material_links other WHERE other.material_id=m.id AND other.confirmed
+      AND other.subject_type='project' AND other.subject_id<>p.id)
     AND NOT EXISTS(SELECT 1 FROM jobs cancelled WHERE cancelled.id=origin.job_id AND (cancelled.cancel_requested OR cancelled.status='cancelled'))
     AND origin.observed_sha256 IS NOT NULL AND a.id IS NOT NULL
     AND review.result->>'observedSha256'=origin.observed_sha256
@@ -692,13 +695,13 @@ export async function readNativeAdImageOcrContexts(input: {
     const review = adPreviewResultSchema.safeParse(row.review_result);
     if (!row.image_id || !row.observed_sha256 || !row.storage_key || !row.media_type || !row.width || !row.height || !row.byte_length
       || !row.target_city || row.target_city.normalize('NFKC').trim().toLowerCase() !== row.project_city.normalize('NFKC').trim().toLowerCase()
-      || !nativeAdOriginProof(row) || !review.success || review.data.observedSha256 !== row.observed_sha256 || !isSafeAdPreview(review.data)) continue;
+      || row.source_url!==row.provenance?.sourceUrl || !nativeAdOriginProof(row) || !review.success || review.data.observedSha256 !== row.observed_sha256 || !isSafeAdPreview(review.data)) continue;
     const key = `${row.material_version_id}:${row.image_id}:${row.observed_sha256}`;
     if (found.has(key)) continue;
     found.set(key,{
       materialId: row.material_id,materialVersionId: row.material_version_id,sourceVersionId: row.source_version_id,projectId: row.project_id,
       sourceId: row.source_id as NativeAdImageOcrContext['sourceId'],nativeId: row.external_id,imageId: row.image_id,observedSha256: row.observed_sha256,
-      originId: row.origin_id,sourceUrl: row.source_url,captureSha256: row.capture_sha256,
+      originId: row.origin_id,sourceUrl: row.material_url,captureSha256: row.capture_sha256,
       storageKey: row.storage_key,mediaType: row.media_type,byteLength: row.byte_length,width: row.width,height: row.height,
     });
   }

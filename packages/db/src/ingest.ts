@@ -26,7 +26,7 @@ import { hasNativeAdvertisementQuotationPurpose, prepareNativeAdvertisementQuota
 import { findDirectPaymentOffer } from '../../analysis-contracts/src/offer-factors.js';
 import { redactSensitiveText } from '../../analysis-contracts/src/validation.js';
 import { IMAGE_REVIEW_MODEL } from '../../../apps/analysis/src/image-review-contracts.js';
-import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, nativeAdImageOcrReadings, nativeAdImageQuotationBounds,
+import { filterNativeAdImageQuotationFragments, nativeAdImageOcrReadings, nativeAdImageQuotationBounds,
   nativeAdImageQuotationLocator, NATIVE_AD_IMAGE_QUOTATION_POLICY, readNativeAdImageOcrContexts, readPublicNativeAdImageQuotations,
   type NativeAdImageOcrReading } from './image-repository.js';
 
@@ -695,7 +695,14 @@ async function saveNativeAdImageExtraction(state: StoreState,material: Material,
     ...fragment,id:`${id}-retained-${index}`,extractionVersion,
   }));
   if(reading.quote)fragments.push({id:`${id}-image-quote`,materialId:material.id,sourceVersionId:input.sourceVersionId,extractionVersion,
-    page:1,locator:nativeAdImageQuotationLocator(reading),text:reading.quote.text,bbox:reading.quote.bbox,public:true});
+    page:1,locator:nativeAdImageQuotationLocator(reading),text:reading.quote.text,bbox:reading.quote.bbox,public:true,
+    attribution:{publisher:context.sourceId==='meta-ads'?'Meta Ad Library':'Google Ads Transparency',
+      title:`${current.title} — распознанный текст изображения`,sourceUrl:context.sourceUrl,authors:[]}});
+  const latestJob=(await getPool().query<{cancel_requested:boolean;status:string}>('SELECT cancel_requested,status FROM jobs WHERE id=$1',[binding.jobId])).rows[0];
+  const finalGrant=(await readNativeAdImageOcrContexts({materialId:material.id,sourceVersionId:input.sourceVersionId,
+    materialVersionIds:[parent.id],imageId:binding.imageId,observedSha256:binding.observedSha256,currentOnly:false}))
+    .some(grant=>grant.originId===context.originId&&grant.captureSha256===context.captureSha256);
+  if(!latestJob||latestJob.cancel_requested||latestJob.status==='cancelled'||!finalGrant)throw new Error('NATIVE_AD_OCR_NOT_ADMITTED');
   material.versions.push({...current,id,version:number,text:fragments.filter(fragment=>fragment.public).map(fragment=>fragment.text).join('\n\n'),
     extractionVersion,fragments,publicStorageKey:null,createdAt:new Date().toISOString(),
     metadata:{...current.metadata,publicTextOnly:true,nativeAdImageBaseVersionId:base.id,nativeAdImageOcr:readings}});

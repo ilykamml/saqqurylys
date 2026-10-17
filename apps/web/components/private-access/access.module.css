@@ -11,7 +11,7 @@
 .gateBrand > span:last-child { color: #676d68; }
 .gateGrid { width: min(100%, 940px); margin: auto; padding: 56px 0; display: grid; grid-template-columns: minmax(240px, 340px) 1px minmax(280px, 360px); gap: clamp(32px, 5vw, 78px); align-items: center; }
 .lock { display: flex; flex-direction: column; align-items: center; }
-.shackle { color: #8b2539; display: block; width: 152px; height: 118px; margin-bottom: -25px; transform-origin: 81% 92%; }
+.shackle { color: #8b2539; display: block; width: 280px; height: 218px; margin-bottom: -45px; transform-origin: 81% 92%; }
 .lock[data-unlocked] .shackle { transform: translateY(-12px) rotate(-26deg); }
 .crest { display: block; width: min(100%, 300px); height: auto; position: relative; }
 .divider { align-self: stretch; min-height: 360px; width: 1px; background: var(--line); }
@@ -68,7 +68,7 @@
   .gateBrand { font-size: 11px; }
   .gateBrand > span:first-child { font-size: 19px; }
   .gateGrid { max-width: 420px; grid-template-columns: 1fr; gap: 28px; padding: 42px 0 30px; }
-  .shackle { width: 92px; height: 72px; margin-bottom: -16px; }
+  .shackle { width: 168px; height: 131px; margin-bottom: -27px; }
   .crest { width: 180px; }
   .divider { min-height: 0; width: 100%; height: 1px; }
   .gatePanel h1 { font-size: 28px; }
