@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import pg from 'pg';
+import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
+import { createDemoData, createRegions } from '../../../packages/domain/src/demo.js';
+import { createSources } from '../../../packages/domain/src/sources.js';
+import { contentHashes } from '../../../packages/connectors/src/hash.js';
+import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord } from '../../../packages/connectors/src/types.js';
+import type { PageReviewInput, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
+import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../analysis/src/page-review-contracts.js';
+
+/** Offline captures and injected semantic responses; SQL/storage/ingestion/retry consumers are real and isolated. */
+test('material boundary retains unlinked captures, reuses target-free review, retries stored bytes and binds late OCR immutably', { skip: process.env.SAQ_COLLECTOR_INTEGRATION !== '1', timeout: 120_000 }, async t => {
+  const environment = { ...process.env };
+  const name = `saq_material_${randomUUID().replaceAll('-', '')}`;
+  const directory = await mkdtemp(join(tmpdir(), 'saq-material-'));
+  const admin = new pg.Client({ connectionString: requireDatabaseUrl() });
+  let closeDatabase: (() => Promise<void>) | undefined;
+  let created = false;
+  try {
+    await admin.connect(); await admin.query(`CREATE DATABASE ${name}`); created = true;
+    const url = new URL(requireDatabaseUrl()); url.pathname = `/${name}`;
+    Object.assign(process.env, { DATABASE_URL: url.href, DEMO_MODE: 'false', STORAGE_DIR: directory });
+    // Intentionally exercise module-loading boundaries: storage/database consumers load only after isolated configuration.
+    const { migrate } = await import('../../../packages/db/src/migrate.js');
+    const { closeDatabase: close } = await import('../../../packages/db/src/client.js'); closeDatabase = close;
+    const { mutateState, readState } = await import('../../../packages/db/src/state.js');
+    const { ingestSourceRecord, saveMaterialExtraction, readArchivedMaterialReview } = await import('../../../packages/db/src/ingest.js');
+    const { storage } = await import('../../../packages/db/src/storage.js');
+    const { getMaterial } = await import('../../../packages/db/src/service.js');
+    const { processCollectedMaterial } = await import('./context.js');
+    const { runCollectionJob } = await import('./worker.js');
+    await migrate();
+    const demo = createDemoData();
+    const project = { ...structuredClone(demo.projects[0]!), id: 'material-first', name: 'Лунный Берег', formerNames: [], city: 'Оскемен', cityId: 'oskemen', regionId: 'oskemen', address: 'ул. Абая, 10', materialIds: [] as string[], participants: [], companyId: null, dataset: 'production' as const, synthetic: false };
+    const second = { ...structuredClone(project), id: 'material-second', name: 'Лесной Квартал', address: 'ул. Лесная, 25' };
+    project.geometries = []; second.geometries = []; project.parts = []; second.parts = []; project.timeline = []; second.timeline = [];
+    project.report = { status: 'missing', report: null, history: [], lastError: null };
+    second.report = { status: 'missing', report: null, history: [], lastError: null };
+    for (const item of [project, second]) {
+      item.bases = []; item.deadlines = []; item.risk = null; item.sourceUrls = []; item.point = null; item.cadastralNumbers = [];
+      item.redirectedTo = null; item.stage = 'unknown';
+    }
+    const source = createSources().find(source => source.id === 'public-web-search')!;
+    source.schedule.minDelayMs = 0; source.config = { ...source.config, automatedCollection: true, aiUse: true, publicDisplay: false };
+    await mutateState(state => { state.regions.push(...createRegions()); state.sources.push(source); state.projects.push(project, second); }, { forceDatabase: true });
+    const document = (body: string, path = 'portfolio', contentType = 'text/html'): FetchedDocument => ({ body: Buffer.from(body), url: `https://example.org/${path}`, requestedUrl: `https://example.org/${path}`, contentType, fetchedAt: '2026-10-17T00:00:00Z', status: 200, headers: {} });
+    const normalize = (document: FetchedDocument, text: string): NormalizedSourceRecord => ({ sourceId: source.id, externalId: document.url, url: document.url, title: 'Source material', kind: 'news', fetchedAt: document.fetchedAt,
+      ...contentHashes(document.body, { text }), parserVersion: 'offline-native', text, pages: [{ number: 1, text, fragments: text.split('\n').map((line, index, lines) => {
+        const start = lines.slice(0, index).reduce((length, value) => length + value.length + 1, 0);
+        return { text: line, start, end: start + line.length, locator: `native:paragraph:${index + 1}` };
+      }) }], extractionStatus: 'ready', dates: [], participants: [], geometries: [], provenance: [], warnings: [],
+      identity: { status: 'unrelated', method: 'programmatic', subject: null, evidence: [], reasons: ['Deliberately unrelated preliminary precheck'] }, metadata: { aiUsePermitted: true, publicDisplayPermitted: false } });
+    let calls = 0;
+    const extractMaterial = async (input: PageReviewInput): Promise<PageReviewResult> => {
+      calls++;
+      const { capture } = input;
+      const review = unavailablePageReview(input, 'fixture'); review.status = 'reviewed'; review.reason = null; review.modelObserved = PAGE_REVIEW_MODEL;
+      review.coverage = { blocks: capture.blocks.map(block => ({ index: block.index, status: 'processed', reason: null })), unprocessedLinkIndices: [], unprocessedImageIndices: [], unprocessedAttachmentIndices: [], limitations: [] };
+      for (const [index, item] of [project, second].entries()) {
+        const block = capture.blocks.find(block => capture.text.slice(block.start, block.end).includes(item.name));
+        if (block) review.entities.push({ index, kind: 'project', name: item.name, city: null, address: null, identifiers: [], evidence: [{ kind: 'block', index: block.index, start: 0, end: block.end - block.start, quote: capture.text.slice(block.start, block.end) }] });
+      }
+      review.images = capture.images.map(image => ({ imageIndex: image.index, role: 'illustration', entityIndices: [], blockIndices: image.blockIndices }));
+      review.links = capture.links.map(link => ({ linkIndex: link.index, relation: 'document', entityIndices: [], evidence: review.entities[0]!.evidence }));
+      review.attachments = capture.attachments.map(attachment => ({ attachmentIndex: attachment.index, role: 'document', entityIndices: [] }));
+      return review;
+    };
+    const context = { extractMaterial };
+    const target = { projectId: project.id, projectName: project.name, city: project.city, address: project.address };
+    const text = `ЖК «${project.name}» в Оскемене, ${project.address}.`;
+    const other = `ЖК «${second.name}» в Оскемене, ${second.address}.`;
+    const original = document(`<main><p>${text}</p><p>${other}</p><a href="/permit.pdf">Разрешение</a></main>`);
+    const normalized = normalize(original, `${text}\n${other}`);
+    const first = await processCollectedMaterial({ source, context, normalized, document: original, target, persist: value => ingestSourceRecord({ normalized: value, document: original, target }) });
+    assert.ok(first.capture);
+    assert.equal(calls, 1, 'An unrelated precheck cannot skip the complete parse');
+    assert.equal(first.attachments[0]?.url, 'https://example.org/permit.pdf');
+    assert.equal(first.attachments[0]?.data?.materialContinuation, true);
+    const before = await readState({ materialIds: [first.saved.materialId] });
+    const material = before.materials.find(item => item.id === first.saved.materialId)!;
+    assert.ok(material.versions.every(version => version.extractionVersion.length <= 240), 'Immutable semantic identity must fit report source-fact contracts');
+    assert.deepEqual(material.links.filter(link => link.confirmed).map(link => link.subject.id).sort(), [project.id, second.id].sort());
+    const previousVersion = structuredClone(material.versions.find(version => version.id === material.currentVersionId)!);
+    const next = structuredClone(normalized);
+    const secondTarget = { ...target, projectId: second.id, projectName: second.name, address: second.address };
+    await processCollectedMaterial({ source, context, normalized: next, document: original, target: secondTarget, persist: value => ingestSourceRecord({ normalized: value, document: original, target: secondTarget }) });
+    assert.equal(calls, 1, 'The validated private semantic archive is reused for another target');
+    const publicJson = JSON.stringify(await getMaterial(first.saved.materialId));
+    assert.doesNotMatch(publicJson, /pageReview|captureHash|materialInputStorageKey|instructionFingerprint|private\//u);
+    const archived = await readArchivedMaterialReview(previousVersion.metadata!.pageReview);
+    assert.equal(archived.capture.captureHash, first.capture.captureHash);
+    assert.deepEqual(await storage.get(previousVersion.storageKey!), original.body);
+
+    const unlinkedDocument = document('<main><p>Независимый материал без установленного субъекта.</p></main>', 'unlinked');
+    const unlinked = normalize(unlinkedDocument, 'Независимый материал без установленного субъекта.');
+    const retained = await processCollectedMaterial({ source, context: { extractMaterial: async () => { throw new Error('Offline model unavailable'); } }, normalized: unlinked, document: unlinkedDocument, target,
+      persist: value => ingestSourceRecord({ normalized: value, document: unlinkedDocument, target }) });
+    assert.ok(retained.review);
+    assert.equal(retained.review.status, 'unavailable');
+    const pending = await readState({ materialIds: [retained.saved.materialId] });
+    assert.deepEqual(pending.materials.find(item => item.id === retained.saved.materialId)!.links, []);
+    const retry = pending.jobs.find(job => job.kind === 'extract' && job.payload.purpose === 'material_semantics')!;
+    assert.ok(retry, 'Unavailable semantics has an existing durable extract consumer');
+    await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = false; }, { scope: { sourceIds: [source.id] } });
+    await runCollectionJob(retry.id);
+    const retried = await readState({ jobIds: [retry.id], materialIds: [retained.saved.materialId] });
+    assert.equal(retried.jobs.find(job => job.id === retry.id)!.stage, 'material_semantics_pending');
+    assert.equal(retried.jobs.find(job => job.id === retry.id)!.status, 'queued', 'The consumer cannot fake successful parsing while unavailable');
+    await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = true; }, { scope: { sourceIds: [source.id] } });
+
+    const pdf = document('%PDF-offline-scanned-original', 'scan.pdf', 'application/pdf');
+    const scan = normalize(pdf, ''); scan.kind = 'document'; scan.pages = []; scan.extractionStatus = 'needs_ocr';
+    const initial = await processCollectedMaterial({ source, context: { extractMaterial: async input => unavailablePageReview(input, 'OCR pending') }, normalized: scan, document: pdf, target,
+      persist: value => ingestSourceRecord({ normalized: value, document: pdf, target }) });
+    const old = (await readState({ materialIds: [initial.saved.materialId] })).materials.find(item => item.id === initial.saved.materialId)!.versions[0]!;
+    const oldSnapshot = structuredClone(old);
+    const extraction: DocumentExtraction = { text, pages: [{ number: 1, text, fragments: [{ text, start: 0, end: text.length, locator: 'page:1:ocr:line:1' }] }], status: 'ready', parserVersion: 'offline-ocr-1', needsOcrPages: [], warnings: [], language: 'ru' };
+    Object.assign(scan, { text, pages: extraction.pages, parserVersion: extraction.parserVersion, extractionStatus: extraction.status });
+    await processCollectedMaterial({ source, context, normalized: scan, document: pdf, extraction, target,
+      persist: value => saveMaterialExtraction({ materialId: initial.saved.materialId, sourceVersionId: initial.saved.sourceVersionId, extraction, normalized: value, target }) });
+    const late = (await readState({ materialIds: [initial.saved.materialId] })).materials.find(item => item.id === initial.saved.materialId)!;
+    assert.deepEqual(late.versions.find(version => version.id === old.id), oldSnapshot);
+    assert.notEqual(late.currentVersionId, old.id);
+    assert.ok(late.links.some(link => link.confirmed && link.subject.id === project.id));
+    assert.ok(late.versions.find(version => version.id === late.currentVersionId)!.fragments.every(fragment => !fragment.public));
+    assert.deepEqual(scan.participants, []); assert.deepEqual(scan.dates, []);
+    assert.equal((await readState({ projectIds: [project.id, second.id] })).projects.length, 2, 'Material extraction never creates other projects');
+
+    // Exercise the real opt-in reader against archived captures, not a mocked DTO or an echoed pointer.
+    const publicSource = structuredClone(source); publicSource.config.publicDisplay = true;
+    await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.publicDisplay = true; }, { scope: { sourceIds: [source.id] } });
+    const readableContext = { extractMaterial: async (input: PageReviewInput) => {
+      const review = await extractMaterial(input);
+      review.material.summary = input.capture.text.includes('Первое исходное изложение') ? 'Первая сохранённая сводка' : 'Новая сохранённая сводка';
+      review.contentGroups = [{ label: 'Основной материал', role: 'main', blockIndices: input.capture.blocks.map(block => block.index) }];
+      return review;
+    } };
+    const readableDocument = document('<main><p>Первое исходное изложение статьи.</p></main>', 'readable');
+    const readableNormalized = normalize(readableDocument, 'Первое исходное изложение статьи.');
+    readableNormalized.metadata.publicDisplayPermitted = true;
+    const readable = await processCollectedMaterial({ source: publicSource, context: readableContext, normalized: readableNormalized, document: readableDocument,
+      persist: value => ingestSourceRecord({ normalized: value, document: readableDocument }) });
+    const publicMaterial = await getMaterial(readable.saved.materialId, { includeReading: true });
+    assert.equal(publicMaterial!.rights, 'public');
+    const firstReadingVersion = publicMaterial!.currentVersionId;
+    const firstReading = publicMaterial!.versions.find(version => version.id === firstReadingVersion)!.metadata!.materialReading as { status: string; summary: string; groups: { label: string; text: string }[] };
+    assert.equal(firstReading.status, 'reviewed');
+    assert.equal(firstReading.summary, 'Первая сохранённая сводка');
+    assert.ok(firstReading.groups.some(group => group.text.includes('Первое исходное изложение статьи.')));
+    assert.doesNotMatch(JSON.stringify(publicMaterial), /pageReview|captureHash|instructionFingerprint|private\//u);
+    assert.ok(publicMaterial!.versions.every(version => version.storageKey === null && version.publicStorageKey === null));
+    assert.equal((await getMaterial(readable.saved.materialId))!.versions.some(version => version.metadata?.materialReading !== undefined), false, 'Ordinary reads do not load or expose the private semantic archive');
+
+    const changedDocument = document('<main><p>Новое исходное изложение статьи.</p></main>', 'readable');
+    const changedNormalized = normalize(changedDocument, 'Новое исходное изложение статьи.'); changedNormalized.metadata.publicDisplayPermitted = true;
+    await processCollectedMaterial({ source: publicSource, context: readableContext, normalized: changedNormalized, document: changedDocument,
+      persist: value => ingestSourceRecord({ normalized: value, document: changedDocument }) });
+    const currentReadingMaterial = await getMaterial(readable.saved.materialId, { includeReading: true });
+    const currentReading = currentReadingMaterial!.versions.find(version => version.id === currentReadingMaterial!.currentVersionId)!.metadata!.materialReading as { summary: string };
+    assert.equal(currentReading.summary, 'Новая сохранённая сводка');
+    const historical = await getMaterial(readable.saved.materialId, { versionId: firstReadingVersion, includeReading: true });
+    const historicalReading = historical!.versions.find(version => version.id === firstReadingVersion)!.metadata!.materialReading as { summary: string; groups: { text: string }[] };
+    assert.equal(historicalReading.summary, 'Первая сохранённая сводка');
+    assert.ok(historicalReading.groups.some(group => group.text.includes('Первое исходное изложение')));
+    assert.equal(historicalReading.groups.some(group => group.text.includes('Новое исходное изложение')), false, 'Historical reads cannot borrow the new capture or semantic result');
+
+    const apiDocument = document('{"internalRegistryField":"DO_NOT_RENDER_API_ROW","count":12}', 'readable-api', 'application/json');
+    const apiNormalized = normalize(apiDocument, 'Публичная сводка реестра.'); apiNormalized.metadata.publicDisplayPermitted = true;
+    const apiMaterial = await processCollectedMaterial({ source: publicSource, context: readableContext, normalized: apiNormalized, document: apiDocument,
+      persist: value => ingestSourceRecord({ normalized: value, document: apiDocument }) });
+    const apiPublic = await getMaterial(apiMaterial.saved.materialId, { includeReading: true });
+    const apiReading = apiPublic!.versions.find(version => version.id === apiPublic!.currentVersionId)!.metadata!.materialReading as { status: string; groups: unknown[] };
+    assert.equal(apiReading.status, 'reviewed');
+    assert.deepEqual(apiReading.groups, [], 'Even model-assigned groups cannot publish structured API field blocks');
+    assert.doesNotMatch(JSON.stringify(apiPublic), /DO_NOT_RENDER_API_ROW|internalRegistryField|pageReview|captureHash|instructionFingerprint|private\//u);
+
+    const quotationSource = structuredClone(publicSource);
+    quotationSource.config.publicFacts = false; quotationSource.config.publicQuotations = true;
+    await mutateState(state => {
+      const configured = state.sources.find(item => item.id === source.id)!;
+      configured.config.publicFacts = false; configured.config.publicQuotations = true;
+    }, { scope: { sourceIds: [source.id] } });
+    const publishedQuote = 'Краткая разрешённая цитата статьи.';
+    const privateParagraph = `PRIVATE_FULL_ARTICLE_ONLY. ${'Закрытый контекст исходной публикации. '.repeat(24)}`.trimEnd();
+    const quotedDocument = document(`<main><p>${publishedQuote}</p><p>${privateParagraph}</p></main>`, 'quoted-reading');
+    const quotedNormalized = normalize(quotedDocument, `${publishedQuote}\n${privateParagraph}`);
+    quotedNormalized.metadata.rawPublicDisplay = false;
+    quotedNormalized.metadata.publicProjection = { kind: 'quotation', text: publishedQuote, basis: 'Explicit isolated quotation permission; the full publisher article remains private' };
+    const quoted = await processCollectedMaterial({ source: quotationSource, context: readableContext, normalized: quotedNormalized, document: quotedDocument,
+      persist: value => ingestSourceRecord({ normalized: value, document: quotedDocument }) });
+    const quotedState = await readState({ materialIds: [quoted.saved.materialId] });
+    const quotedVersion = quotedState.materials.find(material => material.id === quoted.saved.materialId)!.versions.find(version => version.id === quotedState.materials.find(material => material.id === quoted.saved.materialId)!.currentVersionId)!;
+    const privateQuotedReading = await readArchivedMaterialReview(quotedVersion.metadata!.pageReview);
+    assert.ok(privateQuotedReading.capture.text.includes(privateParagraph), 'The complete private paragraph was actually captured and assigned to the processed semantic group');
+    assert.ok(privateQuotedReading.review.contentGroups.some(group => group.blockIndices.length > 1));
+    const quotedPublic = await getMaterial(quoted.saved.materialId, { includeReading: true });
+    assert.equal(quotedPublic!.rights, 'public', 'This exercises partial publication, not the blanket restricted-rights branch');
+    const visibleQuotedVersion = quotedPublic!.versions.find(version => version.id === quotedPublic!.currentVersionId)!;
+    const quotedReading = visibleQuotedVersion.metadata!.materialReading as { summary: string; groups: { text: string }[] };
+    assert.equal(quotedReading.summary, 'Новая сохранённая сводка');
+    assert.ok(quotedReading.groups.some(group => group.text.includes(publishedQuote)), 'Already published source blocks remain readable');
+    assert.equal(visibleQuotedVersion.fragments.some(fragment => fragment.text.includes(privateParagraph)), false);
+    assert.doesNotMatch(JSON.stringify(quotedPublic), /PRIVATE_FULL_ARTICLE_ONLY|Закрытый контекст|pageReview|captureHash|instructionFingerprint|private\//u, 'Semantic groups cannot republish the private full article behind a public quotation');
+    const restricted = await getMaterial(first.saved.materialId, { includeReading: true });
+    assert.notEqual(restricted!.rights, 'public');
+    assert.equal(restricted!.versions.some(version => version.metadata?.materialReading !== undefined), false, 'Restricted material does not gain a summary by opting into reading');
+    assert.doesNotMatch(JSON.stringify(restricted), /pageReview|captureHash|instructionFingerprint|private\//u);
+  } finally {
+    await closeDatabase?.();
+    if (created) await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+    await admin.end(); process.env = environment; await rm(directory, { recursive: true, force: true });
+  }
+});

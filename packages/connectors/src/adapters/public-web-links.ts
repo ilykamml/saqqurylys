@@ -3,10 +3,12 @@ import { z } from "zod";
 import { googleDriveDownloadUrl, isPdfDocument } from "../documents.js";
 import { cityAliases, projectSearchName } from "../entity-match.js";
 import { decodeText, extractHtml } from "../extraction.js";
-import { canonicalJson, canonicalUrl, normalizeText, sha256 } from "../hash.js";
+import { canonicalUrl, normalizeText, sha256 } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
 import type { ConnectorContext, FetchedDocument, Provenance, SourceIdentityMatch, SourceTarget } from "../types.js";
 import type { PageReviewResult } from "../page-review.js";
+import { buildMaterialCapture } from "../material-capture.js";
+import { unavailablePageReview, validateStoredPageReview } from "../../../../apps/analysis/src/page-review-contracts.js";
 import { isDedicatedProjectPage } from "./project-page-facts.js";
 import { projectContactHash, type NativeProjectContact } from "../project-contact.js";
 
@@ -21,7 +23,7 @@ const DOCUMENT_FILE_TYPES = ["application/pdf", "application/octet-stream", "tex
   "image/png", "image/jpeg", "image/tiff", "image/webp"];
 export const PUBLIC_WEB_DOCUMENT_TYPES = ["text/html", "application/xhtml+xml", ...DOCUMENT_FILE_TYPES];
 const projectWebsiteOriginSchema = z.object({ originRawHash: z.string().regex(/^[a-f0-9]{64}$/u), selection: z.literal("page_review").optional(),
-  provenance: z.object({ sourceUrl: z.string(), locator: z.string().regex(/^html:a:\d+$/u), quote: z.string().min(1) }) });
+  provenance: z.object({ sourceUrl: z.string(), locator: z.string().regex(/^html:(?:a:\d+|[a-z][a-z0-9-]*:nth-child\([1-9]\d*\)(?: > [a-z][a-z0-9-]*:nth-child\([1-9]\d*\))* > a:nth-child\([1-9]\d*\)@href)$/u), quote: z.string().min(1) }) });
 
 export interface PageLink {
   url: string;
@@ -202,56 +204,40 @@ export function nativeContactWebsitePresence(document: FetchedDocument, target: 
 export interface PageReviewCapture extends PageReviewResult {
   sourceUrl: string;
   rawHash: string;
-  target: SourceTarget;
   provenance: Provenance[];
 }
-const storedReviewSchema = z.object({ sourceUrl: z.string(), rawHash: z.string().regex(/^[a-f0-9]{64}$/u), target: z.unknown(),
-  status: z.enum(["reviewed", "unavailable"]), summary: z.string(), reason: z.string().optional(),
-  facts: z.array(z.object({ quote: z.string() })), links: z.array(z.object({ url: z.string(), locator: z.string(), relation: z.enum(["project", "document", "developer"]) })) });
 
-/** The model can select only observed DOM links; it neither supplies source facts nor expands the crawl budget. */
+/** Reuse the full target-free extraction, selecting only literal captured link indices for the existing bounded traversal. */
 export async function reviewedPageLinks(input: { document: FetchedDocument; target?: SourceTarget; identity?: SourceIdentityMatch; context?: ConnectorContext; linkedProjectPage?: boolean; previous?: unknown }): Promise<{ links: PageLink[]; review?: PageReviewCapture }> {
-  const { document, target, identity, context } = input;
+  const { document, context } = input;
   const candidates = pageLinks(document);
-  if (!target || !document.contentType.includes("html") || !context?.selectPageLinks || context.permissions?.automatedCollection !== true ||
-    context.permissions.aiUse !== true || !input.linkedProjectPage && (!identity || identity.status === "unrelated" || !identity.evidence.length)) return { links: candidates };
-  const rawHash = sha256(document.body);
-  const extracted = extractHtml(decodeText(document.body), document.url);
-  const $ = load(decodeText(document.body));
-  const observed = extracted.links.slice(0, 300).flatMap(link => {
-    const url = safeUrl(link.url, document.url);
-    if (!url) return [];
-    const index = /^html:a:(\d+)$/u.exec(link.locator)?.[1];
-    const text = normalizeText(link.text || (index ? $("a[href]").eq(Number(index)).attr("aria-label") : "") || "");
-    return [{ ...link, url, text: text.slice(0, 500) }];
-  });
-  let result: PageReviewResult;
-  const parsedPrevious = storedReviewSchema.safeParse(input.previous);
-  const previous = parsedPrevious.success ? parsedPrevious.data : undefined;
-  if (previous?.rawHash === rawHash && previous.sourceUrl === document.url && canonicalJson(previous.target) === canonicalJson(target)) result = previous;
-  else {
-    try { result = await context.selectPageLinks({ sourceUrl: document.url, rawHash, text: extracted.text.slice(0, 48_000), target, links: observed, signal: context.signal }); }
-    catch {
-      context.signal?.throwIfAborted();
-      result = { status: "unavailable", summary: "", facts: [], links: [], reason: "Краткий разбор полученной страницы недоступен; детерминированные ссылки сохранены." };
+  if (!document.contentType.includes("html") || !context?.extractMaterial || context.permissions?.automatedCollection !== true ||
+    context.permissions.aiUse !== true) return { links: candidates };
+  const capture = buildMaterialCapture({ document });
+  let result: PageReviewResult | undefined;
+  if (input.previous) {
+    try {
+      const { sourceUrl: _sourceUrl, rawHash: _rawHash, provenance: _provenance, ...previous } = input.previous as PageReviewCapture;
+      result = validateStoredPageReview({ capture }, previous);
     }
+    catch { /* A target-bound/changed/obsolete capture is not a semantic cache hit. */ }
   }
-  context.signal?.throwIfAborted();
-  const facts = result.status === "reviewed" ? result.facts.slice(0, 12).filter(fact => fact.quote.trim() && fact.quote.length <= 600 && extracted.text.includes(fact.quote)) : [];
-  const chosen = result.status === "reviewed" ? result.links.slice(0, 8).flatMap(link => {
-    const source = observed.find(candidate => candidate.url === link.url && candidate.locator === link.locator);
-    return source && ["project", "document", "developer"].includes(link.relation) ? [{ source, relation: link.relation }] : [];
-  }) : [];
+  if (!result || result.status === "unavailable") {
+    try { result = validateStoredPageReview({ capture }, await context.extractMaterial({ capture, signal: context.signal })); }
+    catch { context.signal?.throwIfAborted(); result = unavailablePageReview({ capture }, "Полный семантический разбор полученного материала недоступен; исходный capture сохранён отдельно."); }
+  }
   const merged = new Map(candidates.map(link => [link.url, link]));
-  for (const { source, relation } of chosen) {
-    merged.set(source.url, { ...source, kind: relation, selection: "page_review",
-      ...(relation === "project" ? { projectWebsite: true } : {}),
-      ...(relation === "document" && !isDocumentFileLink(source.url) ? { documentIndex: true } : {}) });
+  const provenance: Provenance[] = [];
+  for (const link of result.links) {
+    if (link.relation !== "project" && link.relation !== "document" && link.relation !== "developer") continue;
+    const observed = capture.links.find(candidate => candidate.index === link.linkIndex);
+    if (!observed?.fetchAllowed || !observed.resolvedUrl) continue;
+    const url = safeUrl(observed.resolvedUrl, document.url);
+    if (!url) continue;
+    merged.set(url, { url, text: observed.text, locator: observed.locator, kind: link.relation, selection: "page_review",
+      ...(link.relation === "project" ? { projectWebsite: true } : {}),
+      ...(link.relation === "document" && !isDocumentFileLink(url) ? { documentIndex: true } : {}) });
+    provenance.push({ sourceUrl: document.url, locator: observed.locator, ...(observed.text ? { quote: observed.text } : {}) });
   }
-  const provenance = [...facts.map(fact => {
-    const start = extracted.text.indexOf(fact.quote);
-    return { sourceUrl: document.url, locator: `text:offset:${start}-${start + fact.quote.length}`, quote: fact.quote };
-  }), ...chosen.map(({ source }) => ({ sourceUrl: document.url, locator: source.locator, ...(source.text ? { quote: source.text } : {}) }))];
-  return { links: [...merged.values()], review: { ...result, facts, links: chosen.map(({ source, relation }) => ({ url: source.url, locator: source.locator, relation })),
-    sourceUrl: document.url, rawHash, target, provenance } };
+  return { links: [...merged.values()], review: { ...result, sourceUrl: document.url, rawHash: capture.origin.rawHash, provenance } };
 }

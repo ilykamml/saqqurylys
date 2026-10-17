@@ -262,12 +262,42 @@ export async function getCompany(id: string): Promise<Company | null> {
   company.projectIds=company.projects.map(p=>p.id);
   return company;
 }
-export async function getMaterial(id: string, options?: {versionId?:string}): Promise<Material | null> {
+export async function getMaterial(id: string, options?: {versionId?:string; includeReading?:boolean}): Promise<Material | null> {
   const material = await readMaterial(id);
   if (!material) return null;
   if (options?.versionId && !material.versions.some(v => v.id === options.versionId || v.sourceVersionId === options.versionId)) throw new DataError('Версия материала не найдена',404);
   if (options?.versionId) material.selectedVersionId = material.versions.find(v => v.id === options.versionId || v.sourceVersionId === options.versionId)!.id;
-  return publicMaterial(material);
+  const result = await publicMaterial(material);
+  if (!options?.includeReading || result.rights !== 'public') return result;
+  const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
+  const visible = result.versions.find(v => v.id === version?.id);
+  if (!version?.metadata?.pageReview || !visible || visible.metadata?.publicOriginalRestriction) return result;
+  try {
+    const { readArchivedMaterialReview } = await import('./ingest.js');
+    const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
+    if (capture.origin.rawHash !== version.rawHash) throw new Error('MATERIAL_REVIEW_VERSION_MISMATCH');
+    const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
+    const blocks = new Map(capture.blocks.map(block => [block.index, block]));
+    const shown = new Set<number>();
+    const groups: { label: string; text: string }[] = [];
+    if (review.status !== 'unavailable') for (const group of review.contentGroups) {
+      const text = group.blockIndices.flatMap(index => {
+        const block = blocks.get(index);
+        if (!block || block.kind === 'structured_field' || !processed.has(index) || shown.has(index)) return [];
+        const text = capture.text.slice(block.start, block.end);
+        if (!visible.text.includes(text) && !visible.fragments.some(fragment => fragment.text.includes(text))) return [];
+        shown.add(index);
+        return [block];
+      }).sort((a, b) => a.start - b.start).map(block => capture.text.slice(block.start, block.end)).join('\n\n');
+      if (text) groups.push({ label: group.label, text });
+    }
+    visible.metadata = { ...visible.metadata, materialReading: {
+      status: review.status, summary: review.status === 'unavailable' ? null : review.material.summary, groups,
+    } };
+  } catch {
+    visible.metadata = { ...visible.metadata, materialReading: { status: 'unavailable', summary: null, groups: [] } };
+  }
+  return result;
 }
 export async function getReport(id: string) { const report=await readReport(id);if(report?.body.projectSnapshot)redactGeometryOriginals(report.body.projectSnapshot);return report; }
 export async function getMaterialsForReport(reportId: string): Promise<Material[]> {

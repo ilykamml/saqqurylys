@@ -2,7 +2,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { defineAgent, defineDynamic } from "eve";
 import { getAnalysisConfiguration } from "../../src/config.js";
 import { assertProviderRequestReady, fetchReservedProviderRequest } from "../../src/provider-errors.js";
-import { prepareProviderRequest } from "../../src/request-tokens.js";
+import { assertProviderReservationFits, prepareProviderRequest } from "../../src/request-tokens.js";
 import { authenticatedSnapshot, budget } from "./lib/runtime.js";
 
 export default defineAgent({
@@ -13,6 +13,7 @@ export default defineAgent({
         const snapshot = await authenticatedSnapshot(ctx.session.auth.current?.attributes);
         const config = await getAnalysisConfiguration();
         if (config.missing.length) throw new Error("ANALYSIS_NEEDS_CONFIGURATION: model proxy or internal service access is not configured");
+        const model = "pageReview" in snapshot ? snapshot.model : config.model;
         const provider = createOpenAICompatible({
           name: "saq-codex-proxy", baseURL: config.baseUrl, apiKey: config.apiKey,
           includeUsage: true, supportsStructuredOutputs: true,
@@ -21,22 +22,21 @@ export default defineAgent({
             assertProviderRequestReady(state, snapshot.expiresAt);
             if (typeof init?.body !== "string") throw new Error("ANALYSIS_LIMIT: unaccountable provider request");
             const body = JSON.parse(init.body) as Record<string, unknown>;
-            if (body.model !== config.model) throw new Error("ANALYSIS_MODEL_MISMATCH: provider attempted to substitute the configured model");
+            if (body.model !== model) throw new Error("ANALYSIS_MODEL_MISMATCH: provider attempted to substitute the snapshot model");
             const outputLimit = snapshot.limits.maxOutputTokens - state.outputTokens;
             if (outputLimit < 256 || state.requests >= 8) throw new Error("ANALYSIS_LIMIT: output token or model call limit reached");
             body.max_tokens = outputLimit;
             delete body.max_completion_tokens;
             const { encoded, inputTokenReservation, encoding } = prepareProviderRequest(body);
             const reservedCost = (inputTokenReservation * snapshot.limits.inputUsdPerMillion + outputLimit * snapshot.limits.outputUsdPerMillion) / 1_000_000;
-            if (state.inputTokens + inputTokenReservation > snapshot.limits.maxInputTokens) throw new Error(`ANALYSIS_LIMIT: reserved input ${state.inputTokens + inputTokenReservation} exceeds ${snapshot.limits.maxInputTokens} (${state.inputTokens} used, ${inputTokenReservation} estimated request tokens, ${encoding})`);
-            if (state.costUsd + reservedCost > snapshot.limits.maxCostUsd) throw new Error(`ANALYSIS_LIMIT: reserved cost ${state.costUsd + reservedCost} exceeds ${snapshot.limits.maxCostUsd}`);
+            assertProviderReservationFits(state, snapshot.limits, inputTokenReservation, reservedCost, encoding);
             if (Date.now() >= snapshot.expiresAt) throw new Error("ANALYSIS_LIMIT: duration exhausted before model invocation");
             budget.update((current) => ({ ...current, requests: current.requests + 1, inputTokens: current.inputTokens + inputTokenReservation, outputTokens: current.outputTokens + outputLimit, costUsd: current.costUsd + reservedCost, upperBound: true, reservedInput: inputTokenReservation, reservedOutput: outputLimit, reservedCost }));
             return fetchReservedProviderRequest(input, { ...init, body: encoded }, snapshot.expiresAt);
           },
         });
         // User-confirmed Codex context capacity; the cumulative analysis budget is separate.
-        return { model: provider(config.model), modelContextWindowTokens: 500_000 };
+        return { model: provider(model), modelContextWindowTokens: 500_000 };
       },
     },
   }),

@@ -338,7 +338,8 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
           const type = request.resourceType();
           const method = request.method();
           const primary = request.isNavigationRequest() && request.frame().parentFrame() === null;
-          if (signal.aborted || !["document", "script", "stylesheet", "xhr", "fetch"].includes(type) && !(googleDetail && type === "image") || !["GET", "POST"].includes(method)) {
+          if (signal.aborted || googleSearch && primaryAttemptAccess && primaryAttemptAccess.status !== "available" ||
+            !["document", "script", "stylesheet", "xhr", "fetch"].includes(type) && !(googleDetail && type === "image") || !["GET", "POST"].includes(method)) {
             await route.abort("blockedbyclient").catch(() => {});
             return;
           }
@@ -474,7 +475,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
             }
             next = pendingNavigations.shift();
             if (next) continue;
-            await page.locator("body").waitFor({ state: (primaryAccess ?? primaryAttemptAccess)?.status === "available" ? "visible" : "attached" });
+            await page.locator("body").waitFor({ state: !googleSearch && (primaryAccess ?? primaryAttemptAccess)?.status === "available" ? "visible" : "attached" });
             // Only ordinary source execution runs; no consent, challenge or login controls are activated.
             await page.waitForLoadState("networkidle", { timeout: Math.min(8_000, input.timeoutMs) }).catch((error: unknown) => {
               if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
@@ -630,12 +631,16 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
         const html = `${await page.content()}${advertiserSearch ? `\n<script type="application/json" data-saq-advertiser-search>${JSON.stringify({ ...advertiserSearch, evidence: advertiserSearchEvidence }).replace(/</g, "\\u003c")}</script>` : ""}${frameSnapshots.length || visualSnapshot ? `\n<script type="application/json" data-saq-captured-frames>${JSON.stringify({ frames: frameSnapshots, visual: visualSnapshot ?? null }).replace(/</g, "\\u003c")}</script>` : ""}`;
         if (Buffer.byteLength(html) > Math.min(8 * 1024 * 1024, input.maxBytes)) throw new Error("Browser HTML exceeds capture byte limit");
         const verifiedCards = advertisement && captured.countryVerified && captured.records.length > 0;
-        const currentPrimaryAccess = primaryAccess ?? primaryAttemptAccess;
+        // A later search navigation may fail after an earlier bootstrap committed HTTP 200.
+        // Do not retry that failure or treat Chromium's internal error document as search results.
+        const currentPrimaryAccess = googleSearch ? primaryAttemptAccess ?? primaryAccess : primaryAccess ?? primaryAttemptAccess;
+        const invalidSearchPage = googleSearch && !/^https:\/\/(?:www\.)?google\.com\/search(?:\?|$)/.test(page.url());
         const gateStatus = { httpStatus: currentPrimaryAccess?.httpStatus, ...(currentPrimaryAccess?.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: currentPrimaryAccess.retryAfterSeconds }) };
         const access = captured.challenge ? sourceAccess("needs_user_action", "Источник запросил CAPTCHA или проверку человека; обход не выполняется.", gateStatus) :
           captured.authentication ? sourceAccess("needs_authentication", "Источник запросил вход; личная сессия не подключается.", gateStatus) :
           captured.consent ? sourceAccess("needs_user_action", "Источник запросил действие с условиями cookie; автоматическое согласие не выполняется.", gateStatus) :
           currentPrimaryAccess?.status !== "available" ? currentPrimaryAccess ?? sourceAccess("error", "Статус основной страницы не подтвержден.") :
+          invalidSearchPage ? sourceAccess("error", "google_navigation: Google не вернул разрешённую HTTPS-страницу поиска; внутренняя страница браузера не является выдачей.") :
           resourceAccess && !verifiedCards ? resourceAccess : resourceLimit && !verifiedCards ? sourceAccess("needs_user_action", "Достигнут лимит браузерных ресурсов; выдача не считается полной.") :
           advertisement && !captured.records.length && !captured.emptyResultsVerified && pageErrors.length ?
             sourceAccess("error", `Публичный рекламный интерфейс не выполнил код: ${pageErrors.join("; ")}`) :

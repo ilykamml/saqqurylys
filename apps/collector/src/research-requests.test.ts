@@ -9,7 +9,8 @@ import { createJobInState } from '../../../packages/db/src/queue.js';
 import { emptyState } from '../../../packages/db/src/state.js';
 import { ensureResearchMaterialAnalysesInState, researchDetail, researchReportOutcome, researchRequestSchema, type ResearchProgress, type PersistedResearchInput } from '../../../packages/db/src/research-requests.js';
 import { projectTarget } from './targets.js';
-import { guardResearchPhase, prepareResearchNormalized } from './research-requests.js';
+import { prepareResearchNormalized } from './research-requests.js';
+import { guardResearchPhase } from '../../../packages/db/src/source-links.js';
 
 test('arbitrary unprepared names need neither an existing project nor a BIN; unknown address stays absent', () => {
   assert.equal(researchRequestSchema.safeParse({ name: 'Неподготовленный берег 42 / очередь Б', knownFacts: 'БИН и адрес пока неизвестны' }).success, true);
@@ -231,6 +232,18 @@ test('research detail reports saved candidates and actual source failures withou
     detail = researchDetail(snapshot);
     assert.equal(detail.materials[0]?.excerpt, 'Разрешенный факт из источника');
     assert.equal(JSON.stringify(detail).includes('Непубличный текст'), false);
+    const selected = material.versions.find(version => version.id === material.currentVersionId)!;
+    for (const status of ['partial', 'unavailable', 'reviewed'] as const) {
+      selected.metadata = { pageReview: { rawHash: selected.rawHash, status, storageKey: `private/ab/${'c'.repeat(64)}`, reason: 'PRIVATE_MODEL_REASON', captureHash: 'PRIVATE_CAPTURE_HASH' } };
+      const projected = researchDetail(snapshot);
+      assert.equal(projected.materials[0]?.readingStatus, status);
+      assert.doesNotMatch(JSON.stringify(projected), /private\/ab|PRIVATE_MODEL_REASON|PRIVATE_CAPTURE_HASH|storageKey|pageReview/u);
+    }
+    selected.metadata = { pageReview: { rawHash: 'different-immutable-capture', status: 'reviewed' } };
+    material.metadata = { pageReview: { rawHash: selected.rawHash, status: 'reviewed' } };
+    assert.equal(researchDetail(snapshot).materials[0]?.readingStatus, undefined, 'Neither a stale version pointer nor latest material metadata can declare this capture reviewed');
+    selected.metadata.materialCaptureStatus = 'unavailable';
+    assert.equal(researchDetail(snapshot).materials[0]?.readingStatus, 'unavailable');
   } finally { if (original === undefined) delete process.env.SAQ_RESEARCH_TEST_SECRET; else process.env.SAQ_RESEARCH_TEST_SECRET = original; }
 });
 
@@ -320,4 +333,32 @@ test('automatic current attempts exclude denied/private captures and do not chan
   root.result = null; root.cancelRequested = true;
   assert.deepEqual(ensureResearchMaterialAnalysesInState(state, root), []);
   assert.equal(state.jobs.filter(job => job.kind === 'analysis').length, 0);
+});
+
+test('collection-only request freezes analysis opt-out independently of later configuration; legacy requests keep analysis route', () => {
+  const previous = process.env.RESEARCH_ANALYSIS_ENABLED;
+  try {
+    process.env.RESEARCH_ANALYSIS_ENABLED = 'true';
+    const data = createDemoData();
+    const state = emptyState('production');
+    const project = structuredClone(data.projects[0]!);
+    const material = structuredClone(data.materials[0]!);
+    const source = createSources().find(source => source.id === 'official-page')!;
+    source.config.aiUse = true;
+    material.sourceId = source.id; material.rights = 'public'; material.metadata = { aiUsePermitted: true };
+    material.links = [{ id: 'collection-only-link', subject: { type: 'project', id: project.id }, confirmed: true, partIds: [], legalEntityId: null, basis: 'Verified source', validFrom: null, validTo: null }];
+    const version = material.versions.find(version => version.id === material.currentVersionId)!;
+    version.extractionStatus = 'ready'; version.metadata = {};
+    version.fragments = [{ id: 'collection-only-fact', materialId: material.id, sourceVersionId: version.sourceVersionId, extractionVersion: version.extractionVersion, page: 1, locator: 'source:fact', text: 'Проверенный публичный факт источника.', public: true }];
+    state.sources.push(source); state.projects.push(project); state.materials.push(material);
+    const request: PersistedResearchInput = { name: project.name, cityId: project.cityId, city: project.city, actorId: 'admin', analysisRequested: false };
+    const root = createJobInState(state, { kind: 'discovery', key: 'frozen-collection-only', subject: { type: 'project', id: project.id }, payload: { operation: 'research-request', projectId: project.id, request } });
+    assert.deepEqual(ensureResearchMaterialAnalysesInState(state, root), []);
+    assert.equal(state.jobs.some(job => job.kind === 'analysis'), false);
+    const legacy = createJobInState(state, { kind: 'discovery', key: 'legacy-analysis-default', subject: root.subject, payload: { operation: 'research-request', projectId: project.id, request: { ...request, analysisRequested: undefined } } });
+    assert.equal(ensureResearchMaterialAnalysesInState(state, legacy).length, 1);
+  } finally {
+    if (previous === undefined) delete process.env.RESEARCH_ANALYSIS_ENABLED;
+    else process.env.RESEARCH_ANALYSIS_ENABLED = previous;
+  }
 });

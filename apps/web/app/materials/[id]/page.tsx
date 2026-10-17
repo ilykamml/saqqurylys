@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getCompany, getMaterial, getProject, getPublicDocumentPreview, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, type AcceptedProjectImage } from "@saq/db";
+import { DataError, getCompany, getMaterial, getProject, getPublicDocumentPreview, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, type AcceptedProjectImage } from "@saq/db";
 import { Badge, EvidenceList, Metadata, Panel, Timeline } from "@saq/ui";
 import { StoredReport } from "../../../components/stored-report";
 import { SourceReader } from "../../../components/source-reader";
@@ -11,6 +11,15 @@ import { catalogueOrigin, documentReturnLocation } from "../../../lib/catalogue-
 import { externalUrl, loadMaterials, materialContextViews, materialReport, publicMaterialCitation, sourcedDate, timelineViews } from "../../../lib/present";
 import { isDocumentMedia, isStructuredMaterial, mapStructuredMaterialFields } from "../../../lib/structured-material";
 import { redactSensitiveText } from "../../../../../packages/analysis-contracts/src/validation";
+
+function materialReadingMetadata(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const reading = value as Record<string, unknown>;
+  if (!["reviewed", "partial", "unavailable"].includes(String(reading.status))) return null;
+  const groups = Array.isArray(reading.groups) ? reading.groups.filter((group): group is { label: string; text: string } =>
+    !!group && typeof group === "object" && typeof group.label === "string" && typeof group.text === "string" && !!group.text.trim()) : [];
+  return { status: String(reading.status), summary: typeof reading.summary === "string" ? reading.summary : null, groups };
+}
 
 function saleListingMetadata(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -54,9 +63,13 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const lang = language(query.lang); const t = dictionary(lang); const versionId = one(query.version);
   const from = documentReturnLocation(one(query.from), `/materials/${encodeURIComponent(id)}`);
   const catalogueFrom = catalogueOrigin(from ?? "");
-  const material = await getMaterial(id); if (!material) notFound();
+  const material = await getMaterial(id, { versionId, includeReading: true }).catch(error => {
+    if (error instanceof DataError && error.status === 404) return null;
+    throw error;
+  }); if (!material) notFound();
   const version = material.versions.find(item => item.id === (versionId || material.currentVersionId) || (versionId && item.sourceVersionId === versionId));
   if (versionId && !version) notFound();
+  const reading = materialReadingMetadata(version?.metadata?.materialReading);
   const selectedReport = version ? await materialReport(material, version.id) : null;
   const linkedReport = one(query.report) ? await getReport(one(query.report)) : null;
   const contextReport = linkedReport && version && linkedReport.inputVersionIds.includes(version.sourceVersionId) ? linkedReport : selectedReport;
@@ -146,6 +159,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     </aside>}
     {documentPreview && version && <DocumentPreview key={version.id} preview={documentPreview} title={version.title || material.title} lang={lang} />}
     {advertisementImages.length > 0 && <section aria-label={lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}><h2>{lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}</h2>{advertisementImages.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${lang === "kz" ? "Жарнамалық креатив" : "Рекламный креатив"}: ${material.sourceName}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /><figcaption>{material.sourceName}</figcaption></figure>)}</section>}
+    {reading && <section><p className="eyebrow">{lang === "kz" ? "Луна талдауы" : "Разбор Луной"} — {reading.status === "reviewed" ? (lang === "kz" ? "аяқталды" : "завершён") : reading.status === "partial" ? (lang === "kz" ? "ішінара" : "частичный") : (lang === "kz" ? "аяқталмады" : "не завершён")}</p>{reading.summary && <p style={{ whiteSpace: "pre-wrap" }}>{reading.summary}</p>}</section>}
     {isStructured ? <div className="source-layout"><div>
       {publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
       {structuredCitationAnchors && Array.from(structuredCitationAnchors, anchor => <span id={anchor} key={anchor} />)}
@@ -162,9 +176,10 @@ export default async function MaterialPage({ params, searchParams }: { params: P
       <div className="evidence">
         {imageFigures}
         {description && <p style={{ whiteSpace: "pre-wrap" }}>{description}</p>}
-        {hasPublicPublicationText && (description ? <details><summary>{lang === "kz" ? "Жариялауға рұқсат етілген мәтін" : "Разрешённый к публикации текст"}</summary>{publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>}</details> : publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>)}
-        {(hasPublicPublicationText || description) && <p>{original ? <a href={original} target="_blank" rel="noreferrer">{attribution?.publisher ?? material.sourceName} ↗</a> : attribution?.publisher ?? material.sourceName}</p>}
-        {!hasPublicPublicationText && !description && images.length === 0 && <p className="muted">{textNotice}</p>}
+        {!!reading?.groups.length && <section>{publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}{reading.groups.map((group, index) => <section key={index}><h2>{group.label}</h2><p style={{ whiteSpace: "pre-wrap" }}>{group.text}</p></section>)}</section>}
+        {!reading?.groups.length && hasPublicPublicationText && (description ? <details><summary>{lang === "kz" ? "Жариялауға рұқсат етілген мәтін" : "Разрешённый к публикации текст"}</summary>{publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>}</details> : publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>)}
+        {(hasPublicPublicationText || description || !!reading?.groups.length) && <p>{original ? <a href={original} target="_blank" rel="noreferrer">{attribution?.publisher ?? material.sourceName} ↗</a> : attribution?.publisher ?? material.sourceName}</p>}
+        {!hasPublicPublicationText && !description && !reading?.groups.length && images.length === 0 && <p className="muted">{textNotice}</p>}
       </div>
       <aside className="source-aside"><Metadata rows={metadata} />{dateSources.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{lang === "kz" ? "Күн туралы дереккөз" : "Источник сведений о дате"} ↗</a></p>)}{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside>
     </div> : publicText && version && (publicFragments.length || version.text) ? <SourceReader key={version.id} fragments={publicFragments} fullText={version.text} terms={version.terms} metadata={metadata} reportHref={reportHref} lang={lang} /> : <div className="source-layout"><div className="empty-state"><h2>{publicText ? t.noText : (lang === "kz" ? "Ашық карточкадағы мәтін" : "Текст в публичной карточке")}</h2><p>{textNotice}</p>{fileHref ? <p><a href={fileHref}>{lang === "kz" ? "Сақталған түпнұсқаны жүктеу" : "Скачать сохранённый оригинал"} →</a></p> : originalRestriction ? <p>{originalRestriction}</p> : original ? <p>{lang === "kz" ? "Сервистегі файлдың ашық көшірмесі әзірге қолжетімсіз. Түпнұсқаны дереккөзден ашуға болады." : "Публичная копия файла в сервисе пока недоступна. Оригинал можно открыть у источника."}</p> : <p>{t.originalMissing}</p>}</div><aside className="source-aside"><Metadata rows={metadata} />{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside></div>}

@@ -3,12 +3,12 @@ import { load, type CheerioAPI } from "cheerio";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, sourceAccess, sourceCoverage } from "../common.js";
 import { cityAliases, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
 import { parseSourceDate } from "../facts.js";
-import { decodeText } from "../extraction.js";
+import { decodeText, type HtmlExtraction } from "../extraction.js";
 import { canonicalJson, canonicalUrl, contentHashes, normalizeText } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
 import { createImageCandidate } from "../image-candidates.js";
 import { publicFactualProjection } from "./page.js";
-import { windowData } from "./krisha-data.js";
+import { cardReading, windowData } from "./krisha-data.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceImageCandidate, SourceRecord, SourceTarget } from "../types.js";
 
 const ORIGIN = "https://krisha.kz";
@@ -19,7 +19,7 @@ const MAX_COMPLEXES = 5_000;
 const MAX_CARDS = 100;
 const MAX_PHOTOS = 500;
 const MAX_IMAGE_CANDIDATES = 100;
-const PARAMETER_ROOT = ".offer__content > .complex-parameters";
+const PARAMETER_ROOT = ".offer__content > .complex-parameters#parameters";
 const SIDEBAR_ROOT = ".offer__sidebar .complex__short-description";
 const DESCRIPTION_ROOT = ".offer__content > .offer__description > .text";
 const PARAMETER_KEYS: Record<string, true> = { housingClass: true, "count.of.floors": true, "ceilings.height": true, "home.type": true, "facing.type": true, "count.of.apartments": true, parking: true, heating: true, lifts: true };
@@ -52,6 +52,7 @@ interface NativeCard {
   completion?: DomFact;
   description?: { text: string; provenance: Provenance };
   paymentOffer?: { quote: string; provenance: Provenance };
+  reading: HtmlExtraction;
   canonicalUrl: string | null;
 }
 interface DiscoveredRecord { discovery: NativeDiscovery; target: SourceTarget }
@@ -187,7 +188,9 @@ function structuralFacts($: CheerioAPI, sourceUrl: string): { parameters: Native
   const titles = block.children(".complex__sidebar-info-label").find(".complex__sidebar-info-title");
   const values = block.children(".complex__sidebar-info-text");
   const label = text(titles.text());
-  const value = text(values.text());
+  const visible = values.clone();
+  visible.find("br").replaceWith("\n");
+  const value = text(visible.text());
   if (titles.length !== 1 || values.length !== 1 || !label || !value) return { parameters };
   const locator = `${SIDEBAR_ROOT} .complex__sidebar-info:nth-child(${block.index() + 1})`;
   return { parameters, completion: { label, value, provenance: [
@@ -259,6 +262,7 @@ function parseCard(document: FetchedDocument): NativeCard {
   }
   return { complex, documents: { title, text: text(blocks.find(".complex-docs__text").text()), items: items.map(item => normalizeText($(item).text())).filter(Boolean) },
     ...structuralFacts($, document.url), ...(description ? { description } : {}), ...(paymentOffer ? { paymentOffer } : {}),
+    reading: cardReading($, document.url, complex),
     canonicalUrl: canonical.length ? cardUrl(canonical.attr("href")!, document.url) : null };
 }
 
@@ -459,11 +463,17 @@ export const krishaProjectsAdapter: SourceAdapter = {
       documents: { sourceBadge: card.documents.title, sourceItems: card.documents.items } };
     const publication = publicFactualProjection({ sourceUrl: document.url, text: factualText, dates, participants: [], fields: factual });
     object(publication.publicProjection).provenance = provenance.filter(entry => entry.sourceUrl === document.url && !entry.locator.includes("complex-docs__text"));
+    const readingText = `${factualText}\n\n${card.reading.text}`;
+    const readingOffset = factualText.length + 2;
     return { sourceId: "krisha-projects", externalId: nativeId(complex.id), url: fetched.record.url, title: name, kind: "project", fetchedAt: document.fetchedAt,
-      ...contentHashes(document.body, sourceReported, { ...factual, photos: complex.photos, layoutsPhotos: complex.layoutsPhotos ?? null, layouts: complex.layouts ?? null }),
-      parserVersion: "krisha-projects-native-3", text: factualText,
-      pages: [{ number: 1, text: factualText, fragments: [{ text: factualText, start: 0, end: factualText.length, locator: `json:window.data.complex;html:.complex-docs;html:${PARAMETER_ROOT};html:${SIDEBAR_ROOT}` }] }],
-      extractionStatus: "ready", dates, participants: [], geometries, imageCandidates, provenance,
+      ...contentHashes(document.body, { ...sourceReported, readingText },
+        { ...factual, photos: complex.photos, layoutsPhotos: complex.layoutsPhotos ?? null, layouts: complex.layouts ?? null, readingText }),
+      parserVersion: "krisha-projects-native-4", text: readingText,
+      pages: [{ number: 1, text: readingText, fragments: [
+        { text: factualText, start: 0, end: factualText.length, locator: `json:window.data.complex;html:.complex-docs;html:${PARAMETER_ROOT};html:${SIDEBAR_ROOT}` },
+        ...card.reading.pages[0]!.fragments.map(fragment => ({ ...fragment, start: fragment.start + readingOffset, end: fragment.end + readingOffset })),
+      ] }],
+      extractionStatus: card.reading.status, dates, participants: [], geometries, imageCandidates, provenance,
       project: { name, address, stage, externalCityId: nativeId(discovery.city.id), parts: [] },
       identity: { status: target.projectId ? "matched" : "ambiguous", subject: target.projectId ? { type: "project", id: target.projectId } : null, method: "programmatic",
         evidence: provenance.filter(entry => discovery.provenance.includes(entry) || /\.complex\.(?:id|name|region)$/u.test(entry.locator)),
@@ -474,6 +484,7 @@ export const krishaProjectsAdapter: SourceAdapter = {
         ...publication, rawPublicDisplay: false },
       warnings: ["Сведения и отметка документов Krisha не являются независимым подтверждением разрешений или законности строительства.",
         "Галерея источника может содержать рендеры; планировки сохранены отдельно и не используются как фотографии фасадов.",
+        ...card.reading.warnings,
         ...(!validPoint ? ["В карточке отсутствует допустимая числовая пара map.lat/map.lon; геометрия не выдумывается."] : []),
         ...(!card.documents.title ? ["Блок документов не опубликован; отсутствие блока не означает отсутствие документов."] : [])] };
   },

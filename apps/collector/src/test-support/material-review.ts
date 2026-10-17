@@ -1,0 +1,33 @@
+import type { PageReviewInput, PageReviewResult, CaptureEvidence } from '../../../../packages/connectors/src/page-review.js';
+import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../../analysis/src/page-review-contracts.js';
+
+/** Offline semantic fixture: only literal source mentions, never the requested target or invented evidence. */
+export function capturedSubjectReview(input: PageReviewInput, subjects: { kind: 'project' | 'company'; name: string }[],
+  linkRelations: Readonly<Record<string, PageReviewResult['links'][number]['relation']>> = {}): PageReviewResult {
+  const { capture } = input;
+  const review = unavailablePageReview(input, 'offline fixture');
+  Object.assign(review, { status: 'reviewed', reason: null, modelObserved: PAGE_REVIEW_MODEL });
+  review.coverage = { blocks: capture.blocks.map(block => ({ index: block.index, status: 'processed', reason: null })), unprocessedLinkIndices: [], unprocessedImageIndices: [], unprocessedAttachmentIndices: [], limitations: [] };
+  for (const subject of subjects) {
+    const block = capture.blocks.filter(block => capture.text.slice(block.start, block.end).toLocaleLowerCase().includes(subject.name.toLocaleLowerCase())).sort((left, right) => (right.end - right.start) - (left.end - left.start))[0];
+    if (!block) continue;
+    const quote = capture.text.slice(block.start, block.end);
+    if (subject.kind === 'project' && /эко-отел|гостиниц|автомобил/iu.test(quote)) continue;
+    const evidence: CaptureEvidence[] = [{ kind: 'block', index: block.index, start: 0, end: quote.length, quote }];
+    if (subject.kind === 'project' && !/Оскемен|Усть-Каменогорск/iu.test(quote)) {
+      const cityHeading = capture.blocks.find(item => item.kind === 'heading' && /Оскемен|Усть-Каменогорск/iu.test(capture.text.slice(item.start, item.end)));
+      if (cityHeading) evidence.push({ kind: 'block', index: cityHeading.index, start: 0, end: cityHeading.end - cityHeading.start, quote: capture.text.slice(cityHeading.start, cityHeading.end) });
+    }
+    review.entities.push({ index: review.entities.length, kind: subject.kind, name: subject.name, city: null, address: null, identifiers: [], evidence });
+  }
+  review.links = capture.links.flatMap(link => {
+    const block = capture.blocks.find(block => link.blockIndices.includes(block.index)) ?? capture.blocks.find(block => link.text && capture.text.slice(block.start, block.end).includes(link.text)) ?? capture.blocks[0];
+    if (!block) { review.coverage.unprocessedLinkIndices.push(link.index); review.status = 'partial'; review.reason = 'The offline fixture has no readable link context'; return []; }
+    const evidence: CaptureEvidence[] = [{ kind: 'block', index: block.index, start: 0, end: block.end - block.start, quote: capture.text.slice(block.start, block.end) }];
+    const relation = linkRelations[link.resolvedUrl ?? ''] ?? (/\.pdf(?:$|[?#])/iu.test(link.resolvedUrl ?? '') ? 'document' : 'context');
+    return [{ linkIndex: link.index, relation, entityIndices: [], evidence }];
+  });
+  review.images = capture.images.map(image => ({ imageIndex: image.index, role: 'illustration', entityIndices: [], blockIndices: image.blockIndices }));
+  review.attachments = capture.attachments.map(attachment => ({ attachmentIndex: attachment.index, role: 'document', entityIndices: [] }));
+  return review;
+}

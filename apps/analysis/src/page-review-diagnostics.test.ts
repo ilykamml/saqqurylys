@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mergePageReviewBatches, pageReviewFailureReason, validatePageReview, type PageReviewInput, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+
+const input: PageReviewInput = { capture: {
+  captureHash: 'a'.repeat(64), parserVersion: 'fixture',
+  origin: { sourceUrl: 'https://publisher.example/article', requestedUrl: 'https://publisher.example/article', rawHash: 'b'.repeat(64), contentType: 'text/plain', textOrigin: 'publisher_body' },
+  text: 'Первый.\nВторой.',
+  blocks: [
+    { index: 0, start: 0, end: 7, locator: 'p:0', page: null, group: null, kind: 'paragraph' },
+    { index: 1, start: 8, end: 15, locator: 'p:1', page: null, group: null, kind: 'paragraph' },
+  ],
+  metadata: [], links: [], images: [], attachments: [],
+  completeness: { text: 'complete', links: 'complete', images: 'complete', attachments: 'complete', missingPages: [], limitations: [] },
+} };
+const scope: PageReviewScope = { blockIndices: [0], metadataIndices: [], linkIndices: [], imageIndices: [], attachmentIndices: [] };
+const semantic: PageReviewSemanticResult = {
+  status: 'reviewed', reason: null,
+  material: { kind: 'article', subtype: null, title: null, language: null, summary: '', publisher: null, authors: [] },
+  contentGroups: [], entities: [], mentions: [], dates: [],
+  statements: [{ index: 0, kind: 'fact', text: 'Первый.', subjectEntityIndices: [], objectEntityIndices: [], attributedToEntityIndex: null, dateIndices: [], evidence: [{ kind: 'block', index: 0, start: 0, end: 7, quote: 'Первый.' }] }],
+  links: [], images: [], attachments: [],
+  coverage: { blocks: [{ index: 0, status: 'processed', reason: null }], unprocessedLinkIndices: [], unprocessedImageIndices: [], unprocessedAttachmentIndices: [], limitations: [] }, unknowns: [],
+};
+
+test('exact-evidence failure exposes safe phase and batch while preserving valid batches', () => {
+  const valid = validatePageReview(input, semantic, scope);
+  const invalid = structuredClone(semantic);
+  invalid.statements[0]!.evidence[0]!.quote = 'SECRET_SOURCE_RESPONSE';
+  let reason = '';
+  try { validatePageReview(input, invalid, scope); }
+  catch (error) { reason = pageReviewFailureReason(error, 'batch_validation', 1); }
+  assert.match(reason, /phase=batch_validation; batch=1; kind=exact_evidence_mismatch/);
+  assert.doesNotMatch(reason, /SECRET_SOURCE_RESPONSE/);
+  const partial = mergePageReviewBatches(input, [{ scope, result: valid }], reason);
+  assert.equal(partial.status, 'partial');
+  assert.deepEqual(partial.statements, valid.statements);
+  assert.equal(partial.coverage.blocks[1]!.status, 'unprocessed');
+  assert.equal(partial.reason, reason);
+});
+
+test('schema failure identifies validation path without echoing invalid values', () => {
+  const statement = semantic.statements[0]!;
+  const invalid = { ...semantic, statements: [{ ...statement, evidence: [{ ...statement.evidence[0], start: 'SECRET_COOKIE_VALUE' }] }] };
+  assert.throws(() => validatePageReview(input, invalid, scope), error => {
+    const reason = pageReviewFailureReason(error, 'batch_validation', 0);
+    assert.match(reason, /kind=schema_invalid_type/);
+    assert.match(reason, /path=statements\.0\.evidence\.0\.start/);
+    assert.doesNotMatch(reason, /SECRET_COOKIE_VALUE/);
+    return true;
+  });
+});
+
+test('model, provider budget and runtime failures remain distinguishable without raw messages', () => {
+  assert.match(pageReviewFailureReason(new Error('PAGE_REVIEW_MODEL_MISMATCH'), 'model_stream', 0), /kind=model_mismatch/);
+  assert.match(pageReviewFailureReason(new Error('ANALYSIS_LIMIT: SECRET_HEADER'), 'model_stream', 0), /kind=provider_budget_limit/);
+  assert.match(pageReviewFailureReason(new TypeError('SECRET_HEADER'), 'session_create', 0), /kind=TypeError/);
+  assert.match(pageReviewFailureReason(new DOMException('SECRET_HEADER', 'TimeoutError'), 'model_stream', 0), /kind=TimeoutError/);
+  const malicious = new Error('SECRET_HEADER');
+  malicious.name = 'SECRET_COOKIE';
+  const reason = pageReviewFailureReason(malicious, 'SECRET/PHASE', null);
+  assert.match(reason, /phase=unknown; kind=provider_or_runtime_error/);
+  assert.doesNotMatch(reason, /SECRET/);
+});

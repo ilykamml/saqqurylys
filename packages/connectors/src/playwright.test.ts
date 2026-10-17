@@ -349,6 +349,57 @@ test("non-advertising captures retain default SafeHttp rejection and never execu
   agent.assertNoPendingInterceptors();
 });
 
+test("ordinary Google search keeps a real acquired result page available", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  const url = "https://www.google.com/search?q=ordinary-project&hl=ru";
+  agent.get("https://www.google.com").intercept({ path: "/search?q=ordinary-project&hl=ru" }).reply(200,
+    '<!doctype html><body><main id="search"><div id="rso"><a href="https://example.org/project"><h3>Ordinary project in Astana</h3></a></div></main></body>',
+    { headers: { "content-type": "text/html" } });
+  const result = await createPlaywrightBrowserBridge({ ...bridgeOptions, googleSearch: true }).capture({
+    url, purpose: "official_document", maxBytes: 1024 * 1024, timeoutMs: 15_000,
+  });
+  assert.equal(result.access.status, "available");
+  assert.equal(result.access.httpStatus, 200);
+  assert.equal(result.finalUrl, url);
+  assert.match(result.html, /Ordinary project in Astana/);
+  assert.deepEqual(lookups, ["www.google.com"]);
+  agent.assertNoPendingInterceptors();
+});
+
+test("ordinary Google search retains a later failed main navigation instead of its earlier HTTP 200 bootstrap", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  agent.get("https://www.google.com").intercept({ path: "/search?q=ordinary-project&hl=ru" }).reply(200,
+    '<!doctype html><body><p>Source initialization</p><script>addEventListener("load", () => location.replace("/search?q=ordinary-project&hl=ru&sei=source-state"), { once: true })</script></body>',
+    { headers: { "content-type": "text/html" } });
+  agent.get("https://www.google.com").intercept({ path: "/search?q=ordinary-project&hl=ru&sei=source-state" }).reply(429,
+    '<!doctype html><body><p>Source rate limit</p><script>fetch("/must-not-run")</script></body>',
+    { headers: { "content-type": "text/html", "retry-after": "120" } });
+  const result = await createPlaywrightBrowserBridge({ ...bridgeOptions, googleSearch: true }).capture({
+    url: "https://www.google.com/search?q=ordinary-project&hl=ru", purpose: "official_document", maxBytes: 1024 * 1024, timeoutMs: 15_000,
+  });
+  assert.equal(result.access.status, "rate_limited");
+  assert.equal(result.access.httpStatus, 429);
+  assert.equal(result.access.retryAfterSeconds, 120);
+  assert.notEqual(result.emptyResultsVerified, true);
+  assert.deepEqual(lookups, ["www.google.com", "www.google.com"], "The source rejection is terminal; automatic browser retries and the rejected document's script cannot request more source content");
+  agent.assertNoPendingInterceptors();
+});
+
+test("ordinary Google search never accepts an internal document after a source HTTP 200", async t => {
+  const { agent, lookups } = mockPublicHttp(t);
+  agent.get("https://www.google.com").intercept({ path: "/search?q=ordinary-project&hl=ru" }).reply(200,
+    '<!doctype html><body><p>Source initialization</p><script>addEventListener("load", () => location.replace("about:blank"), { once: true })</script></body>',
+    { headers: { "content-type": "text/html" } });
+  const result = await createPlaywrightBrowserBridge({ ...bridgeOptions, googleSearch: true }).capture({
+    url: "https://www.google.com/search?q=ordinary-project&hl=ru", purpose: "official_document", maxBytes: 1024 * 1024, timeoutMs: 15_000,
+  });
+  assert.equal(result.access.status, "error");
+  assert.match(result.access.message, /google_navigation/);
+  assert.notEqual(result.emptyResultsVerified, true);
+  assert.deepEqual(lookups, ["www.google.com"]);
+  agent.assertNoPendingInterceptors();
+});
+
 test("canceling a capture settles its in-flight mediated request before returning", async t => {
   const { agent } = mockPublicHttp(t);
   const controller = new AbortController();

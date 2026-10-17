@@ -25,6 +25,7 @@ import { namedCompanyClaims } from '../../../packages/db/src/named-company-resol
 import { projectTarget } from './targets.js';
 import type { AnalysisRunner } from '../../../packages/analysis-contracts/src/types.js';
 import { recordedResult, recoveryLimits } from '../../../packages/db/src/test-support/recovery-fixture.js';
+import { capturedSubjectReview } from './test-support/material-review.js';
 
 const execute = promisify(execFile);
 
@@ -57,6 +58,16 @@ test('admin research without a preexisting project persists first native materia
     const { createResearchRequest, readResearchRequest } = await import('../../../packages/db/src/research-requests.js');
     const { getAdapter } = await import('../../../packages/connectors/src/index.js');
     const { collectOnce, runCollectionJob, enqueueCollection, scheduleDueJobs } = await import('./worker.js');
+    const { materialParser } = await import('./context.js');
+    // Expected names belong to the literal captured source fixtures below; the parser has no target or catalogue access.
+    const sourceSubjects = [
+      'Неподготовленная Набережная 728', 'Неподготовленная Набережная 728 новое имя', 'Riverside',
+      'Неподготовленный Архивный Берег',
+      'Речной Бюджет 730', 'Самостоятельный Берег 749', 'Поздний Речной Берег 729',
+      'Viva Park 731', 'Соседний Берег 732', 'Корпоративный Парк 739',
+    ].map(name => ({ kind: 'project' as const, name }));
+    let semanticCalls = 0;
+    t.mock.method(materialParser, 'run', async input => { semanticCalls++; return capturedSubjectReview(input, sourceSubjects, { 'https://builder.example/about': 'developer' }); });
     closeDatabase = closeDb; closeQueues = closeQueueConnections;
     await migrate();
     connection = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: null });
@@ -70,7 +81,7 @@ test('admin research without a preexisting project persists first native materia
       for (const source of createSources().filter(source => ['homeportal-search', 'developer-page'].includes(source.id))) {
         source.enabled = true; source.discoveryEnabled = true;
         source.schedule.minDelayMs = 0; source.schedule.maxRequestsPerRun = 12;
-        if (source.id === 'developer-page') source.config = { ...source.config, searchable: true, automatedCollection: true, aiUse: false, domains: ['example.org'], seedUrls: ['https://example.org/project'], publicDisplay: true, renderJavaScript: false };
+        if (source.id === 'developer-page') source.config = { ...source.config, searchable: true, automatedCollection: true, aiUse: true, nativeWebSearch: false, domains: ['example.org'], seedUrls: ['https://example.org/project'], publicDisplay: true, renderJavaScript: false };
         state.sources.push(source);
       }
     }, { forceDatabase: true });
@@ -155,7 +166,7 @@ test('admin research without a preexisting project persists first native materia
     await t.test('news collection reparses an in-flight verdict after native redirect and does not reactivate an unlinked historical match', async raceTest => {
       const newsSource = createSources().find(source => source.id === 'google-news')!;
       newsSource.schedule.minDelayMs = 0;
-      newsSource.config = { ...newsSource.config, aiUse: false, publicDisplay: true };
+      newsSource.config = { ...newsSource.config, aiUse: true, publicDisplay: true };
       await mutateState(state => { state.sources.push(newsSource); }, { scope: {} });
       try {
         const canonicalId = partial!.projectId!;
@@ -233,7 +244,7 @@ test('admin research without a preexisting project persists first native materia
         assert.deepEqual(normalizedTargets, [pendingId, canonicalId], 'The held verdict is discarded and the same publisher bytes are parsed against the canonical target');
         assert.equal(fetches, 2, 'Canonical reconciliation neither refetches articles nor retries unrelated failures');
         const current = (await readState({ materialIds: [oldSaved.materialId] })).materials.find(material => material.id === oldSaved.materialId)!;
-        assert.deepEqual(current.versions, oldVersions);
+        for (const version of oldVersions) assert.deepEqual(current.versions.find(item => item.id === version.id), version, 'The semantic cutover may append an immutable extraction, never rewrite historical versions');
         assert.equal(current.links.some(link => link.confirmed && link.subject.type === 'project' && [historicalId, pendingId].includes(link.subject.id)), false);
         assert.ok(current.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === canonicalId));
         const checks = z.record(z.string(), z.object({ status: z.string(), subject: z.object({ type: z.string(), id: z.string() }).nullable() })).parse(current.metadata.identityChecks);
@@ -309,6 +320,7 @@ test('admin research without a preexisting project persists first native materia
       await mutateState(state => {
         const source = state.sources.find(source => source.id === sourceId)!;
         source.enabled = true; source.discoveryEnabled = true; source.schedule.minDelayMs = 0;
+        source.config = { ...source.config, aiUse: true, publicImages: false };
         // This city is added after migration: native city resolution needs neither a preconfigured ID nor a curated city entry.
         state.regions.push({ ...createRegions().find(region => region.id === 'oskemen')!, id: cityId, parentId: 'kz', name: 'Караганда', nameKk: 'Қарағанды', externalIds: {} });
       }, { scope: { sourceIds: [sourceId] } });
@@ -347,7 +359,7 @@ test('admin research without a preexisting project persists first native materia
         const origins = (await getPool().query<{ image_url: string; native_project_gallery: boolean; ai_use_permitted: boolean; public_display_permitted: boolean }>(
           'SELECT image_url,native_project_gallery,ai_use_permitted,public_display_permitted FROM image_origins WHERE project_id=$1 AND source_version_id=$2', [projectId, version.sourceVersionId])).rows;
         assert.ok(origins.length > 0);
-        assert.ok(origins.every(origin => origin.image_url === photoUrl && origin.native_project_gallery && origin.ai_use_permitted && !origin.public_display_permitted));
+        assert.ok(origins.every(origin => origin.image_url === photoUrl && origin.native_project_gallery && origin.ai_use_permitted && !origin.public_display_permitted), JSON.stringify(origins));
         assert.equal((await getPool().query("SELECT id FROM jobs WHERE source_id=$1 AND subject_id=$2 AND payload->'payload'->>'operation'='image'", [sourceId, projectId])).rowCount, 1, 'Duplicate gallery URLs use the existing image collection job');
         const repeated = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: nativeName, cityId });
         await runCollectionJob(repeated.id);
@@ -484,7 +496,7 @@ test('admin research without a preexisting project persists first native materia
           state.sources.find(source => source.id === 'homeportal-search')!.coverage.push({ regionId: cityId, supported: true, externalIds: { cityId: 301 }, note: 'Изолированная проверка канонического объекта Homeportal' });
         }, { scope: { sourceIds: ['homeportal-search'] } });
         const homeportalRecord: SourceRecord = { externalId: '905812', url: 'https://homeportal.kz/ru/projects/905812', title: nativeName, kind: 'project' };
-        const homeportalCard = JSON.stringify({ success: true, data: { basicData: { name: nativeName, address: officialAddress, city: { id: 301, name: complex.region } } } });
+        const homeportalCard = JSON.stringify({ success: true, data: { basicData: { name: nativeName, address: officialAddress, city: { id: 301, name: complex.region } }, locationData: { longitude: officialPoint[0], latitude: officialPoint[1] } } });
         const homeportalFetch: FetchResult = { access: { status: 'available', message: 'Captured canonical Homeportal object', checkedAt: new Date().toISOString() }, record: homeportalRecord,
           document: { body: new TextEncoder().encode(homeportalCard), url: 'https://api.homeportal.kz/api/v1/objects-detail/905812', requestedUrl: homeportalRecord.url,
             contentType: 'application/json', fetchedAt: new Date().toISOString(), status: 200, headers: {} } };
@@ -654,7 +666,7 @@ test('admin research without a preexisting project persists first native materia
     await t.test('public web research admits only source-side candidates and revalidates canonical identity', async st => {
       const source = createSources().find(source => source.id === 'public-web-search')!;
       source.enabled = true; source.discoveryEnabled = true; source.schedule.minDelayMs = 0;
-      source.config = { ...source.config, automatedCollection: true, aiUse: false };
+      source.config = { ...source.config, automatedCollection: true, aiUse: true, nativeWebSearch: false };
       await mutateState(state => { state.sources.push(source); }, { scope: {} });
       try {
         for(const sample of [
@@ -689,15 +701,20 @@ test('admin research without a preexisting project persists first native materia
             return discover(input,{http,settings:{maxQueries:1}});
           });
           caseTest.mock.method(web,'fetch',async(record:SourceRecord)=>fetch(record,{http}));
+          const callsBefore = semanticCalls;
           await runCollectionJob(child.id);
           const detail=await readResearchRequest(request.id);
           const sourceResult=detail!.sources.find(item=>item.id===source.id)!;
+          assert.ok(semanticCalls > callsBefore, 'Acquired source bytes must reach the target-free semantic fixture');
+          const semantics = await getPool().query<{ review: { status: string; reason: string | null } }>("SELECT v.payload->'metadata'->'pageReview' AS review FROM materials m JOIN material_versions v ON v.id=m.current_version_id WHERE m.url=$1", [articleUrl]);
+          assert.equal(semantics.rows[0]?.review?.status, 'reviewed', JSON.stringify(semantics.rows));
           assert.equal(detail!.projectUrl,sample.identity==='matched'?`/projects/${detail!.projectId}`:null,'A fetched source can establish the project without a Homeportal listing; an ambiguous or unrelated page cannot');
           assert.equal(requests.filter(url=>url===articleUrl).length,1,'Identity is checked against an actually fetched document');
           const rows=await getPool().query<{project_id:string|null;material_id:string}>('SELECT project_id,material_id FROM source_records WHERE source_id=$1 AND normalized_url=$2',[source.id,articleUrl]);
           if(sample.identity==='unrelated'){
-            assert.equal(rows.rowCount,0);assert.equal((await getPool().query('SELECT id FROM materials WHERE url=$1',[articleUrl])).rowCount,0);
-            assert.equal(detail?.materialCount,0);assert.deepEqual(detail?.materials,[]);assert.equal(detail?.firstResultAt,null);assert.equal(detail?.reportUrl,null);
+            assert.equal(rows.rowCount,1);assert.equal(rows.rows[0]!.project_id,null);
+            assert.equal((await getPool().query('SELECT id FROM materials WHERE url=$1',[articleUrl])).rowCount,1, 'Unrelated originals are retained privately without a project association');
+            assert.equal(detail?.materialCount,0);assert.deepEqual(detail?.materials,[]);assert.equal(detail?.reportUrl,null);
             assert.equal(sourceResult.status,'no_results');assert.equal(sourceResult.count,0);assert.equal(sourceResult.error,undefined);
             const sourceJob=(await readState({jobIds:[child.id]})).jobs.find(job=>job.id===child.id)!;
             assert.equal(sourceJob.status,'completed');
@@ -777,10 +794,12 @@ test('admin research without a preexisting project persists first native materia
             assert.equal(calls.includes(landing), false, 'The first pass used its budget on actual search requests, not the landing');
             const paused = (await readState({ jobIds: [child.id] })).jobs[0]!;
             assert.equal(paused.status, 'queued');
+            assert.ok(z.object({ cursor: z.string().min(1) }).parse(paused.result).cursor, 'An empty discovery page still checkpoints its durable deferred landing cursor');
             assert.equal((await readResearchRequest(request.id))!.materialCount, 0);
             await runCollectionJob(child.id);
             const resumed = (await readResearchRequest(request.id))!;
             assert.equal(calls.filter(url => url === landing).length, 1, 'The next pass must make the previously deferred actual request');
+            assert.equal(calls.filter(url => new URL(url).hostname === 'www.bing.com').length, 1, 'Resume consumes the saved landing, not the search again');
             assert.equal(resumed.materials.some(material => material.association === 'confirmed'), true);
           } finally {
             await mutateState(state => {
@@ -1367,7 +1386,10 @@ test('admin research without a preexisting project persists first native materia
       const pendingRoot = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [request.id])).rows[0]!.payload;
       assert.equal(pendingRoot.result && typeof pendingRoot.result === 'object' && 'aggregateJobId' in pendingRoot.result, false, 'No final request aggregate precedes its current leaves');
       const leaves = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='analysis' AND subject_type='material' AND status='queued' AND payload->'payload'->>'researchRequestId'=$1", [request.id])).rows.map(row => row.payload);
-      for (const leaf of leaves) assert.ok(['published', 'already_published'].includes((await analyze(leaf)).status));
+      for (const leaf of leaves) {
+        const result = await analyze(leaf);
+        assert.ok(['published', 'already_published'].includes(result.status), JSON.stringify({ leafId: leaf.id, subject: leaf.subject, result }));
+      }
       await reconcileResearchRequest(request.id);
       // Process only automatically created aggregates; no test-side per-material or aggregate enqueue.
       for (let pass = 0; pass < 4 && !(await readResearchRequest(request.id))!.finishedAt; pass++) {
@@ -1416,6 +1438,59 @@ test('admin research without a preexisting project persists first native materia
       assert.deepEqual(cursors, [undefined, 'resume-page-2']);
       const afterLast = await readState({ sourceIds: ['developer-page'] });
       assert.deepEqual(afterLast.sources.find(source => source.id === 'developer-page')!.config.discoveryCursors, {});
+    });
+    await t.test('collection-only coordinator completes acquired materials without aggregate/report after runtime configuration changes', async () => {
+      const oldSetting = process.env.RESEARCH_ANALYSIS_ENABLED;
+      try {
+        process.env.RESEARCH_ANALYSIS_ENABLED = 'true';
+        const materialId = partial!.materials[0]!.id;
+        const root = await mutateState(state => {
+          const request = { name: savedProject.name, cityId: savedProject.cityId, city: savedProject.city, actorId: 'integration-admin', analysisRequested: false };
+          const root = createJobInState(state, { kind: 'discovery', key: 'collection-only-completion', subject: { type: 'project', id: savedProject.id },
+            payload: { operation: 'research-request', projectId: savedProject.id, request } });
+          root.result = { status: 'collecting', firstResultAt: root.createdAt, finishedAt: null, planned: true, expanded: true, materialIds: [materialId] } satisfies ResearchProgress;
+          const child = createJobInState(state, { kind: 'discovery', key: 'collection-only-source-complete', sourceId: 'homeportal-search', subject: root.subject,
+            payload: { operation: 'research-source', researchRequestId: root.id } });
+          child.status = 'completed'; child.stage = 'collection_complete'; child.result = { materials: [materialId] };
+          return root;
+        }, { scope: { projectIds: [savedProject.id], materialIds: [materialId], sourceIds: ['homeportal-search'] } });
+        await reconcileResearchRequest(root.id);
+        const detail = await readResearchRequest(root.id);
+        assert.equal(detail?.analysisRequested, false);
+        assert.equal(detail?.status, 'completed'); assert.ok(detail?.finishedAt);
+        assert.equal(detail?.reportUrl, null);
+        const completed = (await readState({ jobIds: [root.id] })).jobs.find(job => job.id === root.id)!;
+        assert.equal(completed.stage, 'collection_complete');
+        const progress = completed.result as ResearchProgress;
+        assert.equal(progress.aggregateJobId, undefined); assert.equal(progress.reportId, undefined);
+        assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND payload->'payload'->>'researchRequestId'=$1", [root.id])).rowCount, 0);
+        for (const status of ['partial', 'unavailable'] as const) {
+          const limited = await mutateState(state => {
+            const material = state.materials.find(item => item.id === materialId)!;
+            const previous = material.versions.find(version => version.id === material.currentVersionId)!;
+            const version = { ...structuredClone(previous), id: `${previous.id}-${status}`, version: previous.version + 1, extractionVersion: `${previous.extractionVersion}:${status}`,
+              metadata: { ...previous.metadata, pageReview: { rawHash: previous.rawHash, status, retryable: true } } };
+            material.versions.push(version); material.currentVersionId = version.id;
+            const pending = createJobInState(state, { kind: 'discovery', key: `collection-only-${status}`, subject: root.subject, payload: structuredClone(root.payload) });
+            pending.result = { status: 'collecting', firstResultAt: pending.createdAt, finishedAt: null, planned: true, expanded: true, materialIds: [materialId] } satisfies ResearchProgress;
+            const child = createJobInState(state, { kind: 'discovery', key: `collection-only-${status}-source`, sourceId: 'homeportal-search', subject: pending.subject,
+              payload: { operation: 'research-source', researchRequestId: pending.id } });
+            child.status = 'completed'; child.result = { materials: [materialId] };
+            return pending;
+          }, { scope: { projectIds: [savedProject.id], materialIds: [materialId], sourceIds: ['homeportal-search'] } });
+          await reconcileResearchRequest(limited.id);
+          const projected = await readResearchRequest(limited.id);
+          assert.equal(projected?.status, 'partial', 'Raw capture/OCR readiness cannot claim complete semantic collection');
+          assert.equal(projected?.materials.find(item => item.id === materialId)?.readingStatus, status);
+          assert.equal(projected?.reportUrl, null); assert.ok(projected?.finishedAt);
+          const current = (await readState({ jobIds: [limited.id] })).jobs.find(job => job.id === limited.id)!;
+          assert.equal(current.stage, 'collection_complete');
+          assert.equal((current.result as ResearchProgress).aggregateJobId, undefined);
+        }
+      } finally {
+        if (oldSetting === undefined) delete process.env.RESEARCH_ANALYSIS_ENABLED;
+        else process.env.RESEARCH_ANALYSIS_ENABLED = oldSetting;
+      }
     });
   } finally {
     await collectorClaim?.close(); await analysisClaim?.close(); await connection?.quit();

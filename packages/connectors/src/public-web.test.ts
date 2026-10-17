@@ -15,6 +15,8 @@ import { createJobInState } from "../../db/src/queue.js";
 import { applySourceIdentity } from "../../db/src/source-links.js";
 import { currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim } from "../../db/src/named-company-resolution.js";
 import type { NormalizedSourceRecord } from "./types.js";
+import { unavailablePageReview, PAGE_REVIEW_MODEL } from "../../../apps/analysis/src/page-review-contracts.js";
+import type { PageReviewResult } from "./page-review.js";
 
 const fetchedAt = "2026-10-15T13:00:00Z";
 const availableAccess: HttpResult["access"] = { status: "available", message: "Received", checkedAt: fetchedAt, httpStatus: 200 };
@@ -85,6 +87,69 @@ function pdf(text: string): Uint8Array {
   value += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.slice(1).map(offset => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
   return new TextEncoder().encode(value);
 }
+
+test("public search resumes the saved inventory beyond two landings and reaches the fourth page's brochure", async () => {
+  const urls = Array.from({ length: 4 }, (_, index) => `https://example.com/project-${index}`);
+  const brochure = "https://example.com/asyltas-brochure.pdf";
+  const { http, requests } = fixture({
+    duckduckgo: () => lite(urls.map(url => ({ url, title: "Cedar Meadow Astana", description: projectText }))),
+    pages: Object.fromEntries(urls.map((url, index) => [url, index === 2
+      ? { access: { status: "forbidden", message: "Publisher block", httpStatus: 403, checkedAt: fetchedAt } }
+      : { body: `<title>Cedar Meadow Astana</title><main><h1>Cedar Meadow</h1><p>${projectText}</p>${index === 3 ? `<a href="${brochure}">Презентация ЖК</a>` : ""}</main>` }])),
+  });
+  const snapshots = new Map<string, unknown>();
+  const context: ConnectorContext = { http, settings: { maxQueries: 1 },
+    async saveDiscoveryContinuation(value) {
+      const serialized = JSON.stringify(value);
+      const key = `private/aa/${sha256(serialized)}`;
+      snapshots.set(key, JSON.parse(serialized));
+      return key;
+    },
+    async loadDiscoveryContinuation(key) { return snapshots.get(key); },
+  };
+  const first = await publicWebSearchAdapter.discover({ target, limit: 15 }, context);
+  assert.equal(first.access.status, "available");
+  assert.deepEqual(first.records.map(record => record.url), urls.slice(0, 2));
+  assert.ok(first.nextCursor);
+  assert.ok(first.nextCursor.length < 4096);
+  assert.equal(requests.filter(request => urls.includes(request.url)).length, 2);
+  const second = await publicWebSearchAdapter.discover({ target, limit: 15, cursor: first.nextCursor }, context);
+  assert.equal(second.access.status, "available");
+  assert.ok(second.records.some(record => record.url === brochure), "The fourth organic landing exposes its literal brochure link");
+  const blocked = second.records.find(record => record.url === urls[2]);
+  assert.ok(blocked);
+  assert.equal((blocked.data?.landingAccess as HttpResult["access"]).status, "forbidden");
+  const fetched = await publicWebSearchAdapter.fetch(blocked, context);
+  assert.equal(fetched.access.status, "forbidden");
+  assert.equal(requests.filter(request => request.url === urls[2]).length, 1, "Persisted publisher block is not retried by fetch");
+  assert.equal(requests.filter(request => new URL(request.url).hostname === "lite.duckduckgo.com").length, 1, "Continuation never repeats its search");
+  assert.equal(second.nextCursor, undefined);
+  const wrongTarget = await publicWebSearchAdapter.discover({ target: { projectName: "Different", city: "Astana" }, cursor: first.nextCursor }, context);
+  assert.equal(wrongTarget.access.status, "error");
+});
+
+test("a local landing budget stop remains pending and is fetched on continuation", async () => {
+  const urls = ["https://example.com/first", "https://example.com/pending"];
+  const base = fixture({ duckduckgo: () => lite(urls.map(url => ({ url, title: "Cedar Meadow Astana", description: projectText }))),
+    pages: Object.fromEntries(urls.map(url => [url, { body: `<h1>Cedar Meadow Astana</h1><p>${projectText}</p>` }])) });
+  let stopped = false;
+  const http: HttpClient = { async request(url, options) {
+    if (url === urls[1] && !stopped) {
+      stopped = true;
+      return { access: { status: "no_coverage", message: "Local pass request budget exhausted", checkedAt: fetchedAt } };
+    }
+    return base.http.request(url, options);
+  } };
+  const context = { http, settings: { maxQueries: 1 } };
+  const first = await publicWebSearchAdapter.discover({ target }, context);
+  assert.deepEqual(first.records.map(record => record.url), [urls[0]]);
+  assert.ok(first.nextCursor);
+  const second = await publicWebSearchAdapter.discover({ target, cursor: first.nextCursor }, context);
+  assert.deepEqual(second.records.map(record => record.url), [urls[1]]);
+  assert.ok(second.records[0]?.document);
+  assert.equal(second.nextCursor, undefined);
+  assert.equal(base.requests.filter(request => request.url === urls[0]).length, 1);
+});
 
 // Reduced, authored fixture of the observed collection/record structure, not a saved publisher page.
 function cmsProjectPage(options: { layoutHtml?: string; developerUrl?: string; author?: boolean } = {}): string {
@@ -222,6 +287,21 @@ test("Google CAPTCHA, consent and unknown markup are unavailable; only a recogni
       permissions: { automatedCollection: true }, settings: { maxQueries: 1 } });
     assert.equal(discovery.access.status, status, html); assert.deepEqual(discovery.records, []);
     assert.equal(discovery.coverage.complete, false); assert.match(discovery.access.message, /отсутствие.*не установлено/iu);
+  }
+});
+
+test("Google internal error pages cannot become either organic candidates or verified empty results", async () => {
+  for (const finalUrl of ["chrome-error://chromewebdata/", "about:blank", "https://127.0.0.1/search"]) {
+    const { http } = fixture({});
+    const captured = capturedGoogle('<main id="search"><div id="topstuff">Your search - project - did not match any documents.</div></main>');
+    const browser: BrowserBridge = { ...captured, async capture(input) { return { ...await captured.capture(input), finalUrl }; } };
+    const discovery = await publicWebSearchAdapter.discover({ target }, { http, browser,
+      permissions: { automatedCollection: true }, settings: { maxQueries: 1 } });
+    assert.equal(discovery.access.status, "error");
+    assert.match(discovery.access.message, /google_navigation/);
+    assert.doesNotMatch(discovery.access.message, /Only HTTP\(S\)/);
+    assert.deepEqual(discovery.records, []);
+    assert.equal(discovery.coverage.complete, false);
   }
 });
 
@@ -1545,16 +1625,20 @@ test("page review selects arbitrary observed button text and cannot manufacture 
   const { http, requests } = fixture({ pages: { [projectUrl]: { body: rootHtml }, [site]: { body: cmsProjectPage() } } });
   let reviews = 0;
   const context: ConnectorContext = { http, permissions: { automatedCollection: true, aiUse: true },
-    async selectPageLinks(input) {
+    async extractMaterial(input) {
       reviews++;
-      assert.ok(input.text.length <= 48_000);
-      assert.ok(input.links.length <= 300);
-      assert.equal(input.rawHash, sha256(input.sourceUrl === projectUrl ? rootHtml : cmsProjectPage()));
-      const actual = input.links.find(link => link.url === site);
-      return { status: "reviewed", summary: "MODEL_SUMMARY_IS_NOT_SOURCE_FACT", facts: [{ quote: "invented fact" }, { quote: "Cedar Meadow" }],
-        links: actual ? [{ url: actual.url, locator: actual.locator, relation: "project" },
-          { url: invented, locator: actual.locator, relation: "document" },
-          { url: actual.url, locator: "html:a:999", relation: "developer" }] : [] };
+      const { capture } = input;
+      assert.equal(capture.origin.rawHash, sha256(capture.origin.sourceUrl === projectUrl ? rootHtml : cmsProjectPage()));
+      const actual = capture.links.find(link => link.resolvedUrl === site);
+      const review = unavailablePageReview(input, "Offline fixture leaves image inventory unprocessed.");
+      review.status = "partial"; review.modelObserved = PAGE_REVIEW_MODEL;
+      review.material.summary = "MODEL_SUMMARY_IS_NOT_SOURCE_FACT";
+      review.coverage.blocks = capture.blocks.map(block => ({ index: block.index, status: "processed", reason: null }));
+      const block = capture.blocks.find(block => block.end > block.start)!;
+      const evidence = [{ kind: "block" as const, index: block.index, start: 0, end: block.end - block.start, quote: capture.text.slice(block.start, block.end) }];
+      review.links = actual ? [{ linkIndex: actual.index, relation: "project", entityIndices: [], evidence }] : [];
+      review.coverage.unprocessedLinkIndices = capture.links.filter(link => link.index !== actual?.index).map(link => link.index);
+      return review;
     } };
   const discovered = await publicWebSearchAdapter.discover({ url: projectUrl, target, limit: 40 }, context);
   assert.equal(discovered.access.status, "available");
@@ -1562,18 +1646,27 @@ test("page review selects arbitrary observed button text and cannot manufacture 
   assert.equal(discovered.records.some(record => record.url === invented), false);
   const root = discovered.records.find(record => record.url === projectUrl)!;
   const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(root, context), context);
-  const review = normalized.metadata.pageReview as { sourceUrl: string; rawHash: string; facts: { quote: string }[]; links: unknown[]; summary: string };
+  const review = normalized.metadata.pageReview as PageReviewResult & { sourceUrl: string; rawHash: string };
   assert.equal(review.sourceUrl, projectUrl);
   assert.equal(review.rawHash, normalized.rawHash);
-  assert.deepEqual(review.facts, [{ quote: "Cedar Meadow" }]);
   assert.equal(review.links.length, 1);
-  assert.equal(review.summary, "MODEL_SUMMARY_IS_NOT_SOURCE_FACT");
+  assert.equal(review.material.summary, "MODEL_SUMMARY_IS_NOT_SOURCE_FACT");
   assert.doesNotMatch(JSON.stringify(normalized.metadata.publicProjection), /MODEL_SUMMARY_IS_NOT_SOURCE_FACT|invented fact/u);
   const own = discovered.records.find(record => record.url === site)!;
+  assert.ok(own.document, "The observed button's actual destination is fetched, not a model-created website assertion");
+  assert.equal(sha256(own.document.body), sha256(cmsProjectPage()));
   const ownNormalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(own, context), context);
-  const ownPresence = ownNormalized.metadata.websitePresence;
-  assert.ok(ownPresence && typeof ownPresence === "object" && "selection" in ownPresence);
-  assert.equal(ownPresence.selection, "page_review");
+  assert.equal(ownNormalized.url, site);
+  assert.equal(ownNormalized.identity?.status, "matched");
+  assert.doesNotMatch(JSON.stringify(ownNormalized.metadata.publicProjection), /MODEL_SUMMARY_IS_NOT_SOURCE_FACT|invented fact/u);
+  const ownPresence = ownNormalized.metadata.websitePresence as {
+    provenance: Provenance; selfIdentification: { sourceUrl: string; rawHash: string };
+  } | undefined;
+  assert.ok(ownPresence, "The website relationship survives normalization with its observed origin and separately fetched identity");
+  assert.equal(ownPresence.provenance.sourceUrl, projectUrl);
+  assert.equal(ownPresence.provenance.quote, "Погрузиться в проект");
+  assert.equal(ownPresence.selfIdentification.sourceUrl, site);
+  assert.equal(ownPresence.selfIdentification.rawHash, ownNormalized.rawHash);
   assert.equal(reviews, 2, "Normalization reuses the same exact captured-page review");
 });
 
@@ -1583,7 +1676,7 @@ test("unavailable page review does not block deterministic links or turn HTML in
     [projectUrl]: { body: cmsProjectPage({ layoutHtml: `<a href="${site}">Сайт ЖК</a>` }) }, [site]: { body: cmsProjectPage() },
   } });
   const context: ConnectorContext = { http, permissions: { automatedCollection: true, aiUse: true },
-    async selectPageLinks() { throw new Error("synthetic model failure"); } };
+    async extractMaterial() { throw new Error("synthetic model failure"); } };
   const result = await projectDocumentsAdapter.discover({ url: projectUrl, target, limit: 40 }, context);
   assert.equal(result.access.status, "available");
   assert.ok(result.records.some(record => record.url === site && record.document));

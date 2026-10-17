@@ -1,6 +1,14 @@
 import { createPlaywrightBrowserBridge, DEFAULT_HTTP_LIMITS, documentByteLimit, SafeHttpClient } from '../../../packages/connectors/src/index.js';
 import { GOOGLE_SEARCH_PAGE_HOSTS } from '../../../packages/connectors/src/adapters/google-search.js';
-import type { ConnectorContext, SourceTarget } from '../../../packages/connectors/src/types.js';
+import type { ConnectorContext, DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
+import type { MaterialCapture, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
+import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
+import { canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
+import { isDocumentFileLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
+import { canReusePageReview, unavailablePageReview, validateStoredPageReview } from '../../analysis/src/page-review-contracts.js';
+import { archiveMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
+import { loadMaterialIdentityCandidates, materialEvidence, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
+import { storage } from '../../../packages/db/src/storage.js';
 import type { Source } from '../../../packages/domain/src/index.js';
 import { sourceCredentials } from './targets.js';
 import { searchNativeWebUrls } from './native-web-search.js';
@@ -9,7 +17,21 @@ import { runEvePageReview } from '../../analysis/src/page-review-eve.js';
 
 const httpClient = new SafeHttpClient();
 
+/** Shared parser dependency; offline integration fixtures replace only this boundary. */
+export const materialParser = { run: runEvePageReview };
+
 export function createConnectorContext(source: Source, signal?: AbortSignal): ConnectorContext {
+  const extractions = new Map<string, Promise<PageReviewResult>>();
+  const extractMaterial: NonNullable<ConnectorContext['extractMaterial']> = input => {
+    const key = input.capture.captureHash;
+    let result = extractions.get(key);
+    if (!result) {
+      result = materialParser.run(input);
+      extractions.set(key, result);
+      void result.then(review => { if (!canReusePageReview(review)) extractions.delete(key); }, () => extractions.delete(key));
+    }
+    return result;
+  };
   const browser = source.config.browser && typeof source.config.browser === 'object' && !Array.isArray(source.config.browser) ? source.config.browser : undefined;
   const browserSettings = browser ? Object.fromEntries(Object.entries(browser)) : undefined;
   const pageHosts = Array.isArray(source.config.domains) ? source.config.domains.filter((value): value is string => typeof value === 'string') : [];
@@ -21,12 +43,17 @@ export function createConnectorContext(source: Source, signal?: AbortSignal): Co
       minIntervalMs: Math.max(source.schedule.minDelayMs, options.limits?.minIntervalMs || 0),
       maxBytes: Math.min(30 * 1024 * 1024, options.limits?.maxBytes ?? DEFAULT_HTTP_LIMITS.maxBytes) } }) },
     signal, settings: source.config, credentials: sourceCredentials(source),
+    saveDiscoveryContinuation: async value => (await storage.put(Buffer.from(JSON.stringify(value), 'utf8'), 'private')).key,
+    loadDiscoveryContinuation: async key => {
+      if (!/^private\/[a-f0-9]{2}\/[a-f0-9]{64}$/u.test(key)) throw new Error('INVALID_DISCOVERY_CONTINUATION_KEY');
+      return JSON.parse(Buffer.from(await storage.get(key)).toString('utf8')) as unknown;
+    },
     permissions: { automatedCollection: source.config.automatedCollection === true, aiUse: source.config.aiUse === true, publicDisplay: source.config.publicDisplay === true },
     confirmedDomains: Array.isArray(source.config.confirmedDomains) ? source.config.confirmedDomains.filter((value): value is string => typeof value === 'string') : [],
     confirmedAdvertiserIds: Array.isArray(source.config.confirmedAdvertiserIds) ? source.config.confirmedAdvertiserIds.filter((value): value is string => typeof value === 'string') : [],
     ...(googleSearch && source.config.automatedCollection === true && source.config.aiUse === true && source.config.nativeWebSearch !== false ?
       { searchUrlCandidates: searchNativeWebUrls } : {}),
-    ...(source.config.automatedCollection === true && source.config.aiUse === true ? { selectPageLinks: runEvePageReview } : {}),
+    ...(source.config.automatedCollection === true && source.config.aiUse === true ? { extractMaterial } : {}),
     ...((ads || renderedPage || googleSearch) && source.config.automatedCollection === true ? { browser: createPlaywrightBrowserBridge({
       executablePath: typeof browserSettings?.executablePath === 'string' ? browserSettings.executablePath : undefined,
       ...(source.adapterId === 'google-ads' ? { googleAdsNativeHttp: true, ocr: browserSettings?.ocr === true,
@@ -56,4 +83,129 @@ export async function withTargetWebPresence(context: ConnectorContext, source: S
     ...(refreshBrowser ? { browser: targetBrowser } : {}),
     settings: { ...context.settings, targetDomains: presence.domains, targetWebsiteUrls: presence.websiteUrls,
       targetDocumentIdentifiers: presence.documentIdentifiers, linkedSocialProfiles: presence.socialProfiles } };
+}
+
+/** One receive→capture→Luna→local resolution→private persistence boundary for every material ingestion path. */
+export async function processCollectedMaterial<T>(input: {
+  source: Source; context: ConnectorContext; normalized: NormalizedSourceRecord; document?: FetchedDocument;
+  extraction?: DocumentExtraction; target?: SourceTarget; persist: (normalized: NormalizedSourceRecord) => Promise<T>;
+}): Promise<{ saved: T; capture?: MaterialCapture; review?: PageReviewResult; attachments: SourceRecord[] }> {
+  const { source, context, normalized, document, target } = input;
+  if (!document) {
+    // A normalized projection is not acquired publisher bytes and must never masquerade as a full capture.
+    delete normalized.metadata.pageReview;
+    normalized.metadata.materialCaptureStatus = 'unavailable';
+    normalized.identity = { status: 'ambiguous', method: 'programmatic', subject: null, evidence: [], reasons: ['Оригинальные байты материала не получены; полный смысловой разбор не выполнялся.'] };
+    normalized.identityChecks = {};
+    if (normalized.extractionStatus === 'ready') normalized.extractionStatus = 'partial';
+    normalized.warnings.push('MATERIAL_ORIGINAL_UNAVAILABLE: сохранено только наблюдение адаптера, не полный захват оригинала.');
+    return { saved: await input.persist(normalized), attachments: [] };
+  }
+  const capture = buildMaterialCapture({ document, normalized, extraction: input.extraction });
+  if (capture.origin.rawHash !== normalized.rawHash) throw new Error('MATERIAL_CAPTURE_RAW_HASH_MISMATCH');
+  // Retention precedes the paid model call, including for unlinked/unreadable material.
+  if (document?.body.length) await storage.put(document.body, 'private', document.contentType.includes('pdf') ? { documentMaxBytes: document.body.length } : undefined);
+  await storage.put(Buffer.from(JSON.stringify(capture), 'utf8'), 'private');
+  let review: PageReviewResult | undefined;
+  if (normalized.metadata.pageReview) {
+    try {
+      const value = normalized.metadata.pageReview as Record<string, unknown>;
+      if (typeof value.storageKey === 'string') {
+        review = validateStoredPageReview({ capture }, (await readArchivedMaterialReview(value)).review);
+      } else {
+        const { sourceUrl: _sourceUrl, rawHash: _rawHash, provenance: _provenance, ...semantic } = value;
+        review = validateStoredPageReview({ capture }, semantic);
+      }
+    }
+    catch { /* Target-bound or changed capture metadata cannot supply semantic evidence. */ }
+  }
+  if (!review || !canReusePageReview(review)) {
+    if (source.config.aiUse !== true || normalized.metadata.aiUsePermitted === false) {
+      review = unavailablePageReview({ capture }, 'Семантическое извлечение недоступно: разрешение источника на ИИ отсутствует.');
+    } else {
+      try { review = validateStoredPageReview({ capture }, await (context.extractMaterial ?? materialParser.run)({ capture, signal: context.signal })); }
+      catch { context.signal?.throwIfAborted(); review = unavailablePageReview({ capture }, 'Семантическое извлечение не завершилось; оригинал и полный capture сохранены для повторного разбора.'); }
+    }
+  }
+  context.signal?.throwIfAborted();
+  const candidates = await loadMaterialIdentityCandidates(capture, review, normalized, target);
+  const resolved = resolveMaterialIdentities({ capture, review, normalized, target, ...candidates });
+  normalized.identity = resolved.identity;
+  normalized.identityChecks = resolved.checks;
+  projectMaterialDates(normalized, capture, review);
+  normalized.metadata.pageReview = await archiveMaterialReview(capture, review);
+  const retryInput = { ...normalized, metadata: { ...normalized.metadata } };
+  delete retryInput.metadata.materialInputStorageKey;
+  normalized.metadata.materialInputStorageKey = (await storage.put(Buffer.from(JSON.stringify(retryInput), 'utf8'), 'private')).key;
+  // Semantic statements are claims, not structured deadlines, participant roles or risk facts.
+  const saved = await input.persist(normalized);
+  const attachments = collectedMaterialAttachments(source, capture, review, normalized, target);
+  return { saved, capture, review, attachments };
+}
+
+/** Only captured document destinations, one bounded hop; each child must establish its own identity. */
+function collectedMaterialAttachments(source: Source, capture: MaterialCapture, review: PageReviewResult,
+  normalized: NormalizedSourceRecord, target?: SourceTarget): SourceRecord[] {
+  if (!target || normalized.identity?.status !== 'matched' || !capture.origin.contentType.includes('html')) return [];
+  const semanticDocuments = new Set(review.links.filter(link => link.relation === 'document').map(link => link.linkIndex));
+  const attachments = new Set(capture.attachments.flatMap(attachment => attachment.linkIndices));
+  const result: SourceRecord[] = [];
+  const seen = new Set<string>();
+  const maximum = Math.min(8, source.schedule.maxRequestsPerRun);
+  for (const link of capture.links) {
+    const url = link.fetchAllowed && link.resolvedUrl ? safeUrl(link.resolvedUrl, capture.origin.sourceUrl) : null;
+    if (!url || url === canonicalUrl(capture.origin.sourceUrl) || seen.has(url) ||
+      !semanticDocuments.has(link.index) && !attachments.has(link.index) && !isDocumentFileLink(url)) continue;
+    seen.add(url);
+    result.push({ externalId: sha256(url), url, title: link.text || undefined, kind: 'document',
+      data: { target, materialContinuation: true, discoveredOn: capture.origin.sourceUrl, linkLocator: link.locator, linkText: link.text,
+        linkRelation: 'document', parentCaptureHash: capture.captureHash, parentRawHash: capture.origin.rawHash,
+        provenance: { sourceUrl: capture.origin.sourceUrl, locator: link.locator, ...(link.text ? { quote: link.text } : {}) } } });
+    if (result.length >= maximum) break;
+  }
+  return result;
+}
+
+/** Only source-labelled dates of this material; events/plans never become project deadlines. */
+export function projectMaterialDates(normalized: NormalizedSourceRecord, capture: MaterialCapture, review: PageReviewResult): void {
+  const kinds: Record<string, string> = { published: 'published_at', modified: 'source_modified_at', issued: 'issued_at' };
+  const labels: Record<string, RegExp> = {
+    published: /опубликован|публикаци|published|datepublished|publication/iu,
+    modified: /обновлен|обновлён|изменен|изменён|modified|updated|datemodified/iu,
+    issued: /дата\s+(?:выдачи|документа|издания)|issued|dateissued/iu,
+  };
+  for (const role of ['published', 'modified', 'issued']) {
+    const candidates: NormalizedSourceRecord['dates'] = [];
+    for (const date of review.dates) {
+      if (date.role !== role || !date.value || date.end !== null || date.precision === 'interval' || date.precision === 'unknown') continue;
+      // A cited document/entity owns its own date, not the surrounding article.
+      if (review.statements.some(statement => statement.dateIndices.includes(date.index)
+        && (statement.subjectEntityIndices.length || statement.objectEntityIndices.length))) continue;
+      const evidence = date.evidence.find(proof => {
+        if (!materialEvidence(capture, proof)) return false;
+        if (proof.kind === 'metadata') {
+          const field = capture.metadata.find(field => field.index === proof.index);
+          return !!field && labels[role]!.test(field.key);
+        }
+        const block = capture.blocks.find(block => block.index === proof.index);
+        const processed = review.coverage.blocks.some(entry => entry.index === proof.index && entry.status === 'processed');
+        const ownGroup = review.contentGroups.some(group => group.blockIndices.includes(proof.index)
+          && /^(?:publication_metadata|document_header|article_header|material_metadata)$/iu.test(group.role));
+        return processed && !!block && (ownGroup || labels[role]!.test(capture.text.slice(block.start, block.end)));
+      });
+      if (!evidence) continue;
+      candidates.push({ kind: kinds[role]!, value: date.value, precision: date.precision, timeZone: date.timezone,
+        provenance: materialEvidence(capture, evidence)! });
+    }
+    if (!candidates.length) continue;
+    const values = new Set(candidates.map(date => `${date.value}:${date.precision}:${date.timeZone ?? ''}`));
+    const existing = normalized.dates.filter(date => date.kind === kinds[role]);
+    const conflict = values.size > 1 || existing.some(date => !values.has(`${date.value}:${date.precision}:${date.timeZone ?? ''}`));
+    if (conflict) {
+      const warning = `MATERIAL_DATE_CONFLICT:${role}: разные даты источника сохранены в приватном разборе; существующая дата адаптера не заменена.`;
+      if (!normalized.warnings.includes(warning)) normalized.warnings.push(warning);
+      continue;
+    }
+    if (!existing.length) normalized.dates.push(candidates[0]!);
+  }
 }

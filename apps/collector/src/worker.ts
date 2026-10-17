@@ -3,15 +3,12 @@ import { DelayedError, Worker } from 'bullmq';
 import Redis from 'ioredis';
 import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
 import { getAdapter } from '../../../packages/connectors/src/index.js';
-import type { ConnectorContext, DiscoveryInput, DocumentExtraction, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
-import { matchSourceTarget } from '../../../packages/connectors/src/entity-match.js';
-import { decodeText, EXTRACTION_VERSION } from '../../../packages/connectors/src/extraction.js';
+import type { ConnectorContext, DiscoveryInput, DocumentExtraction, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
+import { EXTRACTION_VERSION } from '../../../packages/connectors/src/extraction.js';
 import { isPdfDocument, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/src/documents.js';
-import { publicAttributedQuotation } from '../../../packages/connectors/src/quotations.js';
 import type { DurableJob, Source, Subject } from '../../../packages/domain/src/index.js';
 import { preprocessDocument } from '../../analysis/src/preprocess.js';
 import { NativeAdImageOcrEngine, type OcrResult } from '../../analysis/src/ocr.js';
-import { resolveSourceIdentity } from '../../analysis/src/identity.js';
 import { ingestSourceRecord, RedirectedProjectError, recordSourceAccess, saveMaterialExtraction, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { readState, mutateState } from '../../../packages/db/src/state.js';
 import { COLLECTOR_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, setJobState } from '../../../packages/db/src/queue.js';
@@ -24,12 +21,11 @@ import { enqueueSavedNativeGalleryPolicyReviews } from '../../../packages/db/src
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
-import { createConnectorContext, withTargetWebPresence } from './context.js';
+import { createConnectorContext, processCollectedMaterial, withTargetWebPresence } from './context.js';
 import { collectImageJob, enqueueImageCandidates, isImageCollectionJob, startImageWorker } from './images.js';
 import { prepareResearchNormalized, reconcileResearchRequests, runResearchCoordinator, runResearchSource, type ResearchIngestOptions } from './research-requests.js';
 import { createRegionalResearchRequest, isResearchRequest, recordResearchMaterial } from '../../../packages/db/src/research-requests.js';
 import { recordHomeportalRegistryLookup } from '../../../packages/db/src/homeportal-registry.js';
-import { extractNamedProjectParticipants } from '../../../packages/connectors/src/adapters/project-page-facts.js';
 export type { AutomaticCollectionRequest, CollectionRequest } from './targets.js';
 
 
@@ -127,6 +123,8 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     if(retained){
       fetched=retained;
       normalized=await adapter.normalize(fetched,context);
+      const retained = fetched.payload as { retainedCapture: { metadata: Record<string, unknown> } };
+      if (retained.retainedCapture.metadata.pageReview) normalized.metadata.pageReview = retained.retainedCapture.metadata.pageReview;
     }
   }
   let extraction:DocumentExtraction|undefined;let preprocessingIssue:string|null=null;
@@ -156,17 +154,8 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     }else options.target=target;
     research.target=options.target;
   };
-  const persist=async(alreadySaved=false)=>{
+  const persist=async()=>{
     const save=async()=>{
-      if(options.research)await prepareResearch();
-      // New unrelated pages stay unadmitted; existing keyed captures must still
-      // withdraw obsolete automatic identity through the normal ingestion path.
-      if(!alreadySaved&&options.target&&normalized.identity?.status==='unrelated'&&!normalized.metadata.retainedPublisherCapture){
-        const existing=await readState({record:{sourceId:source.id,externalId:normalized.externalId,recordId:options.recordId,materialId:options.materialId}});
-        const stored=existing.records.find(item=>item.sourceId===source.id&&(options.recordId?item.id===options.recordId:item.externalId===normalized.externalId));
-        if(!stored?.materialId||!existing.materials.some(item=>item.id===stored.materialId&&item.versions.length>0))return;
-        options.recordId=stored.id;options.materialId=stored.materialId;
-      }
       return ingestSourceRecord({normalized,document:fetched.document,regionId:options.regionId,target:options.target,
         projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
         materialId:options.materialId,recordId:options.recordId,immediateAnalysis:options.immediateAnalysis,observation,
@@ -177,80 +166,25 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
       if(!(error instanceof RedirectedProjectError)||!options.research||!options.target?.projectId||error.projectId!==options.target.projectId)throw error;
       const root=await readJob(options.research.requestId);
       if(typeof root?.payload.projectId!=='string'||root.payload.projectId===options.target.projectId)throw error;
-      return save();
+      await prepareResearch();
+      return (await processCollectedMaterial({source,context,normalized,document:fetched.document,extraction,target:options.target,persist:save})).saved;
     }
   };
-  if(options.target){
-    const sourceText=`${normalized.title}\n${normalized.text}`;
-    normalized.identity??=matchSourceTarget(normalized.text,options.target,normalized.url,
-      normalized.kind==='geometry'||normalized.metadata.identityFields||normalized.metadata.registryFields?'record':'publication');
-    if(!options.research&&normalized.sourceId!=='krisha-projects'&&normalized.kind!=='geometry'&&normalized.identity.status==='ambiguous'&&normalized.identity.method==='programmatic'&&source.config.aiUse===true&&normalized.metadata.aiUsePermitted!==false&&normalized.text.trim().length>=80&&normalized.identity.evidence.some(evidence=>!!evidence.quote?.trim()&&sourceText.includes(evidence.quote))){
-      try { normalized.identity=await resolveSourceIdentity(normalized,options.target,context.signal); }
-      catch(error) {
-        context.signal?.throwIfAborted();
-        normalized.metadata.identityResolutionError=error instanceof Error?error.message:String(error);
-      }
-    }
-    const identity=normalized.identity;
-    const validSubject=identity.subject&&(identity.subject.type==='project'?identity.subject.id===options.target.projectId:identity.subject.id===options.target.companyId||options.target.companies?.some(company=>company.id===identity.subject?.id));
-    if(identity.status==='matched'&&(!validSubject||!identity.evidence.some(evidence=>!!evidence.quote?.trim()&&sourceText.includes(evidence.quote)))){
-      normalized.identity={...identity,status:'ambiguous',subject:null,reasons:[...identity.reasons,'Подтвержденная принадлежность должна ссылаться на текст источника и реальный ID цели.']};
-    }
-  }
   context.signal?.throwIfAborted();
   if(options.jobId&&(await readJob(options.jobId))?.cancelRequested)throw new Error('Задание остановлено оператором');
-  const firstSaved=await persist();
-  if(!firstSaved||options.target&&normalized.identity?.status==='unrelated')return {access:{...fetched.access,message:`${fetched.access.message} Полученная страница не относится к цели сбора; материал пропущен. ${normalized.identity?.reasons.join(' ')??''}`},target:options.target};
-  let saved=firstSaved;
+  await prepareResearch();
+  const processed=await processCollectedMaterial({source,context,normalized,document:fetched.document,extraction,target:options.target,persist});
+  const saved=processed.saved;
   await options.researchSaved?.(saved);
   await enqueueImageCandidates({normalized,saved,target:options.target});
-  const nativeCard=normalized.sourceId==='krisha-projects'||['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&!!normalized.project;
-  if(options.research&&!nativeCard&&normalized.kind!=='geometry'&&normalized.identity?.status==='ambiguous'&&source.config.aiUse===true&&normalized.metadata.aiUsePermitted!==false&&normalized.metadata.articleTextAvailable!==false&&normalized.text.trim().length>=80&&normalized.identity.evidence.some(evidence=>!!evidence.quote?.trim()&&`${normalized.title}\n${normalized.text}`.includes(evidence.quote))){
-    let decision:SourceIdentityMatch|undefined;
-    let decisionTarget:SourceTarget;
-    do{
-      decisionTarget=options.target!;decision=undefined;
-      try{decision=await resolveSourceIdentity(normalized,decisionTarget,context.signal);}
-      catch(error){
-        const message=error instanceof Error?error.message:String(error);
-        await mutateState(state=>{const material=state.materials.find(material=>material.id===saved.materialId);if(material)material.metadata.identityResolutionError=message;},{scope:{materialIds:[saved.materialId]}});
-        if(options.jobId&&(await readJob(options.jobId))?.cancelRequested)throw error;
-      }
-      if(!decision)break;
-      normalized.identity=decision;normalized.metadata.identityResolutionError=null;
-      await prepareResearch();
-      // A verdict belongs to the target it evaluated; only a changed scope needs fresh adjudication.
-    }while(JSON.stringify(decisionTarget)!==JSON.stringify(options.target)&&normalized.identity?.status==='ambiguous');
-    if(decision){
-      if(normalized.sourceId==='gov-publications'&&normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'&&fetched.document?.contentType.includes('html')){
-        const namedParticipants=extractNamedProjectParticipants({html:decodeText(fetched.document.body),sourceUrl:normalized.url,target:options.target!,identity:normalized.identity});
-        if(namedParticipants.length){
-          normalized.participants=namedParticipants;
-          normalized.metadata.namedParticipants=namedParticipants;
-          normalized.parserVersion+='/confirmed-participants-1';
-          normalized.normalizedHash=createHash('sha256').update(JSON.stringify({sourceNormalizationHash:normalized.normalizedHash,projectId:normalized.identity.subject.id,namedParticipants})).digest('hex');
-        }
-      }
-      const authors=Array.isArray(normalized.metadata.authors)?normalized.metadata.authors.filter((author):author is string=>typeof author==='string'&&!!author.trim()):typeof normalized.metadata.author==='string'?[normalized.metadata.author]:[];
-      if(normalized.identity?.status==='matched'&&fetched.document?.contentType.includes('html')&&authors.length&&source.config.publicQuotations===true&&(normalized.sourceId==='public-web-search'||normalized.kind==='news')){
-        const projection=normalized.metadata.publicProjection;
-        const kind=projection&&typeof projection==='object'&&'kind' in projection?projection.kind:undefined;
-        const fields:unknown=kind==='facts'&&projection&&typeof projection==='object'&&'text' in projection&&typeof projection.text==='string'?JSON.parse(projection.text):undefined;
-        const participants=fields&&typeof fields==='object'&&'participants' in fields?fields.participants:undefined;
-        const commercial=fields&&typeof fields==='object'&&'commercial' in fields?fields.commercial:undefined;
-        const projectFacts=fields&&typeof fields==='object'&&'projectFacts' in fields?fields.projectFacts:undefined;
-        if(kind!=='quotation'&&!(Array.isArray(participants)&&participants.length)&&!(Array.isArray(commercial)&&commercial.length)&&!(Array.isArray(projectFacts)&&projectFacts.length)){
-          const quotation=publicAttributedQuotation({text:normalized.text,target:options.target!,sourceUrl:normalized.url,title:normalized.title,authors,
-            evidence:normalized.identity.subject?.type==='project'?normalized.identity.evidence:undefined});
-          if(quotation){normalized.metadata.publicProjection=quotation;normalized.metadata.publicFactsPermitted=false;normalized.metadata.rawPublicDisplay=false;}
-        }
-      }
-      // Retain later verification decisions on an already admitted ambiguous candidate.
-      const updated=await persist(true);
-      if(updated){saved=updated;await options.researchSaved?.(saved);}
-    }
-  }
-  return {access:fetched.access,saved,target:options.target,...(options.research&&Array.isArray(fetched.record.data?.attachments)?{attachments:fetched.record.data.attachments as SourceRecord[]}: {})};
+  const attachments=record.data?.materialContinuation===true?[]:processed.attachments;
+  if(!options.research&&attachments.length)await mutateState(state=>{
+    for(const attachment of attachments)createJobInState(state,{kind:'fetch',
+      key:`material-document-${saved.materialId}-${attachment.data?.parentCaptureHash}-${attachment.externalId}`,
+      sourceId:source.id,regionId:options.regionId,subject:options.target?targetSubject(options.target):undefined,
+      payload:{record:attachment,...(options.target?{target:options.target}:{})}});
+  },{scope:{sourceIds:[source.id]}});
+  return {access:fetched.access,saved,target:options.target,attachments};
 }
 
 export async function collectOnce(request:CollectionRequest,signal?:AbortSignal):Promise<{discovered:number;changed:number;unchanged:number;materials:string[];access:SourceAccess;nextCursor?:string}>{
@@ -417,10 +351,41 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   }
   if(job.kind==='extract'&&typeof job.payload.storageKey==='string'){
     const materialId=String(job.payload.materialId||job.subject?.id||'');const sourceVersionId=String(job.payload.sourceVersionId||'');
-    const bytes=await storage.get(job.payload.storageKey);const processed=await preprocessDocument({bytes,mediaType:String(job.payload.contentType||'application/pdf'),filename:typeof job.payload.filename==='string'?job.payload.filename:undefined,materialId,sourceVersionId,signal});
+    const state=await readState({materialIds:[materialId]});
+    const material=state.materials.find(item=>item.id===materialId);
+    const previous=material?.versions.findLast(version=>version.sourceVersionId===sourceVersionId);
+    if(!material||!previous)throw new Error('Исходная версия извлечения не найдена');
+    if(material.versions.find(version=>version.id===material.currentVersionId)?.sourceVersionId!==sourceVersionId
+      || typeof job.payload.rawHash==='string'&&job.payload.rawHash!==previous.rawHash){
+      const result={superseded:true,sourceVersionId};
+      await setJobState(job.id,{status:'completed',stage:'capture_superseded',progress:100,result});return result;
+    }
+    const bytes=await storage.get(job.payload.storageKey);
+    if(createHash('sha256').update(bytes).digest('hex')!==previous.rawHash)throw new Error('MATERIAL_EXTRACTION_RAW_HASH_MISMATCH');
+    const document:FetchedDocument={body:bytes,url:material.url??'',requestedUrl:material.url??'',
+      contentType:String(job.payload.contentType??state.sourceVersions.find(version=>version.id===sourceVersionId)?.contentType??previous.contentType),fetchedAt:previous.fetchedAt,status:200,headers:{},
+      ...(typeof job.payload.filename==='string'?{filename:job.payload.filename}:{})};
+    const snapshotKey=previous.metadata?.materialInputStorageKey??job.payload.materialInputStorageKey;
+    const normalized:NormalizedSourceRecord=typeof snapshotKey==='string'
+      ? JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord
+      : await adapter.normalize({access:{status:'available',message:'Повторное извлечение сохранённого оригинала',checkedAt:new Date().toISOString()},
+        record:{externalId:String(material.metadata.sourceExternalId??material.id),url:document.url},document},context);
+    if(normalized.rawHash!==previous.rawHash||normalized.sourceId!==source.id)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+    const semanticOnly=job.payload.purpose==='material_semantics'&&normalized.extractionStatus!=='needs_ocr'
+      &&!(Array.isArray(normalized.metadata.needsOcrPages)&&normalized.metadata.needsOcrPages.length);
+    const processed=semanticOnly?undefined:await preprocessDocument({bytes,mediaType:document.contentType,filename:document.filename,materialId,sourceVersionId,signal});
+    if(processed)applyPreprocessedDocument(normalized,processed.extraction,processed.configurationIssue);
+    const extraction:DocumentExtraction=processed?.extraction??{text:normalized.text,pages:normalized.pages,status:normalized.extractionStatus,
+      parserVersion:normalized.parserVersion,needsOcrPages:[],language:'unknown',warnings:normalized.warnings};
+    const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,
+      persist:value=>saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target})});
     if((await readJob(job.id))?.cancelRequested)throw new Error('Задание остановлено оператором');
-    const result=await saveMaterialExtraction({materialId,sourceVersionId,extraction:processed.extraction});
-    await setJobState(job.id,{status:processed.configurationIssue?'needs_configuration':'completed',progress:100,error:processed.configurationIssue||null,result});return result;
+    const pointer=normalized.metadata.pageReview as {retryable?:boolean};
+    await setJobState(job.id,{status:processed?.configurationIssue?'needs_configuration':pointer.retryable?'queued':'completed',
+      stage:pointer.retryable?'material_semantics_pending':'material_semantics_complete',progress:pointer.retryable?50:100,
+      error:processed?.configurationIssue??(pointer.retryable?reviewed.review?.reason??'Смысловой разбор остаётся неполным':null),
+      ...(pointer.retryable?{nextRunAt:new Date(Date.now()+60_000).toISOString()}:{}),result:reviewed.saved});
+    return reviewed.saved;
   }
   if(job.kind==='fetch'||job.kind==='extract'){
     const record:SourceRecord=queuedRecordSchema.parse(job.payload.record);

@@ -16,3 +16,15 @@ export function prepareProviderRequest(body: Record<string, unknown>) {
   const inputTokenReservation = Math.ceil(serializedTokens * 1.1) + protocolAllowanceTokens;
   return { encoded, encoding: 'o200k_base' as const, serializedTokens, protocolAllowanceTokens, inputTokenReservation };
 }
+
+/** Enforced on the tokenized real provider body, independently of material packing targets. */
+export function assertProviderReservationFits(
+  used: { inputTokens: number; costUsd: number },
+  limits: { maxInputTokens: number; maxCostUsd: number },
+  inputTokenReservation: number,
+  reservedCost: number,
+  encoding: string,
+): void {
+  if (used.inputTokens + inputTokenReservation > limits.maxInputTokens) throw new Error(`ANALYSIS_LIMIT: reserved input ${used.inputTokens + inputTokenReservation} exceeds ${limits.maxInputTokens} (${used.inputTokens} used, ${inputTokenReservation} estimated request tokens, ${encoding})`);
+  if (used.costUsd + reservedCost > limits.maxCostUsd) throw new Error(`ANALYSIS_LIMIT: reserved cost ${used.costUsd + reservedCost} exceeds ${limits.maxCostUsd}`);
+}

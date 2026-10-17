@@ -233,6 +233,8 @@ export interface NormalizedSourceRecord {
   provenance: Provenance[];
   project?: NormalizedProject;
   identity?: SourceIdentityMatch;
+  /** Independently evidenced local subjects from the same immutable semantic capture. */
+  identityChecks?: Record<string, SourceIdentityMatch>;
   imageCandidates?: SourceImageCandidate[];
   metadata: Record<string, unknown>;
   warnings: string[];
@@ -294,8 +296,11 @@ export interface ConnectorContext {
   browser?: BrowserBridge;
   /** Optional paid fallback, called once only after direct search finds no candidates. */
   searchUrlCandidates?: (input: { query: string; signal?: AbortSignal }) => Promise<SearchUrlCandidatesResult>;
-  /** Reviews captured page data only; cannot browse or invent destination URLs. */
-  selectPageLinks?: (input: PageReviewInput) => Promise<PageReviewResult>;
+  /** Extracts the complete captured material without target IDs, browsing or invented URLs. */
+  extractMaterial?: (input: PageReviewInput) => Promise<PageReviewResult>;
+  /** Content-addressed private discovery state; cursors carry only its opaque storage key. */
+  saveDiscoveryContinuation?: (value: unknown) => Promise<string>;
+  loadDiscoveryContinuation?: (key: string) => Promise<unknown>;
   confirmedAdvertiserIds?: string[];
   confirmedDomains?: string[];
   settings?: Readonly<Record<string, unknown>>;

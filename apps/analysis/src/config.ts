@@ -62,21 +62,22 @@ export async function getAnalysisConfiguration(): Promise<AnalysisConfiguration>
   };
 }
 
-export async function checkAnalysisReadiness(): Promise<{ status: "ready" | "needs_configuration" | "unavailable"; model: string; code: string; message: string; missing: string[] }> {
+export async function checkAnalysisReadiness(requestedModel?: string): Promise<{ status: "ready" | "needs_configuration" | "unavailable"; model: string; code: string; message: string; missing: string[] }> {
   const config = await getAnalysisConfiguration();
-  if (config.missing.length) return { status: "needs_configuration", model: config.model, code: "analysis_configuration_missing", message: "Настройка доступа к модели не завершена. Готовые отчеты остаются доступными.", missing: config.missing };
+  const model = requestedModel ?? config.model;
+  if (config.missing.length) return { status: "needs_configuration", model, code: "analysis_configuration_missing", message: "Настройка доступа к модели не завершена. Готовые отчеты остаются доступными.", missing: config.missing };
   try {
     const response = await fetch(`${config.baseUrl.replace(/\/$/, "")}/models`, { headers: { authorization: `Bearer ${config.apiKey}` }, signal: AbortSignal.timeout(8_000), redirect: "error" });
-    if ([401, 403].includes(response.status)) return { status: "needs_configuration", model: config.model, code: "codex_authorization_required", message: "Прокси отклонил доступ. Проверьте локальный ключ и выполните вход Codex по коду устройства.", missing: ["Codex device authorization and a valid local proxy client key"] };
-    if (!response.ok) return { status: "unavailable", model: config.model, code: "proxy_unavailable", message: `Прокси вернул HTTP ${response.status}.`, missing: [] };
+    if ([401, 403].includes(response.status)) return { status: "needs_configuration", model, code: "codex_authorization_required", message: "Прокси отклонил доступ. Проверьте локальный ключ и выполните вход Codex по коду устройства.", missing: ["Codex device authorization and a valid local proxy client key"] };
+    if (!response.ok) return { status: "unavailable", model, code: "proxy_unavailable", message: `Прокси вернул HTTP ${response.status}.`, missing: [] };
     const body = await response.json() as { data?: { id?: string }[] };
-    if (!Array.isArray(body.data) || !body.data.some((entry) => entry.id === config.model)) return { status: "needs_configuration", model: config.model, code: "requested_model_unavailable", message: `Точная модель ${config.model} не опубликована прокси. Нужен вход Codex с доступом к ней; другая модель не подставляется.`, missing: [`Codex account access to ${config.model}`] };
+    if (!Array.isArray(body.data) || !body.data.some((entry) => entry.id === model)) return { status: "needs_configuration", model, code: "requested_model_unavailable", message: `Точная модель ${model} не опубликована прокси. Нужен вход Codex с доступом к ней; другая модель не подставляется.`, missing: [`Codex account access to ${model}`] };
     const health = await fetch(`${config.eveUrl.replace(/\/$/, "")}/eve/v1/health`, { signal: AbortSignal.timeout(5_000), redirect: "error" });
-    if (!health.ok) return { status: "unavailable", model: config.model, code: "eve_unavailable", message: `Сервис анализа eve вернул HTTP ${health.status}.`, missing: [] };
+    if (!health.ok) return { status: "unavailable", model, code: "eve_unavailable", message: `Сервис анализа eve вернул HTTP ${health.status}.`, missing: [] };
     const healthBody = await health.json() as { ok?: boolean; status?: string; workflowId?: string };
-    if (healthBody.ok !== true || healthBody.status !== "ready" || typeof healthBody.workflowId !== "string") return { status: "unavailable", model: config.model, code: "invalid_eve_health", message: "Адрес сервиса не вернул ожидаемый ответ eve. Проверьте ANALYSIS_EVE_URL.", missing: [] };
-    return { status: "ready", model: config.model, code: "ready", message: "Прокси публикует нужную модель, сервис eve доступен. Фактический доступ проверяется самим вызовом.", missing: [] };
+    if (healthBody.ok !== true || healthBody.status !== "ready" || typeof healthBody.workflowId !== "string") return { status: "unavailable", model, code: "invalid_eve_health", message: "Адрес сервиса не вернул ожидаемый ответ eve. Проверьте ANALYSIS_EVE_URL.", missing: [] };
+    return { status: "ready", model, code: "ready", message: "Прокси публикует нужную модель, сервис eve доступен. Фактический доступ проверяется самим вызовом.", missing: [] };
   } catch (error) {
-    return { status: "unavailable", model: config.model, code: "analysis_service_unreachable", message: error instanceof Error ? error.message : "Сервис модели или eve недоступен.", missing: [] };
+    return { status: "unavailable", model, code: "analysis_service_unreachable", message: error instanceof Error ? error.message : "Сервис модели или eve недоступен.", missing: [] };
   }
 }

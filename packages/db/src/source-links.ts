@@ -1,8 +1,47 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { NormalizedSourceRecord, SourceTarget } from '../../connectors/src/types.js';
-import type { Material, Subject } from '../../domain/src/index.js';
+import type { NormalizedSourceRecord, Provenance, SourceIdentityMatch, SourceTarget } from '../../connectors/src/types.js';
+import type { CaptureEvidence, MaterialCapture, PageReviewResult } from '../../connectors/src/page-review.js';
+import { matchSourceTarget, projectSearchName } from '../../connectors/src/entity-match.js';
+import { legalNameKey } from '../../connectors/src/legal-identity.js';
+import type { Company, Material, Project, Subject } from '../../domain/src/index.js';
+import { getPool } from './client.js';
 import type { StoreState } from './state.js';
+const phasePattern = /(?:очеред[ьи]|этап)\s*(?:№\s*)?(\d+|[IVX]+)(?![\p{L}\p{N}])|(\d+)\s*[-–—]?\s*(?:я|ая|й|ый)?\s*(?:очеред[ьи]|этап)/iu;
+const romanPhases: Record<string, string> = { I: '1', II: '2', III: '3', IV: '4', V: '5', VI: '6', VII: '7', VIII: '8', IX: '9', X: '10' };
+
+/** Phase evidence is local to the target's own mentions, not to unrelated projects elsewhere in an article. */
+export function guardResearchPhase(normalized: Pick<NormalizedSourceRecord, 'identity' | 'text' | 'title' | 'url'>, target: SourceTarget): void {
+  if (normalized.identity?.status !== 'matched' || normalized.identity.subject?.type !== 'project') return;
+  const requested = phasePattern.exec(target.projectName ?? '');
+  const requestedNumber = requested ? (requested[1] ?? requested[2])!.toUpperCase() : undefined;
+  const expected = requestedNumber ? romanPhases[requestedNumber] ?? requestedNumber : undefined;
+  const nameScope: SourceTarget = { projectId: target.projectId, projectName: target.projectName, projectAliases: target.projectAliases, address: target.address };
+  const contexts: string[] = [];
+  for (const text of [normalized.title, normalized.text]) {
+    const checked = matchSourceTarget(text, target, normalized.url);
+    for (const evidence of checked.evidence) {
+      if (!evidence.quote || !matchSourceTarget(evidence.quote, nameScope, normalized.url).evidence.length) continue;
+      let context = evidence.quote;
+      const range = /^text:offset:(\d+)-(\d+)$/.exec(evidence.locator);
+      if (range) {
+        // A following "Очередь 2..." sentence still describes this mention; "ЖК Другой..." does not.
+        const following = text.slice(Number(range[2]), Number(range[2]) + 250);
+        const attached = /^[.!?;:—–,\s-]*(?:(?:\d+\s*[-–—]?\s*(?:я|ая|й|ый)?\s*(?:очеред[ьи]|этап))|(?:(?:очеред[ьи]|этап)\s*(?:№\s*)?(?:\d+|[IVX]+)))[^.!?\n]*/iu.exec(following);
+        if (attached && !/(?:ЖК|МЖК|жилой\s+комплекс)(?!\p{L})/iu.test(attached[0])) context += attached[0];
+      }
+      for (const section of context.split(/(?=(?<!\p{L})(?:ЖК|МЖК|жилой\s+комплекс)(?!\p{L}))/iu)) {
+        if (matchSourceTarget(section, nameScope, normalized.url).evidence.length) contexts.push(section);
+      }
+    }
+  }
+  if (contexts.some(context => {
+    const declared = phasePattern.exec(context);
+    if (!declared) return false;
+    const number = (declared[1] ?? declared[2])!.toUpperCase();
+    return (romanPhases[number] ?? number) !== expected;
+  })) normalized.identity = { ...normalized.identity, status: 'ambiguous', subject: null, reasons: [...normalized.identity.reasons, 'Источник относится к другой или отдельно названной очереди; совпадение общего названия не объединяет этапы.'] };
+}
 
 export const sourceIdentityChecksSchema = z.record(z.string(), z.object({
   status: z.enum(['matched', 'ambiguous', 'unrelated']),
@@ -15,13 +54,32 @@ const AUTOMATIC_BASIS = 'auto:source-identity:';
 
 /** Decisions are per target and content version: an unrelated second query cannot erase a valid first match. */
 export function applySourceIdentity(state: StoreState, material: Material, normalized: NormalizedSourceRecord, target?: SourceTarget): Subject[] {
-  if (!normalized.identity) return [];
-  const previous = material.metadata.identityContentHash === normalized.significantHash
-    ? sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks) : null;
-  const checks = previous?.success ? previous.data : {};
-  const key = target?.projectId ? `project:${target.projectId}` : target?.companyId ? `company:${target.companyId}`
-    : normalized.identity.subject ? `${normalized.identity.subject.type}:${normalized.identity.subject.id}` : 'source';
-  checks[key] = normalized.identity;
+  if (!normalized.identity && !normalized.identityChecks) return [];
+  const capture = normalized.metadata.pageReview as { captureHash?: string; fingerprint?: string } | undefined;
+  const sameCapture = capture?.captureHash
+    ? material.metadata.identityCaptureHash === capture.captureHash && material.metadata.identityReviewFingerprint === capture.fingerprint
+    : material.metadata.identityContentHash === normalized.significantHash;
+  const unchangedBytes = material.versions.some(version => version.id === material.currentVersionId && version.rawHash === normalized.rawHash);
+  const previous = sameCapture || unchangedBytes ? sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks) : null;
+  const checks = sameCapture && previous?.success ? previous.data : {};
+  const retiredChecks: Record<string, SourceIdentityMatch> = {};
+  if (unchangedBytes && previous?.success) for (const [key, check] of Object.entries(previous.data))
+    if (check.subject?.type === 'project' && state.projects.some(project => project.id === check.subject?.id && project.redirectedTo))
+      retiredChecks[key] = check;
+  const targetKey = target?.projectId ? `project:${target.projectId}` : target?.companyId ? `company:${target.companyId}` : 'source';
+  if (normalized.identityChecks) {
+    // A full extraction re-evaluates every observed local subject, not just the query target.
+    for (const key of Object.keys(checks)) delete checks[key];
+    Object.assign(checks, retiredChecks, sourceIdentityChecksSchema.parse(normalized.identityChecks));
+  } else if (normalized.identity) {
+    const subject = normalized.identity.subject;
+    const key = subject ? `${subject.type}:${subject.id}` : targetKey;
+    checks[key] = normalized.identity;
+    if (key !== targetKey && targetKey !== 'source') checks[targetKey] = {
+      status: 'ambiguous', subject: null, method: 'programmatic', evidence: [],
+      reasons: ['Принадлежность другого субъекта не подтверждает предмет запроса.'],
+    };
+  }
   // Retain historical verdicts, but a replay must not reactivate a retired research alias.
   const confirmed = new Map(Object.values(checks).flatMap(check => check.status === 'matched' && check.subject
     && (check.subject.type !== 'project' || !state.projects.some(project => project.id === check.subject?.id && project.redirectedTo))
@@ -49,5 +107,138 @@ export function applySourceIdentity(state: StoreState, material: Material, norma
   }
   material.metadata.identityChecks = checks;
   material.metadata.identityContentHash = normalized.significantHash;
+  if (capture?.captureHash) {
+    material.metadata.identityCaptureHash = capture.captureHash;
+    material.metadata.identityReviewFingerprint = capture.fingerprint;
+  } else {
+    delete material.metadata.identityCaptureHash;
+    delete material.metadata.identityReviewFingerprint;
+  }
   return affected;
+}
+
+const identityName = (value: string): string => projectSearchName(value).normalize('NFKC').toLowerCase().replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]+/gu, '');
+const excludedRole = /(?:navigation|footer|related|recommend|advertisement|search_result|menu|comment)/iu;
+
+/** Convert only exact validated UTF-16 source slices; generated prose never becomes evidence. */
+export function materialEvidence(capture: MaterialCapture, evidence: CaptureEvidence): Provenance | undefined {
+  const block = evidence.kind === 'block' ? capture.blocks.find(block => block.index === evidence.index) : undefined;
+  const field = evidence.kind === 'metadata' ? capture.metadata.find(field => field.index === evidence.index) : undefined;
+  const text = block ? capture.text.slice(block.start, block.end) : field?.rawValue;
+  if (text === undefined || !Number.isSafeInteger(evidence.start) || !Number.isSafeInteger(evidence.end)
+    || evidence.start < 0 || evidence.end <= evidence.start || text.slice(evidence.start, evidence.end) !== evidence.quote) return;
+  return { sourceUrl: capture.origin.sourceUrl, locator: `${block?.locator ?? field!.locator}:offset:${evidence.start}-${evidence.end}`,
+    quote: evidence.quote, ...(block?.page != null ? { page: block.page } : {}) };
+}
+
+/** Read only existing exact-name/BIN/native-ID candidates; extraction never creates catalogue cards. */
+export async function loadMaterialIdentityCandidates(capture: MaterialCapture, review: PageReviewResult,
+  normalized: NormalizedSourceRecord, target?: SourceTarget): Promise<{ projects: Project[]; companies: Company[] }> {
+  const projectNames = [...new Set(review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind)).map(entity => identityName(entity.name)).filter(Boolean))];
+  const companyNames = [...new Set(review.entities.filter(entity => ['company', 'legal_entity'].includes(entity.kind))
+    .map(entity => legalNameKey(entity.name).replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]+/gu, '')).filter(Boolean))];
+  const bins = [...new Set(review.entities.flatMap(entity => entity.identifiers.filter(identifier => /^(?:bin|бин)$/iu.test(identifier.kind)
+    && /^\d{12}$/u.test(identifier.value) && identifier.evidence.some(evidence => materialEvidence(capture, evidence)?.quote?.includes(identifier.value))).map(identifier => identifier.value)))];
+  const native = ['krisha-projects', 'homeportal-search', 'homeportal-detail'].includes(normalized.sourceId);
+  const projects = await getPool().query<{ payload: Project }>(`SELECT p.payload FROM projects p
+    WHERE p.dataset='production' AND p.redirected_to IS NULL
+      AND (p.id=$1 OR p.id NOT LIKE 'project-research-%' OR p.identity_status='confirmed' AND cardinality(p.source_urls)>0)
+      AND (p.id=$1 OR
+      lower(regexp_replace(replace(regexp_replace(p.name,'^(МЖК|ЖК|жилой комплекс)[[:space:]]+','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($2::text[]) OR
+      EXISTS(SELECT 1 FROM unnest(p.former_names) alias WHERE lower(regexp_replace(replace(regexp_replace(alias,'^(МЖК|ЖК|жилой комплекс)[[:space:]]+','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($2::text[])) OR
+      EXISTS(SELECT 1 FROM source_records r WHERE r.dataset=p.dataset AND r.project_id=p.id AND r.source_id=$3 AND r.external_id=$4))`,
+  [target?.projectId ?? null, projectNames, native ? normalized.sourceId : null, native ? normalized.externalId : null]);
+  const legalPrefix = '^(ТОО|НАО|АО|АҚ|ЖШС|LLP|LLC|JSC|товарищество с ограниченной ответственностью|акционерное общество|жауапкершілігі шектеулі серіктестігі|жауапкершілігі шектеулі серіктестік)[[:space:]«"]+';
+  const companies = await getPool().query<{ payload: Company }>(`SELECT c.payload FROM companies c
+    WHERE c.dataset='production' AND (c.id=$1 OR c.id=ANY($2::text[]) OR
+      lower(regexp_replace(replace(regexp_replace(c.name,'${legalPrefix}','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($3::text[]) OR
+      EXISTS(SELECT 1 FROM unnest(c.former_names) alias WHERE lower(regexp_replace(replace(regexp_replace(alias,'${legalPrefix}','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($3::text[])) OR
+      EXISTS(SELECT 1 FROM brand_relations b JOIN legal_entities l ON l.id=b.legal_entity_id WHERE b.company_id=c.id AND b.confirmed AND
+        (l.bin=ANY($4::text[]) OR lower(regexp_replace(replace(regexp_replace(l.official_name,'${legalPrefix}','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($3::text[]) OR
+          EXISTS(SELECT 1 FROM unnest(l.former_names) alias WHERE lower(regexp_replace(replace(regexp_replace(alias,'${legalPrefix}','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($3::text[])))))`,
+  [target?.companyId ?? null, target?.companies?.map(company => company.id) ?? [], companyNames, bins]);
+  return { projects: projects.rows.map(row => row.payload), companies: companies.rows.map(row => row.payload) };
+}
+
+/** Each source entity is matched from its own processed mentions, never a document-wide identity verdict. */
+export function resolveMaterialIdentities(input: {
+  capture: MaterialCapture; review: PageReviewResult; normalized: NormalizedSourceRecord; target?: SourceTarget;
+  projects: Project[]; companies: Company[];
+}): { identity: SourceIdentityMatch; checks: Record<string, SourceIdentityMatch> } {
+  const { capture, review, normalized, target } = input;
+  const checks: Record<string, SourceIdentityMatch> = {};
+  const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
+  const excluded = new Set(review.contentGroups.filter(group => excludedRole.test(group.role)).flatMap(group => group.blockIndices));
+  const evidenceAllowed = (evidence: CaptureEvidence): boolean => !!materialEvidence(capture, evidence)
+    && (evidence.kind !== 'block' || processed.has(evidence.index) && !excluded.has(evidence.index));
+  const add = (subject: { type: 'project' | 'company'; id: string }, evidence: CaptureEvidence[], reason: string) => {
+    const proof = evidence.filter(evidenceAllowed).flatMap(evidence => { const checked = materialEvidence(capture, evidence); return checked ? [checked] : []; });
+    if (!proof.length) return;
+    const key = `${subject.type}:${subject.id}`;
+    const previous = checks[key]?.evidence ?? [];
+    checks[key] = { status: 'matched', subject, method: 'programmatic',
+      evidence: [...new Map([...previous, ...proof].map(entry => [`${entry.locator}:${entry.quote}`, entry])).values()],
+      reasons: [...new Set([...(checks[key]?.reasons ?? []), reason])] };
+  };
+  if (review.status !== 'unavailable' && capture.origin.textOrigin !== 'index_only') for (const entity of review.entities) {
+    if (!['project', 'project_part', 'company', 'legal_entity'].includes(entity.kind)) continue;
+    const evidence = [...entity.evidence, ...entity.identifiers.flatMap(identifier => identifier.evidence),
+      ...review.mentions.filter(mention => mention.entityIndex === entity.index).flatMap(mention => mention.evidence),
+      ...review.statements.filter(statement => statement.subjectEntityIndices.includes(entity.index) || statement.objectEntityIndices.includes(entity.index)).flatMap(statement => statement.evidence)]
+      .filter(evidenceAllowed);
+    const blocks = [...new Set(evidence.filter(evidence => evidence.kind === 'block').map(evidence => evidence.index))];
+    const literal = evidence.map(evidence => evidence.quote).join('\n');
+    if (entity.kind === 'company' || entity.kind === 'legal_entity') {
+      const entityBins = entity.identifiers.filter(identifier => /^(?:bin|бин)$/iu.test(identifier.kind) && /^\d{12}$/u.test(identifier.value)
+        && identifier.evidence.some(proof => evidenceAllowed(proof) && proof.quote.includes(identifier.value))).map(identifier => identifier.value);
+      const candidates = input.companies.filter(company => company.legalEntities.some(legal => entityBins.includes(legal.bin)));
+      if (candidates.length === 1) add({ type: 'company', id: candidates[0]!.id }, evidence, 'Точный БИН в собственном локальном упоминании источника; роль в ЖК не предполагается.');
+      else if (!entityBins.length) {
+        const named = input.companies.filter(company => [company.name, ...company.formerNames, ...company.legalEntities.flatMap(legal => [legal.name, ...legal.formerNames])]
+          .some(name => legalNameKey(name) === legalNameKey(entity.name)));
+        if (named.length === 1 && evidence.some(proof => legalNameKey(proof.quote) === legalNameKey(entity.name)
+          || ` ${legalNameKey(proof.quote)} `.includes(` ${legalNameKey(entity.name)} `)))
+          add({ type: 'company', id: named[0]!.id }, evidence, 'Единственное точное юридическое имя/сохранённый алиас в собственном упоминании; проект и роль не выведены.');
+      }
+      continue;
+    }
+    for (const project of input.projects.filter(project => !project.redirectedTo &&
+      [project.name, ...project.formerNames].some(name => identityName(name) === identityName(entity.name)))) {
+      const localTarget: SourceTarget = { projectId: project.id, projectName: project.name,
+        projectAliases: project.formerNames.filter(name => name.trim()),
+        ...(project.city.trim() ? { city: project.city } : {}), ...(project.address.trim() ? { address: project.address } : {}) };
+      // Only explicit entity evidence can join adjacent source blocks. Navigation from another city is never included.
+      const scopes = [literal, ...blocks.map(index => { const block = capture.blocks.find(block => block.index === index)!; return capture.text.slice(block.start, block.end); })];
+      if (scopes.some(text => {
+        const scoped = { text, title: '', url: capture.origin.sourceUrl, identity: matchSourceTarget(text, localTarget, capture.origin.sourceUrl, 'publication') };
+        guardResearchPhase(scoped, localTarget);
+        return scoped.identity.status === 'matched';
+      }))
+        add({ type: 'project', id: project.id }, evidence, 'Название/алиас и местоположение подтверждены собственным локальным упоминанием ЖК; прочие проекты проверены отдельно.');
+    }
+  }
+  const nativeCard = ['krisha-projects', 'homeportal-search', 'homeportal-detail'].includes(normalized.sourceId);
+  if (nativeCard) for (const key of Object.keys(checks)) if (key.startsWith('project:')) delete checks[key];
+  // Existing verified native IDs, exact institutional BIN queries and parcel proofs remain independent of semantic availability; generic prose is not a second identity path.
+  const native = normalized.sourceId === 'krisha-projects' && normalized.metadata.nativeIdentityVerified === true
+    || ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId) && normalized.metadata.researchNativeIdentityConfirmed === true
+    || normalized.kind === 'geometry' && normalized.geometries.some(geometry => geometry.kind === 'land_parcel' && geometry.validation === 'valid' && geometry.relation === 'confirmed');
+  const nativeCompany = normalized.sourceId === 'gov4c-legal' && normalized.metadata.identityBasis === 'exact_official_bin_lookup'
+    && normalized.identity?.status === 'matched' && normalized.identity.subject?.type === 'company'
+    && input.companies.some(company => company.id === normalized.identity?.subject?.id &&
+      company.legalEntities.some(legal => normalized.participants.some(participant => participant.bin === legal.bin)));
+  if ((native || nativeCompany) && normalized.identity?.status === 'matched' && normalized.identity.method === 'programmatic' && normalized.identity.subject) {
+    const proof = normalized.identity.evidence.filter(proof => !!proof.quote && (capture.text.includes(proof.quote) || capture.metadata.some(field => field.rawValue.includes(proof.quote!))));
+    if (proof.length && (!nativeCompany || proof.some(entry => entry.locator.endsWith(':field:name'))))
+      checks[`${normalized.identity.subject.type}:${normalized.identity.subject.id}`] = { ...normalized.identity, evidence: proof };
+  }
+  const key = target?.projectId ? `project:${target.projectId}` : target?.companyId ? `company:${target.companyId}` : undefined;
+  const unresolvedMention = target?.projectId && input.projects.some(project => project.id === target.projectId &&
+    review.entities.some(entity => ['project', 'project_part'].includes(entity.kind) &&
+      [project.name, ...project.formerNames].some(name => identityName(name) === identityName(entity.name))));
+  const fallback: SourceIdentityMatch = { status: review.status === 'reviewed' && !unresolvedMention && !nativeCard ? 'unrelated' : 'ambiguous', subject: null, method: 'programmatic', evidence: [],
+    reasons: [review.status === 'reviewed' ? unresolvedMention ? 'Название упомянуто, но собственное местоположение/конкретный объект не подтверждены источником.' : 'Полный разбор не установил отдельного источникового доказательства для предмета запроса.' : 'Неполный/недоступный семантический разбор сохранён; принадлежность не установлена.'] };
+  if (key && !checks[key]) checks[key] = fallback;
+  const identity = key ? checks[key]! : Object.values(checks).length === 1 ? Object.values(checks)[0]! : { ...fallback, status: 'ambiguous' as const };
+  return { identity, checks };
 }

@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceDate, SourceParticipant, SourceTarget } from '../../connectors/src/types.js';
+import type { MaterialCapture, PageReviewResult } from '../../connectors/src/page-review.js';
+import { canReusePageReview, validateMaterialCapture, validateStoredPageReview } from '../../../apps/analysis/src/page-review-contracts.js';
 import type { Company, Evidence, Geometry, LegalEntity, Material, MaterialKind, Project, Source, SourcedDate, Subject } from '../../domain/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
 import { getConfig } from '../../config/src/index.js';
@@ -15,7 +17,7 @@ import { prepareSourcePublication, quotationPublicationSize } from './publicatio
 import { applySourceIdentity, sourceIdentityChecksSchema } from './source-links.js';
 import { storeSourceReading, withSourceReadingVersion } from './analysis-input.js';
 import { legalNameKey, selectNamedRegistration } from '../../connectors/src/legal-identity.js';
-import { canonicalUrl } from '../../connectors/src/hash.js';
+import { canonicalJson, canonicalUrl } from '../../connectors/src/hash.js';
 import { publicDocumentPermission } from '../../connectors/src/public-documents.js';
 import { isPdfDocument } from '../../connectors/src/documents.js';
 import { selectProjectLocations } from './project-location.js';
@@ -32,6 +34,71 @@ import { filterNativeAdImageQuotationFragments, nativeAdImageOcrReadings, native
 
 export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
+
+export interface StoredMaterialReview {
+  storageKey: string; sha256: string; fingerprint: string; captureHash: string; rawHash: string;
+  parserVersion: string; contractVersion: string; modelRequested: string; modelObserved: string | null;
+  instructionFingerprint: string; status: PageReviewResult['status']; reason: string | null; retryable: boolean;
+}
+
+/** Full capture and semantic JSON are private, content-addressed evidence, not public material metadata. */
+export async function archiveMaterialReview(capture: MaterialCapture, value: PageReviewResult): Promise<StoredMaterialReview> {
+  const review = validateStoredPageReview({ capture }, value);
+  // canonicalJson normalizes strings and would corrupt exact UTF-16 offsets and source slices.
+  const stored = await storage.put(Buffer.from(JSON.stringify({ capture, review }), 'utf8'), 'private');
+  return materialReviewPointer(capture, review, stored.key, stored.hash);
+}
+
+function materialReviewPointer(capture: MaterialCapture, review: PageReviewResult, storageKey: string, hash: string): StoredMaterialReview {
+  const { parsedAt: _parsedAt, usage: _usage, ...semantic } = review;
+  const fingerprint = createHash('sha256').update(canonicalJson({ captureHash: capture.captureHash, parserVersion: capture.parserVersion, semantic })).digest('hex');
+  return { storageKey, sha256: hash, fingerprint, captureHash: capture.captureHash, rawHash: capture.origin.rawHash,
+    parserVersion: capture.parserVersion, contractVersion: review.contractVersion, modelRequested: review.modelRequested, modelObserved: review.modelObserved,
+    instructionFingerprint: review.instructionFingerprint, status: review.status, reason: review.reason,
+    retryable: !canReusePageReview(review) || capture.completeness.missingPages.length > 0 || capture.completeness.text === 'unavailable' };
+}
+
+/** Validated private archive reader; callers still bind rawHash/captureHash to their selected immutable version. */
+export async function readArchivedMaterialReview(value: unknown): Promise<{ capture: MaterialCapture; review: PageReviewResult; pointer: StoredMaterialReview }> {
+  const pointer = z.object({ storageKey: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    fingerprint: z.string(), captureHash: z.string(), rawHash: z.string() }).passthrough().parse(value);
+  if (pointer.storageKey !== `private/${pointer.sha256.slice(0, 2)}/${pointer.sha256}`) throw new Error('MATERIAL_REVIEW_PRIVATE_KEY_MISMATCH');
+  const bytes = await storage.get(pointer.storageKey);
+  if (createHash('sha256').update(bytes).digest('hex') !== pointer.sha256) throw new Error('MATERIAL_REVIEW_HASH_MISMATCH');
+  const saved = JSON.parse(Buffer.from(bytes).toString('utf8')) as { capture: MaterialCapture; review: PageReviewResult };
+  const capture = validateMaterialCapture(saved.capture);
+  const { captureHash, ...inventory } = saved.capture;
+  if (createHash('sha256').update(JSON.stringify(inventory)).digest('hex') !== captureHash) throw new Error('MATERIAL_CAPTURE_HASH_MISMATCH');
+  const review = validateStoredPageReview({ capture }, saved.review);
+  const checked = materialReviewPointer(saved.capture, review, pointer.storageKey, pointer.sha256);
+  if (checked.fingerprint !== pointer.fingerprint || checked.captureHash !== pointer.captureHash || checked.rawHash !== pointer.rawHash)
+    throw new Error('MATERIAL_REVIEW_POINTER_MISMATCH');
+  return { capture: saved.capture, review, pointer: checked };
+}
+
+async function verifyMaterialReview(normalized: NormalizedSourceRecord): Promise<StoredMaterialReview | undefined> {
+  const parsed = z.object({ storageKey: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/u), fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
+    captureHash: z.string(), rawHash: z.string() }).passthrough().safeParse(normalized.metadata.pageReview);
+  if (!parsed.success) {
+    // Legacy adapters may carry a full in-memory result. Only verified private pointers reach immutable versions.
+    delete normalized.metadata.pageReview;
+    return;
+  }
+  const pointer = parsed.data;
+  if (pointer.storageKey !== `private/${pointer.sha256.slice(0, 2)}/${pointer.sha256}` || pointer.rawHash !== normalized.rawHash) throw new Error('MATERIAL_REVIEW_CAPTURE_MISMATCH');
+  const { pointer: checked } = await readArchivedMaterialReview(pointer);
+  if (checked.rawHash !== normalized.rawHash) throw new Error('MATERIAL_REVIEW_POINTER_MISMATCH');
+  normalized.metadata.pageReview = checked;
+  return checked;
+}
+
+function materialReviewVersion(version: string, review: StoredMaterialReview | undefined): string {
+  if (!review) return version;
+  // Bind every immutable input without exceeding downstream extraction-version contracts.
+  const key = { version, rawHash: review.rawHash, captureHash: review.captureHash, contractVersion: review.contractVersion,
+    model: review.modelRequested, instructions: review.instructionFingerprint, semantic: review.fingerprint };
+  return `material-semantic-2:${createHash('sha256').update(canonicalJson(key)).digest('hex')}`;
+}
 export class RedirectedProjectError extends Error {
   constructor(readonly projectId: string, readonly canonicalId: string) {
     super('Карточка ЖК перенаправлена; данные должны сохраняться в актуальную карточку.');
@@ -282,9 +349,10 @@ function invalidateUnsupportedNamedLinks(state: StoreState, refreshed: { materia
 export async function ingestSourceRecord(input:IngestSourceInput):Promise<IngestSourceResult>{
   if(getConfig().demoMode)throw new Error('Сбор реальных источников запрещен в DEMO_MODE. Укажите DEMO_MODE=false для производственной базы.');
   const normalized={...input.normalized,metadata:{...input.normalized.metadata}};
+  const semanticReview=await verifyMaterialReview(normalized);
   if(!/^[a-f0-9]{64}$/.test(normalized.rawHash)||!/^[a-f0-9]{64}$/.test(normalized.significantHash)||!/^[a-f0-9]{64}$/.test(normalized.normalizedHash))throw new Error('Адаптер должен вернуть SHA-256 исходного и значимого содержимого');
   const contentType=normalized.kind==='document'&&input.document&&isPdfDocument(input.document)?'application/pdf':input.document?.contentType||'text/plain; charset=utf-8';
-  const raw=input.document?.body||Buffer.from(normalized.text,'utf8');
+  const raw=input.document?.body||(normalized.metadata.materialCaptureStatus==='unavailable'?new Uint8Array():Buffer.from(normalized.text,'utf8'));
   const original=raw.length?await storage.put(raw,'private',input.document&&normalized.kind==='document'?{documentMaxBytes:raw.length}:undefined):null;
   const affectedProjectIds=new Set<string>();
   const result=await mutateState(async state=>{
@@ -345,7 +413,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       selfIdentification:z.object({contact:z.unknown()})}).safeParse(normalized.metadata.websitePresence);
     const websiteProofVersion=websiteAssociationChecked?`:website-association-1:${createHash('sha256').update(JSON.stringify(
       [normalized.rawHash,associated.success?[associated.data.nativeContactSupport,associated.data.originRawHash,associated.data.provenance,associated.data.selfIdentification.contact]:null])).digest('hex')}`:'';
-    const publicExtractionVersion=`${publication?.extractionVersion??normalized.parserVersion}${hasNamedObservation?`:named-observation-1:${normalized.normalizedHash}`:''}${websiteProofVersion}`;
+    const publicExtractionVersion=materialReviewVersion(`${publication?.extractionVersion??normalized.parserVersion}${hasNamedObservation?`:named-observation-1:${normalized.normalizedHash}`:''}${websiteProofVersion}`,semanticReview);
     const previousMaterial=material&&material.rights!=='public'&&publication?material:null;
     if(previousMaterial)material=state.materials.find(item=>item.id===`material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0,32)}`);
     const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
@@ -381,6 +449,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(project&&!normalized.identity&&!material.links.some(l=>l.subject.type==='project'&&l.subject.id===project.id))material.links.push({id:randomUUID(),subject:{type:'project',id:project.id},partIds:[],legalEntityId:null,basis:`Точный внешний ID ${source.id}:${normalized.externalId}`,confirmed:project.identityStatus==='confirmed',validFrom:null,validTo:null});
     const confirmedProjectLinks=normalized.identity?material.links.filter(link=>link.confirmed&&link.subject.type==='project'):null;
     const recordProjectId=confirmedProjectLinks?confirmedProjectLinks.length===1?confirmedProjectLinks[0]!.subject.id:null:project?.id??record?.projectId??null;
+    const resultProjectId=project?.id??(input.target?.companyId?null:recordProjectId);
     for(const link of material.links)if(link.confirmed&&link.subject.type==='project')affectedProjectIds.add(link.subject.id);
     const observedAt=input.observation?.checkedAt??normalized.fetchedAt;
     const publisherFailed=!!input.observation&&input.observation.status!=='available';
@@ -393,7 +462,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       proof.selfIdentification.sourceVersionId=sourceVersionId;
     }
     const analysisInput=publication?.textOnly&&source.config.aiUse===true&&allowedAi&&normalized.text.trim()
-      ? await storeSourceReading({text:normalized.text,sourceVersionId,rawHash:normalized.rawHash,significantHash:normalized.significantHash,extractionVersion:normalized.parserVersion})
+      ? await storeSourceReading({text:normalized.text,sourceVersionId,rawHash:normalized.rawHash,significantHash:normalized.significantHash,extractionVersion:publicExtractionVersion})
       : null;
     const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
     state.observations.push({id:randomUUID(),sourceRecordId:recordId,sourceVersionId:publisherFailed?null:sourceVersionId,observedAt,rawHash:publisherFailed?null:normalized.rawHash,status:input.observation?.status??'available',httpStatus:input.observation?.httpStatus??(publisherFailed?null:input.document?.status??200),error:publisherFailed?input.observation!.message:null});
@@ -485,12 +554,24 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     recordOfferFactsInState(state,material);
     if(input.research)observeNamedCompanies(state,normalized,input.target,input.research,material.id,sourceVersionId);
     invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized});
-    if(existingExtraction){const job=(changedLinks.length||restoredCurrent)&&canAnalyze?enqueueAnalysisInState(state,{type:'material',id:material.id},[sourceVersionId],{immediate:true}):null;return {sourceVersionId,materialId:material.id,projectId:recordProjectId,changed:false,extractionChanged:restoredCurrent,analysisJobId:job?.id??null};}
+    if(semanticReview?.retryable&&original&&source.config.automatedCollection===true&&allowedAi)createJobInState(state,{
+      kind:'extract',key:`material-semantic-${material.id}-${semanticReview.captureHash}-${semanticReview.contractVersion}-${semanticReview.instructionFingerprint}`,
+      subject:{type:'material',id:material.id},sourceId:source.id,regionId:input.regionId??null,inputVersionIds:[sourceVersionId],
+      payload:{purpose:'material_semantics',materialId:material.id,sourceVersionId,recordId,storageKey:original.key,contentType,
+        materialInputStorageKey:normalized.metadata.materialInputStorageKey,rawHash:normalized.rawHash,captureHash:semanticReview.captureHash,
+        record:{externalId:normalized.externalId,url:normalized.url,title:normalized.title,kind:normalized.kind,data:{...(input.target?{target:input.target}:{})}},
+        ...(input.target?{target:input.target}:{})},
+    });
+    if(existingExtraction){const job=(changedLinks.length||restoredCurrent)&&canAnalyze?enqueueAnalysisInState(state,{type:'material',id:material.id},[sourceVersionId],{immediate:true}):null;return {sourceVersionId,materialId:material.id,projectId:resultProjectId,changed:false,extractionChanged:restoredCurrent,analysisJobId:job?.id??null};}
     const job=canAnalyze?enqueueAnalysisInState(state,{type:'material',id:material.id},[sourceVersionId],{immediate:input.immediateAnalysis}):null;
     if(!allowedAi){material.report.status='needs_configuration';material.report.lastError='Для использования материала в ИИ требуется отдельное разрешение источника.';}
     source.recordsCount+=newRecord?1:0;source.versionsCount+=existing?0:1;
-    return {sourceVersionId,materialId:material.id,projectId:recordProjectId,changed:!existing,extractionChanged:true,analysisJobId:job?.id||null};
-  },{scope:{record:{sourceId:normalized.sourceId,externalId:normalized.externalId,recordId:input.recordId||undefined,projectId:input.projectId??input.target?.projectId,materialId:input.materialId},companyIds:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='company'?[normalized.identity.subject.id]:[],bins:normalized.participants.flatMap(participant=>participant.bin?[participant.bin]:[]),jobIds:input.research?[input.research.requestId,input.research.sourceJobId]:[],namedCompanyProofs:true}});
+    return {sourceVersionId,materialId:material.id,projectId:resultProjectId,changed:!existing,extractionChanged:true,analysisJobId:job?.id||null};
+  },{scope:{record:{sourceId:normalized.sourceId,externalId:normalized.externalId,recordId:input.recordId||undefined,projectId:input.projectId??input.target?.projectId,materialId:input.materialId},
+    projectIds:Object.values(normalized.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='project'?[check.subject.id]:[]),
+    companyIds:[...new Set([...(normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='company'?[normalized.identity.subject.id]:[]),
+      ...Object.values(normalized.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='company'?[check.subject.id]:[])])],
+    bins:normalized.participants.flatMap(participant=>participant.bin?[participant.bin]:[]),jobIds:input.research?[input.research.requestId,input.research.sourceJobId]:[],namedCompanyProofs:true}});
   for(const projectId of affectedProjectIds)await refreshProjectOverdueFacts(projectId);
   return result;
 }
@@ -713,21 +794,27 @@ async function saveNativeAdImageExtraction(state: StoreState,material: Material,
   return {materialVersionId:id,analysisJobId:analysisJob?.id??null};
 }
 
-export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
+export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
+  const semanticReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
   return mutateState(async state=>{
     const material=state.materials.find(m=>m.id===input.materialId);if(!material)throw new Error('Материал извлечения не найден');
     if(input.nativeAdImage)return saveNativeAdImageExtraction(state,material,{...input,nativeAdImage:input.nativeAdImage});
     const previous=material.versions.filter(v=>v.sourceVersionId===input.sourceVersionId&&!v.metadata?.publicQuotation).at(-1);if(!previous)throw new Error('Исходная версия извлечения не найдена');
+    if(input.normalized&&(input.normalized.rawHash!==previous.rawHash||input.normalized.sourceId!==material.sourceId))throw new Error('MATERIAL_EXTRACTION_CAPTURE_MISMATCH');
     const extraction=input.extraction;
     const projected=previous.metadata?.publicTextOnly===true;
     const source=state.sources.find(item=>item.id===material.sourceId);
     const allowedAi=!!source&&material.metadata.aiUsePermitted!==false&&mayUseMaterialInAi(source,{...material.metadata,...previous.metadata});
+    const publicExtractionVersion=materialReviewVersion(projected?`${extraction.parserVersion}:public-projection-1`:extraction.parserVersion,semanticReview);
     const analysisInput=projected&&source?.config.aiUse===true&&allowedAi&&extraction.text.trim()
-      ? await storeSourceReading({text:extraction.text,sourceVersionId:input.sourceVersionId,rawHash:previous.rawHash,significantHash:previous.significantHash,extractionVersion:extraction.parserVersion})
+      ? await storeSourceReading({text:extraction.text,sourceVersionId:input.sourceVersionId,rawHash:previous.rawHash,significantHash:previous.significantHash,extractionVersion:publicExtractionVersion})
       : null;
-    const publicExtractionVersion=projected?`${extraction.parserVersion}:public-projection-1`:extraction.parserVersion;
     const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
-    const existing=material.versions.find(v=>v.sourceVersionId===input.sourceVersionId&&v.extractionVersion===extractionVersion);if(existing)return {materialVersionId:existing.id,analysisJobId:null};
+    const existing=material.versions.find(v=>v.sourceVersionId===input.sourceVersionId&&v.extractionVersion===extractionVersion);
+    if(existing){
+      if(material.currentVersionId===existing.id&&input.normalized)applySourceIdentity(state,material,input.normalized,input.target);
+      return {materialVersionId:existing.id,analysisJobId:null};
+    }
     const number=material.versions.length+1;const id=`${material.id}-v${number}`;
     const publicDocument=source?.enabled&&source.config.publicDocuments!==false&&previous.rawHash
       &&previous.publicStorageKey===`public/${previous.rawHash.slice(0,2)}/${previous.rawHash}`
@@ -738,9 +825,20 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const fragments:Evidence[]=projected
       ? previous.fragments.map((fragment,index)=>({...fragment,id:`${id}-public-${index}`,extractionVersion}))
       : extraction.pages.flatMap(page=>page.fragments.map((fragment,index)=>({id:`${id}-p${page.number}-${index}`,materialId:material.id,sourceVersionId:input.sourceVersionId,extractionVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:publicEvidence})));
-    material.versions.push({...previous,id,version:number,text:projected?previous.text:extraction.text,extractionVersion,extractionStatus:extraction.status==='unsupported'?'failed':extraction.status,fragments,createdAt:new Date().toISOString(),metadata:{...previous.metadata,analysisInput:analysisInput??undefined,extractionWarnings:extraction.warnings}});
+    material.versions.push({...previous,id,version:number,text:projected?previous.text:extraction.text,extractionVersion,extractionStatus:extraction.status==='unsupported'?'failed':extraction.status,fragments,createdAt:new Date().toISOString(),
+      ...(input.normalized?.dates.some(date=>date.kind==='published_at')?{publishedAt:sourcedDate(input.normalized.dates,['published_at'])}:{}),
+      ...(input.normalized?.dates.some(date=>date.kind==='issued_at')?{sourceCreatedAt:sourcedDate(input.normalized.dates,['issued_at'])}:{}),
+      metadata:{...previous.metadata,analysisInput:analysisInput??undefined,extractionWarnings:extraction.warnings,
+      ...(semanticReview?{pageReview:semanticReview,materialInputStorageKey:input.normalized?.metadata.materialInputStorageKey}:{})}});
     if(material.currentVersionId===previous.id)material.currentVersionId=id;
+    if(material.currentVersionId===id&&input.normalized){
+      applySourceIdentity(state,material,input.normalized,input.target);
+      material.metadata.pageReview=semanticReview;
+      material.metadata.materialInputStorageKey=input.normalized.metadata.materialInputStorageKey;
+    }
     if(material.currentVersionId===id)recordOfferFactsInState(state,material);
     const job=allowedAi&&material.currentVersionId===id&&fragments.some(fragment=>fragment.public)?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
-  },{scope:{materialIds:[input.materialId]}});
+  },{scope:{materialIds:[input.materialId],
+    projectIds:Object.values(input.normalized?.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='project'?[check.subject.id]:[]),
+    companyIds:Object.values(input.normalized?.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='company'?[check.subject.id]:[])}});
 }

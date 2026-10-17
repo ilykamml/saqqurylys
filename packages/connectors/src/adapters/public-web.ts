@@ -17,7 +17,7 @@ import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjec
 import { capturedDocument, isDocumentFileLink, namesProject, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
-const VERSION = "public-web-10";
+const VERSION = "public-web-11";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
 const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: DuckDuckGo Lite, затем Bing RSS, Seznam и Google; при отсутствии кандидатов — один настроенный native web_search.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
@@ -278,10 +278,39 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     const inspectLinkedPages = boundedSetting(context, "maxLinkedPages", target ? 4 : 0, 8, 0);
     const maxLinkDepth = boundedSetting(context, "maxLinkDepth", 3, 4, 0);
     const limit = Math.min(40, Math.max(1, Number.isFinite(input.limit) ? Math.floor(input.limit!) : 15));
-    if (input.cursor !== undefined && (!/^\d+$/u.test(input.cursor) || Number(input.cursor) > 80)) return failedDiscovery(sourceAccess("error", "Invalid bounded-search offset cursor."), coverage);
-    const offset = Number(input.cursor ?? 0);
+    const scope = sha256(JSON.stringify({ id, target, url: input.url, query: input.query, domain }));
     const records = new Map<string, SourceRecord>();
-    const attempts: SearchAttempt[] = [];
+    let attempts: SearchAttempt[] = [];
+    const visited = new Set<string>();
+    const emitted = new Set<string>();
+    if (input.cursor !== undefined) {
+      if (input.cursor.length > 2_000_000) throw new Error("Public-search continuation exceeds its bounded snapshot.");
+      const envelope: unknown = JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8"));
+      if (!object(envelope) || envelope.scope !== scope) throw new Error("Public-search continuation belongs to another target.");
+      const saved: unknown = typeof envelope.key === "string"
+        ? await context?.loadDiscoveryContinuation?.(envelope.key) : envelope;
+      if (!object(saved) || saved.version !== 1 || saved.scope !== scope || !Array.isArray(saved.records) || saved.records.length > 80 ||
+        !Array.isArray(saved.visited) || !Array.isArray(saved.emitted) || !Array.isArray(saved.attempts)) throw new Error("Invalid public-search continuation or target scope.");
+      for (const value of saved.records) {
+        if (!object(value) || typeof value.url !== "string" || typeof value.externalId !== "string" || !object(value.data) || value.document !== undefined ||
+          value.kind !== "project" && value.kind !== "document") throw new Error("Invalid public-search candidate snapshot.");
+        validatePublicUrl(value.url, undefined, LIMITS.maxUrlLength);
+        records.set(value.url, value as unknown as SourceRecord);
+      }
+      for (const value of saved.visited) {
+        if (typeof value !== "string" || !records.has(value)) throw new Error("Invalid public-search visited candidate.");
+        visited.add(value);
+      }
+      for (const value of saved.emitted) {
+        if (typeof value !== "string" || !records.has(value)) throw new Error("Invalid public-search emitted candidate.");
+        emitted.add(value);
+      }
+      for (const value of saved.attempts) {
+        if (!object(value) || !object(value.access) || typeof value.access.status !== "string" || typeof value.access.message !== "string" ||
+          typeof value.query !== "string" || typeof value.provider !== "string") throw new Error("Invalid saved search access.");
+      }
+      attempts = saved.attempts as SearchAttempt[];
+    }
     const landingFailures: string[] = [];
     const fallbackLimitations: string[] = [];
     let corroboratedIndexHit = false;
@@ -299,13 +328,15 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     };
     const identifiers = Array.isArray(context?.settings?.targetDocumentIdentifiers) ? unique(context.settings.targetDocumentIdentifiers
       .filter((value): value is string => typeof value === "string" && /^[\p{L}\p{N}][\p{L}\p{N}./-]{2,199}$/u.test(value.trim())).map(value => value.trim())).slice(0, 3) : [];
-    if (!input.url && target && Array.isArray(context?.settings?.targetWebsiteUrls)) {
+    if (!input.cursor && !input.url && target && Array.isArray(context?.settings?.targetWebsiteUrls)) {
       for (const value of context.settings.targetWebsiteUrls.slice(0, 5)) {
         const url = typeof value === "string" ? safeUrl(value) : null;
         if (url && (!domain || new URL(url).hostname === domain)) records.set(url, recordFor(url, target, "project", [], { knownTargetWebsite: true }));
       }
     }
-    if (input.url) {
+    if (input.cursor) {
+      // Resume this exact candidate inventory; never repeat indexes or rotate providers.
+    } else if (input.url) {
       const result = await acquire(input.url, context, id === "project-documents");
       if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, coverage);
       const url = canonicalUrl(googleDriveDownloadUrl(input.url) ? input.url : result.document.url);
@@ -370,7 +401,8 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     const orderedRecords = [...records.values()].sort((left, right) =>
       Number(right.data?.knownTargetWebsite === true) - Number(left.data?.knownTargetWebsite === true) ||
       Number(references(right).some(ref => ref.provider === "native-web-search")) - Number(references(left).some(ref => ref.provider === "native-web-search")));
-    const landingRecords = input.url ? orderedRecords : orderedRecords.filter(record => !isDocumentFileLink(record.url)).slice(0, inspectPages);
+    const roots = orderedRecords.filter(record => !record.data?.linkRelation && !record.data?.projectTraversal && !isDocumentFileLink(record.url));
+    const landingRecords = roots.filter(record => !visited.has(record.url)).slice(0, input.url ? Math.max(1, inspectPages) : inspectPages);
     const inspect = async (record: SourceRecord): Promise<FetchedDocument | undefined> => {
       const result = record.document ? { access: sourceAccess("available", "Previously fetched landing page."), document: record.document } :
         await acquire(record.url, context, record.kind === "document").catch(error => ({ access: sourceAccess("error", error instanceof Error ? error.message : "Landing page request failed."), document: undefined }));
@@ -378,6 +410,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       // A pass-local budget stop has not contacted this URL and must not poison its saved candidate.
       if (access.status !== "no_coverage") record.data!.landingAccess = access;
       else delete record.data!.landingAccess;
+      if (access.status !== "no_coverage") visited.add(record.url);
       if (access.status !== "available" || !result.document) {
         delete record.document;
         landingFailures.push(`${record.url}: ${access.status} — ${access.message}`);
@@ -389,8 +422,13 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     };
     let developerInspected = false;
     let linkedPages = 0;
-    const pending = landingRecords.map(record => ({ record, depth: 0 }));
-    const queued = new Set(landingRecords.map(record => record.url));
+    const pending = [
+      ...landingRecords.map(record => ({ record, depth: 0 })),
+      ...orderedRecords.filter(record => record.data?.projectTraversal === true && !visited.has(record.url))
+        .slice(0, inspectLinkedPages).map(record => ({ record, depth: Number(record.data?.traversalDepth ?? 1) })),
+    ];
+    linkedPages = pending.length - landingRecords.length;
+    const queued = new Set(pending.map(({ record }) => record.url));
     const expanded = new Set<string>();
     for (let index = 0; index < pending.length && !context?.signal?.aborted; index += 1) {
       const { record, depth } = pending[index]!;
@@ -427,8 +465,10 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         }
         const documentIndex = link.documentIndex && new URL(link.url).origin === new URL(document.url).origin &&
           (dedicated || record.data?.projectTraversal === true || identity?.status === "matched" && identity.subject?.type === "project");
-        if ((link.kind !== "project" && !documentIndex) || depth >= maxLinkDepth || linkedPages >= inspectLinkedPages || queued.has(link.url)) continue;
+        if ((link.kind !== "project" && !documentIndex) || depth >= maxLinkDepth || inspectLinkedPages === 0 || visited.has(link.url)) continue;
         candidate.data!.projectTraversal = true;
+        candidate.data!.traversalDepth = depth + 1;
+        if (linkedPages >= inspectLinkedPages || queued.has(link.url)) continue;
         queued.add(link.url);
         linkedPages += 1;
         pending.push({ record: candidate, depth: depth + 1 });
@@ -458,7 +498,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       for (const link of companyReview.links) {
         if (link.kind !== "document" || records.has(link.url) || records.size >= 80) continue;
         records.set(link.url, recordFor(link.url, target, "document", references(record), {
-          discoveredOn: companyDocument.url, linkLocator: link.locator, linkText: link.text,
+          discoveredOn: companyDocument.url, linkLocator: link.locator, linkText: link.text, linkRelation: "document",
           discoveryChain: [...chain, evidence, { sourceUrl: companyDocument.url, locator: link.locator, quote: link.text, url: link.url, relation: "document", status: "candidate" }],
         }));
       }
@@ -493,8 +533,25 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         sourceAccess("no_coverage", "Ограниченные поисковые запросы не дали подходящих кандидатов; отсутствие документов или разрешений не установлено."), resultCoverage);
     }
     const providers = unique(selected.flatMap(record => references(record).map(ref => ref.provider)));
+    // Never publish an uninspected landing candidate ahead of its saved traversal:
+    // the durable collector deduplicates external IDs, so a later enriched replay
+    // would otherwise be discarded together with its newly found attachments.
+    const ready = selected.filter(record => !emitted.has(record.url) &&
+      (visited.has(record.url) || record.data?.linkRelation === "developer" ||
+        isDocumentFileLink(record.url) || record.data?.linkRelation !== undefined && !record.data?.projectTraversal ||
+        inspectPages === 0 && !input.url && !record.data?.projectTraversal));
+    ready.sort((left, right) => Number(Boolean(right.document)) - Number(Boolean(left.document)));
+    const page = ready.slice(0, limit);
+    for (const record of page) emitted.add(record.url);
+    const unfinished = selected.some(record => !emitted.has(record.url));
+    const snapshot = unfinished ? { version: 1, scope,
+      records: selected.map(({ document: _document, ...record }) => record),
+      attempts, visited: [...visited], emitted: [...emitted] } : undefined;
+    const nextCursor = snapshot ? Buffer.from(JSON.stringify(context?.saveDiscoveryContinuation
+      ? { version: 1, scope, key: await context.saveDiscoveryContinuation(snapshot) } : snapshot)).toString("base64url") : undefined;
+    if (nextCursor && nextCursor.length > 2_000_000) throw new Error("Public-search continuation exceeds its bounded snapshot.");
     return { access: sourceAccess("available", `Найдены кандидаты${providers.length ? ` (${providers.join(", ")})` : " по исходному URL"}; принадлежность проверяется по полученному материалу.${failures.length || landingFailures.length ? " Часть запросов недоступна; состояния сохранены в coverage/searchAttempts." : ""}`),
-      records: selected.slice(offset, offset + limit), coverage: resultCoverage, ...(offset + limit < selected.length ? { nextCursor: String(offset + limit) } : {}) };
+      records: page, coverage: resultCoverage, ...(nextCursor ? { nextCursor } : {}) };
   } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Public web discovery failed."), coverage); }
 }
 

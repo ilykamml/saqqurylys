@@ -105,7 +105,9 @@ export async function searchGoogleWeb(query: string, context?: ConnectorContext)
     const capture = await context.browser.capture({ url: indexUrl, purpose: "official_document", maxBytes: MAX_BYTES, timeoutMs: 35_000, signal });
     fetchedAt = capture.capturedAt;
     if (capture.access.status !== "available") return { access: capture.access, hits: [], indexUrl, fetchedAt };
-    const final = validatePublicUrl(capture.finalUrl, [...GOOGLE_SEARCH_PAGE_HOSTS], MAX_URL_LENGTH);
+    let final: URL;
+    try { final = validatePublicUrl(capture.finalUrl, [...GOOGLE_SEARCH_PAGE_HOSTS], MAX_URL_LENGTH); }
+    catch { return failure("error", "google_navigation: Браузер Google не вернул разрешённую публичную страницу; внутренняя ошибка браузера не является пустой выдачей."); }
     if (final.protocol !== "https:" || final.pathname !== "/search") return failure("needs_user_action", "Google вернул переход/проверку вместо обычной поисковой страницы.");
     // Cite the real requested public query, not per-capture session parameters
     // which Google may add during its own client-side navigation.

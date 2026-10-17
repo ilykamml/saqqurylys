@@ -14,6 +14,7 @@ import { createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import { queuedRecordSchema, sourceTargetSchema, storedDiscoveryDocumentSchema } from './targets.js';
 import { contentHashes } from '../../../packages/connectors/src/hash.js';
+import { capturedSubjectReview } from './test-support/material-review.js';
 
 const execute = promisify(execFile);
 
@@ -52,6 +53,13 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
     const { getAdapter, SafeHttpClient } = await import('../../../packages/connectors/src/index.js');
     const { collectOnce, enqueueCollection, runCollectionJob, scheduleDueJobs } = await import('./worker.js');
     const { createConnectorContext, withTargetWebPresence } = await import('./context.js');
+    const { materialParser } = await import('./context.js');
+    // These literals are declared by the captured documents below, not read from targets or database entities.
+    const sourceSubjects = [
+      'Коллектор Тестовый Берег', 'Коллектор Следующий Квартал', 'Коллектор Речной Квартал',
+      'Коллектор Сосновый Квартал', 'Коллектор Лесной Квартал', 'CEDAR CREST',
+    ].map(name => ({ kind: 'project' as const, name }));
+    t.mock.method(materialParser, 'run', async input => capturedSubjectReview(input, sourceSubjects));
     const { analysisRepository } = await import('../../../packages/db/src/analysis-repository.js');
     const { createProject, getMaterial, getProject, getPublicMaterialFile } = await import('../../../packages/db/src/service.js');
     closeDatabase = closeDb; closeQueues = closeQueueConnections;
@@ -93,10 +101,10 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
     assert.equal((await getPool().query("SELECT id FROM jobs WHERE source_id='developer-page' AND kind='discovery'")).rowCount, 1);
 
     const cases = [
-      { id: 'matched-project', text: 'Коллектор Тестовый Берег в Оскемене расположен по адресу ул. Абая, 10. Строительные работы продолжаются.', expected: 'project' },
+      { id: 'matched-project', text: 'Коллектор Тестовый Берег в Оскемене расположен по адресу ул. Абая, 10. Строительные работы продолжаются.', expected: null as 'project' | 'company' | null },
       { id: 'unrelated', text: 'Жилой комплекс Другой в Алматы расположен по адресу ул. Сатпаева, 99. Это совершенно другой объект.', expected: null },
       { id: 'ambiguous', text: 'Коллектор Тестовый Берег: источник сообщает о ходе работ, но не указывает город, адрес и конкретное юридическое лицо.', expected: null },
-      { id: 'company-only', text: 'Тестовый Коллектор Застройщик, БИН 123456789012, сообщает о корпоративном договоре. Конкретный жилой комплекс не назван.', expected: 'company' },
+      { id: 'company-only', text: 'Тестовый Коллектор Застройщик, БИН 123456789012, сообщает о корпоративном договоре. Конкретный жилой комплекс не назван.', expected: null },
     ];
     const records:SourceRecord[]=cases.map(sample=>{
       const articleUrl=`https://example.org/articles/collector-${sample.id}`;
@@ -128,19 +136,6 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const saved = await runCollectionJob(job.id);
       assert.deepEqual(await runCollectionJob(job.id), saved);
       const row = await getPool().query<{ project_id: string | null; material_id: string }>('SELECT project_id,material_id FROM source_records WHERE source_id=$1 AND external_id=$2', ['developer-page', articleUrl]);
-      if(sample.id==='unrelated'){
-        assert.equal(row.rowCount,0,"An explicitly unrelated targeted fetch is not admitted as a material");
-        assert.equal((await getPool().query('SELECT id FROM materials WHERE url=$1',[articleUrl])).rowCount,0);
-        assert.match(new TextDecoder().decode(await storage.get(stored.storageKey)),/совершенно другой объект/);
-        const skipped=await readState({jobIds:[job.id]});
-        assert.equal(skipped.jobs.find(candidate=>candidate.id===job.id)?.status,'completed');
-        assert.deepEqual(skipped.jobs.find(candidate=>candidate.id===job.id)?.result,saved);
-        assert.ok(saved&&typeof saved==='object'&&'access' in saved);
-        const access=saved.access;
-        assert.ok(access&&typeof access==='object'&&'status' in access);
-        assert.equal(access.status,'available',"Unrelated content is not a source access failure");
-        return;
-      }
       assert.equal(row.rowCount, 1);
       assert.equal(row.rows[0]!.project_id, sample.expected === 'project' ? projectId : null);
       const links = await getPool().query<{ subject_type: string; subject_id: string }>('SELECT subject_type,subject_id FROM material_links WHERE material_id=$1 AND confirmed', [row.rows[0]!.material_id]);
@@ -154,8 +149,8 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
     });
     const repeated=await collectOnce({sourceId:'developer-page',projectId,limit:5});
     assert.equal(repeated.changed,0);
-    assert.equal(repeated.unchanged,1);
-    assert.equal(repeated.materials.length,1);
+    assert.equal(repeated.unchanged,2);
+    assert.equal(repeated.materials.length,2);
     assert.equal(repeated.access.status,'available');
     await t.test('ordinary untargeted collection still saves a globally collected source without target identity', async () => {
       const articleUrl='https://example.org/articles/collector-global-unrelated';
@@ -170,6 +165,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.equal(stored.rowCount,1);assert.equal(stored.rows[0]!.project_id,null);assert.equal(stored.rows[0]!.material_id,global.materials[0]);
     });
     await t.test('partial discovery saves valid material and keeps the failed portion visible in direct and queued collection', async () => {
+      await mutateState(state => { state.sources.find(source => source.id === 'developer-page')!.config.aiUse = true; }, { scope: { sourceIds: ['developer-page'] } });
       const captured = (url:string):SourceRecord => ({...records[0]!,externalId:url,url,
         document:{...records[0]!.document!,url,requestedUrl:url}});
       let partialRecord=captured('https://example.org/articles/partial-direct');
@@ -496,11 +492,11 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const original = await storage.get(before.sourceVersions.find(item => item.id === saved.sourceVersionId)!.storageKey!);
       // collectOnce supplies neither materialId nor recordId: rediscovery must find its owned saved capture by source key.
       const refreshed = await collectOnce({ sourceId: 'google-news', target: hotelTarget, limit: 1, immediateAnalysis: false });
-      assert.deepEqual(refreshed.materials, [], 'The corrected unrelated record is not an admitted query result');
+      assert.deepEqual(refreshed.materials, [saved.materialId], 'An unrelated source capture remains retained while its automatic association is withdrawn');
       const after = await readState({ materialIds: [saved.materialId], projectIds: [hotelProject.id, otherProject.id, first.id] });
       const material = after.materials.find(item => item.id === saved.materialId)!;
       assert.equal(material.links.some(link => link.confirmed && link.subject.id === hotelProject.id), false);
-      assert.equal(material.links.some(link => link.confirmed && link.subject.id === otherProject.id), false, 'Old same-source checks must be re-evaluated after the semantic parser correction');
+      assert.equal(material.links.some(link => link.confirmed && link.subject.id === otherProject.id), true, 'The target-free parse independently re-establishes the real residential subject, never the namesake hotel');
       assert.ok(material.links.some(link => link.id === manualId && link.confirmed));
       assert.equal(after.projects.find(item => item.id === hotelProject.id)!.materialIds.includes(saved.materialId), false);
       assert.ok(after.projects.find(item => item.id === hotelProject.id)!.materialIds.includes(independentSaved.materialId), 'Independent-source claims are not withdrawn');
@@ -515,9 +511,9 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.ok((await getProject(otherProject.id))!.materialIds.includes(saved.materialId));
       guid = 'new-unrelated-namesake-tourism';
       const newCandidate = await collectOnce({ sourceId: 'google-news', target: hotelTarget, limit: 1, immediateAnalysis: false });
-      assert.deepEqual(newCandidate.materials, []);
-      assert.equal((await getPool().query("SELECT id FROM source_records WHERE source_id='google-news' AND external_id<>$1 AND normalized_url=$2", [current.externalId, articleUrl])).rowCount, 0,
-        'No new material is admitted solely to store an unrelated verdict');
+      assert.equal(newCandidate.materials.length, 1, 'Unlinked original captures remain durably retained');
+      assert.equal((await getPool().query("SELECT id FROM source_records WHERE source_id='google-news' AND external_id<>$1 AND normalized_url=$2", [current.externalId, articleUrl])).rowCount, 1,
+        'A new source capture is retained privately without borrowing a target association');
     });
     await t.test('unchanged public-web bytes retain both verified target links and a real changed document withdraws the old decision', async sub => {
       const first = (await readState({ projectIds: [projectId] })).projects.find(project => project.id === projectId)!;

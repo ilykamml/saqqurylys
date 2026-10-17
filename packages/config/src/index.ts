@@ -6,6 +6,7 @@ if (existsSync(resolve(process.cwd(), '.env'))) process.loadEnvFile(resolve(proc
 
 export interface RuntimeConfig {
   demoMode: boolean;
+  researchAnalysisEnabled: boolean;
   databaseUrl: string | null;
   redisUrl: string | null;
   storageDir: string;
@@ -25,6 +26,8 @@ export function getInternalDbPath(): string {
 export function getConfig(): RuntimeConfig {
   const demo = process.env.DEMO_MODE;
   if (demo !== undefined && demo !== 'true' && demo !== 'false') throw new Error('DEMO_MODE должен быть true или false');
+  const researchAnalysis = process.env.RESEARCH_ANALYSIS_ENABLED;
+  if (researchAnalysis !== undefined && researchAnalysis !== 'true' && researchAnalysis !== 'false') throw new Error('RESEARCH_ANALYSIS_ENABLED должен быть true или false');
   const timezone = process.env.SERVICE_TIMEZONE || 'Asia/Almaty';
   new Intl.DateTimeFormat('ru', { timeZone: timezone }).format();
   const analysisHour = Number(process.env.ANALYSIS_HOUR ?? 1);
@@ -35,6 +38,7 @@ export function getConfig(): RuntimeConfig {
   if (!Number.isInteger(collectorMaxRequests) || collectorMaxRequests < 1 || collectorMaxRequests > 1000) throw new Error('COLLECTOR_MAX_REQUESTS должен быть от 1 до 1000');
   return {
     demoMode: demo === 'true',
+    researchAnalysisEnabled: researchAnalysis !== 'false',
     databaseUrl: process.env.DATABASE_URL || null,
     redisUrl: process.env.REDIS_URL || null,
     storageDir: resolve(process.env.STORAGE_DIR || './storage'),

@@ -17,16 +17,17 @@ import { projectReport, type ReportProjectionSource } from './report-projection.
 
 export type ResearchRequestStatus = 'queued' | 'collecting' | 'analysing' | 'completed' | 'partial' | 'failed' | 'cancelled';
 export interface ResearchSourceSummary { id: string; name: string; status: string; count: number; error?: string }
-export interface ResearchMaterialSummary { id: string; title: string; url: string | null; sourceName: string; observedAt: string; association: 'confirmed' | 'candidate'; excerpt?: string }
+export interface ResearchMaterialSummary { id: string; title: string; url: string | null; sourceName: string; observedAt: string; association: 'confirmed' | 'candidate'; excerpt?: string; readingStatus?: 'reviewed' | 'partial' | 'unavailable' }
+const materialReadingStatusSchema = z.object({ rawHash: z.string(), status: z.enum(['reviewed', 'partial', 'unavailable']) }).passthrough();
 export interface ResearchRequestSummary {
   id: string; name: string; cityId: string; city: string; status: ResearchRequestStatus;
   createdAt: string; firstResultAt: string | null; finishedAt: string | null;
   projectId: string | null; projectUrl: string | null; reportUrl: string | null;
-  sources: ResearchSourceSummary[]; materialCount: number; error?: string;
+  sources: ResearchSourceSummary[]; materialCount: number; analysisRequested: boolean; error?: string;
 }
 export interface ResearchRequestDetail extends ResearchRequestSummary { materials: ResearchMaterialSummary[] }
 export interface ResearchRequestInput { name: string; cityId?: string; website?: string; knownFacts?: string }
-export interface PersistedResearchInput extends ResearchRequestInput { cityId: string; city: string; actorId: string }
+export interface PersistedResearchInput extends ResearchRequestInput { cityId: string; city: string; actorId: string; analysisRequested?: boolean }
 export interface ResearchProgress {
   status: ResearchRequestStatus; firstResultAt: string | null; finishedAt: string | null;
   planned: boolean; expanded: boolean; materialIds: string[]; aggregateJobId?: string; reportId?: string;
@@ -76,7 +77,7 @@ function createResearchRequestInState(state: StoreState, actor: { id: string; ro
     const existing = discovery?.projectId ? state.projects.find(project => project.id === discovery.projectId && project.cityId === city.id && !project.redirectedTo) : undefined;
     if (!existing) state.projects.push(project);
     const actualProjectId = existing?.id ?? projectId;
-    const request: PersistedResearchInput = { ...input, cityId: city.id, city: city.name, actorId: actor.id };
+    const request: PersistedResearchInput = { ...input, cityId: city.id, city: city.name, actorId: actor.id, analysisRequested: getConfig().researchAnalysisEnabled };
     const root = createJobInState(state, { kind: 'discovery', key: discovery?.key ?? `research-${randomUUID()}`, subject: { type: 'project', id: actualProjectId }, regionId: city.id,
       payload: { operation: 'research-request', projectId: actualProjectId, request, critical: true, sourceJobIds: [] } });
     root.payload.researchRequestId = root.id;
@@ -260,14 +261,16 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
   return { id: root.id, name: request.name, cityId: request.cityId, city: request.city, status, createdAt: root.createdAt,
     firstResultAt: progress.firstResultAt, finishedAt: progress.finishedAt, projectId: project?.id ?? null,
     projectUrl: project?.identityStatus === 'confirmed' ? `/projects/${encodeURIComponent(project.id)}` : null,
-    reportUrl: report ? `/reports/${encodeURIComponent(report.id)}` : null, sources, materialCount: materials.length,
+    reportUrl: report ? `/reports/${encodeURIComponent(report.id)}` : null, sources, materialCount: materials.length, analysisRequested: request.analysisRequested !== false,
     ...(root.error ? { error: publicText(root.error, hidden) } : {}),
     materials: materials.map((material): ResearchMaterialSummary => {
       const version = material.versions.find(version => version.id === material.currentVersionId)!;
       const excerpt = material.rights === 'public' ? version.fragments.filter(fragment => fragment.public).map(fragment => fragment.text).join('\n') : undefined;
       const confirmed = materialSupportsResearchProject(material, project, state.companies);
+      const reading = materialReadingStatusSchema.safeParse(version.metadata?.pageReview);
+      const readingStatus = reading.success && reading.data.rawHash === version.rawHash ? reading.data.status : version.metadata?.materialCaptureStatus === 'unavailable' ? 'unavailable' as const : undefined;
       return { id: material.id, title: publicText(material.title, hidden, 500), url: publicUrl(material.url, hidden), sourceName: material.sourceName,
-        observedAt: version.fetchedAt, association: confirmed ? 'confirmed' : 'candidate', ...(excerpt ? { excerpt: publicText(excerpt, hidden, 1_200) } : {}) };
+        observedAt: version.fetchedAt, association: confirmed ? 'confirmed' : 'candidate', ...(readingStatus ? { readingStatus } : {}), ...(excerpt ? { excerpt: publicText(excerpt, hidden, 1_200) } : {}) };
     }).sort((a, b) => a.observedAt.localeCompare(b.observedAt) || a.id.localeCompare(b.id)) };
 }
 export async function readResearchRequest(id: string): Promise<ResearchRequestDetail | null> { const snapshot = await loadResearchSnapshot(id); return snapshot ? researchDetail(snapshot) : null; }
@@ -281,6 +284,8 @@ export async function listResearchRequests(): Promise<ResearchRequestSummary[]> 
 
 /** One current attempt per request/selection, shared while running; a new request may replace an old failure. */
 export function ensureResearchMaterialAnalysesInState(state: StoreState, root: DurableJob, materialIds?: string[]): DurableJob[] {
+  const request = root.payload.request as PersistedResearchInput | undefined;
+  if (request?.analysisRequested === false) return [];
   if (root.cancelRequested || root.status === 'cancelled' || researchProgress(root).finishedAt || typeof root.payload.projectId !== 'string') return [];
   const selectedIds = materialIds ? new Set(materialIds) : null;
   const analyses: DurableJob[] = [];
