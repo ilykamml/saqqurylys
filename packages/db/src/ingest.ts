@@ -77,6 +77,26 @@ export async function readArchivedMaterialReview(value: unknown): Promise<{ capt
   return { capture: saved.capture, review, pointer: checked };
 }
 
+/** Reuse semantics only after a new acquisition proves the same target-free capture. */
+export async function findReusableMaterialReview(normalized: NormalizedSourceRecord, capture: MaterialCapture): Promise<PageReviewResult | undefined> {
+  const rows = (await getPool().query<{ pointer: unknown }>(`
+    SELECT mv.payload->'metadata'->'pageReview' AS pointer
+    FROM source_records record
+    JOIN material_versions mv ON mv.material_id=record.material_id
+    WHERE record.dataset='production' AND record.source_id=$1 AND record.external_id=$2
+      AND mv.payload->>'rawHash'=$3
+      AND mv.payload->'metadata'->'pageReview'->>'captureHash'=$4
+    ORDER BY mv.version DESC`, [normalized.sourceId, normalized.externalId, capture.origin.rawHash, capture.captureHash])).rows;
+  for (const { pointer } of rows) {
+    try {
+      const saved = await readArchivedMaterialReview(pointer);
+      const review = validateStoredPageReview({ capture }, saved.review);
+      if (canReusePageReview(review) && !saved.pointer.retryable) return review;
+    } catch { /* A missing, obsolete or invalid archive requires a normal fresh reading. */ }
+  }
+  return undefined;
+}
+
 async function verifyMaterialReview(normalized: NormalizedSourceRecord): Promise<StoredMaterialReview | undefined> {
   const parsed = z.object({ storageKey: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/u), fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
     captureHash: z.string(), rawHash: z.string() }).passthrough().safeParse(normalized.metadata.pageReview);

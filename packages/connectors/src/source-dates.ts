@@ -11,7 +11,7 @@ const MONTH_NAMES: Record<string, string> = {
   aug: "августа", august: "августа", sep: "сентября", sept: "сентября", september: "сентября",
   oct: "октября", october: "октября", nov: "ноября", november: "ноября", dec: "декабря", december: "декабря",
 };
-const EXCLUDED = "nav, footer, aside, [hidden], [aria-hidden='true'], .related, .related-news, .recommendations, .comments, .comments_box, [itemprop='itemListElement']";
+const EXCLUDED = "nav, footer, aside, [role='navigation'], [hidden], [aria-hidden='true'], .related, .related-news, .recommendations, .comments, .comments_box, [itemprop='comment'], [itemtype$='/Comment'], [itemprop='itemListElement']";
 const DATE_LABEL = /^(?:(?:дата\s+)?(?:публикации|опубликовано|опубликован|обновлено|обновлен[оа]?|published(?:\s+(?:on|at))?|updated(?:\s+(?:on|at))?|жарияланған(?:\s+күні)?)\s*[:—–-]?\s*)/iu;
 const WEEKDAY = /^(?:понедельник|вторник|среда|четверг|пятница|суббота|воскресенье|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\s*,?\s+/iu;
 
@@ -81,13 +81,34 @@ export function extractHtmlSourceDates(html: string | CheerioAPI, sourceUrl: str
     const at = order.get(node) ?? -1;
     return headingAt >= 0 && at > headingAt && (firstParagraph < 0 || at < firstParagraph);
   };
+  // A timestamp permalink identifies its publication even without a heading/dateline.
+  // Declared page URLs cover publisher aliases, not arbitrary same-site post links.
+  const pageUrls = new Set([canonicalUrl(sourceUrl)]);
+  $("link[rel='canonical'], meta[property='og:url']").each((_index, node) => {
+    const raw = $(node).attr("href") ?? $(node).attr("content");
+    if (!raw) return;
+    try {
+      const url = new URL(raw, sourceUrl);
+      if (url.origin === new URL(sourceUrl).origin && !url.hash) pageUrls.add(canonicalUrl(url.toString()));
+    } catch { /* Invalid page identity cannot establish publication ownership. */ }
+  });
+  const isPublicationPermalink = (node: (typeof nodes)[number]) => {
+    const element = $(node);
+    if (!element.is("time[datetime]") || !element.closest("main, [role='main'], article").length) return false;
+    const href = element.closest("a[href]").attr("href");
+    if (!href) return false;
+    try {
+      const url = new URL(href, sourceUrl);
+      return !url.hash && pageUrls.has(canonicalUrl(url.toString()));
+    } catch { return false; }
+  };
   $("time, [itemprop='datePublished'], [itemprop='dateModified']").slice(0, 100).each((index, node) => {
     const element = $(node);
     if (element.is("meta") || element.closest(EXCLUDED).length) return;
     const property = element.attr("itemprop");
     const label = `${element.attr("class") ?? ""} ${element.attr("id") ?? ""} ${element.text()}`;
     const modified = property === "dateModified" || /modified|updated|обновлен/iu.test(label);
-    const kind = modified ? "source_modified_at" : property === "datePublished" || element.is("[pubdate]") || isDateline(node) ? "published_at" : "source_date";
+    const kind = modified ? "source_modified_at" : property === "datePublished" || element.is("[pubdate]") || isDateline(node) || isPublicationPermalink(node) ? "published_at" : "source_date";
     const attribute = element.attr("datetime") !== undefined ? "datetime" : element.attr("content") !== undefined ? "content" : "text";
     add(attribute === "text" ? element.text() : element.attr(attribute), kind, `time:${index}:${attribute}`, 20);
   });

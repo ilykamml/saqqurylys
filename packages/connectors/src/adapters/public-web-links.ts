@@ -65,7 +65,7 @@ export function isServiceNavigationLink(url: string, label = ""): boolean {
   catch { return false; }
   const policyPath = /(?:^|\/)(?:privacy(?:[-_](?:policy|notice))?|terms(?:[-_](?:of[-_](?:use|service)|conditions))?|licen[cs](?:e|ing)[-_]agreement|user[-_]agreement|cookie(?:s|[-_]policy)?|personal[-_]data|politika[-_]konfidencialnosti|polzovatelskoe[-_]soglashenie)(?:\/|\.|$)/iu;
   const policyLabel = /(?:лицензионн[\p{L}]*\s+соглашен|пользовательск[\p{L}]*\s+соглашен|(?:политик[\p{L}]*|саясат[\p{L}]*)\s+(?:конфиденциальност|обработк[\p{L}]*\s+персональн)|(?:обработк[\p{L}]*|защит[\p{L}]*)\s+персональн[\p{L}]*\s+данн|құпиялылық\s+саясат|лицензиялық\s+келісім|пайдаланушы\s+келісім|(?:licen[cs](?:e|ing)|user)\s+agreement|privacy\s+(?:policy|notice)|terms\s+(?:of\s+(?:use|service)|and\s+conditions)|cookie\s+policy|правила\s+(?:использования|пользования|сервиса)|сервистерін\s+пайдалану)/iu;
-  const navigationLabel = /^(?:войти|вход|регистрация|личный\s+кабинет|избранное|служба\s+(?:заботы|поддержки)|обратная\s+связь|sign\s*(?:in|up)|log\s*in|register|кіру|тіркелу)$/iu;
+  const navigationLabel = /^(?:войти|вход|регистрация|личный\s+кабинет|избранное|служба\s+(?:заботы|поддержки)|обратная\s+связь|дополнительные\s+услуги|additional\s+services|sign\s*(?:in|up)|log\s*in|register|кіру|тіркелу|қосымша\s+қызметтер)$/iu;
   return policyPath.test(path) || policyLabel.test(normalizeText(label)) || navigationLabel.test(normalizeText(label));
 }
 

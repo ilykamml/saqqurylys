@@ -95,6 +95,13 @@ function allSpans(haystack: Token[], names: string[]): Span[] {
   return names.flatMap((name) => phrases(haystack, name));
 }
 
+function citySpans(text: string, haystack: Token[], names: string[]): Span[] {
+  // Case-folded aliases can also be ordinary prose words. Lowercase mentions need a locality cue.
+  return allSpans(haystack, names).filter((span) => /\p{Lu}/u.test(text[span.start]!)
+    || /(?:^|[^\p{L}])(?:г\.|гор\.|город(?:е|а)?|село|селе|села|пос[её]лок|пос[её]лке|пос[её]лка|в|во|из|city|in|from)\s*$/iu
+      .test(text.slice(Math.max(0, span.start - 40), span.start)));
+}
+
 function localSpan(text: string, span: Span): Span {
   // Sentence/paragraph boundaries keep a second city's same-named project out of the match.
   const start = Math.max(0, span.start - 400);
@@ -197,8 +204,8 @@ export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: 
     .filter((name): name is string => Boolean(name)).flatMap((name) => [name, projectSearchName(name)]).filter(Boolean))];
   const projectMentions = allSpans(haystack, names);
   const cities = cityAliases(target.city);
-  const targetCities = allSpans(haystack, cities);
-  const otherCities = target.city ? CITY_GROUPS.filter((group) => !group.some((name) => cities.includes(name))).flatMap((group) => allSpans(haystack, group)) : [];
+  const targetCities = citySpans(text, haystack, cities);
+  const otherCities = target.city ? CITY_GROUPS.filter((group) => !group.some((name) => cities.includes(name))).flatMap((group) => citySpans(text, haystack, group)) : [];
   const housingLists = context === "publication" && target.city && projectMentions.length ? publicationHousingLists(text, cities) : [];
   const addresses = addressEvidence(text, haystack, target.address);
   const developerNames = [...(target.developerNames ?? []), ...(!target.projectId && !target.projectName ? (target.companies ?? []).flatMap((company) => company.names) : [])]

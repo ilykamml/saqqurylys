@@ -46,6 +46,7 @@
     "proj4": "2.22.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "remove-markdown": "0.8.0",
     "server-only": "0.0.1",
     "undici": "8.12.1",
     "zod": "4.6.7"

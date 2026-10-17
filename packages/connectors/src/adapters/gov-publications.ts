@@ -214,6 +214,28 @@ function identityFor(text: string, target: SourceTarget, url: string): SourceIde
   return identity;
 }
 
+/** A one-word legal name can also be ordinary prose. Only discovery is narrowed:
+ * casing, quotation or company context keeps the mention a candidate, never a confirmation.
+ */
+function discoveryTarget(text: string, target: SourceTarget): SourceTarget {
+  const searchableName = (name: string) => {
+    const bare = name.replace(/^\s*(?:ТОО|АО|ЖШС|LLP|LLC|JSC)(?=\s|[«"'])\s*/iu, "").replace(/[«»"'“”„]/gu, "").trim();
+    if (!/^\p{L}+$/u.test(bare)) return true;
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${bare}(?![\\p{L}\\p{N}])`, "giu");
+    for (const mention of text.matchAll(pattern)) {
+      if (/\p{Lu}/u.test(mention[0])) return true;
+      const before = text.slice(Math.max(0, mention.index - 100), mention.index);
+      const after = text.slice(mention.index + mention[0].length, mention.index + mention[0].length + 100);
+      if (/[«"'“„]\s*$/u.test(before) || /^\s*[»"'”]/u.test(after) ||
+        /(?:ТОО|АО|ЖШС|LLP|LLC|JSC|компани[\p{L}]*|застройщик[\p{L}]*|подрядчик[\p{L}]*|девелопер[\p{L}]*)\s*[:—-]?\s*$/iu.test(before) ||
+        /^\s*[-—,:]\s*(?:компани[\p{L}]*|застройщик[\p{L}]*|подрядчик[\p{L}]*|девелопер[\p{L}]*)(?!\p{L})/iu.test(after)) return true;
+    }
+    return false;
+  };
+  return { ...target, developerNames: target.developerNames?.filter(searchableName),
+    companies: target.companies?.map(company => ({ ...company, names: company.names.filter(searchableName) })) };
+}
+
 export const govPublicationsAdapter: SourceAdapter = {
   id: "gov-publications", name: "Официальные публикации органов gov.kz",
   capabilities: adapterCapabilities({ transports: ["http", "json", "html", "pdf"], discovery: true, access: "public", coverage: coverage.description,
@@ -249,7 +271,9 @@ export const govPublicationsAdapter: SourceAdapter = {
           const row = publication(payload[index], project);
           const url = `${ORIGIN}/memleket/entities/${row.project}/press/news/details/${row.id}?lang=ru`;
           const extracted = row.body === undefined ? undefined : extractHtml(row.body, url);
-          if (matchSourceTarget(`${row.title}\n\n${extracted?.text ?? ""}`, target, url, "publication").status === "unrelated") continue;
+          const text = `${row.title}\n\n${extracted?.text ?? ""}`;
+          const candidate = matchSourceTarget(text, discoveryTarget(text, target), url, "publication");
+          if (candidate.status === "unrelated" || !candidate.evidence.length) continue;
           const article = publicationRecord(row, result.document, `json:$[${index}]`, target);
           const documents = officialAttachments(extracted?.links ?? [], maxAttachments);
           const members: SourceRecord[] = [article, ...documents.map(link => ({ externalId: `attachment:${sha256(link.url)}`, url: link.url,
@@ -326,7 +350,14 @@ export const govPublicationsAdapter: SourceAdapter = {
             const apiUrl = new URL(API);
             apiUrl.search = new URLSearchParams({ projects: project, lang: "ru", size: String(pageSize), page: String(page), "sort-by": "created_date:DESC" }).toString();
             const response = await apiPage(apiUrl.toString(), context?.http ?? defaultHttpClient, context);
-            if (response.access.status !== "available" || !response.document) return { access: response.access, record };
+            if (response.access.status !== "available" || !response.document) {
+              // An unavailable metadata lookup cannot discard the readable, exact
+              // article already acquired from its verified publication URL.
+              if (originalText) return { access: result.access,
+                record: { ...record, data: { ...record.data, publicationMetadataAccess: response.access } },
+                document: { ...result.document, headers: {} } };
+              return { access: response.access, record };
+            }
             const payload: unknown = JSON.parse(decodeText(response.document.body));
             if (!Array.isArray(payload)) throw new Error("API gov.kz не вернул ожидаемый список публикаций.");
             const index = payload.findIndex(value => publication(value, project).id === id);
@@ -352,6 +383,7 @@ export const govPublicationsAdapter: SourceAdapter = {
     const normalized = await normalizeFetchedDocument("gov-publications", fetched, isAttachment ? "document" : "official_notice", context);
     const raw = fetched.record.data?.publication;
     const publication = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
+    if (fetched.record.data?.publicationMetadataAccess) normalized.warnings.push("Метаданные API публикации недоступны; сохранены сведения полученной страницы без подстановки даты.");
     const evidenceUrl = typeof publication?.apiUrl === "string" ? validatePublicUrl(publication.apiUrl, HOSTS).toString() : fetched.record.url;
     const date = typeof publication?.createdDate === "string" ? parseSourceDate(publication.createdDate) : null;
     const htmlSource = fetched.document!.contentType.includes("html") ? decodeText(fetched.document!.body) : undefined;

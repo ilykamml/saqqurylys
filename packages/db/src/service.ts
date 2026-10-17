@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import removeMarkdown from 'remove-markdown';
 import { getConfig } from '../../config/src/index.js';
 import type { Actor, AddMaterialInput, AdminOverview, AuditEntry, CatalogFilters, CatalogResult, Company, Comparison, CreateProjectInput, Geometry, ImportGeometryInput, LinkMaterialInput, Material, MergeProjectsInput, Project, ProjectSummary, RefreshInput, RegionUpdate, ReportState, ReviewSignalInput, Signal, SourceUpdate, SplitProjectInput, Subject } from '../../domain/src/index.js';
 import { STAGE_LABELS } from '../../domain/src/index.js';
@@ -318,7 +319,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
     // Only the authorized reading projection may admit processed private capture blocks.
     // Original files, private metadata and report evidence retain their publication projection.
-    const publicText = (text: string) => redactSensitiveText(text, []).replace(/https?:\/\/[^\s<>]+/giu, '[ссылка]');
+    const publicText = (text: string) => redactSensitiveText(removeMarkdown(text), []).replace(/https?:\/\/[^\s<>]+/giu, '[ссылка]');
     const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
     const blocks = new Map(capture.blocks.map(block => [block.index, block]));
     const shown = new Set<number>();

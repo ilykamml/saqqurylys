@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import type { Geometry, Material, Project } from '../../domain/src/index.js';
 import { validateGeometry } from '../../connectors/src/adapters/wfs.js';
 import { getPool } from './client.js';
@@ -5,8 +7,102 @@ import { getPool } from './client.js';
 export interface ProjectLocation { point: Project['point']; calculatedMarker?: Geometry }
 const CALCULATED_POINT = 'postgis:ST_PointOnSurface:confirmed-land-parcel:';
 
+const PHASE_AREA = 'geometry-phase-';
+const phaseQuerySchema = z.object({ partName: z.string().min(1), sourceVersionId: z.string(), sourceUrl: z.string() });
+const phaseLinkSchema = z.object({
+  projectId: z.string(), bridgeMaterialId: z.string(), bridgeSourceVersionId: z.string(),
+  officialSourceVersionId: z.string(), notification: z.string().regex(/^KZ\d{2}VWE\d{8}$/iu), partName: z.string().min(1),
+  scope: z.literal('common_participants_only'),
+});
+const phaseFactsSchema = z.object({
+  warrantyNumber: z.string(), cadastralNumber: z.string(), parts: z.array(z.object({ name: z.string() })).length(1),
+});
+const bridgeFactsSchema = z.object({ documents: z.object({ items: z.array(z.string()) }) });
+const bridgeChecksSchema = z.record(z.string(), z.object({
+  status: z.string(), method: z.string(), subject: z.object({ type: z.string(), id: z.string() }).nullable(),
+}));
+const parcelCaptureSchema = z.object({
+  target: z.object({ projectId: z.string() }), researchNativePhaseQuery: phaseQuerySchema,
+  queryKind: z.literal('cadastral_number'), cadastralNumbers: z.array(z.string()).length(1),
+  layer: z.object({ kind: z.literal('land_parcel'), cadastralProperty: z.string() }),
+  publicFactsPermitted: z.literal(true),
+  features: z.array(z.object({
+    properties: z.record(z.string(), z.unknown()),
+    geometry: z.object({ type: z.enum(['Polygon', 'MultiPolygon']), coordinates: z.unknown() }),
+    originalGeometry: z.unknown().optional(),
+  })).length(1),
+  nativeCrs: z.string().nullable(),
+});
+const parcelKey = (value: unknown): string => typeof value === 'string' && /^\d{2}[-:]?\d{3}[-:]?\d{3}[-:]?\d{4}$/u.test(value)
+  ? value.replace(/[-:]/gu, '') : '';
+
+/** Derived display scope only: never establishes land rights or a whole-complex identity/link. */
+function projectPhaseParcelAreas(project: Project, materials: readonly Material[]): void {
+  // Rebuild only this projection's areas: stale current evidence cannot leave an active boundary.
+  for (const part of project.parts) part.geometries = part.geometries.filter(geometry => !geometry.id.startsWith(PHASE_AREA));
+  if (project.redirectedTo || project.identityStatus !== 'confirmed') return;
+  const today = new Date().toISOString().slice(0, 10);
+  for (const parcel of materials) {
+    const version = parcel.versions.find(version => version.id === parcel.currentVersionId);
+    const capture = parcelCaptureSchema.safeParse(version?.metadata);
+    if (parcel.sourceId !== 'egkn' || !version || !capture.success || capture.data.target.projectId !== project.id) continue;
+    const query = capture.data.researchNativePhaseQuery;
+    const officialCandidates = materials.filter(material => ['homeportal-search', 'homeportal-detail'].includes(material.sourceId)
+      && material.url === query.sourceUrl && material.versions.some(version => version.id === material.currentVersionId && version.sourceVersionId === query.sourceVersionId));
+    if (officialCandidates.length !== 1) continue;
+    const official = officialCandidates[0]!;
+    const officialVersion = official.versions.find(version => version.id === official.currentVersionId)!;
+    const link = phaseLinkSchema.safeParse(official.metadata.researchNativePhaseLink);
+    const facts = phaseFactsSchema.safeParse(officialVersion.metadata?.sourceReported);
+    if (!link.success || !facts.success || link.data.projectId !== project.id
+      || link.data.officialSourceVersionId !== query.sourceVersionId || link.data.partName !== query.partName
+      || facts.data.parts[0]!.name !== query.partName || facts.data.warrantyNumber.toUpperCase() !== link.data.notification.toUpperCase()) continue;
+    const number = parcelKey(facts.data.cadastralNumber);
+    const feature = capture.data.features[0]!;
+    if (!number || parcelKey(capture.data.cadastralNumbers[0]) !== number
+      || parcelKey(feature.properties[capture.data.layer.cadastralProperty]) !== number
+      || !validateGeometry(feature.geometry).valid) continue;
+    const bridge = materials.find(material => material.id === link.data.bridgeMaterialId);
+    const bridgeVersion = bridge?.versions.find(version => version.id === bridge.currentVersionId);
+    const checks = bridgeChecksSchema.safeParse(bridge?.metadata.identityChecks);
+    const identity = checks.success ? checks.data[`project:${project.id}`] : undefined;
+    const bridgeFacts = bridgeFactsSchema.safeParse(bridgeVersion?.metadata?.sourceReported);
+    if (!bridge || bridge.sourceId !== 'krisha-projects' || !bridgeVersion
+      || bridge.metadata.nativeIdentityVerified !== true || bridge.metadata.identityContentHash !== bridgeVersion.significantHash
+      || bridgeVersion.sourceVersionId !== link.data.bridgeSourceVersionId
+      || identity?.status !== 'matched' || identity.method !== 'programmatic' || identity.subject?.type !== 'project' || identity.subject.id !== project.id
+      || !bridge.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id
+        && (!link.validFrom || link.validFrom <= today) && (!link.validTo || link.validTo >= today))
+      || !bridgeFacts.success || !bridgeFacts.data.documents.items.some(item =>
+        (item.match(/\bKZ\d{2}VWE\d{8}\b/giu) ?? []).some(number => number.toUpperCase() === link.data.notification.toUpperCase()))) continue;
+    const partId = `${project.id}-native-phase-${createHash('sha256').update(query.sourceUrl).digest('hex').slice(0, 16)}`;
+    // No name-only binding to a manually curated or differently sourced part.
+    let part = project.parts.find(part => part.id === partId);
+    if (!part) {
+      part = { id: partId, name: query.partName, stage: 'unknown', deadlines: [], bases: [], geometries: [] };
+      project.parts.push(part);
+    }
+    const id = `${PHASE_AREA}${createHash('sha256').update(`${project.id}:${version.sourceVersionId}:${number}`).digest('hex').slice(0, 40)}`;
+    part.geometries.push({
+      id, kind: 'land_parcel', geojson: feature.geometry, sourceCrs: capture.data.nativeCrs ?? 'EPSG:4326',
+      sourceId: parcel.sourceId, sourceVersionId: version.sourceVersionId, accuracy: 'official', relation: 'candidate',
+      original: feature.originalGeometry ?? feature.geometry,
+      method: `${query.partName}, участок ${facts.data.cadastralNumber} — границы отдельной очереди, не всего ЖК; права на землю не подтверждены`,
+    });
+  }
+}
+
 /** One bounded batch for a card or catalogue page. Source geometries remain immutable observations. */
 export async function selectProjectLocations(projects: readonly Project[], pendingMaterials: readonly Material[] = []): Promise<Map<string, ProjectLocation>> {
+  if (projects.length) {
+    const ids = projects.map(project => project.id);
+    const captures = await getPool().query<{ payload: Material }>(`SELECT m.payload FROM materials m WHERE m.dataset='production' AND (
+      (m.source_id='egkn' AND m.payload#>>'{metadata,target,projectId}'=ANY($1::text[]))
+      OR (m.source_id IN ('homeportal-search','homeportal-detail') AND m.payload#>>'{metadata,researchNativePhaseLink,projectId}'=ANY($1::text[]))
+      OR (m.source_id='krisha-projects' AND EXISTS(SELECT 1 FROM material_links l WHERE l.material_id=m.id AND l.subject_type='project' AND l.subject_id=ANY($1::text[]) AND l.confirmed)))`, [ids]);
+    const materials = [...new Map([...captures.rows.map(row => row.payload), ...pendingMaterials].map(material => [material.id, material])).values()];
+    for (const project of projects) projectPhaseParcelAreas(project, materials);
+  }
   const result = new Map<string, ProjectLocation>();
   const inputs = projects.map(project => {
     const managed = project.geometries.some(geometry => geometry.sourceVersionId && (geometry.kind === 'project_point' || geometry.kind === 'land_parcel' && geometry.relation === 'confirmed'));

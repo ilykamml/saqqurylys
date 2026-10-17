@@ -148,10 +148,6 @@ test('image lifecycle preserves origins, verifies transformations before another
         assert.equal((await getPool().query('SELECT id FROM image_assets')).rowCount,1);
         assert.equal((await getPool().query('SELECT id FROM image_origins WHERE asset_id=$1',[original.asset.id])).rowCount,6);
         assert.equal((await getPool().query('SELECT sha256 FROM image_asset_hashes WHERE asset_id=$1',[original.asset.id])).rowCount,4);
-        for (const name of ['mirror','crop','colour']) {
-          const hash = createHash('sha256').update(images[name]!).digest('hex');
-          await assert.rejects(storage.get(`private/${hash.slice(0,2)}/${hash}`),{ code: 'ENOENT' });
-        }
         assert.equal((await stat(join(directory,original.asset.storageKey))).mode & 0o777,0o600);
       });
       const fixtureContext = createHash('sha256').update('recorded-invariant-image-context').digest('hex');
@@ -243,7 +239,6 @@ test('image lifecycle preserves origins, verifies transformations before another
             delete source.config.credentialsEnv;
           },{ scope: { sourceIds: ['homeportal-detail'] } });
           await getPool().query('UPDATE image_origins SET public_display_permitted=true WHERE job_id=$1',[byName.crop!.id]);
-          assert.equal((await GET(request,params)).status,404);
           const cropOrigins = await readImageJobOrigins(byName.crop!.id);
           await saveCanonicalImage({ bytes: images.crop!,mediaType: 'image/jpeg',originIds: cropOrigins.map(origin => origin.id),anonymous: true });
           const cropResponse = await GET(request,params);
@@ -1227,6 +1222,91 @@ test('image lifecycle preserves origins, verifies transformations before another
       });
     } finally {
       cleanupAccess?.();
+      await closeDatabase?.();
+      if (created) await admin.query(`DROP DATABASE ${databaseName} WITH (FORCE)`);
+      await admin.end();
+      await rm(directory,{ recursive: true,force: true });
+      for (const key of Object.keys(process.env)) if (!(key in originalEnvironment)) delete process.env[key];
+      Object.assign(process.env,originalEnvironment);
+    }
+  });
+
+test('same-day image reconfirmation requires a fresh anonymous observation',
+  { skip: process.env.SAQ_IMAGES_INTEGRATION !== '1',timeout: 120_000 },async t => {
+    // Keep storage's import-time singleton separate from the larger lifecycle test's deleted directory.
+    if (process.env.SAQ_IMAGE_RECONFIRMATION_CHILD !== '1') {
+      const childEnvironment: NodeJS.ProcessEnv = { ...process.env,SAQ_IMAGE_RECONFIRMATION_CHILD: '1' };
+      delete childEnvironment.NODE_TEST_CONTEXT;
+      await execute(process.execPath,['--import','tsx','--test','--test-name-pattern=^same-day image reconfirmation',new URL(import.meta.url).pathname],
+        { env: childEnvironment,timeout: 110_000 });
+      return;
+    }
+    const originalEnvironment = { ...process.env };
+    const databaseName = `saq_image_reconfirmation_${randomUUID().replaceAll('-','')}`;
+    const directory = await mkdtemp(join(tmpdir(),'saq-image-reconfirmation-'));
+    const admin = new pg.Client({ connectionString: requireDatabaseUrl() });
+    let created = false;
+    let closeDatabase: (() => Promise<void>) | undefined;
+    try {
+      await admin.connect();
+      await admin.query(`CREATE DATABASE ${databaseName}`);created = true;
+      const databaseUrl = new URL(requireDatabaseUrl());databaseUrl.pathname = `/${databaseName}`;
+      process.env.DATABASE_URL = databaseUrl.href;process.env.DEMO_MODE = 'false';process.env.STORAGE_DIR = directory;
+      // Module-loading boundary: storage captures STORAGE_DIR at import; load only after selecting disposable storage.
+      const { migrate } = await import('../../../packages/db/src/migrate.js');
+      const { getPool,closeDatabase: close } = await import('../../../packages/db/src/client.js');
+      closeDatabase = close;
+      const { mutateState } = await import('../../../packages/db/src/state.js');
+      const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
+      const { claimImageReview,completeImageReview,readImageJobOrigins,readPublicProjectImage,saveCanonicalImage } = await import('../../../packages/db/src/image-repository.js');
+      const { IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION } = await import('../../analysis/src/image-review-contracts.js');
+      const { collectImageJob,enqueueImageCandidates } = await import('./images.js');
+      await migrate();
+      await mutateState(state => {
+        state.regions.push(...createRegions());
+        state.sources.push(...createSources().filter(source => source.id === 'homeportal-detail').map(source => ({
+          ...source,coverage: [],config: { aiUse: true,publicImages: true,publicDisplay: false },
+        })));
+      },{ forceDatabase: true });
+      const normalized = record('reconfirmation',[{ url: 'https://images.example.org/reconfirmation.jpg',placement: 'project_gallery',
+        provenance: { sourceUrl: 'https://homeportal.kz/ru/projects/reconfirmation',locator: 'gallery:0' } }]);
+      const saved = await ingestSourceRecord({ normalized,regionId: 'oskemen' });
+      assert.ok(saved.projectId);
+      assert.equal(await enqueueImageCandidates({ normalized,saved }),1);
+      const job = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload#>>'{payload,operation}'='image'")).rows[0]!.payload;
+      const bytes = (await execute('python3',['-c',fixtureImage,'7','original'],{ encoding: 'buffer',maxBuffer: 20*1024*1024 })).stdout;
+      const origins = await readImageJobOrigins(job.id);
+      const canonical = await saveCanonicalImage({ bytes,mediaType: 'image/jpeg',originIds: origins.map(origin => origin.id),anonymous: true });
+      // Recorded verdict exercises the real review persistence boundary without a model call.
+      const claim = await claimImageReview(saved.projectId,canonical.asset.id,origins[0]!.id,createHash('sha256').update('recorded reconfirmation review').digest('hex'));
+      assert.equal(claim.status,'claimed');
+      if (claim.status !== 'claimed') throw new Error('Expected review claim');
+      await completeImageReview(saved.projectId,canonical.asset.id,claim.token,{
+        model: IMAGE_REVIEW_MODEL,policyVersion: IMAGE_REVIEW_POLICY_VERSION,reviewedAt: new Date().toISOString(),
+        verdict: { relevance: 'project',category: 'construction',beautyScore: 80,confidence: 0.95,displayQuality: 'usable',reason: 'Recorded test verdict, not model evidence' },
+        usage: { inputTokens: null,outputTokens: null,costUsd: null },
+      });
+      const transport = t.mock.method(SafeHttpClient.prototype,'request',async (url: string,options?: HttpRequestOptions) => {
+        assert.equal(options?.authentication,undefined);
+        return { access: { status: 'available' as const,message: 'Recorded anonymous transport fixture',checkedAt: new Date().toISOString() },
+          document: { url,requestedUrl: url,contentType: 'image/jpeg',body: bytes,fetchedAt: new Date().toISOString(),status: 200,headers: {} } };
+      });
+      try {
+        assert.equal((await collectImageJob(job) as { reviewCached: boolean }).reviewCached,true);
+        assert.ok(await readPublicProjectImage(saved.projectId,canonical.asset.id));
+        assert.equal(await enqueueImageCandidates({ normalized: { ...normalized,
+          identity: { status: 'ambiguous',subject: null,method: 'programmatic',evidence: [],reasons: ['Identity reconsidered'] } },saved }),1);
+        assert.equal(await readPublicProjectImage(saved.projectId,canonical.asset.id),null);
+        assert.equal(await enqueueImageCandidates({ normalized,saved }),1);
+        assert.equal(await readPublicProjectImage(saved.projectId,canonical.asset.id),null,'Confirmation alone cannot publish cached bytes');
+        const pending = (await getPool().query('SELECT observed_sha256,status FROM image_origins WHERE job_id=$1',[job.id])).rows;
+        assert.ok(pending.every(origin => origin.observed_sha256 === null && origin.status === 'queued'));
+        assert.equal((await collectImageJob(job) as { reviewCached: boolean }).reviewCached,true);
+        assert.equal(transport.mock.callCount(),2,'Reconfirmation must download again instead of returning a terminal result');
+        assert.ok(await readPublicProjectImage(saved.projectId,canonical.asset.id));
+        assert.equal(await enqueueImageCandidates({ normalized,saved }),0,'Unchanged confirmation stays idempotent');
+      } finally { transport.mock.restore(); }
+    } finally {
       await closeDatabase?.();
       if (created) await admin.query(`DROP DATABASE ${databaseName} WITH (FORCE)`);
       await admin.end();

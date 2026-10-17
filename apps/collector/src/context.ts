@@ -7,7 +7,7 @@ import { canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
 import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
 import { projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { canReusePageReview, unavailablePageReview, validateStoredPageReview } from '../../analysis/src/page-review-contracts.js';
-import { archiveMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
+import { archiveMaterialReview, findReusableMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
 import { loadMaterialIdentityCandidates, materialEvidence, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
 import { storage } from '../../../packages/db/src/storage.js';
 import type { Source } from '../../../packages/domain/src/index.js';
@@ -135,6 +135,7 @@ export async function processCollectedMaterial<T>(input: {
     }
     catch { /* Target-bound or changed capture metadata cannot supply semantic evidence. */ }
   }
+  if (!review || !canReusePageReview(review)) review = await findReusableMaterialReview(normalized, capture);
   if (!review || !canReusePageReview(review)) {
     if (source.config.aiUse !== true || normalized.metadata.aiUsePermitted === false) {
       review = unavailablePageReview({ capture }, 'Семантическое извлечение недоступно: разрешение источника на ИИ отсутствует.');

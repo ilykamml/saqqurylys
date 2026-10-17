@@ -77,11 +77,24 @@ export async function persistImageCandidateJob(input: {
 }): Promise<boolean> {
   return transaction(async client => {
     const j = input.job;
-    const inserted = await client.query(`INSERT INTO jobs(id,dataset,kind,status,idempotency_key,subject_type,subject_id,source_id,region_id,input_version_ids,
+    // A later ambiguous pass can revoke this exact observation's publication grant.
+    // Reconfirmation must fetch anonymously again, not reuse a terminal job's cached bytes.
+    const inserted = await client.query<{ reopened: boolean }>(`INSERT INTO jobs(id,dataset,kind,status,idempotency_key,subject_type,subject_id,source_id,region_id,input_version_ids,
       attempts,max_attempts,progress,stage,error,created_at,started_at,finished_at,next_run_at,cancel_requested,dependencies,cost_usd,payload)
-      VALUES($1,'production',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT(idempotency_key) DO NOTHING`,
+      VALUES($1,'production',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+      ON CONFLICT(idempotency_key) DO UPDATE SET status='queued',attempts=0,progress=0,stage=NULL,error=NULL,
+        started_at=NULL,finished_at=NULL,next_run_at=EXCLUDED.next_run_at,cost_usd=NULL,
+        payload=jobs.payload || jsonb_build_object('status','queued','attempts',0,'progress',0,'stage',NULL,'error',NULL,
+          'startedAt',NULL,'finishedAt',NULL,'nextRunAt',EXCLUDED.payload->'nextRunAt','costUsd',NULL,'result',NULL)
+      WHERE $23 AND jobs.status='completed' AND NOT jobs.cancel_requested
+        AND EXISTS(SELECT 1 FROM image_origins origin WHERE origin.job_id=jobs.id AND NOT origin.public_display_permitted)
+      RETURNING (xmax<>0) AS reopened`,
     [j.id,j.kind,j.status,j.idempotencyKey,j.subject?.type,j.subject?.id,j.sourceId,j.regionId,j.inputVersionIds,j.attempts,j.maxAttempts,j.progress,
-      j.stage,j.error,j.createdAt,j.startedAt,j.finishedAt,j.nextRunAt,j.cancelRequested,j.dependencies,j.costUsd,JSON.stringify(j)]);
+      j.stage,j.error,j.createdAt,j.startedAt,j.finishedAt,j.nextRunAt,j.cancelRequested,j.dependencies,j.costUsd,JSON.stringify(j),input.publicDisplayPermitted]);
+    if (inserted.rows[0]?.reopened) {
+      await client.query(`UPDATE image_origins SET public_display_permitted=true,observed_sha256=NULL,status='queued',error=NULL,updated_at=now()
+        WHERE job_id=$1`, [j.id]);
+    }
     const previous = (await client.query<{ asset_id: string | null; observed_sha256: string | null; public_display_permitted: boolean; status: string }>(
       'SELECT asset_id,observed_sha256,public_display_permitted,status FROM image_origins WHERE job_id=$1 ORDER BY id LIMIT 1', [j.id])).rows[0];
     if (!input.publicDisplayPermitted) {

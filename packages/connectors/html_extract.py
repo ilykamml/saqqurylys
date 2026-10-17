@@ -14,10 +14,20 @@ MANUALLY_STRIPPED.append("time")
 
 
 def main():
+    tree = trafilatura.load_html(sys.stdin.buffer.read().decode("utf-8"))
+    if tree is not None:
+        # Decorative punctuation must not outrank a short factual card as prose.
+        # Remove only non-content leaves; drop_tree preserves their following text.
+        for node in list(tree.iter()):
+            if (isinstance(node.tag, str) and node.getparent() is not None
+                    and len(node) == 0 and node.text and node.text.strip()
+                    and not any(char.isalnum() for char in node.text)):
+                node.drop_tree()
     document = trafilatura.bare_extraction(
-        sys.stdin.buffer.read().decode("utf-8"), url=sys.argv[1], output_format="xml",
+        tree, url=sys.argv[1], output_format="xml",
         with_metadata=True, favor_recall=True, include_comments=False, include_tables=True,
-        include_links=True, include_images=True,
+        # Images have a separate inventory; their URLs are not article prose.
+        include_links=True, include_images=False,
         # Prune before every extraction stage, including short-page baseline rescue:
         # forms/footers are ancillary, not article text. Metadata is read before
         # this pruning; acquired bytes and the independent link inventory are untouched.

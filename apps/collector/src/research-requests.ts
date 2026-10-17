@@ -263,6 +263,16 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   const previous = (await readJob(job.id))?.result as Partial<ResearchSourceProgress> | null;
   const progress: ResearchSourceProgress = { materials: [], targetIndex: 0, targetDone: false, pendingRecords: [], seenRecordIds: [],
     nativeExactIds: [], nativeIncomplete: false, nativeConfirmationQueued: false, ...previous };
+  // An explicit retry of a finished, failed search must actually search again.
+  // Pagination resumes retain their cursor; successfully saved records remain deduplicated.
+  if (job.status === 'queued' && job.stage === 'source-finished'
+    && ['public-web-search', 'project-documents', 'gov-publications'].includes(source.adapterId)
+    && progress.targets?.length && progress.targetIndex >= progress.targets.length
+    && !progress.pendingRecords.length && !progress.cursor
+    && ['error', 'unavailable', 'rate_limited'].includes(progress.access?.status ?? '')) {
+    progress.targetIndex = 0; progress.targetDone = false;
+    progress.access = undefined; progress.pauseSignature = undefined; progress.stalledPasses = 0;
+  }
   const access = (status: SourceAccess['status'], message: string): SourceAccess => ({ status, message, checkedAt: new Date().toISOString() });
   const finish = async (outcome: SourceAccess) => {
     progress.access = outcome;
