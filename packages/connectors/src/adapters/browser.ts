@@ -380,8 +380,15 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         destinations: [...advertisement.destinationUrls].sort(), firstShownAt: advertisement.firstShownAt ?? null, lastShownAt: advertisement.lastShownAt ?? null,
         dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), creativeImageIdentities, ...(apiAd ? { apiFields: apiAd } : {}) };
       const target = sourceTargetFromRecord(fetched.record);
+      const hashes = contentHashes(fetched.document.body, semantic);
+      const nativeCreativeTextProof = text && !apiAd && (meta || googleCreative) ? {
+        version: "native-creative-text-1", platform: id, nativeId: advertisement.id, advertiserId: advertisement.advertiserId, country: "KZ",
+        countryProof: googleCreative ? "lookup:1.17[1=2398]" : "visible-native-country-filter",
+        transport: googleCreative ? "google-native-http" : "browser", sourceUrl: advertisement.url, captureUrl: fetched.document.url,
+        captureRawHash: hashes.rawHash, copyTextHash: sha256(text), locator: advertisement.provenance.locator, mode: creativeTextStatus,
+      } : null;
       return { sourceId: id, externalId: advertisement.id, url: advertisement.url, title: `${meta ? "Meta Ads Library" : "Google Ads Transparency"} — объявление ${advertisement.id}`,
-        kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "advertising-7", text,
+        kind: "advertisement", fetchedAt: fetched.document.fetchedAt, ...hashes, parserVersion: "advertising-8", text,
         pages: [{ number: 1, text, fragments: text ? [{ text, start: 0, end: text.length, locator: advertisement.provenance.locator }] : [] }],
         extractionStatus: text ? "ready" : "partial", dates, participants: extractedFacts.participants, geometries: [], provenance: [advertisement.provenance],
         imageCandidates,
@@ -391,7 +398,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           target: target ?? null, transport: apiAd ? "meta-library-api" : googleCreative ? "google-native-http" : "browser", destinationStatus: advertisement.destinationUrls.length ? "disclosed" : "not_disclosed",
           ...(googleCreative ? { googleNative: fetched.record.data!.googleNative } : {}),
           ...(fetched.record.data?.advertiserSearch ? { advertiserSearch: advertiserSearchSchema.parse(fetched.record.data.advertiserSearch) } : {}),
-          creativeTextStatus, creativeImageStatus,
+          creativeTextStatus, creativeImageStatus, nativeCreativeTextProof,
           ...(!meta ? { videoTranscript: false } : {}), ...(ocrText ? { ocrEngine: "tesseract" } : {}), creativeDetailAccess: detailAccess.success ? detailAccess.data : null, captureLimitations,
           aiUsePermitted: context?.permissions?.aiUse === true, publicDisplayPermitted: context?.permissions?.publicDisplay === true, fullArchive: false },
         warnings: [...coverage.limitations, ...(apiAd ? [META_API_LIMITATION] : []), ...(!identityConfirmed ? ["ID рекламодателя не подтвержден: его имя и ID сами по себе не подтверждают связь с компанией или ЖК. Текстовая привязка материала проверяется отдельно."] : []),

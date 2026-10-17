@@ -212,7 +212,10 @@ export async function discoverGoogleAdvertisements(input: DiscoveryInput, contex
         }
       }
       if (active && !candidates.has(active.key)) return failedDiscovery(sourceAccess("needs_configuration", "Активный кандидат курсора не найден заново по обычной цели; курсор не служит advertiser seed."), coverage);
-      for (const [key, candidate] of candidates) {
+      for (const key of done) if (!candidates.has(key)) done.delete(key);
+      const orderedKeys = active ? [active.key, ...[...candidates.keys()].filter(key => key !== active!.key)] : candidates.keys();
+      for (const key of orderedKeys) {
+        const candidate = candidates.get(key)!;
         if (done.has(key)) continue;
         if (candidateCount >= 10) { nextCursor = continuation(stage, done, active); break; }
         candidateCount += 1;
@@ -234,7 +237,7 @@ export async function discoverGoogleAdvertisements(input: DiscoveryInput, contex
             if (candidate.kind === "advertiser" ? row["1"] !== candidate.value : !row["14"] || domainName(row["14"]) !== candidate.value) throw new Error("Google изменил выбранного рекламодателя или домен при поиске креативов.");
             rows.set(`${row["1"]}:${row["2"]}`, row);
           }
-          if (!page.rows.length || !page.cursor) {
+          if (!page.cursor) {
             done.add(key);
             if (active?.key === key) active = undefined;
             break;

@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getCompany, getMaterial, getProject, getPublicDocumentPreview, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, type AcceptedProjectImage } from "@saq/db";
-import { Badge, Metadata, Panel, Timeline } from "@saq/ui";
+import { Badge, EvidenceList, Metadata, Panel, Timeline } from "@saq/ui";
 import { StoredReport } from "../../../components/stored-report";
 import { SourceReader } from "../../../components/source-reader";
 import { MaterialReturnLink } from "../../../components/material-return-link";
@@ -73,13 +73,17 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const attribution = version?.fragments.find(fragment => fragment.public && fragment.attribution)?.attribution;
   const original = externalUrl(attribution?.sourceUrl ?? material.url);
   const publicText = material.rights === "public";
+  const isNativeAdvertisement = material.kind === "advertisement" && ["google-ads", "meta-ads"].includes(material.sourceId);
   const saleListing = saleListingMetadata(version?.metadata?.saleListing);
   const isListing = Boolean(saleListing) || legacySaleListing(original);
   const isDocument = Boolean(version && isDocumentMedia(version));
-  const isStructured = Boolean(version && isStructuredMaterial(material, version));
+  const isStructured = Boolean(version && (isNativeAdvertisement || isStructuredMaterial(material, version)));
   const structuredGroups = publicText && version && isStructured ? mapStructuredMaterialFields(material, version, lang) : [];
   const isPublication = !isDocument && !isStructured;
   const publicFragments = publicText ? version?.fragments.filter(fragment => fragment.public) ?? [] : [];
+  const advertisementQuotations = isNativeAdvertisement && version ? publicFragments.filter(fragment =>
+    fragment.locator.startsWith("public-native-ad-quotation:text:") && fragment.attribution
+    && fragment.sourceVersionId === version.sourceVersionId && fragment.extractionVersion === version.extractionVersion) : [];
   const structuredCitations = publicText && isStructured && version && contextReport ? new Map<string, PublicMaterialCitation>() : null;
   if (structuredCitations && version && contextReport) for (const finding of contextReport.body.findings) {
     for (const citation of finding.evidenceCitations ?? []) {
@@ -133,6 +137,12 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     {advertisementImages.length > 0 && <section aria-label={lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}><h2>{lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}</h2>{advertisementImages.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${lang === "kz" ? "Жарнамалық креатив" : "Рекламный креатив"}: ${material.sourceName}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /><figcaption>{material.sourceName}</figcaption></figure>)}</section>}
     {isStructured ? <div className="source-layout"><div>
       {publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
+      {advertisementQuotations.length > 0 && <section><h2>{lang === "kz" ? "Жарнамадан жарияланған үзінділер" : "Опубликованные цитаты из рекламы"}</h2><EvidenceList title={t.evidence} items={advertisementQuotations.map(fragment => ({
+        id: fragment.id, quote: fragment.text, title: fragment.attribution!.title, publisher: fragment.attribution!.publisher,
+        sourceUrl: externalUrl(fragment.attribution!.sourceUrl) ?? undefined, authors: fragment.attribution!.authors,
+        locator: lang === "kz" ? "Жарнамадан үзінді" : "Цитата из рекламы", version: `${t.version} ${version!.version}`,
+        href: `${materialHref}#fragment-${encodeURIComponent(fragment.id)}`,
+      }))} /></section>}
       {imageFigures}
       {structuredCitations && structuredCitations.size > 0 && <section aria-label={lang === "kz" ? "Есептегі дәйексөздер" : "Цитаты из отчёта"}><h2>{lang === "kz" ? "Осы есептегі қысқа дәйексөздер" : "Короткие цитаты из этого отчёта"}</h2>{Array.from(structuredCitations.values(), citation => <blockquote className="fragment" id={citation.anchor} key={citation.anchor}>{citation.quote}</blockquote>)}</section>}
       {structuredGroups.length ? structuredGroups.map((group, index) => <section key={`${group.title}-${index}`}><h2>{group.title}</h2>{group.notice && <p role="status">{group.notice}</p>}{group.rows.length > 0 && <Metadata rows={group.rows} />}</section>) : <p className="muted">{publicText ? (lang === "kz" ? "Бұл форматта танылған жария өрістер әзірге жоқ." : "Для этого формата пока нет распознанных публичных полей.") : textNotice}</p>}

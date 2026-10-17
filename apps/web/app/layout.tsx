@@ -10,7 +10,7 @@ export const runtime = "nodejs";
 export const metadata: Metadata = {
   title: "SAQ QURYLYS — внутренняя платформа",
   robots: { index: false, follow: false, nocache: true, googleBot: { index: false, follow: false, noimageindex: true } },
-  referrer: "no-referrer",
+  referrer: "same-origin",
   icons: { icon: "/identity/favicon.ico" },
 };
 

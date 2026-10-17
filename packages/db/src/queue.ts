@@ -6,6 +6,7 @@ import { canonicalJson } from '../../connectors/src/hash.js';
 import type { DurableJob, JobKind, Subject } from '../../domain/src/index.js';
 import { mutateState, type StoreState } from './state.js';
 import { getPool, transaction } from './client.js';
+import { readPriorityNativeGalleryJobs } from './image-repository.js';
 
 export const COLLECTOR_QUEUE = 'saq-collector';
 export const ANALYSIS_QUEUE = 'saq-analysis';
@@ -105,6 +106,8 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
   if (getConfig().demoMode) return { dispatched: 0, waiting: 0 };
   await initializeQueuePriorities();
   const pending=await getPool().query<{payload:DurableJob;blocked:boolean}>("SELECT j.payload,EXISTS(SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id WHERE dependency.status IS DISTINCT FROM 'completed') AS blocked FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running') AND NOT j.cancel_requested ORDER BY CASE WHEN j.payload->'payload'->>'critical'='true' THEN 0 ELSE 1 END,j.next_run_at LIMIT 1000");
+  const nativeGalleryJobs = await readPriorityNativeGalleryJobs(pending.rows
+    .filter(row => row.payload.kind === 'fetch' && row.payload.payload.operation === 'image').map(row => row.payload.id));
   let dispatched = 0;
   let waiting = 0;
   for (const row of pending.rows) {
@@ -112,7 +115,7 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
     if(row.blocked){waiting++;continue;}
     const queue = getQueue(job.kind === 'analysis' ? 'analysis' : job.payload.operation === 'image' ? 'images' : 'collector');
     const data = job.kind === 'analysis' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: job.payload.rulesVersion || getConfig().analysisRulesVersion, analysisVersion: job.payload.analysisVersion || getConfig().analysisVersion } : { jobId: job.id };
-    const priority = job.kind === 'fetch' && job.payload.operation === 'image' && job.payload.purpose === 'document_preview' ? 1 : job.payload.critical === true ? job.payload.operation === 'research-source' ? job.sourceId === 'homeportal-search' || job.sourceId === 'public-web-search' ? 1 : job.payload.fast === true ? 2 : 5 : 1 : 100;
+    const priority = job.kind === 'fetch' && job.payload.operation === 'image' && job.payload.purpose === 'document_preview' ? 1 : job.payload.critical === true ? job.payload.operation === 'research-source' ? job.sourceId === 'homeportal-search' || job.sourceId === 'public-web-search' ? 1 : job.payload.fast === true ? 2 : 5 : 1 : nativeGalleryJobs.has(job.id) ? 10 : 100;
     const existing = await queue.getJob(job.id);
     if (!existing) {
       await queue.add(job.kind, data, { jobId: job.id, priority, delay: Math.max(0, new Date(job.nextRunAt).getTime() - Date.now()), attempts: job.maxAttempts, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 14 * 86400, count: 5000 }, removeOnFail: { age: 30 * 86400, count: 5000 } });

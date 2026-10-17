@@ -4,6 +4,7 @@ import { createDemoData } from "../../../packages/domain/src/demo";
 import { projectReport } from "../../../packages/db/src/report-projection";
 import test from "node:test";
 import { date, dictionary } from "./i18n";
+import { MAX_ARTICLE_QUOTATION_CHARACTERS } from "../../../packages/analysis-contracts/src/types";
 
 // Presentation functions run on the server; isolate indexed project reads without loading a database.
 const dbStubUrl = `data:text/javascript,${encodeURIComponent(`
@@ -245,7 +246,7 @@ for (const lang of ["ru", "kz"] as const) {
     material.rights = "public";
     const version = material.versions[0]!;
     material.versions = [version];
-    version.contentType = "text/plain";
+    version.contentType = "application/json";
     version.metadata = { publicTextOnly: false };
     const quotes = ["Городская больница", "Областная больница"];
     version.text = JSON.stringify({ institutions: quotes, distanceMeasure: "not_computed" });
@@ -288,11 +289,34 @@ for (const lang of ["ru", "kz"] as const) {
     fragment.public = true;
     material.rights = "metadata_only";
     assert.equal(publicMaterialCitation(material, version, citation), null);
+  });
+
+  test(`HTML news quotations respect the shared policy boundary and reject empty selections (${lang})`, () => {
+    const material = createDemoData().materials[0]!;
+    material.kind = "news";
     material.rights = "public";
-    fragment.text = "а".repeat(351);
-    assert.equal(publicMaterialCitation(material, version, { ...citation, quote: fragment.text, start: 0, end: fragment.text.length }), null);
-    fragment.text = " ";
-    assert.equal(publicMaterialCitation(material, version, { ...citation, quote: " ", start: 0, end: 1 }), null);
+    material.sourceId = "fixture-news";
+    material.sourceName = "Издание «Пример»";
+    material.url = "https://publisher.example.test/captured-article";
+    const version = material.versions[0]!;
+    material.versions = [version];
+    material.currentVersionId = version.id;
+    version.contentType = "text/html; charset=utf-8";
+    version.metadata = { publicTextOnly: true };
+    const quote = "а".repeat(MAX_ARTICLE_QUOTATION_CHARACTERS);
+    version.text = quote;
+    const fragment = { ...version.fragments[0]!, text: quote, public: true, origin: "article_quotation" as const,
+      locator: "public-quotation:text",
+      attribution: { publisher: material.sourceName, title: "Заголовок выбранной статьи", sourceUrl: material.url, authors: ["Редакция"] } };
+    version.fragments = [fragment];
+    const citation = { evidenceId: fragment.id, sourceVersionId: version.sourceVersionId, quote, start: 0, end: quote.length };
+    assert.equal(publicMaterialCitation(material, version, citation)?.quote, quote);
+    assert.equal(evidenceViews([material], lang)[0]!.quote, quote);
+    version.text = fragment.text = "а".repeat(MAX_ARTICLE_QUOTATION_CHARACTERS + 1);
+    assert.equal(publicMaterialCitation(material, version, { ...citation, quote: fragment.text, end: fragment.text.length }), null);
+    assert.equal(evidenceViews([material], lang)[0]!.quote, "");
+    version.text = fragment.text = " ";
+    assert.equal(publicMaterialCitation(material, version, { ...citation, quote: " ", end: 1 }), null);
   });
 
   test(`a supplementary quote version does not hide the report for its unchanged current capture (${lang})`, async () => {

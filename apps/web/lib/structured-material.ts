@@ -36,15 +36,19 @@ export function structuredMaterialFactValue(fact: Pick<StructuredFactRow, "key" 
 /** Maps only recognized, already-public normalized facts; unknown source fields never become UI labels. */
 export function mapStructuredMaterialFields(material: Pick<Material, "sourceId">, version: MaterialVersion, lang: Language): StructuredFactGroup[] {
   const language = lang === "kz" ? "kk" : "ru";
-  const groups = readStructuredFacts({ sourceId: material.sourceId, ...version }).map(group => ({
+  const advertisement = ["google-ads", "meta-ads"].includes(material.sourceId);
+  const text = advertisement ? version.fragments.find(fragment => fragment.public && fragment.locator === "public-facts:text"
+    && fragment.sourceVersionId === version.sourceVersionId && fragment.extractionVersion === version.extractionVersion)?.text : version.text;
+  if (text === undefined) return [];
+  const groups = readStructuredFacts({ sourceId: material.sourceId, ...version, text }).map(group => ({
     title: structuredFactGroupTitle(group, language),
     rows: localizedStructuredRows<StructuredFactRow>(group.rows, language).map(row => ({ label: structuredFactLabel(row.key, language)!, value: structuredMaterialFactValue(row, lang) })),
     ...(group.parseFailure ? { notice: lang === "kz" ? "Құрылымдық жазбаны оқу мүмкін болмады. Дереккөз сілтемесі мен қолжетімді метадеректер сақталған." : "Не удалось разобрать структурированную запись. Ссылка на источник и доступные метаданные сохранены." } : {}),
   }));
-  // Public DTOs keep the facts-only marker and admitted text, not the private projection metadata.
-  if (["google-ads", "meta-ads"].includes(material.sourceId) && version.metadata?.publicTextOnly === true) {
+  // Native ad facts come only from the selected admitted fragment, never mixed text or private metadata.
+  if (advertisement && version.metadata?.publicTextOnly === true) {
     let parsed: unknown;
-    try { parsed = JSON.parse(version.text); } catch { return groups; }
+    try { parsed = JSON.parse(text); } catch { return groups; }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return groups;
     const facts = parsed as Record<string, unknown>;
     const meta = material.sourceId === "meta-ads";

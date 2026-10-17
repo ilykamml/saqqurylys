@@ -717,6 +717,67 @@ test('image lifecycle preserves origins, verifies transformations before another
           assert.equal(noRemote.mock.callCount(),0);
         } finally { transport.mock.restore(); noRemote.mock.restore(); }
       });
+      await t.test('public cover pagination cannot be hidden by nine higher-ranked metadata-only images and still revokes actual bytes',async () => {
+        await mutateState(state => {
+          const source = state.sources.find(source => source.id === 'homeportal-detail')!;
+          source.config.aiUse = true;source.config.publicImages = true;delete source.config.credentialsEnv;
+        },{ scope: { sourceIds: ['homeportal-detail'] } });
+        const frames = ['original','beautiful','beautiful-tie','rejected','uncertain','failure','race-original'].map(name => images[name]!);
+        for (const seed of [211,223,227]) frames.push((await execute('python3',['-c',fixtureImage,String(seed),'original'],{ encoding: 'buffer',maxBuffer: 20*1024*1024 })).stdout);
+        const privateRecord = record('cover-selection-private',[]);
+        privateRecord.metadata.publicImagesPermitted = false;
+        privateRecord.imageCandidates = frames.slice(0,9).map((_bytes,index) => ({
+          url: `https://images.example.org/cover-selection/private-${index}.jpg`,placement: 'project_gallery',
+          provenance: { sourceUrl: privateRecord.url,locator: `gallery:private-${index}` },
+        }));
+        const privateSaved = await ingestSourceRecord({ normalized: privateRecord,regionId: 'oskemen' });assert.ok(privateSaved.projectId);
+        const coverProjectId = privateSaved.projectId;
+        assert.equal(await enqueueImageCandidates({ normalized: privateRecord,saved: privateSaved }),9);
+        const publicRecord = record('cover-selection-public',[]);
+        publicRecord.project = privateRecord.project;
+        publicRecord.identity = { status: 'matched',subject: { type: 'project',id: coverProjectId },method: 'programmatic',evidence: [],reasons: ['Synthetic confirmed project identity'] };
+        publicRecord.imageCandidates = [{ url: 'https://images.example.org/cover-selection/public.jpg',placement: 'project_gallery',
+          provenance: { sourceUrl: publicRecord.url,locator: 'gallery:public' } }];
+        const publicSaved = await ingestSourceRecord({ normalized: publicRecord,projectId: coverProjectId,regionId: 'oskemen' });
+        assert.equal(await enqueueImageCandidates({ normalized: publicRecord,saved: publicSaved }),1);
+        const candidates = [...privateRecord.imageCandidates,...publicRecord.imageCandidates];
+        const coverJobs = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE subject_id=$1 AND payload#>>'{payload,operation}'='image'",[coverProjectId])).rows.map(row => row.payload);
+        const assetIds: string[] = [];
+        for (const [index,candidate] of candidates.entries()) {
+          const job = coverJobs.find(job => job.payload.imageUrl===candidate.url)!;
+          const origins = await readImageJobOrigins(job.id);
+          const saved = await saveCanonicalImage({ bytes: frames[index]!,mediaType: 'image/jpeg',originIds: origins.map(origin => origin.id),anonymous: true });
+          assetIds.push(saved.asset.id);
+          const claim = await claimImageReview(coverProjectId,saved.asset.id,origins[0]!.id,fixtureContext);
+          assert.equal(claim.status,'claimed');if (claim.status !== 'claimed') throw new Error('Expected independent synthetic cover review');
+          await completeImageReview(coverProjectId,saved.asset.id,claim.token,{ model: IMAGE_REVIEW_MODEL,policyVersion: IMAGE_REVIEW_POLICY_VERSION,
+            reviewedAt: new Date().toISOString(),verdict: { relevance: 'project',category: 'construction',beautyScore: index < 9 ? 99-index : 10,
+              confidence: 0.95,reason: 'Recorded cover-selection fixture, not a model invocation' },usage: { inputTokens: null,outputTokens: null,costUsd: null } });
+          await setImageOriginStatus(job.id,'reviewed');
+        }
+        assert.equal(new Set(assetIds).size,10,'Ten real distinct assets must exercise the page boundary');
+        const diagnostic = await listAcceptedProjectImages(coverProjectId,{ pageSize: 8 });
+        assert.equal(diagnostic.total,10);assert.equal(diagnostic.items.length,8);assert.ok(diagnostic.items.every(item => item.publication==='metadata_only' && !item.imageUrl));
+        const cover = await listAcceptedProjectImages(coverProjectId,{ pageSize: 1,publicOnly: true });
+        assert.equal(cover.total,1);assert.equal(cover.items.length,1);assert.equal(cover.items[0]!.id,assetIds[9]);assert.ok(cover.items[0]!.imageUrl);
+        const next = await listAcceptedProjectImages(coverProjectId,{ page: 2,pageSize: 1,publicOnly: true });
+        assert.equal(next.total,1);assert.deepEqual(next.items,[]);
+        const hooks = registerHooks({ resolve(specifier,context,nextResolve) {
+          return specifier === 'server-only' ? { url: 'data:text/javascript,export {}',shortCircuit: true } : nextResolve(specifier,context);
+        } });
+        let GET: typeof import('../../web/app/api/images/[projectId]/[imageId]/route.js').GET;
+        try { ({ GET } = await import('../../web/app/api/images/[projectId]/[imageId]/route.js')); }
+        finally { hooks.deregister(); }
+        const api = (imageId: string) => GET(new Request(`${access.origin}/api/images/${coverProjectId}/${imageId}`,{ headers: access.headers }),
+          { params: Promise.resolve({ projectId: coverProjectId,imageId }) });
+        const response = await api(assetIds[9]!);assert.equal(response.status,200);
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()),frames[9]);
+        assert.equal((await api(assetIds[0]!)).status,404,'A public cover must not publish a higher-ranked private image');
+        await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false; },{ scope: { sourceIds: ['homeportal-detail'] } });
+        const revoked = await listAcceptedProjectImages(coverProjectId,{ pageSize: 1,publicOnly: true });
+        assert.equal(revoked.total,0);assert.deepEqual(revoked.items,[]);assert.equal((await api(assetIds[9]!)).status,404);
+        assert.equal((await listAcceptedProjectImages(coverProjectId)).total,10,'Revocation must preserve metadata diagnostics');
+      });
     } finally {
       cleanupAccess?.();
       await closeDatabase?.();

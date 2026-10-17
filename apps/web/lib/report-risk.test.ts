@@ -36,6 +36,22 @@ function fixture() {
   return { report, material, saved, risk };
 }
 
+function nativeStageFixture() {
+  const value = fixture();
+  value.material.sourceId = "krisha-projects";
+  value.material.versions.forEach((version, index) => {
+    version.contentType = "text/plain; charset=utf-8";
+    version.extractionVersion = `krisha-projects-native-${index + 2}:public-facts-1:test`;
+    version.metadata = { publicTextOnly: true };
+    version.text = JSON.stringify({ stateText: index ? "Строящийся" : "Приостановлен" });
+    version.fragments[0]!.id = index ? "current-proof" : "saved-proof";
+    version.fragments[0]!.text = version.text;
+    version.sourceVersionId = value.saved.sourceVersionId;
+    version.fragments[0]!.sourceVersionId = value.saved.sourceVersionId;
+  });
+  return value;
+}
+
 test("score evidence links to the report's saved capture, not the current material", () => {
   const { report, material, saved } = fixture();
   const factor = reportRiskViews(report, [material], "ru").find(factor => factor.code === "R3")!;
@@ -56,6 +72,7 @@ test("unknown is no data, not zero points or an invented evidence link", () => {
     assert.equal(factor.points, null);
     assert.equal(factor.explanation, lang === "ru" ? "Нет данных" : "Деректер жоқ");
     assert.deepEqual(factor.evidence, []);
+    assert.equal(factor.microReason, lang === "ru" ? "Нет данных" : "Деректер жоқ");
   }
 });
 
@@ -88,4 +105,59 @@ test("a material report uses its saved assessment and never invents a missing hi
     ["R1", null, "Нет данных", []], ["R2", null, "Нет данных", []], ["R3", null, "Нет данных", []],
     ["R4", null, "Нет данных", []], ["R5", null, "Нет данных", []], ["R6", null, "Нет данных", []],
   ]);
+});
+
+test("the short advertising claim keeps the selected extraction and its source caveat", () => {
+  const { report, material, saved, risk } = nativeStageFixture();
+  const stored = risk.factors.find(factor => factor.code === "R3")!;
+  stored.explanation = "Источник сообщает о приостановке. Это заявление рекламодателя, а не официальное подтверждение стадии.";
+  const before = JSON.stringify({ report, material });
+  for (const lang of ["ru", "kz"] as const) {
+    const factor = reportRiskViews(report, [material], lang).find(factor => factor.code === "R3")!;
+    assert.equal(factor.points, 10);
+    assert.match(factor.microReason, /Krisha.*«Приостановлен»/u);
+    assert.doesNotMatch(factor.microReason, /Строящийся/u);
+    assert.ok(factor.microReason.split(/\s+/u).length >= 3 && factor.microReason.split(/\s+/u).length <= 8);
+    assert.equal(factor.explanation, stored.explanation);
+    assert.equal(new URL(factor.evidence[0]!.href, "https://example.test").searchParams.get("version"), saved.id);
+  }
+  assert.equal(JSON.stringify({ report, material }), before);
+});
+
+test("unavailable or mismatched proof cannot supply a new factual short reason", () => {
+  for (const unavailable of ["rights", "private_fragment", "source_version"] as const) {
+    const { report, material, saved } = nativeStageFixture();
+    if (unavailable === "rights") material.rights = "restricted";
+    if (unavailable === "private_fragment") saved.fragments[0]!.public = false;
+    if (unavailable === "source_version") saved.fragments[0]!.sourceVersionId = "unrelated-capture";
+    const factor = reportRiskViews(report, [material], "ru").find(factor => factor.code === "R3")!;
+    assert.equal(factor.points, 10);
+    assert.deepEqual(factor.evidence, []);
+    assert.doesNotMatch(factor.microReason, /Krisha|Приостановлен|Строящийся/u);
+  }
+});
+
+test("a partial historical assessment leaves missing categories unknown", () => {
+  const { report, material, risk } = fixture();
+  risk.factors = risk.factors.filter(factor => factor.code === "R3");
+  const factors = reportRiskViews(report, [material], "ru");
+  assert.deepEqual(factors.map(factor => factor.code), ["R1", "R2", "R3", "R4", "R5", "R6"]);
+  assert.equal(factors.find(factor => factor.code === "R3")!.points, 10);
+  for (const factor of factors.filter(factor => factor.code !== "R3")) {
+    assert.equal(factor.points, null);
+    assert.equal(factor.microReason, "Нет данных");
+    assert.deepEqual(factor.evidence, []);
+  }
+});
+
+test("refutation is not presented as an independently confirmed construction stage", () => {
+  const { report, material, risk } = nativeStageFixture();
+  const stored = risk.factors.find(factor => factor.code === "R3")!;
+  stored.state = "refuted";
+  stored.explanation = "Основание начисления опровергнуто, прежняя рекламная стадия не доказывает текущее состояние.";
+  const factor = reportRiskViews(report, [material], "ru").find(factor => factor.code === "R3")!;
+  assert.equal(factor.points, 0);
+  assert.doesNotMatch(factor.microReason, /Приостановлен|Строящийся/u);
+  assert.equal(factor.explanation, stored.explanation);
+  assert.equal(factor.evidence.length, 1);
 });

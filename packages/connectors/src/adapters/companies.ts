@@ -34,11 +34,11 @@ const COMPANY_LIMITATIONS = [
 
 function coverage(description: string) { return sourceCoverage(description, COMPANY_LIMITATIONS); }
 function limitOf(input: DiscoveryInput): number { return Math.max(1, Math.min(5, Math.trunc(input.limit ?? 5) || 1)); }
-function requestedBins(input: DiscoveryInput): string[] {
+function requestedBins(input: DiscoveryInput, maxBins = 5): string[] {
   const explicit = input.externalIds?.bin ?? input.externalIds?.BIN;
   const bins = explicit === undefined ? input.target?.bins ?? input.target?.companies?.flatMap((company) => company.bins) ?? [] : [String(explicit)];
   if (!bins.length || bins.some((bin) => !CORPORATE_BIN.test(bin))) throw new Error("Нужен точный 12-значный БИН юридического лица в target.bins или externalIds.bin; ИИН и поиск только по имени не подтверждают юридическое лицо.");
-  return [...new Set(bins)].slice(0, 5);
+  return [...new Set(bins)].slice(0, maxBins);
 }
 function recordBin(record: SourceRecord): string {
   const bin = record.data?.bin;
@@ -142,6 +142,19 @@ function procurementEntry(document: FetchedDocument, expectedBin: string): Compa
     participants: customerBin && /^\d{12}$/.test(customerBin) && customerName ? [{ name: customerName, bin: customerBin, role: "customer", provenance: { sourceUrl: document.url, locator: "procurement-rnu:field:customer_bin", quote: customerBin } }] : [] };
 }
 
+interface RnuPosition { bin: number; offset: number }
+function rnuPosition(raw: string | undefined, bins: string[]): RnuPosition {
+  if (!raw) return { bin: 0, offset: 0 };
+  if (raw.length > 300 || !/^[A-Za-z0-9_-]+$/.test(raw)) throw new Error("Некорректный курсор РНУ.");
+  const position = object(JSON.parse(Buffer.from(raw, "base64url").toString("utf8")));
+  if (!position || position.version !== 1 || position.scope !== sha256(`procurement-rnu:${bins.join(",")}`) ||
+    !nonnegativeInteger(position.bin) || position.bin >= bins.length || !nonnegativeInteger(position.offset)) throw new Error("Курсор РНУ не соответствует запросу БИН.");
+  return { bin: position.bin, offset: position.offset };
+}
+function rnuCursor(position: RnuPosition, bins: string[]): string {
+  return Buffer.from(JSON.stringify({ ...position, version: 1, scope: sha256(`procurement-rnu:${bins.join(",")}`) })).toString("base64url");
+}
+
 const rnuCoverage = coverage("Опубликованные решения РНУ портала государственных закупок по точному БИН поставщика, с фактическим статусом заявки и датами решения.");
 export const procurementRnuAdapter: SourceAdapter = {
   id: "procurement-rnu", name: "Государственные закупки, реестр недобросовестных участников",
@@ -149,27 +162,31 @@ export const procurementRnuAdapter: SourceAdapter = {
     rights: { status: "official_documents", note: "Официальные институциональные факты; персональные поля исключены из проекции." }, limits: LIMITS, limitations: rnuCoverage.limitations }),
   async discover(input = {}, context): Promise<DiscoveryResult> {
     let bins: string[];
-    try { bins = requestedBins(input); } catch (error) { return failedDiscovery(sourceAccess("needs_configuration", error instanceof Error ? error.message : "Нужен БИН."), rnuCoverage); }
+    let position: RnuPosition;
+    try { bins = requestedBins(input, Number.POSITIVE_INFINITY); position = rnuPosition(input.cursor, bins); }
+    catch (error) { return failedDiscovery(sourceAccess("needs_configuration", error instanceof Error ? error.message : "Нужен БИН."), rnuCoverage); }
     const records: SourceRecord[] = [];
-    for (const bin of bins) {
+    for (let requests = 0; requests < 5 && position.bin < bins.length && records.length < limitOf(input); requests += 1) {
+      const bin = bins[position.bin]!;
       const url = new URL("/ru/registry/rnu", PROCUREMENT_ORIGIN);
       url.searchParams.set("filter[biin]", bin);
       const result = await (context?.http ?? defaultHttpClient).request(url.toString(), { allowedHosts: PROCUREMENT_HOSTS, signal: context?.signal, limits: LIMITS });
-      if (result.access.status !== "available" || !result.document) return { ...failedDiscovery(result.access, rnuCoverage), records };
+      if (result.access.status !== "available" || !result.document) return { ...failedDiscovery(result.access, rnuCoverage), records, nextCursor: rnuCursor(position, bins) };
       const gated = htmlAccess(result.document);
-      if (gated) return { ...failedDiscovery(gated, rnuCoverage), records };
+      if (gated) return { ...failedDiscovery(gated, rnuCoverage), records, nextCursor: rnuCursor(position, bins) };
       const $ = load(decodeText(result.document.body));
-      if ($("input[name='filter[biin]']").val() !== bin) return { ...failedDiscovery(sourceAccess("error", "РНУ не подтвердил применение фильтра БИН."), rnuCoverage), records };
+      if ($("input[name='filter[biin]']").val() !== bin) return { ...failedDiscovery(sourceAccess("error", "РНУ не подтвердил применение фильтра БИН."), rnuCoverage), records, nextCursor: rnuCursor(position, bins) };
       const details = $("a[href]").map((_index, node) => $(node).attr("href") ?? "").get().map((href) => new URL(href, result.document!.url))
         .filter((href) => PROCUREMENT_HOSTS.includes(href.hostname) && href.pathname === `/ru/registry/rnu/1/${bin}`);
       if (!details.length) {
-        if (!/Показано\s+[cс]\s+\d+\s+по\s+0\s+из\s+0\s+записей/i.test(normalizeText($.text()))) return { ...failedDiscovery(sourceAccess("error", "РНУ не вернул ни запись по БИН, ни явный нулевой результат."), rnuCoverage), records };
+        if (!/Показано\s+[cс]\s+\d+\s+по\s+0\s+из\s+0\s+записей/i.test(normalizeText($.text()))) return { ...failedDiscovery(sourceAccess("error", "РНУ не вернул ни запись по БИН, ни явный нулевой результат."), rnuCoverage), records, nextCursor: rnuCursor(position, bins) };
+        position = { bin: position.bin + 1, offset: 0 };
         continue;
       }
       const detail = await (context?.http ?? defaultHttpClient).request(details[0]!.toString(), { allowedHosts: PROCUREMENT_HOSTS, signal: context?.signal, limits: LIMITS });
-      if (detail.access.status !== "available" || !detail.document) return { ...failedDiscovery(detail.access, rnuCoverage), records };
+      if (detail.access.status !== "available" || !detail.document) return { ...failedDiscovery(detail.access, rnuCoverage), records, nextCursor: rnuCursor(position, bins) };
       const detailGate = htmlAccess(detail.document);
-      if (detailGate) return { ...failedDiscovery(detailGate, rnuCoverage), records };
+      if (detailGate) return { ...failedDiscovery(detailGate, rnuCoverage), records, nextCursor: rnuCursor(position, bins) };
       const page = load(decodeText(detail.document.body));
       const entries: SourceRecord[] = [];
       page("table tbody tr").each((_index, row) => {
@@ -182,11 +199,14 @@ export const procurementRnuAdapter: SourceAdapter = {
         if (link.pathname !== `/ru/registry/show_application/1/${id.slice(2)}`) return;
         entries.push({ externalId: id, url: link.toString(), title: normalizeText(cells.eq(3).text()), kind: "official_notice", data: { bin, ...(input.target ? { target: input.target } : {}) } });
       });
-      if (!entries.length) return { ...failedDiscovery(sourceAccess("error", "Список решений РНУ не содержит проверяемых заявок по выбранному БИН."), rnuCoverage), records };
-      records.push(...entries.slice(0, limitOf(input) - records.length));
-      if (records.length >= limitOf(input)) break;
+      if (!entries.length || position.offset >= entries.length) return { ...failedDiscovery(sourceAccess("error", "Список решений РНУ пуст или изменился и не соответствует курсору; начните поиск заново."), rnuCoverage), records, nextCursor: rnuCursor(position, bins) };
+      const selected = entries.slice(position.offset, position.offset + limitOf(input) - records.length);
+      records.push(...selected);
+      const offset = position.offset + selected.length;
+      position = offset < entries.length ? { ...position, offset } : { bin: position.bin + 1, offset: 0 };
     }
-    return { access: sourceAccess("available", records.length ? "Опубликованные решения РНУ по БИН найдены." : "РНУ явно вернул нулевой результат для указанных БИН."), records, coverage: rnuCoverage };
+    return { access: sourceAccess("available", records.length ? "Получена ограниченная выборка опубликованных решений РНУ по точным БИН." : "В обработанной части запроса РНУ явно вернул нулевой результат."),
+      records, ...(position.bin < bins.length ? { nextCursor: rnuCursor(position, bins) } : {}), coverage: rnuCoverage };
   },
   async fetch(record, context): Promise<FetchResult> {
     try {

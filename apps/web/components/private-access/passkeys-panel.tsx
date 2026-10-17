@@ -74,7 +74,7 @@ export function PasskeysPanel({ identity }: { identity: AccessIdentity }) {
 
   return <main id="main" className={styles.management} aria-busy={!!busy}>
     <h1>Мои ключи доступа</h1>
-    <p className={styles.identity}>{identity.name} · {identity.email}</p>
+    <p className={styles.identity}>{identity.name}, {identity.email}</p>
     <p className={styles.lead}>Добавьте запасной личный ключ, пока доступно текущее устройство. Отзыв ключа завершает открытые с ним сессии; сервер не позволит удалить последний рабочий ключ последнего администратора.</p>
     {error && <p ref={errorElement} className={styles.error} role="alert" tabIndex={-1}>{error}</p>}
     {notice && <p className={styles.success} role="status">{notice}</p>}

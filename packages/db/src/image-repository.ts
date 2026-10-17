@@ -115,6 +115,33 @@ export async function readImageJobOrigins(jobId: string): Promise<ImageOrigin[]>
     aiUsePermitted: row.ai_use_permitted, assetId: row.asset_id }));
 }
 
+/** Prioritize confirmed native galleries before news that need their reference photographs, not before interactive work. */
+export async function readPriorityNativeGalleryJobs(jobIds: string[]): Promise<Set<string>> {
+  if (!jobIds.length) return new Set();
+  const result = await getPool().query<{ job_id: string }>(`SELECT DISTINCT origin.job_id
+    FROM image_origins origin JOIN jobs job ON job.id=origin.job_id
+    JOIN source_versions capture ON capture.id=origin.source_version_id AND capture.source_id=origin.source_id
+    JOIN material_versions version ON version.source_version_id=capture.id
+    JOIN materials material ON material.current_version_id=version.id
+    JOIN material_links link ON link.material_id=material.id AND link.subject_type='project' AND link.confirmed
+    JOIN projects project ON project.id=origin.project_id AND project.id=link.subject_id
+    JOIN sources source ON source.id=origin.source_id
+    JOIN regions city ON city.id=project.city_id AND city.public_enabled
+    JOIN regions region ON region.id=project.region_id AND region.public_enabled
+    WHERE origin.job_id=ANY($1::text[]) AND origin.native_project_gallery AND origin.placement='project_gallery'
+      AND origin.identity_status='matched' AND origin.public_display_permitted AND origin.ai_use_permitted
+      AND job.dataset='production' AND job.kind='fetch' AND job.status IN ('queued','running') AND NOT job.cancel_requested
+      AND job.subject_type='project' AND job.subject_id=origin.project_id AND job.source_id=origin.source_id
+      AND origin.source_version_id=ANY(job.input_version_ids) AND job.payload#>>'{payload,operation}'='image'
+      AND project.dataset='production' AND project.redirected_to IS NULL AND project.payload->>'identityStatus'='confirmed'
+      AND COALESCE(project.payload->>'synthetic','false') <> 'true' AND source.enabled
+      AND source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
+      AND COALESCE(source.payload#>>'{config,publicImages}','true') <> 'false'
+      AND COALESCE(source.payload#>>'{config,aiUse}','true') <> 'false'
+      AND COALESCE(version.payload#>>'{metadata,publicImagesPermitted}','true') <> 'false'`,[jobIds]);
+  return new Set(result.rows.map(row => row.job_id));
+}
+
 async function exactAsset(client: Queryable, sha256: string): Promise<ImageAsset | null> {
   const result = await client.query<AssetRow>(`SELECT ${assetColumns.split(',').map(column => column === 'sequence::text' ? 'a.sequence::text' : `a.${column}`).join(',')}
     FROM image_asset_hashes h JOIN image_assets a ON a.id=h.asset_id WHERE h.sha256=$1`, [sha256]);
@@ -325,23 +352,27 @@ export interface AcceptedProjectImage {
   imageUrl: string | null;
   origins: { sourceId: string; sourceName: string; sourceUrl: string | null; rights: string; observedAt: string }[];
 }
-export async function listAcceptedProjectImages(projectId: string, options: { page?: number; pageSize?: number } = {}): Promise<{
+export async function listAcceptedProjectImages(projectId: string, options: { page?: number; pageSize?: number; publicOnly?: boolean } = {}): Promise<{
   items: AcceptedProjectImage[]; total: number; page: number; pageSize: number;
 }> {
   const requestedPage = options.page ?? 1;
   const requestedSize = options.pageSize ?? 24;
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const pageSize = Number.isFinite(requestedSize) ? Math.min(100,Math.max(1,Math.floor(requestedSize))) : 24;
+  const publicOnly = options.publicOnly === true;
+  const publicFilter = publicOnly ? ' AND public_file.storage_key IS NOT NULL' : '';
   const parameters = [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION];
   const where = `r.relevance='project' AND p.id=$1 AND EXISTS(SELECT 1 FROM canonical_origins origin WHERE origin.asset_id=r.asset_id)`;
   const total = (await getPool().query<{ total: number }>(`${projectImageScopeSql}
-    SELECT count(*)::integer AS total FROM current_reviews r JOIN projects p ON p.id=$1 WHERE ${where}`, parameters)).rows[0]!.total;
+    SELECT count(*)::integer AS total FROM current_reviews r JOIN projects p ON p.id=$1
+    ${publicOnly ? `JOIN image_assets a ON a.id=r.asset_id LEFT JOIN LATERAL (${publicImageFileSql}) public_file ON true` : ''}
+    WHERE ${where}${publicFilter}`, parameters)).rows[0]!.total;
   const selected = await getPool().query<{ id: string; width: number; height: number; category: ImageReviewVerdict['category']; beauty_score: number; confidence: number; result: ImageReviewResult; publishable: boolean }>(
     `${projectImageScopeSql}
      SELECT a.id,COALESCE(public_file.width,a.width) AS width,COALESCE(public_file.height,a.height) AS height,
        r.category,r.beauty_score,r.confidence,r.result,(public_file.storage_key IS NOT NULL) AS publishable FROM current_reviews r
      JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
-     LEFT JOIN LATERAL (${publicImageFileSql}) public_file ON true WHERE ${where}
+     LEFT JOIN LATERAL (${publicImageFileSql}) public_file ON true WHERE ${where}${publicFilter}
      ORDER BY r.beauty_score DESC,a.id ASC LIMIT $4 OFFSET $5`, [...parameters,pageSize,(page-1)*pageSize]);
   const origins = selected.rows.length ? (await getPool().query<{ asset_id: string; source_id: string; name: string; source_url: string; rights: string; observed_at: Date }>(
     `${projectImageScopeSql}

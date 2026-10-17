@@ -250,7 +250,7 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   return {access:fetched.access,saved,target:options.target,...(options.research&&Array.isArray(fetched.record.data?.attachments)?{attachments:fetched.record.data.attachments as SourceRecord[]}: {})};
 }
 
-export async function collectOnce(request:CollectionRequest,signal?:AbortSignal):Promise<{discovered:number;changed:number;unchanged:number;materials:string[];access:SourceAccess}>{
+export async function collectOnce(request:CollectionRequest,signal?:AbortSignal):Promise<{discovered:number;changed:number;unchanged:number;materials:string[];access:SourceAccess;nextCursor?:string}>{
   if(getConfig().demoMode)throw new Error('Для реального сбора укажите DEMO_MODE=false. Демо никогда не подменяет результат источника.');
   const input=collectionRequestSchema.parse(request);
   const subject=input.projectId||input.target?.projectId?{type:'project' as const,id:(input.projectId||input.target?.projectId)!}:input.companyId||input.target?.companyId?{type:'company' as const,id:(input.companyId||input.target?.companyId)!}:undefined;
@@ -274,7 +274,7 @@ export async function collectOnce(request:CollectionRequest,signal?:AbortSignal)
   const result=input.externalId&&input.url&&!['meta-ads','google-ads'].includes(source.adapterId)?{access:{status:'available' as const,message:'Запрошена конкретная запись',checkedAt:new Date().toISOString()},records:[{externalId:input.externalId,url:input.url}],nextCursor:undefined}:await adapter.discover(discovery,context);
   await recordSourceAccess(source.id,result.access);
   await recordHomeportalRegistryLookup(source.id,'homeportalLookup' in result?result.homeportalLookup:undefined,{target:selected?.target,regionId,immediateAnalysis:input.immediateAnalysis});
-  if(result.access.status!=='available'&&!result.records.length)return {discovered:0,changed:0,unchanged:0,materials:[],access:result.access};
+  if(result.access.status!=='available'&&!result.records.length)return {discovered:0,changed:0,unchanged:0,materials:[],access:result.access,...(result.nextCursor===undefined?{}:{nextCursor:result.nextCursor})};
   let changed=0;let unchanged=0;const materials:string[]=[];let access=result.access;
   for(const record of result.records.slice(0,limit)){
     const fetched=await fetchAndIngest(source,adapter,context,record,{regionId,target:selected?.target,externalIds:discovery.externalIds,immediateAnalysis:input.immediateAnalysis});
@@ -284,7 +284,7 @@ export async function collectOnce(request:CollectionRequest,signal?:AbortSignal)
     materials.push(fetched.saved.materialId);
   }
   if(result.access.status!=='available')await recordSourceAccess(source.id,result.access);
-  return {discovered:result.records.length,changed,unchanged,materials,access};
+  return {discovered:result.records.length,changed,unchanged,materials,access,...(result.nextCursor===undefined?{}:{nextCursor:result.nextCursor})};
 }
 
 export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise<unknown>{

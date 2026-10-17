@@ -26,7 +26,7 @@ export default async function ComparePage({ searchParams }: { searchParams: Prom
       evidence: evidenceViews(materials, lang, report?.id),
       terms: materials.filter(material => material.rights === "public").flatMap(material => material.versions.filter(version => report?.inputVersionIds.includes(version.sourceVersionId)).flatMap(version => version.terms.map(term => ({ text: `${term.label}: ${term.value}`, href: href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, ...(report ? { report: report.id } : {}) }), title: material.title })))),
     };
-  })), Promise.all(projects.map(project => projectGallery(project, 8)))]);
+  })), Promise.all(projects.map(project => projectGallery(project, { pageSize: 1, publicOnly: true })))]);
   const cell = (text: string, links?: { href: string; label: string }[]) => ({ text: text || t.notEstablished, links });
   const rows: ComparisonRow[] = [
     { label: t.company, cells: projects.map(project => cell([project.companyName, ...project.participants.map(participant => `${participant.legalEntityName}, ${t.bin}: ${participant.bin}, ${label(participant.role, lang)}`)].join("\n"), project.companyId ? [{ href: href(`/companies/${encodeURIComponent(project.companyId)}`, lang), label: project.companyName }] : [])) },

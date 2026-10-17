@@ -330,6 +330,24 @@ body:has(.gallery-dialog[open]) { overflow: hidden; }
 .report-priority > div:last-child { display: flex; flex-direction: column; gap: 8px; }
 .report-priority > div:last-child > strong { font-size: 16px; }
 .report-priority small { color: var(--muted); font-size: 13px; }
+.report-risk-list { border-block: 1px solid var(--line); }
+.report-risk-factor + .report-risk-factor { border-top: 1px solid var(--line); }
+.report-risk-row { display: grid; grid-template-columns: 30px minmax(0, 1fr) max-content 12px; align-items: center; gap: 12px; padding-block: 14px; list-style: none; }
+.report-risk-factor summary.report-risk-row { cursor: pointer; }
+.report-risk-row::-webkit-details-marker { display: none; }
+.report-risk-factor summary.report-risk-row::after { content: "+"; color: var(--muted); text-align: center; }
+.report-risk-factor > details[open] > summary.report-risk-row::after { content: "−"; }
+.report-risk-code { font: 12px var(--mono-font); color: var(--muted); }
+.report-risk-copy { min-width: 0; font-size: 13px; line-height: 1.5; }
+.report-risk-title, .report-risk-reason { display: block; }
+.report-risk-title { font-weight: 500; }
+.report-risk-reason { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.report-risk-status, .report-risk-points { font-size: 12px; white-space: nowrap; }
+.report-risk-status { color: var(--muted); }
+.report-risk-detail { padding: 4px 0 20px 42px; font-size: 14px; }
+.report-risk-detail > :last-child { margin-bottom: 0; }
+.report-risk-factor .registry-review { margin: 0 0 14px 42px; font-size: 12px; }
+.registry-review > summary { cursor: pointer; }
 .catalogue-sort { position: relative; }
 .catalogue-sort > svg { position: absolute; left: 14px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
 .catalogue-sort > select { padding-inline-start: 39px; }
@@ -337,6 +355,8 @@ body:has(.gallery-dialog[open]) { overflow: hidden; }
 .report-aside .source-preview { background: var(--surface); padding: 20px; }
 .document-excerpt { background: #fff; padding: 24px; margin-block: 20px; font: 16px/1.8 var(--document-font); }
 .document-excerpt blockquote { margin: 0; font-size: inherit; }
+.source-preview .document-excerpt .metadata { grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 0; }
+.source-preview .document-excerpt .metadata dd { font-size: 14px; }
 .document-highlight { background: #f0e0e5; padding: 14px; margin: 18px -4px; }
 .term-row { display: grid; grid-template-columns: 135px minmax(0,1fr); gap: 20px; padding: 18px 0; }
 .term-row > span { color: var(--muted); font-size: 12px; }
@@ -627,4 +647,6 @@ code, pre { font-family: var(--mono-font); }
   .catalogue-grid[data-masonry-ready="true"] > .catalogue-card { position: static; width: 100% !important; margin-bottom: 30px; }
   a { color: #000; }.table-scroll { overflow: visible; }.comparison-table { min-width: 0; font-size: 8pt; }.summary-grid, .report-layout, .source-layout, .project-content-grid { display: block; }
   .report-aside, .selected-event { position: static; }.report-body h2 { font-size: 17pt; }h1 { font-size: 24pt; }.source-pages, .document-toolbar { display: none; }.source-reader { display: block; }.document-paper-scroll { max-height: none; overflow: visible; }
+  .report-risk-factor > details::details-content { content-visibility: visible; }
+  .report-risk-factor summary.report-risk-row::after { content: none; }
 }

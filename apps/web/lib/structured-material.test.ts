@@ -104,10 +104,13 @@ for (const lang of ["ru", "kz"] as const) {
   test(`advertising extraction states stay distinct without publishing candidate media or creative text (${lang})`, () => {
     const facts = { creativeId: "1549679196454906", advertiserId: "100088242949424", country: "KZ", identityVerification: "candidate_account" };
     const source = version({ contentType: "application/json", extractionVersion: "ad-library-public-facts", text: JSON.stringify(facts) });
+    source.fragments = [{ ...source.fragments[0]!, locator: "public-facts:text", text: source.text, public: true,
+      sourceVersionId: source.sourceVersionId, extractionVersion: source.extractionVersion }];
     const baseline = mapStructuredMaterialFields({ sourceId: "meta-ads" }, source, lang)[0]!.rows;
     const displayedStates = new Set<string>();
     for (const creativeTextStatus of ["not_extracted", "ocr_frame_text", "preview_payload_text", "frame_dom_text", "source_text"]) {
-      source.text = JSON.stringify({ ...facts, creativeTextStatus, creativeImageStatus: "source_candidates", creativeText: "PRIVATE CREATIVE TEXT", images: ["https://private.example.test/candidate.jpg"] });
+      source.fragments[0]!.text = JSON.stringify({ ...facts, creativeTextStatus, creativeImageStatus: "source_candidates", creativeText: "PRIVATE CREATIVE TEXT", images: ["https://private.example.test/candidate.jpg"] });
+      source.text = `${source.fragments[0]!.text}\n\nДословная опубликованная цитата из рекламы.`;
       const groups = mapStructuredMaterialFields({ sourceId: "meta-ads" }, source, lang);
       const rows = groups[0]!.rows;
       assert.equal(rows.length, baseline.length + 2);
@@ -115,7 +118,39 @@ for (const lang of ["ru", "kz"] as const) {
       assert.doesNotMatch(JSON.stringify(groups), /PRIVATE CREATIVE TEXT|private\.example\.test|source_candidates|ocr_frame_text|preview_payload_text|frame_dom_text|source_text|not_extracted/);
     }
     assert.equal(displayedStates.size, 5);
-    source.text = JSON.stringify({ ...facts, creativeTextStatus: "__proto__", creativeImageStatus: "PRIVATE UNRECOGNIZED STATUS" });
+    source.fragments[0]!.text = JSON.stringify({ ...facts, creativeTextStatus: "__proto__", creativeImageStatus: "PRIVATE UNRECOGNIZED STATUS" });
+    source.text = `${source.fragments[0]!.text}\n\nДословная опубликованная цитата из рекламы.`;
     assert.deepEqual(mapStructuredMaterialFields({ sourceId: "meta-ads" }, source, lang)[0]!.rows, baseline);
+  });
+}
+
+for (const sourceId of ["google-ads", "meta-ads"]) {
+  test(`${sourceId} facts use only the admitted fragment from the selected immutable extraction`, () => {
+    const facts = sourceId === "google-ads"
+      ? { creativeId: "CR1234567890123456789", advertiserId: "AR1234567890123456789", country: "KZ" }
+      : { creativeId: "1549679196454906", advertiserId: "100088242949424", country: "KZ" };
+    const text = JSON.stringify(facts);
+    const source = version({ contentType: "application/json", extractionVersion: "native-ad-public-facts",
+      text: `${text}\n\nДословная опубликованная цитата из рекламы.`, metadata: { publicTextOnly: true, text: "PRIVATE METADATA" } });
+    const fragment = { ...source.fragments[0]!, locator: "public-facts:text", text, public: true,
+      sourceVersionId: source.sourceVersionId, extractionVersion: source.extractionVersion };
+    source.fragments = [fragment];
+    const original = JSON.stringify(source);
+    const groups = mapStructuredMaterialFields({ sourceId }, source, "ru");
+    const displayed = JSON.stringify(groups);
+    assert.ok(groups.flatMap(group => group.rows).some(row => row.value === facts.creativeId));
+    assert.doesNotMatch(displayed, /PRIVATE METADATA|Дословная опубликованная цитата/);
+    assert.equal(JSON.stringify(source), original);
+    for (const invalid of [
+      { ...fragment, public: false },
+      { ...fragment, sourceVersionId: "another-capture" },
+      { ...fragment, extractionVersion: "another-extraction" },
+      { ...fragment, locator: "public-native-ad-quotation:text:0-10" },
+    ]) {
+      source.fragments = [invalid];
+      assert.deepEqual(mapStructuredMaterialFields({ sourceId }, source, "ru"), []);
+    }
+    source.fragments = [];
+    assert.deepEqual(mapStructuredMaterialFields({ sourceId }, source, "ru"), []);
   });
 }

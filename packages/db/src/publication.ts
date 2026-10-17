@@ -7,6 +7,7 @@ import { isPdfDocument } from '../../connectors/src/documents.js';
 import { publicDocumentPermission } from '../../connectors/src/public-documents.js';
 import { canonicalUrl } from '../../connectors/src/hash.js';
 import type { Material, MaterialVersion, Source } from '../../domain/src/index.js';
+import { nativeAdvertisementQuotation, nativeAdvertisementQuotationProjection, type NativeAdvertisementQuotation } from './advertisement-text-publication.js';
 
 export interface SourcePublication {
   text: string;
@@ -81,6 +82,21 @@ export function prepareSourcePublication(source: Source, normalized: NormalizedS
       }
     }
   }
+  const nativeQuotation = nativeAdvertisementQuotationProjection(source, normalized);
+  if (nativeQuotation) {
+    const fragments: ExtractedPage['fragments'] = text.trim() && basis.trim()
+      ? [{ text, start: 0, end: text.length, locator: `public-${kind}:text` }] : [];
+    if (!fragments.length) text = '';
+    for (const entry of nativeQuotation.provenance) {
+      const start = text.length + (text ? 2 : 0);
+      text += `${text ? '\n\n' : ''}${entry.quote}`;
+      fragments.push({ text: entry.quote, start, end: text.length,
+        locator: `public-native-ad-quotation:text:${entry.locator.slice('text:offset:'.length)}` });
+    }
+    return { text, pages: [{ number: 1, text, fragments }],
+      extractionVersion: `${normalized.parserVersion}:public-native-ad-quotation-1:${createHash('sha256').update(text).digest('hex').slice(0, 16)}`,
+      textOnly: true, basis: [basis, nativeQuotation.basis].filter(Boolean).join('\n') };
+  }
   if (!text.trim() || !basis.trim()) return null;
   return {
     text,
@@ -109,6 +125,18 @@ export function quotationPublicationSize(original: string, published: readonly s
   }
   return merged.reduce((sum, range) => sum + range.end - range.start, 0) + [...unmatched].reduce((sum, quote) => sum + quote.length, 0)
     + Math.max(0, merged.length + unmatched.size - 1) * 2;
+}
+
+/** A selected ad version shares the capture's existing quote allowance, never a new allowance per derived version. */
+export function publicNativeAdvertisementQuotation(source: Source, material: Material, version: MaterialVersion): NativeAdvertisementQuotation | undefined {
+  const quote = nativeAdvertisementQuotation(source, material, version);
+  const original = version.metadata?.text;
+  if (!quote || typeof original !== 'string') return;
+  const published = material.versions.filter(candidate => {
+    const proof = candidate.metadata?.nativeCreativeTextProof;
+    return proof && typeof proof === 'object' && 'copyTextHash' in proof && proof.copyTextHash === quote.creativeCopy.copyTextHash;
+  }).flatMap(candidate => candidate.fragments.filter(fragment => fragment.public && fragment.locator?.startsWith('public-native-ad-quotation:')).map(fragment => fragment.text));
+  return quotationPublicationSize(original, published) <= Math.min(1000, Math.floor(original.length * 0.2)) ? quote : undefined;
 }
 
 /** Attribution is taken only from this immutable capture and filters private author/contact values. */

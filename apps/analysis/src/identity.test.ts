@@ -99,7 +99,7 @@ function nativeAdvertisement(id: string): NormalizedSourceRecord {
   const text = 'CEDAR CREST — проект, включающий три многоквартирных дома на 180 квартир.\n\nСтроительная площадка находится в Усть-Каменогорске, работы ведутся на основании проектной документации.';
   const url = `https://www.facebook.com/ads/library/?id=${id}&country=KZ`;
   return { ...article(text), sourceId: 'meta-ads', externalId: id, kind: 'advertisement', url,
-    title: `Meta Ads Library — объявление ${id}`, parserVersion: 'advertising-7',
+    title: `Meta Ads Library — объявление ${id}`, parserVersion: 'advertising-8',
     rawHash: id.padStart(64, '0'), normalizedHash: id.padStart(64, '1'), significantHash: id.padStart(64, '2'),
     metadata: { id, advertiserId: '100088242949424', advertiserName: 'Source-declared page', text, transport: 'browser',
       verifiedFilters: { country: 'KZ' }, creativeTextStatus: 'source_text' } };
@@ -137,7 +137,7 @@ test('native semantic caching cannot merge different pages, unverified countries
   const key = (record: NormalizedSourceRecord) => identityCacheKey(record, prepareIdentityInput(record, target, limits), 'luna');
   assert.notEqual(key(first), key({ ...second, metadata: { ...second.metadata, advertiserId: '100099999999999' } }));
   for (const override of [
-    { parserVersion: 'advertising-6' },
+    { parserVersion: 'advertising-7' },
     { url: 'https://foreign.example/ads/library/?id=1549679196454906&country=KZ' },
     { metadata: { ...first.metadata, verifiedFilters: { country: 'US' } } },
     { metadata: { ...first.metadata, transport: 'meta-library-api' } },

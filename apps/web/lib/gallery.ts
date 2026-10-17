@@ -23,10 +23,10 @@ export function demoProjectGallery(project: Pick<ProjectSummary, "id" | "synthet
     total: set.photos.length, page, pageSize, unavailable: false,
   };
 }
-export async function projectGallery(project: Pick<ProjectSummary, "id" | "synthetic" | "dataset">, pageSize = 24): Promise<GalleryPage> {
+export async function projectGallery(project: Pick<ProjectSummary, "id" | "synthetic" | "dataset">, { pageSize = 24, publicOnly = false }: { pageSize?: number; publicOnly?: boolean } = {}): Promise<GalleryPage> {
   const demo = demoProjectGallery(project, 1, pageSize);
   if (demo) return demo;
   if (project.synthetic || project.dataset !== "production") return { items: [], total: 0, page: 1, pageSize, unavailable: false };
-  try { return { ...await listAcceptedProjectImages(project.id, { pageSize }), unavailable: false }; }
+  try { return { ...await listAcceptedProjectImages(project.id, { pageSize, publicOnly }), unavailable: false }; }
   catch { return { items: [], total: 0, page: 1, pageSize, unavailable: true }; }
 }

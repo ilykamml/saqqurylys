@@ -8,6 +8,7 @@ import { Icon, Score, SourceList } from "./document-ui";
 import { groupReportEvidence } from "../lib/report-evidence";
 import { reportSourceFactViews, type ReportSourceFactView } from "../lib/report-source-facts";
 import { reportRiskViews } from "../lib/report-risk";
+import { isStructuredMaterial, mapStructuredMaterialFields } from "../lib/structured-material";
 
 function RiskBreakdown({ report, materials, lang, from }: { report: ReportVersion; materials: Material[]; lang: Language; from?: string }) {
   const factors = reportRiskViews(report, materials, lang, from);
@@ -15,15 +16,27 @@ function RiskBreakdown({ report, materials, lang, from }: { report: ReportVersio
   if (!factors.length) return null;
   return <section className="report-risk">
     <h2>{report.subject.type === "material" ? (lang === "kz" ? "Материал бойынша баллдар" : "Баллы по материалу") : (lang === "kz" ? "Балл негіздемесі" : "Обоснование баллов")}</h2>
-    <div className="summary-grid">{factors.map(factor => <article className="panel" data-risk-code={factor.code} key={factor.code}>
-      <h3>{factor.code} — {factor.title}</h3>
-      {factor.points !== null && <p><strong>{factor.points > 0 ? "+" : ""}{factor.points} {lang === "kz" ? "балл" : "баллов"}</strong></p>}
-      <p>{factor.explanation}</p>
+    <div className="report-risk-list">{factors.map(factor => <article className="report-risk-factor" data-risk-code={factor.code} data-risk-state={factor.state} key={factor.code}>
+      {factor.state === "unknown" ? <div className="report-risk-row">
+        <strong className="report-risk-code">{factor.code}</strong>
+        <span className="report-risk-copy">{factor.title}</span>
+        <span className="report-risk-status">{factor.microReason}</span>
+      </div> : <details>
+        <summary className="report-risk-row">
+          <strong className="report-risk-code">{factor.code}</strong>
+          <span className="report-risk-copy"><span className="report-risk-title">{factor.title}</span><span className="report-risk-reason">{factor.microReason}</span></span>
+          <strong className="report-risk-points">{factor.points !== null && factor.points > 0 ? "+" : ""}{factor.points} {lang === "kz" ? "балл" : "баллов"}</strong>
+        </summary>
+        <div className="report-risk-detail">
+          <p>{factor.explanation}</p>
+          {!!factor.evidence.length && <ul>{factor.evidence.map(source => <li key={source.id}><Link href={source.href}>{source.title}</Link> — {source.publisher}</li>)}</ul>}
+          {!factor.evidence.length && <p className="muted">{lang === "kz" ? "Негіздеме дереккөзі ашық көрсетілім үшін қолжетімсіз" : "Источник основания недоступен для публичного показа"}</p>}
+        </div>
+      </details>}
       {factor.code === "R1" && registryChecks.map((check, index) => {
         const sourceUrl = externalUrl(check.sourceUrl);
-        return <div className="notice registry-review" data-registry-state={check.state} key={index}>
-        <Badge tone="yellow">{lang === "kz" ? "Алдын ала тексеру" : "Предварительная проверка"}</Badge>
-        <p><strong>{lang === "kz" ? "ҚТК Тұрғын үй порталының тексерілген нәтижелерінен табылмады" : "Не найден в проверенной выдаче Жилищного портала КЖК"}</strong></p>
+        return <details className="notice registry-review" data-registry-state={check.state} key={index}>
+        <summary><Badge tone="yellow">{lang === "kz" ? "Алдын ала тексеру" : "Предварительная проверка"}</Badge> <strong>{lang === "kz" ? "ҚТК Тұрғын үй порталының тексерілген нәтижелерінен табылмады" : "Не найден в проверенной выдаче Жилищного портала КЖК"}</strong></summary>
         <p>{lang === "kz" ? "Бұл тек осы тексерудің нәтижесі. Ол құрылыстың заңсыздығын немесе ақша тартуға басқа негіздердің жоқтығын дәлелдемейді және тәуекел балдарын қоспайды." : "Это результат конкретной проверки выдачи. Он не доказывает незаконность строительства или отсутствие других оснований привлечения денег и не начисляет рисковые баллы."}</p>
         <Metadata rows={[
           { label: lang === "kz" ? "Тексерілген күні" : "Проверено", value: date(check.checkedAt, lang) },
@@ -32,9 +45,7 @@ function RiskBreakdown({ report, materials, lang, from }: { report: ReportVersio
         ]} />
         {check.reason && <p>{check.reason}</p>}
         <div className="actions">{sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">{lang === "kz" ? "Тексеру дереккөзі" : "Источник проверки"} ↗</a>}{check.provenance && <Link href={href(`/materials/${encodeURIComponent(check.provenance.materialId)}`, lang, { version: check.provenance.materialVersionId, report: report.id, from })}>{lang === "kz" ? "Сақталған дереккөз нұсқасы" : "Сохранённая версия источника"} →</Link>}</div>
-      </div>; })}
-      {!!factor.evidence.length && <ul>{factor.evidence.map(source => <li key={source.id}><Link href={source.href}>{source.title}</Link> — {source.publisher}</li>)}</ul>}
-      {factor.state !== "unknown" && !factor.evidence.length && <p className="muted">{lang === "kz" ? "Негіздеме дереккөзі ашық көрсетілім үшін қолжетімсіз" : "Источник основания недоступен для публичного показа"}</p>}
+      </details>; })}
     </article>)}</div>
   </section>;
 }
@@ -105,6 +116,9 @@ export async function ReportDocument({ report, materials, lang, from }: { report
   const selectedEvidence = view.findings.flatMap(finding => finding.evidence)[0] ?? evidence.find(item => materials.some(material => material.versions.some(version => report.inputVersionIds.includes(version.sourceVersionId) && version.fragments.some(fragment => fragment.id === item.id))));
   const source = selectedEvidence ? materials.find(material => material.versions.some(version => version.fragments.some(fragment => fragment.id === selectedEvidence.id))) : materials.find(material => material.versions.some(version => report.inputVersionIds.includes(version.sourceVersionId)));
   const sourceVersion = source?.versions.find(version => report.inputVersionIds.includes(version.sourceVersionId) && (!selectedEvidence || version.fragments.some(fragment => fragment.id === selectedEvidence.id)));
+  const sourcePreview = source && sourceVersion && isStructuredMaterial(source, sourceVersion)
+    ? mapStructuredMaterialFields(source, sourceVersion, lang).flatMap(group => group.rows).slice(0, 4)
+    : null;
   const terms = materials.flatMap(material => material.rights === "public" ? material.versions.filter(version => report.inputVersionIds.includes(version.sourceVersionId)).flatMap(version => version.terms.map(term => ({ ...term, material, version }))) : []);
   const movedIds = new Set(view.unknownGroups.flatMap(group => group.findings.map(finding => finding.id)));
   const findings = view.findings.filter(finding => !movedIds.has(finding.id));
@@ -129,6 +143,6 @@ export async function ReportDocument({ report, materials, lang, from }: { report
       <section id="sources"><h2>{lang === "kz" ? "Есеп дереккөздері" : "Источники отчёта"}</h2><SourceList materials={materials} lang={lang} versions={report.inputVersionIds} from={from} />
       </section>
     </div>
-    <aside className="report-aside">{source && <><div className="source-preview"><p className="eyebrow brand-color">{selectedEvidence?.locator ?? label(source.kind, lang)}</p><h3>{selectedEvidence?.title ?? sourceVersion?.title ?? source.title}</h3>{selectedEvidence?.quote && <div className="document-excerpt"><blockquote>{selectedEvidence.quote}</blockquote></div>}{selectedEvidence?.sourceUrl && <p><a href={selectedEvidence.sourceUrl} target="_blank" rel="noreferrer">{selectedEvidence.publisher ?? source.sourceName} ↗</a>{!!selectedEvidence.authors?.length && <small>{selectedEvidence.authors.join(", ")}</small>}</p>}<Link className="button" href={selectedEvidence?.href ?? href(`/materials/${encodeURIComponent(source.id)}`, lang, sourceVersion ? { version: sourceVersion.id, report: report.id, from } : { report: report.id, from })}><Icon name="document" size={16} />{lang === "kz" ? "Дереккөзді ашу" : "Открыть источник"}</Link></div>{sourceVersion && <><h2 style={{ marginTop: 28, fontSize: 28 }}>{lang === "kz" ? "Дереккөз деректемелері" : "Реквизиты источника"}</h2><Metadata rows={[{ label: t.issuedDate, value: sourcedDate(sourceVersion.sourceCreatedAt, lang, false) }, { label: t.publicationDate, value: sourcedDate(sourceVersion.publishedAt, lang, false) }, { label: t.fetchedDate, value: date(sourceVersion.fetchedAt, lang) }]} />{!selectedEvidence?.sourceUrl && externalUrl(source.url) && <p><a href={externalUrl(source.url)!} target="_blank" rel="noreferrer">{source.sourceName || (lang === "kz" ? "Түпнұсқа жарияланым" : "Оригинальная публикация")} ↗</a></p>}</>}</>}</aside>
+    <aside className="report-aside">{source && <><div className="source-preview"><p className="eyebrow brand-color">{selectedEvidence?.locator ?? label(source.kind, lang)}</p><h3>{selectedEvidence?.title ?? sourceVersion?.title ?? source.title}</h3>{sourcePreview !== null ? <div className="document-excerpt">{sourcePreview.length ? <Metadata rows={sourcePreview} /> : <p className="muted">{lang === "kz" ? "Алдын ала қарауға арналған ашық өрістер жоқ. Дереккөз нұсқасын ашыңыз." : "Открытых полей для предпросмотра нет. Откройте версию источника."}</p>}</div> : selectedEvidence?.quote && <div className="document-excerpt"><blockquote>{selectedEvidence.quote}</blockquote></div>}{selectedEvidence?.sourceUrl && <p><a href={selectedEvidence.sourceUrl} target="_blank" rel="noreferrer">{selectedEvidence.publisher ?? source.sourceName} ↗</a>{!!selectedEvidence.authors?.length && <small>{selectedEvidence.authors.join(", ")}</small>}</p>}<Link className="button" href={selectedEvidence?.href ?? href(`/materials/${encodeURIComponent(source.id)}`, lang, sourceVersion ? { version: sourceVersion.id, report: report.id, from } : { report: report.id, from })}><Icon name="document" size={16} />{lang === "kz" ? "Дереккөзді ашу" : "Открыть источник"}</Link></div>{sourceVersion && <><h2 style={{ marginTop: 28, fontSize: 28 }}>{lang === "kz" ? "Дереккөз деректемелері" : "Реквизиты источника"}</h2><Metadata rows={[{ label: t.issuedDate, value: sourcedDate(sourceVersion.sourceCreatedAt, lang, false) }, { label: t.publicationDate, value: sourcedDate(sourceVersion.publishedAt, lang, false) }, { label: t.fetchedDate, value: date(sourceVersion.fetchedAt, lang) }]} />{!selectedEvidence?.sourceUrl && externalUrl(source.url) && <p><a href={externalUrl(source.url)!} target="_blank" rel="noreferrer">{source.sourceName || (lang === "kz" ? "Түпнұсқа жарияланым" : "Оригинальная публикация")} ↗</a></p>}</>}</>}</aside>
   </div>;
 }

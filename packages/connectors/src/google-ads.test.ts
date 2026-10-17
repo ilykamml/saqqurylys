@@ -15,7 +15,7 @@ const lookup = () => ({ "1": { "1": advertiser, "2": creativeId, "4": { "1": "10
   "5": [{ "3": { "2": `<div>${creativeText}<img src="${image}" width="380" height="260"></div>` } }],
   "17": [{ "1": 2398, "5": 20261015 }] } });
 
-function nativeTransport(options: { suggestions?: unknown; creative?: unknown; searchPage?: (payload: Record<string, unknown> | undefined) => unknown;
+function nativeTransport(options: { suggestions?: unknown; suggestionsPage?: (payload: Record<string, unknown> | undefined) => unknown; creative?: unknown; searchPage?: (payload: Record<string, unknown> | undefined) => unknown;
   lookupPage?: (payload: Record<string, unknown> | undefined) => unknown; rootStatus?: 403 | 429; redirect?: string; rpcHtml?: boolean } = {}) {
   const calls: { url: string; options: HttpRequestOptions; payload?: Record<string, unknown> }[] = [];
   const http: HttpClient = { async request(value, request = {}): Promise<HttpResult> {
@@ -26,7 +26,7 @@ function nativeTransport(options: { suggestions?: unknown; creative?: unknown; s
     if (options.rootStatus) return { access: { status: options.rootStatus === 403 ? "forbidden" : "rate_limited", message: `HTTP ${options.rootStatus}`, checkedAt: capturedAt, httpStatus: options.rootStatus } };
     let data: unknown;
     if (url.pathname === "/") data = "<main>Google Ads Transparency</main>";
-    else if (url.pathname.endsWith("SearchSuggestions")) data = options.suggestions ?? { "1": [{ "1": { "1": "Рекламодатель", "2": advertiser, "3": "KZ" } }] };
+    else if (url.pathname.endsWith("SearchSuggestions")) data = options.suggestionsPage?.(payload) ?? options.suggestions ?? { "1": [{ "1": { "1": "Рекламодатель", "2": advertiser, "3": "KZ" } }] };
     else if (url.pathname.endsWith("SearchCreatives")) data = options.searchPage?.(payload) ?? { "1": [{ "1": advertiser, "2": creativeId, "12": "Рекламодатель", ...(payload?.["1"] ? { "14": payload["1"] } : {}) }] };
     else if (url.pathname.endsWith("GetCreativeById")) data = options.creative ?? options.lookupPage?.(payload) ?? lookup();
     else throw new Error(`Unexpected fixed protocol request: ${url.pathname}`);
@@ -147,7 +147,12 @@ test("an exact-sized exhausted advertiser page continues to a different rederive
   const suggestions = { "1": [{ "1": { "1": "Первый", "2": advertiser } }, { "1": { "1": "Второй", "2": secondAdvertiser } }] };
   const { context } = nativeTransport({ suggestions,
     searchPage: payload => {
-      const selected = (payload?.["3"] as { "13": { "1": string[] } })["13"]["1"][0]!;
+      const filters = payload?.["3"];
+      assert.ok(filters && typeof filters === "object" && "13" in filters);
+      const selector = filters["13"];
+      assert.ok(selector && typeof selector === "object" && "1" in selector && Array.isArray(selector["1"]));
+      const selected: unknown = selector["1"][0];
+      assert.equal(typeof selected, "string");
       return { "1": [{ "1": selected, "2": selected === advertiser ? creativeId : secondId }] };
     },
     lookupPage: payload => { const data = lookup(); data["1"]["1"] = String(payload?.["1"]); data["1"]["2"] = String(payload?.["2"]); return data; },
@@ -164,7 +169,9 @@ test("an exact-sized exhausted advertiser page continues to a different rederive
   const normalized = await adapter.normalize(await adapter.fetch(second.records[0]!, context), context);
   assert.equal(normalized.identity?.status, "matched");
   assert.equal(normalized.metadata.advertiserId, secondAdvertiser);
-  assert.equal((normalized.metadata.verifiedFilters as { country: string }).country, "KZ");
+  const filters = normalized.metadata.verifiedFilters;
+  assert.ok(filters && typeof filters === "object" && "country" in filters);
+  assert.equal(filters.country, "KZ");
 });
 
 test("the ten-candidate budget resumes native website candidates instead of losing the tail of combined suggestions", async () => {
@@ -189,6 +196,75 @@ test("the ten-candidate budget resumes native website candidates instead of losi
   assert.equal(normalized.metadata.identityVerification, "candidate");
   assert.deepEqual(context.confirmedDomains, []);
   assert.deepEqual(context.confirmedAdvertiserIds, []);
+});
+
+test("the ten-query budget continues later ordinary target names rather than truncating them permanently", async () => {
+  let queryCount = 0;
+  const { context } = nativeTransport({ suggestionsPage: () => ++queryCount <= 10 ? {} : { "1": [{ "1": { "1": "Рекламодатель", "2": advertiser } }] } });
+  const scopeTarget = { ...target, developerNames: [], projectAliases: Array.from({ length: 10 }, (_, index) => `Имя ${index + 1}`) };
+  const adapter = createAdvertisingAdapter("google-ads");
+  const first = await adapter.discover({ target: scopeTarget, limit: 1 }, context);
+  assert.equal(first.records.length, 0);
+  assert.equal(queryCount, 10);
+  assert.ok(first.nextCursor);
+  assert.equal(first.coverage?.complete, false);
+  const second = await adapter.discover({ target: scopeTarget, limit: 1, cursor: first.nextCursor }, context);
+  assert.equal(queryCount, 11);
+  assert.equal(second.records[0]?.externalId, creativeId);
+  assert.equal(second.nextCursor, undefined);
+});
+
+test("ordinary confirmed website stages retain the next domain when an exhausted domain exactly fills the batch", async () => {
+  const secondId = "CR654322";
+  const { context, calls } = nativeTransport({
+    searchPage: payload => ({ "1": [{ "1": advertiser, "2": payload?.["1"] === "second.example" ? secondId : creativeId, "14": payload?.["1"] }] }),
+    lookupPage: payload => { const data = lookup(); data["1"]["2"] = String(payload?.["2"]); return data; },
+  });
+  context.confirmedDomains = ["first.example", "second.example"];
+  context.settings = { targetDomains: [...context.confirmedDomains] };
+  const adapter = createAdvertisingAdapter("google-ads");
+  const first = await adapter.discover({ target, limit: 1 }, context);
+  assert.equal(first.records[0]?.externalId, creativeId);
+  assert.ok(first.nextCursor);
+  const second = await adapter.discover({ target, limit: 1, cursor: first.nextCursor }, context);
+  assert.equal(second.records[0]?.externalId, secondId);
+  assert.deepEqual(calls.filter(call => call.url.endsWith("SearchCreatives?authuser=0")).map(call => call.payload?.["1"]), ["first.example", "second.example"]);
+  assert.ok(second.nextCursor, "Ordinary project/company name stages still follow the verified websites");
+});
+
+test("a rederived active advertiser keeps its native token when fresh candidate order puts another account first", async () => {
+  const secondAdvertiser = "AR654321";
+  const nextId = "CR654322";
+  const otherId = "CR654323";
+  const suggestions = { "1": [{ "1": { "1": "Первый", "2": advertiser } }, { "1": { "1": "Второй", "2": secondAdvertiser } }] };
+  const { context } = nativeTransport({ suggestions, searchPage: payload => {
+    const filters = payload?.["3"];
+    assert.ok(filters && typeof filters === "object" && "13" in filters);
+    const selector = filters["13"];
+    assert.ok(selector && typeof selector === "object" && "1" in selector && Array.isArray(selector["1"]));
+    const selected: unknown = selector["1"][0];
+    return { "1": [{ "1": selected, "2": selected === advertiser ? payload?.["4"] ? nextId : creativeId : otherId }],
+      ...(selected === advertiser && !payload?.["4"] ? { "2": "native-source-page-two" } : {}) };
+  }, lookupPage: payload => { const data = lookup(); data["1"]["1"] = String(payload?.["1"]); data["1"]["2"] = String(payload?.["2"]); return data; } });
+  const adapter = createAdvertisingAdapter("google-ads");
+  const scopeTarget = { ...target, developerNames: [] };
+  const first = await adapter.discover({ target: scopeTarget, limit: 1 }, context);
+  suggestions["1"].reverse();
+  const second = await adapter.discover({ target: scopeTarget, limit: 1, cursor: first.nextCursor }, context);
+  assert.equal(second.records[0]?.externalId, nextId, "The active source token is not lost to the newly first account");
+  assert.ok(second.nextCursor);
+  const third = await adapter.discover({ target: scopeTarget, limit: 1, cursor: second.nextCursor }, context);
+  assert.equal(third.records[0]?.externalId, otherId);
+  assert.equal(third.nextCursor, undefined);
+});
+
+test("an empty native creative page with a continuation token does not discard the following real card", async () => {
+  const { context } = nativeTransport({ searchPage: payload => payload?.["4"]
+    ? { "1": [{ "1": advertiser, "2": creativeId }] } : { "1": [], "2": "native-next-nonempty-page" } });
+  const adapter = createAdvertisingAdapter("google-ads");
+  const discovery = await adapter.discover({ target: { ...target, developerNames: [] }, limit: 1 }, context);
+  assert.equal(discovery.records[0]?.externalId, creativeId);
+  assert.equal(discovery.nextCursor, undefined);
 });
 
 test("native website suggestions are discovery candidates, not silently confirmed domains or advertisers", async () => {

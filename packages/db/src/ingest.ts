@@ -11,7 +11,7 @@ import { transaction } from './client.js';
 import { recordOfferFactsInState } from './offer-facts.js';
 import { refreshProjectOverdueFacts } from './overdue-facts.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
-import { prepareSourcePublication } from './publication.js';
+import { prepareSourcePublication, quotationPublicationSize } from './publication.js';
 import { applySourceIdentity, sourceIdentityChecksSchema } from './source-links.js';
 import { storeSourceReading, withSourceReadingVersion } from './analysis-input.js';
 import { legalNameKey, selectNamedRegistration } from '../../connectors/src/legal-identity.js';
@@ -22,6 +22,7 @@ import { selectProjectLocations } from './project-location.js';
 import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim, type NamedRegistrationReference } from './named-company-resolution.js';
 import { nativeContactWebsitePresence } from '../../connectors/src/adapters/public-web-links.js';
 import { loadTargetWebPresence } from './web-presence.js';
+import { hasNativeAdvertisementQuotationPurpose, prepareNativeAdvertisementQuotation } from './advertisement-text-publication.js';
 
 export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
@@ -309,6 +310,25 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       const metadata={...normalized.metadata,publicDocument:priorDocument.metadata.publicDocument};
       if(publicDocumentPermission(metadata,normalized.rawHash,contentType,normalized.url))normalized.metadata.publicDocument=structuredClone(metadata.publicDocument);
     }
+    // Only ingestion can grant a selected native creative quotation; adapters and retained metadata cannot.
+    normalized.metadata.nativeAdQuotation=null;
+    const nativeQuotation=prepareNativeAdvertisementQuotation(source,normalized,input.target,input.document);
+    const quotationProject=nativeQuotation&&state.projects.find(item=>item.id===nativeQuotation.projectId);
+    if(nativeQuotation&&quotationProject?.identityStatus==='confirmed'&&!quotationProject.redirectedTo
+      &&state.regions.some(region=>region.id===quotationProject.cityId&&region.publicEnabled)
+      &&state.regions.some(region=>region.id===quotationProject.regionId&&region.publicEnabled)){
+      const publishedQuotations:string[]=[];
+      if(material)for(const published of state.materials){
+        if(published.id!==material.id&&published.originalPublicationId!==material.id)continue;
+        for(const version of published.versions){
+          const copy=version.metadata.nativeCreativeTextProof;
+          if(!copy||typeof copy!=='object'||!('copyTextHash'in copy)||copy.copyTextHash!==nativeQuotation.creativeCopy.copyTextHash)continue;
+          for(const fragment of version.fragments)if(fragment.public&&fragment.locator?.startsWith('public-native-ad-quotation:'))publishedQuotations.push(fragment.text);
+        }
+      }
+      publishedQuotations.push(nativeQuotation.text);
+      if(quotationPublicationSize(normalized.text,publishedQuotations)<=Math.min(1000,Math.floor(normalized.text.length*0.2)))normalized.metadata.nativeAdQuotation=nativeQuotation;
+    }
     const publication=prepareSourcePublication(source,normalized,input.document);
     const publicDisplay=publication!==null;
     const publishedText=publication?.text??normalized.text;
@@ -323,7 +343,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const previousMaterial=material&&material.rights!=='public'&&publication?material:null;
     if(previousMaterial)material=state.materials.find(item=>item.id===`material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0,32)}`);
     const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
-    const publicCopy=publication?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public',
+    const publicCopy=publication&&!hasNativeAdvertisementQuotationPurpose({metadata:normalized.metadata})?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public',
       !publication.textOnly&&normalized.kind==='document'&&normalized.metadata.publicDocument?{documentMaxBytes:raw.length}:undefined):null;
     if(!material){
       material={id:`material-${createHash('sha256').update(previousMaterial?`${recordId}:public`:recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:previousMaterial?.id??null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};

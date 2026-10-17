@@ -13,7 +13,7 @@ export default async function CompanyPage({ params, searchParams }: { params: Pr
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const lang = language(query.lang); const t = dictionary(lang);
   const company = await getCompany(id); if (!company) notFound();
-  const [materials, galleries] = await Promise.all([loadMaterials(company.materialIds, company.report.report?.id), Promise.all(company.projects.map(project => projectGallery(project, 8)))]);
+  const [materials, galleries] = await Promise.all([loadMaterials(company.materialIds, company.report.report?.id), Promise.all(company.projects.map(project => projectGallery(project, { pageSize: 1, publicOnly: true })))]);
   const path = `/companies/${encodeURIComponent(company.id)}`;
   const from = documentReturnLocation(one(query.from), path);
   const catalogueFrom = catalogueOrigin(from ?? "");

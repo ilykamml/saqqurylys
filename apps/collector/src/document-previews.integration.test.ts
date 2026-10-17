@@ -261,6 +261,65 @@ test('public document pages preserve the admitted immutable original, resume act
             assert.equal((await readJob(automaticJob.id))!.attempts,beforeRepeat.attempts);
           } finally { await consumer.close();await connection.quit(); }
         });
+        await t.test('current confirmed native galleries upgrade legacy queued photos without promoting stale, non-gallery or terminal work',async () => {
+          await mutateState(state => {
+            state.sources.find(source => source.id === 'homeportal-detail')!.config.aiUse = true;
+          },{ scope: { sourceIds: ['homeportal-detail'] } });
+          const seed = async (id: string,names: { name: string;placement: 'project_gallery' | 'article' | 'advertisement' }[],publicImagesPermitted = true) => {
+            const url = `https://homeportal.kz/ru/projects/${id}`;
+            const normalized = { ...record('homeportal-detail',id,`${native.text} ${id}`),url,kind: 'project' as const,project: native.project,
+              metadata: { aiUsePermitted: true,publicDisplayPermitted: false,publicImagesPermitted },
+              imageCandidates: names.map(item => ({ url: `https://images.example.org/native-priority/${item.name}.jpg`,placement: item.placement,
+                provenance: { sourceUrl: url,locator: `gallery:${item.name}` } })) };
+            const saved = await ingestSourceRecord({ normalized,projectId: project.projectId!,regionId: 'oskemen' });
+            assert.equal(await enqueueImageCandidates({ normalized,saved }),names.length);
+            const jobs = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id='homeportal-detail' AND payload#>>'{payload,operation}'='image' AND $1=ANY(input_version_ids)",[saved.sourceVersionId])).rows.map(row => row.payload);
+            return { normalized,saved,jobs };
+          };
+          const current = await seed('priority-native',[
+            { name: 'current',placement: 'project_gallery' },{ name: 'news',placement: 'article' },{ name: 'ad',placement: 'advertisement' },
+            { name: 'cancelled',placement: 'project_gallery' },{ name: 'failed',placement: 'project_gallery' },
+          ]);
+          const byName = (name: string) => current.jobs.find(job => job.payload.imageUrl===`https://images.example.org/native-priority/${name}.jpg`)!;
+          const accepted = byName('current');const cancelled = byName('cancelled');const failed = byName('failed');
+          await (await import('../../../packages/db/src/service.js')).cancelJob({ id: 'native-priority-fixture',role: 'admin' },cancelled.id,'Synthetic operator cancellation');
+          await setJobState(failed.id,{ status: 'failed',error: 'Synthetic terminal failure' });
+          const stale = await seed('priority-stale',[{ name: 'stale',placement: 'project_gallery' }]);
+          const updatedText = `${stale.normalized.text} updated`;
+          const updatedHash = createHash('sha256').update(updatedText).digest('hex');
+          await ingestSourceRecord({ normalized: { ...stale.normalized,text: updatedText,rawHash: updatedHash,normalizedHash: updatedHash,significantHash: updatedHash },
+            projectId: project.projectId!,regionId: 'oskemen' });
+          const restricted = await seed('priority-private',[{ name: 'private',placement: 'project_gallery' }],false);
+          const unlinked = await seed('priority-unlinked',[{ name: 'unlinked',placement: 'project_gallery' }]);
+          await mutateState(state => {
+            const material = state.materials.find(material => material.id===unlinked.saved.materialId)!;
+            material.links.forEach(link => { if (link.subject.id===project.projectId) link.confirmed = false; });
+          },{ scope: { materialIds: [unlinked.saved.materialId] } });
+          const controls = await mutateState(state => ({
+            document: createJobInState(state,{ kind: 'fetch',key: 'native-priority-document-control',payload: { operation: 'image',purpose: 'document_preview' } }),
+            interactive: createJobInState(state,{ kind: 'fetch',key: 'native-priority-interactive-control',payload: { operation: 'image',critical: true } }),
+            background: createJobInState(state,{ kind: 'fetch',key: 'native-priority-background-control',payload: { operation: 'image' } }),
+          }),{ forceDatabase: true });
+          const imagesQueue = getQueue('images');
+          await imagesQueue.add(accepted.kind,{ jobId: accepted.id },{ jobId: accepted.id,priority: 100 });
+          assert.equal((await getPool().query('SELECT asset_id,observed_sha256 FROM image_origins WHERE job_id=$1',[accepted.id])).rows[0]!.asset_id,null);
+          await dispatchPendingJobs();
+          const priority = async (id: string) => (await imagesQueue.getJob(id))!.priority;
+          assert.equal(await priority(accepted.id),10,'An actual queued native origin must not need a downloaded public variant before receiving review priority');
+          assert.equal(await priority(controls.document.id),1);assert.equal(await priority(controls.interactive.id),1);
+          for (const job of [byName('news'),byName('ad'),stale.jobs[0]!,restricted.jobs[0]!,unlinked.jobs[0]!,controls.background]) assert.equal(await priority(job.id),100);
+          assert.equal(await imagesQueue.getJob(cancelled.id),undefined);assert.equal(await imagesQueue.getJob(failed.id),undefined);
+          assert.equal((await readJob(cancelled.id))!.status,'cancelled');assert.equal((await readJob(failed.id))!.status,'failed');
+          const ordered = (await imagesQueue.getPrioritized()).map(job => job.id);
+          assert.ok(ordered.indexOf(controls.document.id)<ordered.indexOf(accepted.id));
+          assert.ok(ordered.indexOf(controls.interactive.id)<ordered.indexOf(accepted.id));
+          assert.ok(ordered.indexOf(accepted.id)<ordered.indexOf(controls.background.id));
+          await mutateState(state => {
+            state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false;
+          },{ scope: { sourceIds: ['homeportal-detail'] } });
+          await dispatchPendingJobs();
+          assert.equal(await priority(accepted.id),100,'Current source revocation also removes legacy queued photo priority');
+        });
         assert.equal(noRemote.mock.callCount(),0);
       } finally { noRemote.mock.restore(); }
     } finally {

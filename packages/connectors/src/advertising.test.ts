@@ -542,7 +542,7 @@ test("native creative images change ad versions, while refreshes preserve both i
   const refreshed = await normalizeImage(refreshedUrl);
   const changed = await normalizeImage(refreshedUrl.replace("812132894_", "812132895_"));
   const transformed = await normalizeImage(refreshedUrl.replace("s600x600", "s1200x1200"));
-  assert.equal(first.parserVersion, "advertising-7");
+  assert.equal(first.parserVersion, "advertising-8");
   assert.equal(first.imageCandidates?.length, 1);
   assert.notEqual(first.rawHash, refreshed.rawHash);
   assert.equal(first.significantHash, refreshed.significantHash);
@@ -598,4 +598,23 @@ test("Meta continuation uses native IDs across reordered fresh captures and pres
   assert.equal(second.coverage?.complete, false);
   const changed = await adapter.discover({ query: "Другая цель", limit: 25, cursor: first.nextCursor }, context);
   assert.equal(changed.records.length, 25, "A different source query starts its own card set");
+});
+
+test("Meta continuation rechecks the actual country instead of treating a prior capture cursor as KZ proof", async () => {
+  const ads = ["123456", "123457"].map(id => ({ ...advertisement("meta-ads"), id,
+    url: `https://www.facebook.com/ads/library/?id=${id}`, provenance: { sourceUrl: "https://www.facebook.com/ads/library/?country=KZ&q=Сынақ", locator: `html:library-id:${id}` } }));
+  let country = "KZ";
+  const context = permittedContext("meta-ads");
+  context.browser = { securityPolicy: "public-network-only", async capture(input) {
+    return { finalUrl: input.url, html: "<main>Current source response</main>", capturedAt, records: ads, verifiedFilters: { country },
+      access: { status: "available", message: "Native source response", checkedAt: capturedAt, httpStatus: 200 } };
+  } };
+  const adapter = createAdvertisingAdapter("meta-ads");
+  const first = await adapter.discover({ query: "Сынақ", limit: 1 }, context);
+  assert.ok(first.nextCursor);
+  country = "US";
+  const rejected = await adapter.discover({ query: "Сынақ", limit: 1, cursor: first.nextCursor }, context);
+  assert.equal(rejected.access.status, "needs_user_action");
+  assert.deepEqual(rejected.records, []);
+  assert.equal(rejected.nextCursor, undefined);
 });

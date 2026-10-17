@@ -71,7 +71,7 @@ export function identityCacheKey(normalized: NormalizedSourceRecord, input: Iden
   const filters = metadata.verifiedFilters;
   const account = metadata.advertiserId;
   let native = false;
-  if (normalized.kind === 'advertisement' && normalized.parserVersion === 'advertising-7' && metadata.text === normalized.text
+  if (normalized.kind === 'advertisement' && normalized.parserVersion === 'advertising-8' && metadata.text === normalized.text
     && (metadata.creativeTextStatus === 'source_text' || metadata.creativeTextStatus === 'frame_dom_text' || metadata.creativeTextStatus === 'ocr_frame_text' || metadata.creativeTextStatus === 'preview_payload_text')
     && normalized.title === `${normalized.sourceId === 'meta-ads' ? 'Meta Ads Library' : 'Google Ads Transparency'} — объявление ${normalized.externalId}`
     && filters && typeof filters === 'object' && !Array.isArray(filters) && 'country' in filters && filters.country === 'KZ'

@@ -1,10 +1,10 @@
 import { projectSearchName } from "./entity-match.js";
 import type { Provenance, SourceTarget } from "./types.js";
 
-/** Exact target-relevant source quotations use the existing attributed news policy, never index snippets. */
-export function publicAttributedQuotation(input: { text: string; target: SourceTarget; sourceUrl: string; title: string; authors: string[]; evidence?: Provenance[] }): Record<string, unknown> | undefined {
+/** Exact target-relevant quotations; callers retain their separate author or publisher admission policy. */
+export function publicAttributedQuotation(input: { text: string; target: SourceTarget; sourceUrl: string; title: string; authors: string[]; publisher?: string; evidence?: Provenance[] }): Record<string, unknown> | undefined {
   const { text: value, target, sourceUrl, title, authors } = input;
-  if (!authors.length) return undefined;
+  if (!authors.length && !input.publisher?.trim()) return undefined;
   const budget = Math.min(1_000, Math.floor(value.length * 0.2));
   let segments: { segment: string; index: number }[] = [...new Intl.Segmenter("ru", { granularity: "sentence" }).segment(value)];
   if (input.evidence) {
@@ -58,6 +58,6 @@ export function publicAttributedQuotation(input: { text: string; target: SourceT
   if (!quotations.length) return undefined;
   return { text: quotations.map((entry) => entry.text).join("\n\n"), kind: "quotation",
     basis: "Informational quotation with author/source attribution, Kazakhstan Copyright Law Article 19(1): https://adilet.zan.kz/rus/docs/Z960000006_",
-    sourceUrl, title, authors,
+    sourceUrl, title, authors, ...(input.publisher?.trim() ? { publisher: input.publisher.trim() } : {}),
     provenance: quotations.map((entry) => ({ sourceUrl, locator: `text:offset:${entry.start}-${entry.end}`, quote: entry.text })) };
 }

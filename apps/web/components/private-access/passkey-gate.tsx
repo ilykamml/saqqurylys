@@ -139,7 +139,7 @@ export function PasskeyGate({ mode, configured, next = "/", lang: initialLang = 
         {mode === "invite" && <a className={styles.existing} href={`/login?lang=${lang}`}>{t.existing}</a>}
       </section>
     </div>
-    <nav className={styles.gateLanguages} aria-label="Тіл / Язык"><button type="button" lang="kk" aria-current={lang === "kz"} disabled={busy} onClick={() => changeLanguage("kz")}>Қаз</button><button type="button" lang="ru" aria-current={lang === "ru"} disabled={busy} onClick={() => changeLanguage("ru")}>Рус</button></nav>
+    <nav className={styles.gateLanguages} aria-label="Тіл, язык"><button type="button" lang="kk" aria-current={lang === "kz"} disabled={busy} onClick={() => changeLanguage("kz")}>Қаз</button><button type="button" lang="ru" aria-current={lang === "ru"} disabled={busy} onClick={() => changeLanguage("ru")}>Рус</button></nav>
     <noscript><p className={styles.error}>Для входа с ключом доступа включите JavaScript в браузере.</p></noscript>
   </main>;
 }

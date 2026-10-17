@@ -31,6 +31,9 @@ function application(status = "Включен в РНУ", bin = BIN, personal = 
   return `<h2>Просмотр заявки на включение в реестр недобросовестных</h2><h3 class="application-number">Заявка №289157</h3><h3 class="application-number">Статус ${status}</h3><div class="panel-body">${values.map(([label, value]) => `<div class="row"><div class="col-sm-4">${label}</div><div class="col-sm-8">${value}</div></div>`).join("")}</div>`;
 }
 const applicationRecord = { externalId: "1-289157", url: "https://procurement.gov.kz/ru/registry/show_application/1/289157", kind: "official_notice" as const, data: { bin: BIN, target: TARGET } };
+function rnuListing(bin: string, ids: number[]): string {
+  return `<table><tbody>${ids.map(id => `<tr><td>1-${id}</td><td></td><td></td><td><a href="/ru/registry/show_application/1/${id}">Synthetic supplier decision</a></td><td>${bin}</td></tr>`).join("")}</tbody></table>`;
+}
 
 const ENFORCEMENT_BIN = "150240031016";
 const ENFORCEMENT_TARGET: SourceTarget = { companyId: "alpha-bet-internal", bins: [ENFORCEMENT_BIN], companies: [
@@ -140,6 +143,67 @@ test("RNU explicit zero result differs from CAPTCHA, login and an unrecognized h
     assert.equal(result.access.status, status);
     assert.equal(result.records.length, 0);
   }
+});
+
+test("RNU pagination resumes every decision and every proven BIN beyond the five-item limit", async () => {
+  const bins = [BIN, OTHER_BIN, ENFORCEMENT_BIN, "240540037530", "050540001004", "240640025697"];
+  const rows = new Map(bins.map((bin, index) => [bin, index === 0 ? Array.from({ length: 7 }, (_, row) => 700000 + row) : index === 5 ? [800000, 800001] : []]));
+  const queried: string[] = [];
+  let requests = 0;
+  const http: HttpClient = { async request(raw) {
+    requests++;
+    const url = new URL(raw);
+    if (url.pathname === "/ru/registry/rnu") {
+      const bin = url.searchParams.get("filter[biin]") ?? "";
+      const ids = rows.get(bin);assert.ok(ids);queried.push(bin);
+      return response(raw, `<input name="filter[biin]" value="${bin}">${ids.length ? `<a href="/ru/registry/rnu/1/${bin}">Decisions</a>` : "<p>Показано c 1 по 0 из 0 записей</p>"}`);
+    }
+    const bin = url.pathname.split("/").at(-1)!;
+    const ids = rows.get(bin);assert.ok(ids);
+    return response(raw, rnuListing(bin, ids));
+  } };
+  const found: string[] = [];
+  let cursor: string | undefined;
+  for (let call = 0; call < 3; call++) {
+    const before = requests;
+    const result = await procurementRnuAdapter.discover({ target: { ...TARGET, bins }, limit: 5, cursor }, { http });
+    assert.equal(result.access.status, "available");
+    assert.equal(result.records.length, call === 0 ? 5 : 2);
+    assert.ok(requests - before <= 10, "A continuation must retain the bounded five-BIN request batch");
+    assert.equal(result.coverage.complete, false);
+    found.push(...result.records.map(record => record.externalId));
+    assert.deepEqual(result.records.map(record => record.data?.bin), Array(result.records.length).fill(call === 2 ? bins[5] : BIN));
+    cursor = result.nextCursor;assert.equal(Boolean(cursor), call < 2);
+  }
+  assert.deepEqual(found, [...Array.from({ length: 7 }, (_, row) => `1-${700000 + row}`), "1-800000", "1-800001"]);
+  assert.equal(new Set(found).size, 9);
+  assert.deepEqual([...new Set(queried)], bins);
+});
+
+test("RNU continuation rejects another BIN scope and preserves its offset through denied access", async () => {
+  let requests = 0;
+  let denied = false;
+  const http: HttpClient = { async request(raw) {
+    requests++;
+    const url = new URL(raw);
+    if (url.pathname === "/ru/registry/rnu") return response(raw, `<input name="filter[biin]" value="${BIN}"><a href="/ru/registry/rnu/1/${BIN}">Decisions</a>`);
+    return response(raw, denied ? '<form><div class="g-recaptcha"></div></form>' : rnuListing(BIN, [900000, 900001, 900002, 900003]));
+  } };
+  const first = await procurementRnuAdapter.discover({ externalIds: { bin: BIN }, limit: 2 }, { http });
+  assert.deepEqual(first.records.map(record => record.externalId), ["1-900000", "1-900001"]);assert.ok(first.nextCursor);
+  const before = requests;
+  for (const cursor of [first.nextCursor, "malformed!"]) {
+    const invalid = await procurementRnuAdapter.discover({ externalIds: { bin: OTHER_BIN }, limit: 2, cursor }, { http });
+    assert.equal(invalid.access.status, "needs_configuration");assert.equal(invalid.records.length, 0);
+  }
+  assert.equal(requests, before, "A cursor for another BIN must not fetch or expose its records");
+  denied = true;
+  const blocked = await procurementRnuAdapter.discover({ externalIds: { bin: BIN }, limit: 2, cursor: first.nextCursor }, { http });
+  assert.equal(blocked.access.status, "needs_user_action");assert.equal(blocked.records.length, 0);assert.equal(blocked.nextCursor, first.nextCursor);
+  denied = false;
+  const resumed = await procurementRnuAdapter.discover({ externalIds: { bin: BIN }, limit: 2, cursor: blocked.nextCursor }, { http });
+  assert.equal(resumed.access.status, "available");assert.equal(resumed.nextCursor, undefined);
+  assert.deepEqual(resumed.records.map(record => record.externalId), ["1-900002", "1-900003"]);
 });
 
 test("enforcement distinguishes Mercury's explicit scoped zero from denied access and malformed emptiness", async () => {
