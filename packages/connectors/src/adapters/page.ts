@@ -9,9 +9,9 @@ import { DOCUMENT_CAPTURE_TIMEOUT_MS, googleDriveDownloadUrl, isPdfDocument, MAX
 import { capturePublicDocumentPermission } from "../public-documents.js";
 import { extractHtmlImageCandidates } from "../image-candidates.js";
 import { extractProgressMeasurements, type ProgressMeasurementCandidate } from "../progress-facts.js";
-import { extractNamedProjectParticipants } from "./project-page-facts.js";
-import { capturedDocument, isDocumentFileLink, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks } from "./public-web-links.js";
-import type { AdapterCapabilities, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, MaterialKind, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceRecord } from "../types.js";
+import { extractNamedProjectParticipants, isDedicatedProjectPage } from "./project-page-facts.js";
+import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks } from "./public-web-links.js";
+import type { AdapterCapabilities, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, MaterialKind, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceRecord, SourceTarget } from "../types.js";
 
 const DOCUMENT_TYPES = ["text/html", "application/xhtml+xml", "application/pdf", "text/plain", "text/markdown"];
 const DOWNLOAD_TYPES = PUBLIC_WEB_DOCUMENT_TYPES;
@@ -61,6 +61,44 @@ function pageDocumentLinks(html: string, sourceUrl: string): { url: string; text
     } catch { /* Malformed embedded references are not documents. */ }
   });
   return links;
+}
+
+/** Crawl relevance is a candidate gate, never a promotion to confirmed identity. */
+function pageTargetContext(text: string, target: SourceTarget, sourceUrl: string): boolean {
+  const identity = matchSourceTarget(text, target, sourceUrl, "publication");
+  if (identity.status === "unrelated") return false;
+  if (identity.evidence.length) return true;
+  return (target.cadastralNumbers ?? []).some(number => {
+    const escaped = number.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").test(text);
+  });
+}
+
+/** Shared indexes need link-local evidence; opaque attachments inherit only a dedicated project page. */
+function relevantPageLinks(document: FetchedDocument, target: SourceTarget | undefined): (link: { url: string; text: string }) => boolean {
+  if (!target || !document.contentType.includes("html")) return link => !isServiceNavigationLink(link.url, link.text);
+  const html = decodeText(document.body);
+  const $ = load(html);
+  const dedicated = isDedicatedProjectPage({ html, sourceUrl: document.url, target,
+    identity: matchSourceTarget(extractHtml(html, document.url).text, target, document.url, "publication") });
+  const local = new Map<string, string[]>();
+  $("a[href],object[data],embed[src],iframe[src],link[type][href]").each((_index, node) => {
+    const element = $(node);
+    const raw = element.attr("href") ?? element.attr("data") ?? element.attr("src");
+    if (!raw) return;
+    try {
+      const url = canonicalUrl(new URL(raw, document.url).toString());
+      // Do not climb to a directory/body whose other entries happen to name the target.
+      const block = element.closest("p,li,tr,article,section,div");
+      const text = normalizeText(block.text());
+      if (text.length <= 1_200 && !element.parents("nav,header,footer,aside").length) {
+        local.set(url, [...(local.get(url) ?? []), text]);
+      }
+    } catch { /* Only observed, valid references can supply context. */ }
+  });
+  return link => !isServiceNavigationLink(link.url, link.text) && (dedicated ||
+    pageTargetContext(link.text, target, document.url) ||
+    (local.get(canonicalUrl(link.url)) ?? []).some(text => pageTargetContext(text, target, document.url)));
 }
 
 async function acquirePage(url: string, domains: string[], context?: ConnectorContext, documentCapture = false): Promise<Omit<FetchResult, "record">> {
@@ -152,6 +190,7 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
   const coverage = sourceCoverage("Настроенные HTML/JavaScript-страницы, найденные тематические страницы и PDF в пределах явно разрешенных доменов; не весь сайт или реестр.", [
     "Принадлежность домена компании проверяется отдельно; настройка домена не подтверждает связь с проектом.",
     "Пустой HTML, нераспознанный JavaScript и недоступное вложение не доказывают отсутствие материала.",
+    "При целевом обходе общий каталог отдаёт только ссылки с локальным контекстом проекта, компании или идентификатора; непрозрачные вложения наследуют контекст только отдельной страницы проекта. Неполный охват не означает отсутствия разрешения.",
   ]);
   const adapter: SourceAdapter = {
     id: options.id, name: options.name,
@@ -178,6 +217,7 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
           if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, coverage);
           const document = result.document;
           const id = canonicalUrl(googleDriveDownloadUrl(seed) ? seed : document.url);
+          const relevant = relevantPageLinks(document, input.target);
           const html = document.contentType.includes("html") ? extractHtml(decodeText(document.body), document.url) : undefined;
           const reviewed = await reviewedPageLinks({ document, target: input.target, context,
             identity: input.target && html ? matchSourceTarget(html.text, input.target, document.url, "publication") : undefined });
@@ -185,13 +225,14 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
             ...reviewed.links.filter(link => link.kind === "document")];
           const documentUrls = new Set(documentLinks.map((link) => link.url));
           html?.links.push(...documentLinks);
-          if (!seen.has(id) && (!html || html.text.trim() || embeddedPageFields(document).fields.length)) {
+          if (!seen.has(id) && (!html || (html.text.trim() || embeddedPageFields(document).fields.length) &&
+            (!input.target || pageTargetContext(html.text, input.target, document.url)))) {
             seen.add(id);
             records.push({ externalId: id, url: googleDriveDownloadUrl(seed) ? document.requestedUrl : document.url, kind: capturedDocument(document) ? "document" : document.contentType.includes("html") && kind === "document" ? "project" : kind,
               title: html?.title, document, data: { target: input.target, ...(reviewed.review ? { pageReview: reviewed.review } : {}) } });
           }
           const followPages = context?.settings?.followPageLinks !== false && kind === "news";
-          const links = (html?.links ?? []).filter((link) => documentUrls.has(link.url) || followPages && /\/(?:news|novosti|press|project|projects|akcii|akcii_view|residential|complex|zhk)(?:[/?#]|$)/i.test(new URL(link.url).pathname))
+          const links = (html?.links ?? []).filter((link) => relevant(link) && (documentUrls.has(link.url) || followPages && /\/(?:news|novosti|press|project|projects|akcii|akcii_view|residential|complex|zhk)(?:[/?#]|$)/i.test(new URL(link.url).pathname)))
             .sort((a, b) => Number(!documentUrls.has(a.url)) - Number(!documentUrls.has(b.url)) ||
               Number(!/\/(?:news|novosti|press)\//i.test(a.url)) - Number(!/\/(?:news|novosti|press)\//i.test(b.url)));
           for (const link of links) {
@@ -206,6 +247,7 @@ export function createPageAdapter(options: PageAdapterOptions): SourceAdapter {
             } catch { /* Every linked host, including document storage, needs an exact configured domain. */ }
           }
         }
+        if (!records.length && input.target) return failedDiscovery(sourceAccess("no_coverage", "На прочитанных страницах не найдены материалы с контекстом цели. Охват неполный; отсутствие разрешений или иных документов не установлено."), coverage);
         if (!records.length) return failedDiscovery(sourceAccess("needs_configuration", "Страница содержит только вложения вне разрешенных domains; нужен точный публичный узел документа. Отсутствие материалов не установлено."), coverage);
         const limit = Math.min(100, Math.max(1, input.limit ?? 25));
         return { access: sourceAccess("available", "Прочитаны исходные страницы; найдены доступные для последующей загрузки ссылки."), records: records.slice(offset, offset + limit), coverage,

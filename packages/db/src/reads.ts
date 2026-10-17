@@ -40,11 +40,11 @@ export async function readJob(id:string):Promise<DurableJob|null>{
   const result=await getPool().query<{payload:DurableJob}>('SELECT payload FROM jobs WHERE id=$1 AND dataset=$2',[id,'production']);
   return result.rows[0]?.payload||null;
 }
-export async function readCatalog(filters:CatalogFilters,admin=false):Promise<CatalogResult>{
+export async function readCatalog(filters:CatalogFilters,admin=false,includeDrafts=false):Promise<CatalogResult>{
   const page=Math.max(1,Math.min(100000,Math.trunc(Number(filters.page)||1)));const pageSize=Math.max(1,Math.min(100,Math.trunc(Number(filters.pageSize)||20)));
   const values:unknown[]=['production'];const clauses=['p.dataset=$1'];
   const parameter=(value:unknown):string=>{values.push(value);return `$${values.length}`;};
-  if(!admin){clauses.push("p.identity_status='confirmed'","p.redirected_to IS NULL","EXISTS(SELECT 1 FROM regions r WHERE (r.id=p.region_id OR r.id=p.city_id) AND r.public_enabled)","NOT EXISTS(SELECT 1 FROM regions r WHERE (r.id=p.region_id OR r.id=p.city_id) AND NOT r.public_enabled)");if(!filters.includeHistory)clauses.push("p.stage NOT IN ('commissioned','cancelled')");}
+  if(!admin){clauses.push(includeDrafts ? "p.identity_status IN ('confirmed','needs_review')" : "p.identity_status='confirmed'","p.redirected_to IS NULL","EXISTS(SELECT 1 FROM regions r WHERE (r.id=p.region_id OR r.id=p.city_id) AND r.public_enabled)","NOT EXISTS(SELECT 1 FROM regions r WHERE (r.id=p.region_id OR r.id=p.city_id) AND NOT r.public_enabled)");if(!filters.includeHistory)clauses.push("p.stage NOT IN ('commissioned','cancelled')");}
   if(filters.q?.trim()){const query=parameter(`%${filters.q.trim().replace(/[\\%_]/g,'\\$&')}%`);clauses.push(`(p.name ILIKE ${query} OR p.address ILIKE ${query} OR array_to_string(p.former_names,' ') ILIKE ${query} OR p.payload->>'companyName' ILIKE ${query} OR EXISTS(SELECT 1 FROM participations pa JOIN legal_entities le ON le.id=pa.legal_entity_id WHERE pa.project_id=p.id AND (le.official_name ILIKE ${query} OR le.bin ILIKE ${query})))`);}
   const region=filters.regionId||filters.region;if(region){const id=parameter(region);clauses.push(`(p.region_id=${id} OR p.city_id=${id})`);}
   if(filters.cityId)clauses.push(`p.city_id=${parameter(filters.cityId)}`);
@@ -60,7 +60,7 @@ export async function readCatalog(filters:CatalogFilters,admin=false):Promise<Ca
   const rows=await getPool().query<{payload:Project}>(`SELECT p.payload FROM projects p WHERE ${where} ORDER BY ${order} LIMIT ${parameter(pageSize)} OFFSET ${parameter((page-1)*pageSize)}`,values);
   const locations=await selectProjectLocations(rows.rows.map(row=>row.payload));
   for(const row of rows.rows)row.payload.point=locations.get(row.payload.id)!.point;
-  const items=rows.rows.map(({payload:p})=>{const {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset}=p;return {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset};});
+  const items=rows.rows.map(({payload:p})=>{const {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset,identityStatus}=p;return {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset,identityStatus};});
   return {items,total:Number(count.rows[0]!.total),page,pageSize,mode:'production'};
 }
 

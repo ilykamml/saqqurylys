@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { z } from "zod";
 import { useEffect, useRef, useState } from "react";
 import type { SubmitEvent } from "react";
 import type { ResearchRequestDetail, ResearchRequestSummary, ResearchRequestStatus } from "../../../packages/db/src/research-requests";
@@ -14,6 +16,7 @@ const pendingSources: Record<string, true> = { queued: true, waiting: true, coll
 
 export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId }: { csrf: string; initial: ResearchRequestSummary[]; cities: { id: string; name: string }[]; lang: Language; initialRequestId?: string }) {
   const t = dictionary(lang);
+  const router = useRouter();
   const [requests, setRequests] = useState(initial);
   const [selectedId, setSelectedId] = useState(initialRequestId || initial[0]?.id || "");
   const [detail, setDetail] = useState<ResearchRequestDetail | null>(null);
@@ -59,10 +62,12 @@ export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId }
     setSubmitting(true); setError(""); setAccepted(false);
     try {
       const response = await fetch("/api/admin/research", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: String(form.get("name") ?? "").trim(), website: String(form.get("website") ?? "").trim() || undefined, cityId: String(form.get("cityId") ?? "") || undefined, knownFacts: String(form.get("knownFacts") ?? "").trim() || undefined, csrf }), signal: controller.signal });
-      const body = await response.json() as { id?: string; statusUrl?: string; error?: string };
-      if (!response.ok || !body.id) throw new Error(response.status === 401 ? "Сессия истекла. Войдите снова." : response.status === 403 ? "Нет доступа. Обновите страницу и войдите снова." : body.error ?? "Не удалось сохранить поручение");
+      const parsed = z.object({ id: z.string().optional(), projectUrl: z.string().regex(/^\/projects\/[^/?#]+$/u).optional(), error: z.string().optional() }).safeParse(await response.json());
+      if (!parsed.success) throw new Error("Не удалось прочитать подтверждение заявки.");
+      const body = parsed.data;
+      if (!response.ok || !body.id || !body.projectUrl) throw new Error(response.status === 401 ? "Сессия истекла. Войдите снова." : response.status === 403 ? "Нет доступа. Обновите страницу и войдите снова." : body.error ?? "Не удалось сохранить поручение");
       setAccepted(true); setSelectedId(body.id);
-      const address = new URL(window.location.href); address.searchParams.set("request", body.id); window.history.replaceState(null, "", address);
+      router.push(href(body.projectUrl, lang, { tab: "documents" }));
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Не удалось сохранить поручение");
     } finally { if (postController.current === controller) { postController.current = null; setSubmitting(false); } }
@@ -81,7 +86,7 @@ export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId }
         {selected.analysisRequested === false && <p className="muted">{lang === "kz" ? "Материалдар жиналуда. Есеп дайындау өшірілген." : "Режим сбора материалов. Подготовка отчётов отключена."}</p>}
         {!!selected.sources.length && <><p className="eyebrow" style={{ marginTop: 24 }}>{lang === "kz" ? "Дереккөздер" : "Источники"}: {completedSources} {lang === "kz" ? "ішінен" : "из"} {selected.sources.length}</p><div className="agent-progress-track" role="progressbar" aria-label={lang === "kz" ? "Дереккөздерді тексеру" : "Проверка источников"} aria-valuemin={0} aria-valuemax={selected.sources.length} aria-valuenow={completedSources}><span style={{ transform: `scaleX(${completedSources / selected.sources.length})` }} /></div><ul className="research-sources">{selected.sources.map(source => <li key={source.id}><div><strong>{source.name}</strong><span>{sourceLabels[source.status] ?? source.status}{source.count > 0 ? ` — ${source.count}` : ""}</span></div>{source.error && <details><summary>{t.details}</summary><p>{source.error}</p></details>}</li>)}</ul></>}
         {selected.error && <p className="notice error">{selected.error}</p>}
-        {!!selected.materials.length && <section style={{ marginTop: 36 }}><h3>{lang === "kz" ? "Табылған материалдар" : "Найденные материалы"} <small>{selected.materialCount}</small></h3>{selected.materials.map(material => <article className="research-material" key={material.id} data-reveal><Link className="source-row" href={href(`/materials/${encodeURIComponent(material.id)}`, lang)}><Icon name="document" /><div><strong>{material.title}</strong><small>{material.sourceName} — {date(material.observedAt, lang)}</small></div><Icon name="arrow" size={16} /></Link>{material.association === "candidate" && <p className="eyebrow">{lang === "kz" ? "Үміткер" : "Кандидат"}</p>}{material.readingStatus && <p className="muted">{lang === "kz" ? "Луна талдауы" : "Разбор Луной"}: {material.readingStatus === "reviewed" ? (lang === "kz" ? "аяқталды" : "завершён") : material.readingStatus === "partial" ? (lang === "kz" ? "ішінара" : "частичный") : (lang === "kz" ? "аяқталмады" : "не завершён")}</p>}{material.excerpt && <blockquote>{material.excerpt}</blockquote>}{material.url && <a href={material.url} target="_blank" rel="noreferrer">{t.original} ↗</a>}</article>)}</section>}
+        {!!selected.materials.length && <section style={{ marginTop: 36 }}><h3>{lang === "kz" ? "Табылған материалдар" : "Найденные материалы"} <small>{selected.materialCount}</small></h3>{selected.materials.map(material => <article className="research-material" key={material.id} data-reveal><Link className="source-row" href={href(`/materials/${encodeURIComponent(material.id)}`, lang)}><Icon name="document" /><div><strong>{material.title}</strong><small>{material.sourceName} — {date(material.observedAt, lang)}</small></div><Icon name="arrow" size={16} /></Link>{material.association === "candidate" && <p className="eyebrow">{lang === "kz" ? "Үміткер" : "Кандидат"}</p>}{material.readingStatus && <p className="muted">{lang === "kz" ? "Қысқаша сипаттама" : "Краткое описание"}: {material.readingStatus === "reviewed" ? (lang === "kz" ? "дайын" : "готово") : material.readingStatus === "partial" ? (lang === "kz" ? "толық емес" : "неполное") : (lang === "kz" ? "қолжетімсіз" : "недоступно")}</p>}{material.excerpt && <blockquote>{material.excerpt}</blockquote>}{material.url && <a href={material.url} target="_blank" rel="noreferrer">{t.original} ↗</a>}</article>)}</section>}
       </>}</section>}
     </section>
   </div>;

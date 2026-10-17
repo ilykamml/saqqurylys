@@ -11,18 +11,19 @@ import { readPriorityNativeAdPreviewJobs, readPriorityNativeGalleryJobs } from '
 export const COLLECTOR_QUEUE = 'saq-collector';
 export const ANALYSIS_QUEUE = 'saq-analysis';
 export const IMAGES_QUEUE = 'images';
+export const MATERIAL_READINGS_QUEUE = 'saq-material-readings';
 let connection: Redis | undefined;
-const queues: Partial<Record<'collector' | 'analysis' | 'images', Queue>> = {};
+const queues: Partial<Record<'collector' | 'analysis' | 'images' | 'readings', Queue>> = {};
 let dispatching: Promise<{ dispatched: number; waiting: number }> | undefined;
 let closing: Promise<void> | undefined;
 
-export function getQueue(kind: 'collector' | 'analysis' | 'images'): Queue {
+export function getQueue(kind: 'collector' | 'analysis' | 'images' | 'readings'): Queue {
   if (closing) throw new Error('Очереди останавливаются');
   // An eager connection lets BullMQ wait through reconnects instead of caching a rejected first connect() promise.
   connection ??= new Redis(requireRedisUrl(), { maxRetriesPerRequest: null, retryStrategy: times => Math.min(times * 200, 3000) });
   const existing = queues[kind];
   if (existing) return existing;
-  const queue = new Queue(kind === 'analysis' ? ANALYSIS_QUEUE : kind === 'images' ? IMAGES_QUEUE : COLLECTOR_QUEUE, { connection });
+  const queue = new Queue(kind === 'analysis' ? ANALYSIS_QUEUE : kind === 'images' ? IMAGES_QUEUE : kind === 'readings' ? MATERIAL_READINGS_QUEUE : COLLECTOR_QUEUE, { connection });
   queue.on('error', error => console.error(JSON.stringify({ event: 'queue_connection_error', queue: kind, message: error.message })));
   queues[kind] = queue;
   return queue;
@@ -78,7 +79,7 @@ const priorityReady = new Map<string, Promise<void>>();
 
 /** Existing FIFO work must not outrank interactive research just because BullMQ defaults to priority zero. */
 async function initializeQueuePriorities(): Promise<void> {
-  for (const kind of ['collector', 'analysis'] as const) {
+  for (const kind of ['collector', 'analysis', 'readings'] as const) {
     if (!priorityReady.has(kind)) {
       const queue = getQueue(kind);
       const ready = (async () => {
@@ -92,8 +93,11 @@ async function initializeQueuePriorities(): Promise<void> {
   }
 }
 
-export function dispatchPendingJobs(): Promise<{ dispatched: number; waiting: number }> {
+export async function dispatchPendingJobs(): Promise<{ dispatched: number; waiting: number }> {
   if (closing) return Promise.reject(new Error('Очереди останавливаются'));
+  // A caller may have just committed work after the active dispatch took its SQL snapshot.
+  if (dispatching) await dispatching;
+  if (closing) throw new Error('Очереди останавливаются');
   if (!dispatching) {
     dispatching = dispatchJobs();
     const finished = () => { dispatching = undefined; };
@@ -111,6 +115,7 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
       EXISTS(SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id
         WHERE dependency.status IS DISTINCT FROM 'completed') AS blocked,
       CASE WHEN j.kind='fetch' AND j.payload#>>'{payload,operation}'='image' AND j.payload#>>'{payload,purpose}'='document_preview' THEN 1
+        WHEN j.kind='extract' AND j.payload#>>'{payload,purpose}'='material_semantics' THEN 1
         WHEN j.payload#>'{payload,critical}'='true'::jsonb THEN CASE WHEN j.payload#>>'{payload,operation}'='research-source' THEN
           CASE WHEN j.payload->>'sourceId' IN ('homeportal-search','public-web-search') THEN 1
             WHEN j.payload#>'{payload,fast}'='true'::jsonb THEN 2 ELSE 5 END ELSE 1 END
@@ -123,7 +128,7 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
   for (const row of pending.rows) {
     const job=row.payload;
     if(row.blocked){waiting++;continue;}
-    const queue = getQueue(job.kind === 'analysis' ? 'analysis' : job.payload.operation === 'image' ? 'images' : 'collector');
+    const queue = getQueue(job.kind === 'analysis' ? 'analysis' : job.payload.operation === 'image' ? 'images' : job.kind === 'extract' && job.payload.purpose === 'material_semantics' ? 'readings' : 'collector');
     const data = job.kind === 'analysis' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: job.payload.rulesVersion || getConfig().analysisRulesVersion, analysisVersion: job.payload.analysisVersion || getConfig().analysisVersion } : { jobId: job.id };
     const priority = row.priority;
     const existing = await queue.getJob(job.id);
@@ -177,6 +182,7 @@ export async function closeQueues(): Promise<void> {
     delete queues.collector;
     delete queues.analysis;
     delete queues.images;
+    delete queues.readings;
     // QUIT can wait forever in ioredis's offline queue. SQL owns pending work, so disconnect it on shutdown.
     current?.disconnect();
     const results = await Promise.allSettled(currentQueues.map(queue => queue.close()));

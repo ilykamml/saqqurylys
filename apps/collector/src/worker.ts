@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { DelayedError, Worker } from 'bullmq';
+import { DelayedError, Worker, type Processor } from 'bullmq';
 import Redis from 'ioredis';
 import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
 import { getAdapter } from '../../../packages/connectors/src/index.js';
@@ -9,9 +9,9 @@ import { isPdfDocument, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/
 import type { DurableJob, Source, Subject } from '../../../packages/domain/src/index.js';
 import { preprocessDocument } from '../../analysis/src/preprocess.js';
 import { NativeAdImageOcrEngine, type OcrResult } from '../../analysis/src/ocr.js';
-import { ingestSourceRecord, RedirectedProjectError, recordSourceAccess, saveMaterialExtraction, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
+import { ingestSourceRecord, readArchivedMaterialReview, RedirectedProjectError, recordSourceAccess, saveMaterialExtraction, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { readState, mutateState } from '../../../packages/db/src/state.js';
-import { COLLECTOR_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, setJobState } from '../../../packages/db/src/queue.js';
+import { COLLECTOR_QUEUE, MATERIAL_READINGS_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, setJobState } from '../../../packages/db/src/queue.js';
 import { closeDatabase, isDatabaseConnectionError } from '../../../packages/db/src/client.js';
 import { readJob } from '../../../packages/db/src/reads.js';
 import { refreshDueOverdueProjects } from '../../../packages/db/src/overdue-facts.js';
@@ -60,7 +60,7 @@ function accessJobState(access:SourceAccess):DurableJob['status'] {
 function applyPreprocessedDocument(normalized:NormalizedSourceRecord,extraction:DocumentExtraction,configurationIssue:string|null):void {
   const genericParser=normalized.parserVersion===EXTRACTION_VERSION;
   normalized.text=extraction.text;normalized.pages=extraction.pages;
-  normalized.parserVersion=genericParser?extraction.parserVersion:`${normalized.parserVersion}+${extraction.parserVersion}`;
+  normalized.parserVersion=genericParser?extraction.parserVersion:normalized.parserVersion===extraction.parserVersion||normalized.parserVersion.endsWith(`+${extraction.parserVersion}`)?normalized.parserVersion:`${normalized.parserVersion}+${extraction.parserVersion}`;
   normalized.extractionStatus=genericParser?extraction.status:extraction.status==='needs_ocr'?'needs_ocr':'partial';
   normalized.warnings.push(...extraction.warnings,...(configurationIssue?[configurationIssue]:[]));
   normalized.metadata.needsOcrPages=extraction.needsOcrPages;
@@ -127,17 +127,6 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
       if (retainedPayload.retainedCapture.metadata.pageReview) normalized.metadata.pageReview = retainedPayload.retainedCapture.metadata.pageReview;
     }
   }
-  let extraction:DocumentExtraction|undefined;let preprocessingIssue:string|null=null;
-  const scannedImage=!!fetched.document&&['image/png','image/jpeg','image/tiff'].includes(fetched.document.contentType.split(';')[0]!.trim().toLowerCase());
-  // Structured parsers can mark a readable table partial because rows/columns are missing.
-  // Generic OCR must not replace their row projection, locators or parser identity.
-  if(fetched.document&&(scannedImage||fetched.document.contentType.includes('pdf')&&['needs_ocr','partial'].includes(normalized.extractionStatus)&&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim()))){
-    const processed=await preprocessDocument({bytes:fetched.document.body,mediaType:fetched.document.contentType,filename:fetched.document.filename,sourceUrl:record.url,materialId:options.materialId||`pending-${record.externalId}`,sourceVersionId:`pending-${record.externalId}`,signal:context.signal,...(isPdfDocument(fetched.document)?{documentMaxBytes:MAX_DOCUMENT_BYTES}:{})});
-    extraction=processed.extraction;preprocessingIssue=processed.configurationIssue;
-    applyPreprocessedDocument(normalized,extraction,preprocessingIssue);
-    if(options.research||scannedImage)normalized.identity=normalized.text.trim()?undefined:
-      {status:'ambiguous',method:'programmatic',subject:null,evidence:[],reasons:['Оригинал вложения получен, но читаемый текст ещё недоступен; требуется извлечение или OCR.']};
-  }
   const prepareResearch=async()=>{
     const research=options.research;if(!research||publisherIdentificationOnly)return;
     const target=await prepareResearchNormalized(normalized,{...research,target:options.target??research.target});
@@ -145,10 +134,6 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
       // Reparse actual bytes for the canonical scope; pending-target facts are not simply relabelled.
       fetched.record=targetRecord(fetched.record,target);
       normalized=await adapter.normalize(fetched,context);
-      if(extraction&&(scannedImage||['needs_ocr','partial'].includes(normalized.extractionStatus)&&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim()))){
-        applyPreprocessedDocument(normalized,extraction,preprocessingIssue);
-        normalized.identity=normalized.text.trim()?undefined:{status:'ambiguous',method:'programmatic',subject:null,evidence:[],reasons:['Оригинал вложения получен, но читаемый текст ещё недоступен; требуется извлечение или OCR.']};
-      }
       options.target=target;
       options.target=await prepareResearchNormalized(normalized,{...research,target});
     }else options.target=target;
@@ -156,6 +141,15 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   };
   const persist=async()=>{
     const save=async()=>{
+      context.signal?.throwIfAborted();
+      if(options.jobId){
+        const job=await readJob(options.jobId);
+        if(job?.cancelRequested||job?.status==='cancelled')throw new Error('Задание остановлено оператором');
+      }
+      if(options.research){
+        const root=await readJob(options.research.requestId);
+        if(!root||root.cancelRequested||root.status==='cancelled')throw new Error('Исследование остановлено оператором');
+      }
       return ingestSourceRecord({normalized,document:fetched.document,regionId:options.regionId,target:options.target,
         projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
         materialId:options.materialId,recordId:options.recordId,immediateAnalysis:options.immediateAnalysis,observation,
@@ -167,15 +161,30 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
       const root=await readJob(options.research.requestId);
       if(typeof root?.payload.projectId!=='string'||root.payload.projectId===options.target.projectId)throw error;
       await prepareResearch();
-      return (await processCollectedMaterial({source,context,normalized,document:fetched.document,extraction,target:options.target,persist:save})).saved;
+      return (await processCollectedMaterial({source,context,normalized,document:fetched.document,target:options.target,deferSemantics:true,persist:save})).saved;
     }
   };
   context.signal?.throwIfAborted();
   if(options.jobId&&(await readJob(options.jobId))?.cancelRequested)throw new Error('Задание остановлено оператором');
   await prepareResearch();
-  const processed=await processCollectedMaterial({source,context,normalized,document:fetched.document,extraction,target:options.target,persist});
+  if(record.data?.materialContinuation===true)normalized.metadata.materialContinuation=true;
+  // A restarted fetch must reuse completed semantics, never restore its earlier pending baseline.
+  if(fetched.document){
+    const retained=await readState({record:{sourceId:source.id,externalId:normalized.externalId,recordId:options.recordId,materialId:options.materialId}});
+    const prior=retained.materials.filter(material=>material.sourceId===source.id).flatMap(material=>material.versions).findLast(version=>version.rawHash===normalized.rawHash&&version.metadata?.pageReview);
+    const snapshotKey=prior?.metadata?.materialInputStorageKey;
+    if(typeof snapshotKey==='string'){
+      const snapshot=JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord;
+      if(snapshot.sourceId!==source.id||snapshot.externalId!==normalized.externalId||snapshot.rawHash!==normalized.rawHash)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+      normalized=snapshot;
+    }
+    if(prior?.metadata?.pageReview)normalized.metadata.pageReview=prior.metadata.pageReview;
+  }
+  const processed=await processCollectedMaterial({source,context,normalized,document:fetched.document,target:options.target,deferSemantics:true,persist});
   const saved=processed.saved;
   await options.researchSaved?.(saved);
+  // Commit acquisition and its cancellation lineage before starting independent reading work.
+  await dispatchPendingJobs();
   await enqueueImageCandidates({normalized,saved,target:options.target});
   const attachments=record.data?.materialContinuation===true?[]:processed.attachments;
   if(!options.research&&attachments.length)await mutateState(state=>{
@@ -205,7 +214,7 @@ export async function collectOnce(request:CollectionRequest,signal?:AbortSignal)
     return {discovered:0,changed:0,unchanged:0,materials:[],access:{status:'no_coverage',message:'Региональное обнаружение выключено или город не поддерживается',checkedAt:new Date().toISOString()}};
   }
   const limit=Math.max(1,Math.min(source.schedule.maxRequestsPerRun,input.limit??getConfig().collectorMaxRequests));
-  const context=await withTargetWebPresence(createConnectorContext(source,signal),source,selected?.target);
+  const context=await withTargetWebPresence({...createConnectorContext(source,signal),extractMaterial:undefined},source,selected?.target);
   const discovery=discoveryDefaults(source,{region:region?{id:region.id,name:region.name,externalIds:{...region.externalIds,...coverage?.externalIds}}:undefined,externalIds:{...coverage?.externalIds,...input.externalIds},target:selected?.target,cursor:input.cursor,limit,url:input.url,query:input.query,domain:input.domain,advertiserId:input.advertiserId});
   if(regional){discovery.query=undefined;discovery.url=undefined;}
   const result=input.externalId&&input.url&&!['meta-ads','google-ads'].includes(source.adapterId)?{access:{status:'available' as const,message:'Запрошена конкретная запись',checkedAt:new Date().toISOString()},records:[{externalId:input.externalId,url:input.url}],nextCursor:undefined}:await adapter.discover(discovery,context);
@@ -298,7 +307,21 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     target=requestedTarget(input,await readState({collectionSubject:subject}))?.target;
   }
   if(target&&job.subject&&['project','company'].includes(job.subject.type)&&(job.subject.type==='project'?target.projectId:target.companyId)!==job.subject.id)throw new Error('Цель задания не соответствует предмету сбора');
-  const context=await withTargetWebPresence(createConnectorContext(source,signal),source,target);
+  let research:ResearchIngestOptions|undefined;
+  if(typeof job.payload.researchRequestId==='string'){
+    const root=await readJob(job.payload.researchRequestId);
+    if(!root||root.cancelRequested||root.status==='cancelled'){
+      await setJobState(job.id,{status:'cancelled',error:'Исследование остановлено оператором'});return {cancelled:true};
+    }
+    if(typeof root.payload.projectId==='string'){
+      const current=await readState({collectionSubject:{type:'project',id:root.payload.projectId}});
+      const project=current.projects.find(project=>project.id===root.payload.projectId);
+      if(project)target=projectTarget(project,current.companies);
+    }
+    if(target&&job.regionId&&typeof job.payload.researchSourceJobId==='string')research={
+      requestId:root.id,sourceJobId:job.payload.researchSourceJobId,regionId:job.regionId,target};
+  }
+  const context=await withTargetWebPresence({...createConnectorContext(source,signal),...(job.kind==='extract'&&typeof job.payload.storageKey==='string'?{}:{extractMaterial:undefined})},source,target);
   const subject=job.subject??(target?targetSubject(target):undefined);
   if(['discovery','history','nightly'].includes(job.kind)){
     const coverage=source.coverage.find(c=>c.regionId===job.regionId);
@@ -362,29 +385,63 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     }
     const bytes=await storage.get(job.payload.storageKey);
     if(createHash('sha256').update(bytes).digest('hex')!==previous.rawHash)throw new Error('MATERIAL_EXTRACTION_RAW_HASH_MISMATCH');
-    const document:FetchedDocument={body:bytes,url:material.url??'',requestedUrl:material.url??'',
-      contentType:String(job.payload.contentType??state.sourceVersions.find(version=>version.id===sourceVersionId)?.contentType??previous.contentType),fetchedAt:previous.fetchedAt,status:200,headers:{},
-      ...(typeof job.payload.filename==='string'?{filename:job.payload.filename}:{})};
+    const retainedCapture=previous.metadata?.pageReview?(await readArchivedMaterialReview(previous.metadata.pageReview)).capture:undefined;
+    if(retainedCapture&&retainedCapture.origin.rawHash!==previous.rawHash)throw new Error('MATERIAL_EXTRACTION_CAPTURE_MISMATCH');
+    const retainedHeaders=Object.fromEntries((retainedCapture?.metadata??[]).filter(field=>field.locator.startsWith('http:header:')).map(field=>[field.locator.slice('http:header:'.length),field.rawValue]));
+    if(retainedCapture?.origin.textOrigin==='browser_dom')retainedHeaders['x-saq-capture-origin']='browser_dom';
+    const filename=retainedCapture?.metadata.find(field=>field.locator==='document:filename')?.rawValue??job.payload.filename;
+    const document:FetchedDocument={body:bytes,url:retainedCapture?.origin.sourceUrl??material.url??'',requestedUrl:retainedCapture?.origin.requestedUrl??material.url??'',
+      contentType:retainedCapture?.origin.contentType??String(job.payload.contentType??state.sourceVersions.find(version=>version.id===sourceVersionId)?.contentType??previous.contentType),fetchedAt:previous.fetchedAt,status:200,headers:retainedHeaders,
+      ...(typeof filename==='string'?{filename}:{})};
     const snapshotKey=previous.metadata?.materialInputStorageKey??job.payload.materialInputStorageKey;
     const normalized:NormalizedSourceRecord=typeof snapshotKey==='string'
       ? JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord
       : await adapter.normalize({access:{status:'available',message:'Повторное извлечение сохранённого оригинала',checkedAt:new Date().toISOString()},
         record:{externalId:String(material.metadata.sourceExternalId??material.id),url:document.url},document},context);
     if(normalized.rawHash!==previous.rawHash||normalized.sourceId!==source.id)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
-    const semanticOnly=job.payload.purpose==='material_semantics'&&normalized.extractionStatus!=='needs_ocr'
+    const scannedImage=['image/png','image/jpeg','image/tiff'].includes(document.contentType.split(';')[0]!.trim().toLowerCase());
+    const pendingDocument=scannedImage||isPdfDocument(document)&&['needs_ocr','partial'].includes(normalized.extractionStatus)
+      &&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim());
+    const semanticOnly=job.payload.purpose==='material_semantics'&&!pendingDocument&&normalized.extractionStatus!=='needs_ocr'
       &&!(Array.isArray(normalized.metadata.needsOcrPages)&&normalized.metadata.needsOcrPages.length);
-    const processed=semanticOnly?undefined:await preprocessDocument({bytes,mediaType:document.contentType,filename:document.filename,materialId,sourceVersionId,signal});
-    if(processed)applyPreprocessedDocument(normalized,processed.extraction,processed.configurationIssue);
+    const processed=semanticOnly?undefined:await preprocessDocument({bytes,mediaType:document.contentType,filename:document.filename,materialId,sourceVersionId,signal,
+      ...(isPdfDocument(document)?{documentMaxBytes:MAX_DOCUMENT_BYTES}:{}),
+      ocrMaxPages:2,previousExtraction:{pages:normalized.pages,
+        needsOcrPages:Array.isArray(normalized.metadata.needsOcrPages)?normalized.metadata.needsOcrPages.filter((page):page is number=>typeof page==='number'):[],
+        ocrAttemptedPages:Array.isArray(normalized.metadata.ocrAttemptedPages)?normalized.metadata.ocrAttemptedPages.filter((page):page is number=>typeof page==='number'):[]}});
+    if(processed){
+      applyPreprocessedDocument(normalized,processed.extraction,processed.configurationIssue);
+      normalized.metadata.ocrAttemptedPages=processed.ocrAttemptedPages;
+    }
     const extraction:DocumentExtraction=processed?.extraction??{text:normalized.text,pages:normalized.pages,status:normalized.extractionStatus,
       parserVersion:normalized.parserVersion,needsOcrPages:[],language:'unknown',warnings:normalized.warnings};
     const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,
-      persist:value=>saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target})});
+      persist:async value=>{
+        signal?.throwIfAborted();
+        const current=await readJob(job.id);
+        if(current?.cancelRequested||current?.status==='cancelled')throw new Error('Задание остановлено оператором');
+        if(typeof job.payload.researchRequestId==='string'){
+          const root=await readJob(job.payload.researchRequestId);
+          if(!root||root.cancelRequested||root.status==='cancelled')throw new Error('Исследование остановлено оператором');
+        }
+        return saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target});
+      }});
     if((await readJob(job.id))?.cancelRequested)throw new Error('Задание остановлено оператором');
+    if(reviewed.attachments.length&&normalized.metadata.materialContinuation!==true)await mutateState(state=>{
+      for(const attachment of reviewed.attachments)createJobInState(state,{kind:'fetch',
+        key:`material-document-${materialId}-${attachment.data?.parentCaptureHash}-${attachment.externalId}`,
+        sourceId:source.id,regionId:job.regionId,subject:target?targetSubject(target):undefined,
+        payload:{record:attachment,...(target?{target}:{}),...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{} )}});
+    },{scope:{sourceIds:[source.id]}});
     const pointer=normalized.metadata.pageReview as {retryable?:boolean};
-    await setJobState(job.id,{status:processed?.configurationIssue?'needs_configuration':pointer.retryable?'queued':'completed',
-      stage:pointer.retryable?'material_semantics_pending':'material_semantics_complete',progress:pointer.retryable?50:100,
-      error:processed?.configurationIssue??(pointer.retryable?reviewed.review?.reason??'Смысловой разбор остаётся неполным':null),
-      ...(pointer.retryable?{nextRunAt:new Date(Date.now()+60_000).toISOString()}:{}),result:reviewed.saved});
+    const attempted=processed?.ocrAttemptedPages??[];
+    const pendingOcr=extraction.needsOcrPages.some(page=>!attempted.includes(page));
+    const unreadable=!normalized.text.trim()&&extraction.needsOcrPages.length>0&&!pendingOcr;
+    const pending=pointer.retryable===true||pendingOcr;
+    await setJobState(job.id,{status:processed?.configurationIssue?'needs_configuration':unreadable?'needs_user_action':pending?'queued':'completed',
+      stage:pending?'material_semantics_pending':'material_semantics_complete',progress:pending?50:100,
+      error:processed?.configurationIssue??(unreadable?'OCR выполнен, но читаемый текст не получен; оригинал сохранён.':pending?reviewed.review?.reason??'Смысловой разбор остаётся неполным':null),
+      ...(pending?{nextRunAt:new Date(Date.now()+60_000).toISOString()}:{}),result:reviewed.saved});
     return reviewed.saved;
   }
   if(job.kind==='fetch'||job.kind==='extract'){
@@ -397,7 +454,8 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     if(input.externalIds)record.data={...record.data,externalIds:input.externalIds};
     const fetched=await fetchAndIngest(source,adapter,context,record,{regionId:job.regionId,target,externalIds:input.externalIds,
       materialId:typeof job.payload.materialId==='string'?job.payload.materialId:job.subject?.type==='material'?job.subject.id:undefined,
-      recordId:typeof job.payload.recordId==='string'?job.payload.recordId:undefined,immediateAnalysis:job.payload.critical===true,jobId});
+      recordId:typeof job.payload.recordId==='string'?job.payload.recordId:undefined,immediateAnalysis:job.payload.critical===true,jobId,
+      research,researchSaved:research?saved=>recordResearchMaterial(research.requestId,research.sourceJobId,saved):undefined});
     if(!fetched.saved){
       if(fetched.access.status==='available'){
         await setJobState(job.id,{status:'completed',progress:100,error:null,result:{access:fetched.access}});return {access:fetched.access};
@@ -511,7 +569,7 @@ export async function startCollector():Promise<void>{
   const config=getConfig();
   const shutdown=new AbortController();
   const connection=new Redis(requireRedisUrl(),{maxRetriesPerRequest:null});
-  const worker=new Worker(COLLECTOR_QUEUE,async (queued,token)=>{
+  const processJob:Processor<{jobId:string}>=async (queued,token)=>{
     const id=String(queued.data.jobId);
     const controller=new AbortController();
     const signal=AbortSignal.any([shutdown.signal,controller.signal]);
@@ -538,9 +596,14 @@ export async function startCollector():Promise<void>{
         ...(interrupted?{nextRunAt:new Date(Date.now()+5000).toISOString()}:{})});
       throw error;
     }finally{clearInterval(poll);await checking;}
-  },{connection,autorun:false,concurrency:config.collectorConcurrency,limiter:{max:1,duration:250},lockDuration:120_000});
-  worker.on('error',error=>console.error('Ошибка сборщика:',error.message));
-  worker.on('failed',(job,error)=>console.error(`Ошибка задания ${job?.id||''}: ${error.message}`));
+  };
+  const worker=new Worker(COLLECTOR_QUEUE,processJob,{connection,autorun:false,concurrency:config.collectorConcurrency,limiter:{max:1,duration:250},lockDuration:120_000});
+  // Reading capacity is independent of network crawl slots and their source-pass deadlines.
+  const readingWorker=new Worker(MATERIAL_READINGS_QUEUE,processJob,{connection,autorun:false,concurrency:2,lockDuration:120_000});
+  for(const consumer of [worker,readingWorker]){
+    consumer.on('error',error=>console.error('Ошибка сборщика:',error.message));
+    consumer.on('failed',(job,error)=>console.error(`Ошибка задания ${job?.id||''}: ${error.message}`));
+  }
   const imageWorker=startImageWorker();
   let started=false;
   let tick:NodeJS.Timeout|undefined;
@@ -566,8 +629,9 @@ export async function startCollector():Promise<void>{
     stopping=(async()=>{
       const closingWorker=worker.close(!started);
       const closingImages=imageWorker.close(!started);
+      const closingReadings=readingWorker.close(!started);
       if(!started||connection.status!=='ready')connection.disconnect();
-      const results=await Promise.allSettled([closingWorker,closingImages,closeQueues(),...(ticking?[ticking]:[])]);
+      const results=await Promise.allSettled([closingWorker,closingReadings,closingImages,closeQueues(),...(ticking?[ticking]:[])]);
       connection.disconnect();
       await closeDatabase();
       process.off('SIGTERM',onSignal);process.off('SIGINT',onSignal);
@@ -579,12 +643,12 @@ export async function startCollector():Promise<void>{
   connection.on('close',()=>{if(shutdown.signal.aborted)connection.disconnect();});
   process.once('SIGTERM',onSignal);process.once('SIGINT',onSignal);
   try{
-    await Promise.all([worker.waitUntilReady(),imageWorker.waitUntilReady()]);
+    await Promise.all([worker.waitUntilReady(),readingWorker.waitUntilReady(),imageWorker.waitUntilReady()]);
     if(shutdown.signal.aborted){await stop();return;}
     await refresh();
     if(shutdown.signal.aborted){await stop();return;}
     started=true;
-    for(const consumer of [worker,imageWorker])void consumer.run().catch(error=>{
+    for(const consumer of [worker,readingWorker,imageWorker])void consumer.run().catch(error=>{
       process.exitCode=1;
       console.error('Обработка очереди остановилась:',error instanceof Error?error.message:error);
       void stop().catch(reportStopFailure);

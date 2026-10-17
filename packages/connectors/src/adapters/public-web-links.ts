@@ -58,6 +58,17 @@ export function safeUrl(value: string, base?: string): string | null {
 
 export function isDocumentFileLink(url: string): boolean { return DOCUMENT_FILE.test(url) || Boolean(googleDriveDownloadUrl(url)); }
 
+/** Site/platform policies are not construction documents, even when linked from a project card. */
+export function isServiceNavigationLink(url: string, label = ""): boolean {
+  let path: string;
+  try { path = decodeURIComponent(new URL(url).pathname); }
+  catch { return false; }
+  const policyPath = /(?:^|\/)(?:privacy(?:[-_](?:policy|notice))?|terms(?:[-_](?:of[-_](?:use|service)|conditions))?|licen[cs](?:e|ing)[-_]agreement|user[-_]agreement|cookie(?:s|[-_]policy)?|personal[-_]data|politika[-_]konfidencialnosti|polzovatelskoe[-_]soglashenie)(?:\/|\.|$)/iu;
+  const policyLabel = /(?:лицензионн[\p{L}]*\s+соглашен|пользовательск[\p{L}]*\s+соглашен|(?:политик[\p{L}]*|саясат[\p{L}]*)\s+(?:конфиденциальност|обработк[\p{L}]*\s+персональн)|(?:обработк[\p{L}]*|защит[\p{L}]*)\s+персональн[\p{L}]*\s+данн|құпиялылық\s+саясат|лицензиялық\s+келісім|пайдаланушы\s+келісім|(?:licen[cs](?:e|ing)|user)\s+agreement|privacy\s+(?:policy|notice)|terms\s+(?:of\s+(?:use|service)|and\s+conditions)|cookie\s+policy|правила\s+(?:использования|пользования|сервиса)|сервистерін\s+пайдалану)/iu;
+  const navigationLabel = /^(?:войти|вход|регистрация|личный\s+кабинет|избранное|служба\s+(?:заботы|поддержки)|обратная\s+связь|sign\s*(?:in|up)|log\s*in|register|кіру|тіркелу)$/iu;
+  return policyPath.test(path) || policyLabel.test(normalizeText(label)) || navigationLabel.test(normalizeText(label));
+}
+
 /** Explicit project-site anchors can point at an unrelated root path, not just /projects/<name>. */
 export function pageLinks(document: FetchedDocument): PageLink[] {
   if (!document.contentType.includes("html")) return [];
@@ -88,7 +99,7 @@ export function pageLinks(document: FetchedDocument): PageLink[] {
   const found = new Map<string, PageLink>();
   for (const link of links) {
     const url = safeUrl(link.url, document.url);
-    if (!url || found.has(url)) continue;
+    if (!url || found.has(url) || isServiceNavigationLink(url, link.text)) continue;
     let path = new URL(url).pathname;
     try { path = decodeURIComponent(path); } catch { /* Malformed escapes are not URL overrides. */ }
     const documentLink = isDocumentFileLink(url) || DOCUMENT_HINTS.test(`${link.text} ${path}`) || downloadAnchors.has(link.locator) || link.locator.startsWith("html:document-embed:");
@@ -233,7 +244,7 @@ export async function reviewedPageLinks(input: { document: FetchedDocument; targ
     const observed = capture.links.find(candidate => candidate.index === link.linkIndex);
     if (!observed?.fetchAllowed || !observed.resolvedUrl) continue;
     const url = safeUrl(observed.resolvedUrl, document.url);
-    if (!url) continue;
+    if (!url || isServiceNavigationLink(url, observed.text)) continue;
     merged.set(url, { url, text: observed.text, locator: observed.locator, kind: link.relation, selection: "page_review",
       ...(link.relation === "project" ? { projectWebsite: true } : {}),
       ...(link.relation === "document" && !isDocumentFileLink(url) ? { documentIndex: true } : {}) });

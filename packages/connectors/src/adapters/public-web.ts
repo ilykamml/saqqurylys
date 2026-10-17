@@ -14,10 +14,10 @@ import { publicFactualProjection } from "./page.js";
 import { searchDuckDuckGoLite } from "./duckduckgo-lite.js";
 import { searchGoogleWeb } from "./google-search.js";
 import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, isDedicatedProjectPage } from "./project-page-facts.js";
-import { capturedDocument, isDocumentFileLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
+import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
-const VERSION = "public-web-12";
+const VERSION = "public-web-13";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
 const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: настроенный SearXNG JSON API, иначе DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
@@ -380,6 +380,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     let corroboratedIndexHit = false;
     const kind = id === "project-documents" ? "document" : "project";
     const add = (hit: SearchHit) => {
+      if (isServiceNavigationLink(hit.url, hit.reference.title)) return;
       const previous = records.get(hit.url);
       if (previous) {
         const refs = references(previous);
@@ -506,6 +507,10 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       expanded.add(document.url);
       const html = document.contentType.includes("html") ? decodeText(document.body) : undefined;
       const extracted = html !== undefined ? extractHtml(html, document.url) : undefined;
+      if (isServiceNavigationLink(document.url, extracted?.title)) {
+        record.data!.serviceNavigation = true;
+        continue;
+      }
       const identity = target && extracted ? documentIdentity(extracted.text, target, document.url, extracted.title) : undefined;
       const dedicated = !!(target && html !== undefined && isDedicatedProjectPage({ html, sourceUrl: document.url, target, identity }));
       const reviewed = await reviewedPageLinks({ document, target, identity, context, linkedProjectPage: record.data?.projectTraversal === true, previous: record.data?.pageReview });
@@ -513,7 +518,9 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       if (reviewed.review) record.data!.pageReview = reviewed.review;
       const chain = Array.isArray(record.data?.discoveryChain) ? record.data.discoveryChain : [];
       for (const link of links) {
-        if (link.kind === "developer" || link.kind === "project" && (!dedicated || !target || !link.projectWebsite && !namesProject(link, target))) continue;
+        if (link.kind === "developer" || link.kind === "project" && (!dedicated || !target || !link.projectWebsite && !namesProject(link, target)) ||
+          link.kind === "document" && target && !dedicated && record.data?.projectTraversal !== true &&
+            identity?.status !== "matched" && !namesProject(link, target)) continue;
         let candidate = records.get(link.url);
         if (!candidate) {
           if (records.size >= 80) continue;
@@ -575,7 +582,8 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     const resultCoverage = { ...coverage, limitations: [...coverage.limitations,
       ...attempts.flatMap(attempt => attempt.limitations ?? []),
       ...failures.map(attempt => `${attempt.provider}: ${attempt.access.status} — ${attempt.access.message}`), ...fallbackLimitations, ...landingFailures] };
-    const selected = [...records.values()].sort((left, right) =>
+    const selected = [...records.values()].filter(record => record.data?.serviceNavigation !== true &&
+      !isServiceNavigationLink(record.url, record.title)).sort((left, right) =>
       Number(references(right).some(ref => ref.provider === "native-web-search")) - Number(references(left).some(ref => ref.provider === "native-web-search")));
     const publisherCaptures = new Set<string>();
     for (const record of selected) {
@@ -613,9 +621,10 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     const page = ready.slice(0, limit);
     for (const record of page) emitted.add(record.url);
     const unfinished = selected.some(record => !emitted.has(record.url));
+    const retainedUrls = unfinished ? new Set(selected.map(record => record.url)) : undefined;
     const snapshot = unfinished ? { version: 1, scope,
       records: selected.map(({ document: _document, ...record }) => record),
-      attempts, visited: [...visited], emitted: [...emitted] } : undefined;
+      attempts, visited: [...visited].filter(url => retainedUrls!.has(url)), emitted: [...emitted].filter(url => retainedUrls!.has(url)) } : undefined;
     const nextCursor = snapshot ? Buffer.from(JSON.stringify(context?.saveDiscoveryContinuation
       ? { version: 1, scope, key: await context.saveDiscoveryContinuation(snapshot) } : snapshot)).toString("base64url") : undefined;
     if (nextCursor && nextCursor.length > 2_000_000) throw new Error("Public-search continuation exceeds its bounded snapshot.");

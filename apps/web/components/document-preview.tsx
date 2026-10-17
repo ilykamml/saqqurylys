@@ -11,6 +11,12 @@ export function DocumentPreview({ preview, title, lang }: { preview: PublicDocum
   const totalLabel = preview.pageCount === null ? "" : lang === "kz" ? ` (${preview.pageCount} бет)` : ` из ${preview.pageCount}`;
   return <section className="panel document-preview" aria-labelledby="document-preview-heading">
     <h2 id="document-preview-heading">{lang === "kz" ? "Құжатты алдын ала қарау" : "Предпросмотр документа"}</h2>
+    {preview.limitedToPages !== undefined && <p className="muted">{lang === "kz"
+      ? `Шектеулі алдын ала қарау: алғашқы ${preview.limitedToPages} бетке дейін. Толық құжатты дереккөз сілтемесінен ашыңыз.`
+      : `Ограниченный предпросмотр: до ${preview.limitedToPages} первой страницы. Полный документ доступен по ссылке на источник.`}</p>}
+    <p className="muted">{lang === "kz"
+      ? "Бет суретінің дайын болуы мәтінді тану аяқталды дегенді білдірмейді. Мәтінді алу күйі құжаттың метадеректерінде көрсетілген."
+      : "Готовность изображения страницы не означает завершение распознавания текста. Статус извлечения указан в метаданных документа."}</p>
     {preview.status === "pending" && <p role="status">{lang === "kz" ? "Құжатты алдын ала қарау дайындалып жатыр." : "Предпросмотр документа готовится."}</p>}
     {preview.status === "unavailable" && <p className="muted">{first
       ? (lang === "kz" ? "Дайын беттер қолжетімді. Құжатты толық алдын ала қарау әзірге қолжетімсіз." : "Доступны подготовленные страницы. Полный предпросмотр сейчас недоступен.")

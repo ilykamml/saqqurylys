@@ -8,6 +8,7 @@ import { z } from "zod";
 import { getAnalysisConfiguration } from "./config.js";
 import { IMAGE_REVIEW_MODEL } from "./image-review-contracts.js";
 import { stopExhaustedProviderRetries } from "./provider-errors.js";
+import { MAX_DOCUMENT_BYTES, hasPdfSignature } from "../../../packages/connectors/src/documents.js";
 
 export interface OcrPage { number: number; text: string; width?: number; height?: number; fragments: { text: string; start: number; end: number; bounds?: [number, number, number, number] }[]; }
 export type OcrResult = { status: "ready" | "partial"; pages: OcrPage[]; parserVersion: string; warnings: string[] } | { status: "needs_configuration" | "failed"; pages: OcrPage[]; parserVersion: string; warnings: string[]; message: string };
@@ -45,7 +46,10 @@ async function runBinary(binary: string, args: string[], options: { cwd: string;
 export class TesseractOcrEngine implements OcrEngine {
   readonly id = "tesseract-rus-kaz-1";
   async extract(input: { bytes: Uint8Array; mediaType: string; pageNumbers: number[]; signal?: AbortSignal; maxDurationMs?: number }): Promise<OcrResult> {
-    if (input.bytes.byteLength > 25 * 1024 * 1024) return { status: "failed", pages: [], parserVersion: this.id, warnings: [], message: "OCR file exceeds 25 MiB" };
+    const pdf = input.mediaType === "application/pdf" && hasPdfSignature(input.bytes);
+    if (input.bytes.byteLength > (pdf ? MAX_DOCUMENT_BYTES : 25 * 1024 * 1024)) return {
+      status: "failed", pages: [], parserVersion: this.id, warnings: [], message: "OCR file exceeds the permitted document byte limit",
+    };
     const pages = [...new Set(input.pageNumbers)].sort((a, b) => a - b);
     if (pages.length > 20 || pages.some((page) => !Number.isInteger(page) || page < 1 || page > 500)) return { status: "failed", pages: [], parserVersion: this.id, warnings: [], message: "OCR accepts at most 20 requested pages numbered 1 through 500" };
     const directory = await mkdtemp(join(tmpdir(), "saq-ocr-"));
@@ -90,7 +94,7 @@ export class TesseractOcrEngine implements OcrEngine {
         for (const line of lines) {
           const value = line.words.join(" "); const start = text.length;
           text += value;
-          fragments.push({ text: value, start, end: text.length, bounds: [line.left, line.top, line.right, line.bottom] });
+          fragments.push({ text: value, start, end: text.length, bounds: [line.left, line.top, line.right - line.left, line.bottom - line.top] });
           text += "\n";
         }
         results.push({ number, text, width: pageWidth, height: pageHeight, fragments });

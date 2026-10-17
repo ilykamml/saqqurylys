@@ -48,6 +48,24 @@ function krishaNativeMatchesTarget(metadata: Record<string, unknown>, externalId
   return !!region && names.some(candidate => nameKey(name) === nameKey(candidate)) && cityAliases(city).some(alias => nameKey(alias) === nameKey(region));
 }
 
+/** A native object anchor disambiguates phases; shared names and developer BINs never do. */
+function homeportalObjectAnchor(externalId: string, metadata: Record<string, unknown>, target: SourceTarget): boolean {
+  const nativeIds = (target.sourceUrls ?? []).flatMap(value => {
+    const url = new URL(value);
+    const match = url.hostname === 'api.homeportal.kz' ? /^\/api\/v1\/objects-detail\/(\d+)\/?$/.exec(url.pathname)
+      : /^(?:www\.)?homeportal\.kz$/.test(url.hostname) ? /^\/(?:ru\/|kk\/|kz\/)?projects\/(\d+)\/?$/.exec(url.pathname) : null;
+    return match ? [match[1]!] : [];
+  });
+  if (nativeIds.length) return nativeIds.length === 1 && nativeIds[0] === externalId;
+  const reported = metadata.sourceReported;
+  if (!reported || typeof reported !== 'object' || Array.isArray(reported)) return false;
+  const cadastral = 'cadastralNumber' in reported && typeof reported.cadastralNumber === 'string' ? reported.cadastralNumber.replace(/[-:\s]/gu, '') : '';
+  if (target.cadastralNumbers?.length) return /^\d{12}$/u.test(cadastral)
+    && target.cadastralNumbers.length === 1 && target.cadastralNumbers[0]!.replace(/[-:\s]/gu, '') === cadastral;
+  return !!target.address?.trim() && 'address' in reported && typeof reported.address === 'string'
+    && normalizeText(target.address).toLocaleLowerCase('ru') === normalizeText(reported.address).toLocaleLowerCase('ru');
+}
+
 /** Native IDs and source-side city distinguish a discovered object from a same-name/phase candidate. */
 export async function prepareResearchNormalized(normalized: NormalizedSourceRecord, options: ResearchIngestOptions): Promise<SourceTarget> {
   normalized.metadata.researchRequestId = options.requestId;
@@ -55,8 +73,9 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
   const sourceCity = normalized.metadata.sourceCity;
   const sourceCityId = sourceCity && typeof sourceCity === 'object' && 'id' in sourceCity ? String(sourceCity.id) : undefined;
   const exactName = (name: string) => projectSearchName(name).normalize('NFKC').toLocaleLowerCase('ru').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  if (native && (!options.nativeUnique || !options.nativeCityId || sourceCityId !== options.nativeCityId || exactName(normalized.project!.name) !== exactName(options.nativeExpectedName ?? options.target.projectName ?? ''))) {
-    normalized.identity = { status: 'ambiguous', subject: null, method: 'programmatic', evidence: normalized.provenance.filter(item => item.quote && normalized.text.includes(item.quote)), reasons: ['Карточка сохранена как кандидат: единственный точный объект и его город не подтверждены источником.'] };
+  delete normalized.metadata.researchNativeIdentityConfirmed;
+  if (native && (!(options.nativeUnique || homeportalObjectAnchor(normalized.externalId, normalized.metadata, options.target)) || !options.nativeCityId || sourceCityId !== options.nativeCityId || exactName(normalized.project!.name) !== exactName(options.nativeExpectedName ?? options.target.projectName ?? ''))) {
+    normalized.identity = { status: 'ambiguous', subject: null, method: 'programmatic', evidence: normalized.provenance.filter(item => item.quote && normalized.text.includes(item.quote)), reasons: ['Карточка сохранена как кандидат: точное имя и город недостаточны при нескольких объектах/очередях; нужен единственный объект каталога либо его точный URL, кадастровый номер или адрес.'] };
     return options.target;
   }
   const krisha = normalized.sourceId === 'krisha-projects';
@@ -170,7 +189,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
   } else {
     normalized.identity = { status: 'matched', subject: { type: 'project', id: target.projectId! }, method: 'programmatic',
       evidence: [{ sourceUrl: normalized.url, locator: 'json:$.data.basicData.name', quote: normalized.project!.name }],
-      reasons: [`Единственная точная карточка Homeportal ${normalized.externalId}; город источника ${sourceCityId}; этапы и похожие названия не объединены.`] };
+      reasons: [`Точная карточка Homeportal ${normalized.externalId}; город источника ${sourceCityId}; ${options.nativeUnique ? 'единственный объект полного каталога' : 'объект подтверждён адресом, кадастровым номером или нативным URL'}; другие объекты и очереди не объединены.`] };
     normalized.metadata.researchNativeIdentityConfirmed = true;
   }
   return target;
@@ -192,17 +211,15 @@ export async function runResearchCoordinator(job: DurableJob): Promise<unknown> 
         return true;
       })
         .sort((a, b) => (a.adapterId === 'krisha-projects' ? -1 : a.adapterId === 'homeportal-search' ? 0 : a.adapterId === 'public-web-search' ? 1 : fastAdapters[a.adapterId] ? 2 : 3) - (b.adapterId === 'krisha-projects' ? -1 : b.adapterId === 'homeportal-search' ? 0 : b.adapterId === 'public-web-search' ? 1 : fastAdapters[b.adapterId] ? 2 : 3));
-      const native = sources.some(source => source.adapterId === 'homeportal-search');
       const sourceJobIds: string[] = [];
       for (const source of sources) {
         const fast = fastAdapters[source.adapterId] === true;
         const child = createJobInState(state, { kind: 'discovery', key: `research-source-${root.id}-${source.id}`, subject: root.subject, sourceId: source.id, regionId: request.cityId,
           payload: { operation: 'research-source', researchRequestId: root.id, critical: true, ...(fast ? { fast: true } : {}) } });
         sourceJobIds.push(child.id);
-        if (!fast && native) { child.status = 'waiting'; child.stage = 'waiting-native'; }
       }
       root.payload.sourceJobIds = sourceJobIds;
-      progress.planned = true; progress.expanded = !native;
+      progress.planned = true; progress.expanded = true;
       progress.status = sources.length ? 'collecting' : 'failed';
       if (!sources.length) { progress.finishedAt = new Date().toISOString(); root.error = 'Нет включенных источников автоматического исследования'; }
     }
@@ -290,7 +307,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
           limits: { ...options.limits, timeoutMs: Math.min(options.limits?.timeoutMs ?? Infinity, documentMaxBytes === undefined ? RESEARCH_LIMITS.requestTimeoutMs : RESEARCH_LIMITS.sourceTimeoutMs),
             maxBytes: Math.min(options.limits?.maxBytes ?? Infinity, 15 * 1024 * 1024) } });
       } });
-      return { ...base, http: budgetedHttp(base.http!), ...(base.browser ? { browser: {
+      return { ...base, extractMaterial: undefined, http: budgetedHttp(base.http!), ...(base.browser ? { browser: {
         securityPolicy: 'public-network-only' as const, capture: (input) => {
           networkSignal.throwIfAborted();
           if (++requests > requestLimit) { budgetExhausted = true; throw new Error('Достигнут лимит браузерных обращений источника'); }
@@ -349,7 +366,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
           if (budgetExhausted || deadline.signal.aborted && fetched.access.status !== 'available') return 'continue';
           if (fetched.access.status !== 'available' || !fetched.document) { lookupProgress.complete = false; lookupProgress.pending = []; break; }
           const normalized = await adapter.normalize(fetched, context);
-          const { saved } = await processCollectedMaterial({ source, context, normalized, document: fetched.document,
+          const { saved } = await processCollectedMaterial({ source, context, normalized, document: fetched.document, deferSemantics: true,
             persist: value => ingestSourceRecord({ normalized: value, document: fetched.document, regionId: city.id, immediateAnalysis: true }) });
           await recordSaved(saved);
           lookupProgress.captures.push({ inputStorageKey: String(normalized.metadata.materialInputStorageKey),
@@ -401,8 +418,15 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
               name: reported && typeof reported === 'object' && 'title' in reported && typeof reported.title === 'string' ? reported.title : null };
           });
           if (candidates.length === retained.length && candidates.every(item => item.version.sourceId === source.id && item.cityId && item.name)) {
-            const matches = candidates.filter(item => item.cityId === String(coverage?.externalIds?.cityId ?? city.externalIds?.['homeportal-search'] ?? '')
+            let matches = candidates.filter(item => item.cityId === String(coverage?.externalIds?.cityId ?? city.externalIds?.['homeportal-search'] ?? '')
               && names(item.name!) === names(snapshot.request.name));
+            if (matches.length > 1) {
+              const current = await loadResearchSnapshot(requestId);
+              if (current?.project) {
+                const actualTarget = projectTarget(current.project, current.state.companies);
+                matches = matches.filter(item => homeportalObjectAnchor(item.version.externalId, item.version.metadata, actualTarget));
+              }
+            }
             if (matches.length === 1) {
               const candidate = progress.nativeVersions![matches[0]!.version.externalId]?.candidate;
               if (candidate) {
@@ -528,6 +552,17 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
           }
         }
         if (child.status !== 'needs_configuration' || child.cancelRequested) continue;
+        if (source?.adapterId === 'egkn' && source.enabled && source.discoveryEnabled) {
+          const currentTarget = projectTarget(project, state.companies);
+          const spatial = (target: SourceTarget) => !!(target.cadastralNumbers?.length || target.point || target.address?.trim());
+          // Only a previously absent prerequisite wakes this source, not missing credentials or an empty result.
+          if (previous?.targets?.length && previous.targets.every(target => !spatial(target)) && spatial(currentTarget)) {
+            child.result = { ...previous, targets: [currentTarget], targetIndex: 0, targetDone: false, cursor: undefined, access: undefined };
+            child.status = 'queued'; child.stage = null; child.progress = 0;
+            child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
+          }
+          continue;
+        }
         // A source that never had a company query must resume when another source establishes its BIN.
         // Configured queries (including missing credentials) keep their own result and are not retried here.
         if (!source?.enabled || !source.discoveryEnabled || source.config.collectionScope !== 'company' ||
@@ -542,14 +577,14 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
         child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
       }
     }
-    const nativePending = sourceJobs.some(job => state.sources.find(source => source.id === job.sourceId)?.adapterId === 'homeportal-search' && ['queued', 'running'].includes(job.status));
-    const activeSources = sourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native');
+    const activeSources = sourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native')
+      || state.jobs.some(job => job.payload.researchRequestId === id && ['extract','fetch'].includes(job.kind) && ['queued','running'].includes(job.status));
     if (root.cancelRequested || root.status === 'cancelled') {
       for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.id !== id && ['queued', 'running', 'waiting'].includes(job.status))) { child.cancelRequested = true; if (child.status !== 'running') child.status = 'cancelled'; }
       progress.status = 'cancelled'; progress.finishedAt = new Date().toISOString(); root.status = 'cancelled'; root.result = progress; return;
     }
     const current = { ...snapshot, state, root, progress, project, jobs: state.jobs.filter(job => job.payload.researchRequestId === id) };
-    if (!nativePending && !progress.expanded) {
+    if (!progress.expanded) {
       for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.stage === 'waiting-native')) { child.status = 'queued'; child.stage = null; child.nextRunAt = new Date().toISOString(); }
       progress.expanded = true;
     }
@@ -560,8 +595,12 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
         const incompleteSemantics = progress.materialIds.some(id => {
           const material = state.materials.find(item => item.id === id);
           const version = material?.versions.find(item => item.id === material.currentVersionId);
+          if (version?.metadata?.materialReadingApplicable === false) return false;
           const pointer = version?.metadata?.pageReview;
-          return !pointer || typeof pointer !== 'object' || Array.isArray(pointer) || pointer.rawHash !== version?.rawHash || pointer.status !== 'reviewed' || pointer.retryable !== false;
+          return !pointer || typeof pointer !== 'object' || Array.isArray(pointer)
+            || !('rawHash' in pointer) || pointer.rawHash !== version?.rawHash
+            || !('status' in pointer) || pointer.status !== 'reviewed'
+            || !('retryable' in pointer) || pointer.retryable !== false;
         });
         const limited = incompleteSemantics || sourceJobs.some(job => job.status !== 'completed') || researchDetail(current).materials.some(material => material.association === 'candidate');
         progress.status = failed ? 'failed' : limited ? 'partial' : 'completed';

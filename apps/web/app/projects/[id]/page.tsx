@@ -15,6 +15,7 @@ import { evidenceViews, externalUrl, loadMaterials, mapGeometryView, projectTime
 import { catalogueLocation } from "../../../lib/catalogue-location";
 import { projectGallery } from "../../../lib/gallery";
 import { currentStaff } from "../../../lib/auth";
+import { CollectionRefresh } from "../../../components/collection-refresh";
 
 export default async function ProjectPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
@@ -23,7 +24,8 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   if (!project) notFound();
   if (project.identityStatus !== "confirmed" && !(await currentStaff())) notFound();
   if (project.redirectedTo) redirect(href(`/projects/${encodeURIComponent(project.redirectedTo)}`, lang, { from: one(query.from), tab: one(query.tab), part: one(query.part) }));
-  const [materials, gallery, neighborhood] = await Promise.all([loadMaterials(project.materialIds, project.report.report?.id), projectGallery(project), readProjectNeighborhood(project.id)]);
+  const visibleMaterialIds = [...new Set([...project.materialIds, ...(project.acquiredMaterialIds ?? [])])];
+  const [materials, gallery, neighborhood] = await Promise.all([loadMaterials(visibleMaterialIds, project.report.report?.id), projectGallery(project), readProjectNeighborhood(project.id)]);
   const partId = one(query.part);
   const selectedPart = project.parts.find(part => part.id === partId);
   if (partId && !selectedPart) notFound();
@@ -32,13 +34,17 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   const catalogueHref = catalogueLocation(from) ?? href("/", lang, project.cityId ? { regionId: project.cityId } : {});
   const path = `/projects/${encodeURIComponent(project.id)}`;
   const projectHref = href(path, lang, { ...(from ? { from: catalogueHref } : {}), ...(partId ? { part: partId } : {}) });
-  const evidence = evidenceViews(materials, lang, undefined, projectHref);
+  const evidence = evidenceViews(materials.filter(material => project.materialIds.includes(material.id)), lang, undefined, projectHref);
   const report = project.report.report;
   const reportHref = report ? href(`/reports/${encodeURIComponent(report.id)}`, lang, { from: projectHref }) : "#report";
   const geometries = [...project.geometries, ...project.parts.flatMap(part => part.geometries)].filter((item, index, all) => all.findIndex(other => other.id === item.id) === index).map(mapGeometryView);
   const materialIds = new Set(selectedPart?.bases.flatMap(basis => basis.materialId ? [basis.materialId] : []) ?? []);
   const currentMaterials = materials.filter(material => !material.metadata?.supersededByMaterialId);
   const scopedMaterials = selectedPart ? currentMaterials.filter(material => materialIds.has(material.id) || material.links.some(link => link.subject.id === project.id && (!link.partIds.length || link.partIds.includes(selectedPart.id)))) : currentMaterials;
+  const pendingMaterialIds = new Set<string>();
+  for (const material of scopedMaterials) {
+    if (!material.links.some(link => link.confirmed && link.subject.type === "project" && link.subject.id === project.id)) pendingMaterialIds.add(material.id);
+  }
   const historyHref = href(path, lang, { tab: "history", ...(from ? { from: catalogueHref } : {}), ...(partId ? { part: partId } : {}) });
   const projectFindingIds = new Set(report?.body.findings.filter(finding => (finding.projectId ?? (finding.subject.type === "project" ? finding.subject.id : null)) === project.id).map(finding => finding.id));
   const timelineEvidence = [...(report ? (await reportView(report, materials, lang, partId || undefined, projectHref)).findings.filter(finding => projectFindingIds.has(finding.id)).flatMap(finding => finding.evidence) : []), ...evidence];
@@ -54,6 +60,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
     ...project.parts.map(part => ({ href: href(path, lang, { part: part.id, ...(from ? { from: catalogueHref } : {}) }), label: part.name, current: partId === part.id })),
   ] : [];
   return <main id="main" className="project-page" lang={lang === "kz" ? "kk" : "ru"}>
+    <CollectionRefresh active={project.collectionActive === true} />
     <BackLink to={catalogueHref}>{t.catalogue}</BackLink>
     <div className="page-heading"><div><h1>{project.name}</h1><div className="page-meta"><span>{project.address || project.city}</span>{project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName} →</Link> : project.companyName && <span>{project.companyName}</span>}{project.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div>{project.identityStatus === "confirmed" && <CompareToggle id={project.id} name={project.name} lang={lang} />}</div>
     <div className="project-hero"><ImageGallery projectId={project.id} name={project.name} initial={gallery} lang={lang} /><aside className="project-summary-card">
@@ -71,7 +78,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
         <section className="panel" data-reveal><h2>{lang === "kz" ? "Соңғы өзгерістер" : "Последние изменения"}</h2><Timeline items={scopedEvents.slice(0, 3)} labels={t} /><Link href={historyHref} scroll={false}>{lang === "kz" ? "Жобаның толық тарихы" : "Вся история проекта"} →</Link></section>
       </> },
       { id: "documents", label: lang === "kz" ? "Материалдар" : "Материалы", content: <>
-        <section id="documents" className="panel" data-reveal><h2>{lang === "kz" ? "Құжаттар және басқа материалдар" : "Документы и другие материалы"}</h2><SourceList materials={scopedMaterials.filter(material => material.sourceId !== "neighborhood-data")} lang={lang} from={`${projectHref}&tab=documents#documents`} /></section>
+        <section id="documents" className="panel" data-reveal><h2>{lang === "kz" ? "Құжаттар және басқа материалдар" : "Документы и другие материалы"}</h2><SourceList materials={scopedMaterials.filter(material => material.sourceId !== "neighborhood-data")} pendingMaterialIds={pendingMaterialIds} lang={lang} from={`${projectHref}&tab=documents#documents`} /></section>
         {project.sourceUrls.length > 0 && <details id="sources" className="panel"><summary>{t.sources}</summary><ul>{project.sourceUrls.map(url => <li key={url}>{externalUrl(url) ? <a href={externalUrl(url)!} rel="noreferrer">{url}</a> : <span>{url}</span>}</li>)}</ul></details>}
       </> },
       { id: "construction", label: lang === "kz" ? "Құрылыс барысы" : "Ход строительства", content: <section id="construction" className="panel" data-reveal><h2>{lang === "kz" ? "Мерзімдер" : "Сроки"}</h2><Deadlines items={selectedPart?.deadlines ?? project.deadlines} evidence={evidence} lang={lang} prefix="project-deadline" /></section> },

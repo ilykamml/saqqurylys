@@ -4,7 +4,7 @@ import type { ConnectorContext, DocumentExtraction, FetchedDocument, NormalizedS
 import type { MaterialCapture, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
 import { canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
-import { isDocumentFileLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
+import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
 import { projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { canReusePageReview, unavailablePageReview, validateStoredPageReview } from '../../analysis/src/page-review-contracts.js';
 import { archiveMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
@@ -87,12 +87,22 @@ export async function withTargetWebPresence(context: ConnectorContext, source: S
       targetDocumentIdentifiers: presence.documentIdentifiers, linkedSocialProfiles: presence.socialProfiles } };
 }
 
-/** One receive→capture→Luna→local resolution→private persistence boundary for every material ingestion path. */
+/** Capture and persist a baseline first; durable extract jobs perform deferred semantics against the same acquired bytes. */
 export async function processCollectedMaterial<T>(input: {
   source: Source; context: ConnectorContext; normalized: NormalizedSourceRecord; document?: FetchedDocument;
-  extraction?: DocumentExtraction; target?: SourceTarget; persist: (normalized: NormalizedSourceRecord) => Promise<T>;
+  extraction?: DocumentExtraction; target?: SourceTarget; deferSemantics?: boolean; persist: (normalized: NormalizedSourceRecord) => Promise<T>;
 }): Promise<{ saved: T; capture?: MaterialCapture; review?: PageReviewResult; attachments: SourceRecord[] }> {
   const { source, context, normalized, document, target } = input;
+  normalized.metadata.materialReadingPending = false;
+  const mediaType = document?.contentType.split(';', 1)[0]?.trim().toLowerCase();
+  if (mediaType === 'application/json' || mediaType === 'text/json' || mediaType?.endsWith('+json')) {
+    normalized.metadata.originContentType = document!.contentType;
+    normalized.metadata.materialReadingApplicable = false;
+    normalized.metadata.pageReview = null;
+    delete normalized.metadata.materialInputStorageKey;
+    return { saved: await input.persist(normalized), attachments: [] };
+  }
+  normalized.metadata.materialReadingApplicable = true;
   if (!document) {
     // A normalized projection is not acquired publisher bytes and must never masquerade as a full capture.
     delete normalized.metadata.pageReview;
@@ -124,6 +134,11 @@ export async function processCollectedMaterial<T>(input: {
   if (!review || !canReusePageReview(review)) {
     if (source.config.aiUse !== true || normalized.metadata.aiUsePermitted === false) {
       review = unavailablePageReview({ capture }, 'Семантическое извлечение недоступно: разрешение источника на ИИ отсутствует.');
+    } else if (input.deferSemantics) {
+      normalized.metadata.materialReadingPending = true;
+      review = unavailablePageReview({ capture }, 'Оригинал сохранён; смысловой разбор продолжится отдельным заданием извлечения.');
+    } else if (!capture.blocks.length) {
+      review = unavailablePageReview({ capture }, 'Читаемый текст оригинала пока отсутствует; требуется извлечение или OCR.');
     } else {
       try { review = validateStoredPageReview({ capture }, await (context.extractMaterial ?? materialParser.run)({ capture, signal: context.signal })); }
       catch { context.signal?.throwIfAborted(); review = unavailablePageReview({ capture }, 'Семантическое извлечение не завершилось; оригинал и полный capture сохранены для повторного разбора.'); }
@@ -185,7 +200,7 @@ function collectedMaterialAttachments(source: Source, capture: MaterialCapture, 
   const maximum = Math.min(8, source.schedule.maxRequestsPerRun);
   for (const link of capture.links) {
     const url = link.fetchAllowed && link.resolvedUrl ? safeUrl(link.resolvedUrl, capture.origin.sourceUrl) : null;
-    if (!url || url === canonicalUrl(capture.origin.sourceUrl) || seen.has(url) ||
+    if (!url || isServiceNavigationLink(url, link.text) || url === canonicalUrl(capture.origin.sourceUrl) || seen.has(url) ||
       !semanticDocuments.has(link.index) && !attachments.has(link.index) && !isDocumentFileLink(url)) continue;
     seen.add(url);
     result.push({ externalId: sha256(url), url, title: link.text || undefined, kind: 'document',

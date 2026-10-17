@@ -9,7 +9,6 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   const actor = await currentStaff();
   if (!actor) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-  if (actor.role !== 'admin') return NextResponse.json({ error: 'forbidden' }, { status: 403 });
   return NextResponse.json({ items: await listResearchRequests() }, { headers: { 'cache-control': 'private, no-store' } });
 }
 
@@ -17,7 +16,6 @@ export async function POST(request: Request) {
   try { assertSameOrigin(request); } catch { return NextResponse.json({ error: 'forbidden' }, { status: 403 }); }
   const actor = await currentStaff();
   if (!actor) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-  if (actor.role !== 'admin') return NextResponse.json({ error: 'forbidden' }, { status: 403 });
   try {
     if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) return NextResponse.json({ error: 'Требуется JSON' }, { status: 415 });
     const reader = request.body?.getReader();

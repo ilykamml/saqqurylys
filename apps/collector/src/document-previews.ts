@@ -101,6 +101,7 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
       return manifest;
     }
     if (job.cancelRequested || job.status === 'cancelled') return { status: 'cancelled' };
+    const targetPages = (pageCount: number) => Math.min(pageCount,original.maxPreviewPages ?? pageCount);
     const intact: DocumentPreviewManifest['pages'] = [];
     for (const page of manifest.pages) {
       signal?.throwIfAborted();
@@ -109,8 +110,9 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
         if (bytes.byteLength === page.byteLength) { jpegPageSize(bytes);intact.push(page); }
       } catch { /* Missing or corrupt derived bytes never constitute a complete cached preview. */ }
     }
-    manifest = { ...manifest,pages: intact,status: manifest.pageCount !== null && intact.length === manifest.pageCount ? 'ready' : 'pending' };
-    if (manifest.status === 'ready') {
+    manifest = { ...manifest,pages: intact.filter(page => original.maxPreviewPages === null || page.pageNumber <= original.maxPreviewPages),
+      status: original.maxPreviewPages === null && manifest.pageCount !== null && intact.length === manifest.pageCount ? 'ready' : 'pending' };
+    if (manifest.pageCount !== null && manifest.pages.length === targetPages(manifest.pageCount)) {
       if (job.status !== 'completed') await setJobState(job.id,{ status: 'completed',stage: 'document_preview_ready',progress: 100,error: null,result: manifest });
       return manifest;
     }
@@ -130,7 +132,7 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
     const deadline = Date.now()+60_000;
     const known = new Set(manifest.pages.map(page => page.pageNumber));
     let first = 1;
-    while (manifest.status !== 'ready') {
+    while (manifest.pages.length < targetPages(pageCount)) {
       signal?.throwIfAborted();
       const currentJob = await readJob(job.id);
       if (!currentJob || currentJob.cancelRequested || currentJob.status === 'cancelled') {
@@ -142,8 +144,9 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
         await setJobState(job.id,{ status: 'needs_configuration',stage: 'document_preview_admission',error: 'Доступ к публичному оригиналу отозван',result: manifest });
         return manifest;
       }
+      if (admitted.maxPreviewPages !== original.maxPreviewPages) throw new Error('Политика предпросмотра документа изменилась');
       while (known.has(first)) first++;
-      let last = manifest.pages.length === 0 ? first : Math.min(first+7,pageCount);
+      let last = manifest.pages.length === 0 ? first : Math.min(first+7,targetPages(pageCount));
       for (let number = first+1; number <= last; number++) {
         if (known.has(number)) { last = number-1;break; }
       }
@@ -163,9 +166,10 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
       manifest.pages.sort((left,right) => left.pageNumber-right.pageNumber);
       manifest.status = manifest.pages.length === pageCount ? 'ready' : 'pending';
       manifest = documentPreviewManifestSchema.parse(manifest);
-      await setJobState(job.id,{ ...(manifest.status === 'ready' ? { status: 'completed' as const } : {}),stage: manifest.status === 'ready' ? 'document_preview_ready' : 'document_preview_render',
-        progress: Math.floor(100*manifest.pages.length/pageCount),error: null,result: manifest });
-      if (manifest.status !== 'ready' && Date.now() >= deadline) {
+      const complete = manifest.pages.length === targetPages(pageCount);
+      await setJobState(job.id,{ ...(complete ? { status: 'completed' as const } : {}),stage: complete ? 'document_preview_ready' : 'document_preview_render',
+        progress: Math.floor(100*manifest.pages.length/targetPages(pageCount)),error: null,result: manifest });
+      if (!complete && Date.now() >= deadline) {
         await setJobState(job.id,{ status: 'queued',stage: 'document_preview_pending',nextRunAt: new Date(Date.now()+15_000).toISOString(),result: manifest });
         return manifest;
       }

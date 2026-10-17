@@ -299,6 +299,10 @@ export class HomeportalAdapter implements SourceAdapter {
       provenance: { sourceUrl: fetched.document!.url, locator: flagged ? `json:$.data.objects[id=${fetched.record.externalId}]` : "json:$.data.locationData", quote: canonicalJson({ latitude: location.latitude, longitude: location.longitude }) },
     }] : [];
     const parts = (Array.isArray(data.apartmentData) ? data.apartmentData : []).map((part) => object(part)).filter((part) => string(part.spot_number)).map((part) => ({ name: string(part.spot_number)! }));
+    // Keep the complex identity unchanged while distinguishing native object cards in the material list.
+    const titleKey = title.toLocaleLowerCase("ru");
+    const partNames = [...new Set(parts.map(part => part.name))].filter(name => !titleKey.includes(name.toLocaleLowerCase("ru")));
+    const materialTitle = partNames.length ? `${title} — ${partNames.join(", ")}` : title;
     const attachments = fetched.record.data?.attachments as SourceRecord[] | undefined;
     const legalBasis = legalBasisMetadata(basic);
     const completionCard = flagged ? null : completionCardMetadata(basic, parts.map(part => part.name), fetched.document!.url);
@@ -325,7 +329,7 @@ export class HomeportalAdapter implements SourceAdapter {
       const hash = projectContactHash(value);
       return hash ? [{ hash,locator: String(locator) }] : [];
     });
-    const significant = { parser: "homeportal-json-5", title, address: string(basic.address), authority: basic.authority ?? null, warrantyNumber: basic.warranty_number ?? null,
+    const significant = { parser: "homeportal-json-6", title, address: string(basic.address), authority: basic.authority ?? null, warrantyNumber: basic.warranty_number ?? null,
       legalBasis, completionCard, stage, dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), participants: participants.map(({ name, bin, role }) => ({ name, bin, role })),
       coordinates: geometries.map((geometry) => geometry.geometry), cadastralNumber: location.cadastral_number ?? null, parts,
       flagged, sourceRemark: data.remark ?? data.reason ?? data.description ?? null, constructionProgressUninterpreted: basic.construction_progress ?? null,
@@ -339,8 +343,8 @@ export class HomeportalAdapter implements SourceAdapter {
     ];
     const text = [title, ...factualFields].join("\n");
     const target = sourceTargetFromRecord(fetched.record);
-    return { sourceId: this.id, externalId: fetched.record.externalId, url: fetched.record.url, title, kind: "project", fetchedAt: fetched.document!.fetchedAt,
-      ...contentHashes(fetched.document!.body, { ...significant,nativeProjectContacts }), parserVersion: "homeportal-json-5", text,
+    return { sourceId: this.id, externalId: fetched.record.externalId, url: fetched.record.url, title: materialTitle, kind: "project", fetchedAt: fetched.document!.fetchedAt,
+      ...contentHashes(fetched.document!.body, { ...significant,nativeProjectContacts }), parserVersion: "homeportal-json-6", text,
       pages: [{ number: 1, text, fragments: [{ text, start: 0, end: text.length, locator: flagged ? `json:$.data.objects[id=${fetched.record.externalId}]` : "json:$.data" }] }],
       extractionStatus: "ready", dates, participants, geometries, provenance: [...fieldProvenance, ...participants.map((participant) => participant.provenance), ...dates.map((date) => date.provenance)],
       imageCandidates: flagged ? [] : extractHomeportalImageCandidates(data, fetched.document!.url),

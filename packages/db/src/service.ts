@@ -4,6 +4,7 @@ import type { Actor, AddMaterialInput, AdminOverview, AuditEntry, CatalogFilters
 import { STAGE_LABELS } from '../../domain/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
 import { extractDocument } from '../../connectors/src/extraction.js';
+import { isServiceNavigationLink } from '../../connectors/src/adapters/public-web-links.js';
 import { createJobInState, enqueueAnalysisInState, getQueue } from './queue.js';
 import { mutateState, readState, type StoreState } from './state.js';
 import { storage } from './storage.js';
@@ -20,6 +21,8 @@ import { publicDocumentPermission } from '../../connectors/src/public-documents.
 import { loadTargetWebPresence } from './web-presence.js';
 import { hasNativeAdvertisementQuotationPurpose, type NativeAdvertisementQuotation } from './advertisement-text-publication.js';
 import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, readPublicNativeAdImageQuotations } from './image-repository.js';
+import { isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
+import { redactSensitiveText } from '../../analysis-contracts/src/validation.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -196,8 +199,8 @@ function publicJob(job: DurableJob): DurableJob {
 }
 
 export function projectSummary(project: Project): ProjectSummary {
-  const { id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset } = project;
-  return { id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset };
+  const { id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset,identityStatus } = project;
+  return { id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset,identityStatus };
 }
 
 function subjectEntity(state: StoreState, subject: Subject): Project | Company | Material {
@@ -221,15 +224,15 @@ function scheduleDiscovery(state: StoreState, regionId: string, key: string): vo
   region.fillStatus = count ? 'queued' : 'partial';
 }
 
-export async function getCatalog(filters: CatalogFilters = {}): Promise<CatalogResult> {
-  if(!getConfig().demoMode)return readCatalog(filters);
+export async function getCatalog(filters: CatalogFilters = {}, options: { includeDrafts?: boolean } = {}): Promise<CatalogResult> {
+  if(!getConfig().demoMode)return readCatalog(filters,false,options.includeDrafts===true);
   const state = await readState();
   const page = Math.max(1, Math.min(100000, Number.isFinite(Number(filters.page)) ? Math.trunc(Number(filters.page)) : 1));
   const pageSize = Math.max(1, Math.min(100, Number.isFinite(Number(filters.pageSize)) ? Math.trunc(Number(filters.pageSize)) : 20));
   const search = (filters.q || '').trim().toLocaleLowerCase('ru');
   const regionId = filters.regionId || filters.region;
   const visible = state.projects.filter(project => {
-    if (project.redirectedTo || project.identityStatus !== 'confirmed') return false;
+    if (project.redirectedTo || (project.identityStatus !== 'confirmed' && !(options.includeDrafts === true && project.identityStatus === 'needs_review'))) return false;
     if (!filters.includeHistory && ['commissioned','cancelled'].includes(project.stage)) return false;
     if (!state.regions.some(r => (r.id === project.cityId || r.id === project.regionId) && r.publicEnabled) || state.regions.some(r => (r.id === project.cityId || r.id === project.regionId) && !r.publicEnabled)) return false;
     if (regionId && project.regionId !== regionId && project.cityId !== regionId) return false;
@@ -246,7 +249,27 @@ export async function getCatalog(filters: CatalogFilters = {}): Promise<CatalogR
   return { items:visible.slice((page-1)*pageSize,page*pageSize).map(projectSummary),total:visible.length,page,pageSize,mode:state.dataset };
 }
 
-export async function getProject(id: string): Promise<Project | null> { const project=await readProject(id);return project?publicProject(project):null; }
+/** Request acquisitions are a display-only list, not confirmed project evidence or report input. */
+export async function getProject(id: string): Promise<(Project & { acquiredMaterialIds?: string[]; collectionActive?: boolean }) | null> {
+  const project=await readProject(id);if(!project)return null;
+  const visible=publicProject(project);
+  if(getConfig().demoMode)return visible;
+  const acquired=await getPool().query<{materials:{id:string;url:string|null;title:string}[];active:boolean}>(`
+    WITH requests AS (
+      SELECT dataset,payload,status,cancel_requested FROM jobs
+      WHERE dataset='production' AND payload#>>'{payload,operation}'='research-request'
+        AND payload#>>'{payload,projectId}'=$1
+    )
+    SELECT COALESCE((SELECT jsonb_agg(item ORDER BY item.id) FROM (
+      SELECT DISTINCT m.id,m.payload->>'url' AS url,m.payload->>'title' AS title FROM requests request
+      CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(request.payload#>'{result,materialIds}','[]'::jsonb)) acquired(id)
+      JOIN materials m ON m.id=acquired.id AND m.dataset=request.dataset
+    ) item),'[]'::jsonb) AS materials,EXISTS(SELECT 1 FROM requests WHERE NOT cancel_requested
+      AND status IN ('queued','running','waiting') AND payload#>>'{result,finishedAt}' IS NULL) AS active`,[id]);
+  const current=acquired.rows[0]!;
+  return {...visible,acquiredMaterialIds:current.materials.filter(material=>!visible.materialIds.includes(material.id)
+    &&!isServiceNavigationLink(material.url??'',material.title)).map(material=>material.id),collectionActive:current.active};
+}
 export async function getCompany(id: string): Promise<Company | null> {
   const company=await readCompany(id);if(!company)return null;
   if(getConfig().demoMode){
@@ -268,14 +291,22 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   if (options?.versionId && !material.versions.some(v => v.id === options.versionId || v.sourceVersionId === options.versionId)) throw new DataError('Версия материала не найдена',404);
   if (options?.versionId) material.selectedVersionId = material.versions.find(v => v.id === options.versionId || v.sourceVersionId === options.versionId)!.id;
   const result = await publicMaterial(material);
-  if (!options?.includeReading || result.rights !== 'public') return result;
+  if (!options?.includeReading) return result;
   const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
   const visible = result.versions.find(v => v.id === version?.id);
-  if (!version?.metadata?.pageReview || !visible || visible.metadata?.publicOriginalRestriction) return result;
+  if (!version?.metadata?.pageReview || !visible || version.metadata.materialReadingApplicable === false
+    || isStructuredFactInput({ sourceId: material.sourceId, ...version })
+    || /^(?:application|text)\/(?:[^;]+\+)?json(?:;|$)/iu.test(String(version.metadata.originContentType ?? ''))) return result;
+  const source = (await readReferenceRows('sources')).find(source => source.id === material.sourceId);
+  if (!source?.enabled || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true)) return result;
   try {
     const { readArchivedMaterialReview } = await import('./ingest.js');
     const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
     if (capture.origin.rawHash !== version.rawHash) throw new Error('MATERIAL_REVIEW_VERSION_MISMATCH');
+    if (capture.origin.textOrigin === 'api' || /^(?:application|text)\/(?:[^;]+\+)?json(?:;|$)/iu.test(capture.origin.contentType)) return result;
+    // Semantic descriptions are not raw publication or a confirmed link to a researched project.
+    // Keep archive text private unless the existing publication projection already admits it.
+    const publicText = (text: string) => redactSensitiveText(text, []).replace(/https?:\/\/[^\s<>]+/giu, '[ссылка]');
     const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
     const blocks = new Map(capture.blocks.map(block => [block.index, block]));
     const shown = new Set<number>();
@@ -289,12 +320,15 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
         shown.add(index);
         return [block];
       }).sort((a, b) => a.start - b.start).map(block => capture.text.slice(block.start, block.end)).join('\n\n');
-      if (text) groups.push({ label: group.label, text });
+      if (text) groups.push({ label: publicText(group.label), text });
     }
     visible.metadata = { ...visible.metadata, materialReading: {
-      status: review.status, summary: review.status === 'unavailable' ? null : review.material.summary, groups,
-      statements: review.status !== 'unavailable' && version.metadata.publicFactsPermitted === true
-        ? review.statements.map(statement => statement.text) : [],
+      status: version.metadata.materialReadingPending === true ? 'pending' : review.status === 'unavailable' ? 'unavailable'
+        : review.status === 'partial' || capture.origin.textOrigin === 'index_only' || capture.completeness.text !== 'complete' || capture.completeness.missingPages.length ? 'partial' : 'reviewed',
+      textOrigin: capture.origin.textOrigin,
+      summary: review.status === 'unavailable' ? null : publicText(review.material.summary), groups,
+      statements: review.status !== 'unavailable' && source.config.publicFacts === true
+        ? review.statements.map(statement => publicText(statement.text)) : [],
     } };
   } catch {
     visible.metadata = { ...visible.metadata, materialReading: { status: 'unavailable', summary: null, groups: [] } };
@@ -600,7 +634,7 @@ export async function cancelJob(actor: Actor, value: string | {id?:string;jobId?
     audit(state,actor,'cancel_job',{type:'job',id:job.id},input.reason,before,job);
     return job;
   },{scope:{jobIds:[input.id||input.jobId||'']}});
-  if (!getConfig().demoMode) { const queued=await getQueue(result.kind==='analysis'?'analysis':result.payload.operation==='image'?'images':'collector').getJob(result.id); if (queued && (await queued.getState())!=='active') await queued.remove(); }
+  if (!getConfig().demoMode) { const queued=await getQueue(result.kind==='analysis'?'analysis':result.payload.operation==='image'?'images':result.kind==='extract'&&result.payload.purpose==='material_semantics'?'readings':'collector').getJob(result.id); if (queued && (await queued.getState())!=='active') await queued.remove(); }
   return result;
 }
 export async function reviewSignal(actor: Actor, input: ReviewSignalInput): Promise<Signal> {

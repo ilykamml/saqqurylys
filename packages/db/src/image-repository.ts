@@ -170,8 +170,8 @@ export async function saveCanonicalImage(input: {
   if (!input.originIds.length) throw new Error('Изображение должно иметь сохранённое происхождение');
   const hash = createHash('sha256').update(input.bytes).digest('hex');
   let canonical = await exactAsset(getPool(), hash);
-  const fingerprint = canonical?.fingerprint ?? await computeImageFingerprint(input.bytes,signal);
-  if (!canonical && hash !== fingerprint.sha256) throw new Error('Отпечаток не соответствует исходному изображению');
+  const fingerprint = canonical?.sha256 === hash ? canonical.fingerprint : await computeImageFingerprint(input.bytes,signal);
+  if (hash !== fingerprint.sha256) throw new Error('Отпечаток не соответствует исходному изображению');
   let method = 'sha256';
   let score = 1;
   const visualDeduplication = input.deduplication !== 'exact-sha256';
@@ -205,6 +205,10 @@ export async function saveCanonicalImage(input: {
       signal?.throwIfAborted();
       const exact = await exactAsset(client, hash);
       if (exact) { canonical = exact; method = 'sha256'; score = 1; }
+      else if (canonical) {
+        const current = await client.query<AssetRow>(`SELECT ${assetColumns} FROM image_assets WHERE id=$1`,[canonical.id]);
+        canonical = asset(current.rows[0]!);
+      }
       if (!canonical && visualDeduplication) {
         const currentSequence = (await client.query<{ sequence: string }>("SELECT COALESCE(max(sequence),0)::text AS sequence FROM image_assets")).rows[0]!.sequence;
         if (BigInt(currentSequence) > BigInt(scannedThrough)) return null;
@@ -221,11 +225,25 @@ export async function saveCanonicalImage(input: {
       }
       await client.query(`INSERT INTO image_asset_hashes(sha256,asset_id,match_method,match_score) VALUES($1,$2,$3,$4) ON CONFLICT(sha256) DO NOTHING`,
         [hash,canonical.id,method,score]);
+      // A geometrically verified higher-resolution observation replaces the representative,
+      // not its identity. Keep the previous bytes addressable by every historical origin.
+      if (canonical.sha256 !== hash && fingerprint.width >= canonical.width && fingerprint.height >= canonical.height
+        && fingerprint.width * fingerprint.height > canonical.width * canonical.height) {
+        await client.query(`UPDATE image_asset_hashes SET storage_key=$3,media_type=$4,byte_length=$5,width=$6,height=$7
+          WHERE sha256=$1 AND asset_id=$2`,
+          [canonical.sha256,canonical.id,canonical.storageKey,canonical.mediaType,canonical.byteLength,canonical.width,canonical.height]);
+        const stored = await storage.put(input.bytes,'private');
+        const promoted = await client.query<AssetRow>(`UPDATE image_assets
+          SET sha256=$2,storage_key=$3,media_type=$4,byte_length=$5,width=$6,height=$7,fingerprint=$8
+          WHERE id=$1 RETURNING ${assetColumns}`,
+          [canonical.id,hash,stored.key,input.mediaType,stored.byteLength,fingerprint.width,fingerprint.height,JSON.stringify(fingerprint)]);
+        canonical = asset(promoted.rows[0]!);
+      }
       const observed = await client.query<{ public_display_permitted: boolean }>(`UPDATE image_origins
         SET asset_id=$2,observed_sha256=$3,public_display_permitted=public_display_permitted AND $4,
         status='stored',error=NULL,updated_at=now() WHERE id=ANY($1::text[]) RETURNING public_display_permitted`,
         [input.originIds,canonical.id,hash,input.anonymous]);
-      preserveObservedVariant = observed.rows.some(origin => origin.public_display_permitted);
+      preserveObservedVariant = observed.rows.length > 0;
       return { asset: canonical, duplicate, method, score };
     });
     if (decision) {
@@ -342,7 +360,12 @@ const publicImageFileSql = `SELECT origin.observed_sha256 AS sha256,
   FROM canonical_origins origin JOIN sources source ON source.id=origin.source_id
   LEFT JOIN image_asset_hashes variant ON variant.sha256=origin.observed_sha256 AND variant.asset_id=a.id
   WHERE origin.asset_id=a.id AND origin.public_display_permitted AND source.enabled
+    AND COALESCE(r.result->'verdict'->>'displayQuality','usable')<>'low_quality'
     AND (origin.observed_sha256=a.sha256 OR variant.storage_key IS NOT NULL)
+    AND GREATEST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
+      CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=640
+    AND LEAST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
+      CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=320
     AND p.payload->>'identityStatus'='confirmed'
     AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)
     AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
@@ -374,10 +397,14 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
   const publicOnly = options.publicOnly === true;
   const publicFilter = publicOnly ? ' AND public_file.storage_key IS NOT NULL' : '';
   const parameters = [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION];
-  const where = `r.relevance='project' AND p.id=$1 AND EXISTS(SELECT 1 FROM canonical_origins origin WHERE origin.asset_id=r.asset_id)`;
+  const where = `r.relevance='project' AND p.id=$1
+    AND COALESCE(r.result->'verdict'->>'displayQuality','usable')<>'low_quality'
+    AND GREATEST(COALESCE(public_file.width,a.width),COALESCE(public_file.height,a.height))>=640
+    AND LEAST(COALESCE(public_file.width,a.width),COALESCE(public_file.height,a.height))>=320
+    AND EXISTS(SELECT 1 FROM canonical_origins origin WHERE origin.asset_id=r.asset_id)`;
   const total = (await getPool().query<{ total: number }>(`${projectImageScopeSql}
     SELECT count(*)::integer AS total FROM current_reviews r JOIN projects p ON p.id=$1
-    ${publicOnly ? `JOIN image_assets a ON a.id=r.asset_id LEFT JOIN LATERAL (${publicImageFileSql}) public_file ON true` : ''}
+    JOIN image_assets a ON a.id=r.asset_id LEFT JOIN LATERAL (${publicImageFileSql}) public_file ON true
     WHERE ${where}${publicFilter}`, parameters)).rows[0]!.total;
   const selected = await getPool().query<{ id: string; width: number; height: number; category: ImageReviewVerdict['category']; beauty_score: number; confidence: number; result: ImageReviewResult; publishable: boolean }>(
     `${projectImageScopeSql}

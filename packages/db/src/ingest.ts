@@ -23,6 +23,7 @@ import { isPdfDocument } from '../../connectors/src/documents.js';
 import { selectProjectLocations } from './project-location.js';
 import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim, type NamedRegistrationReference } from './named-company-resolution.js';
 import { nativeContactWebsitePresence } from '../../connectors/src/adapters/public-web-links.js';
+import { matchSourceTarget, projectSearchName } from '../../connectors/src/entity-match.js';
 import { loadTargetWebPresence } from './web-presence.js';
 import { hasNativeAdvertisementQuotationPurpose, prepareNativeAdvertisementQuotation } from './advertisement-text-publication.js';
 import { findDirectPaymentOffer } from '../../analysis-contracts/src/offer-factors.js';
@@ -497,7 +498,21 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       }
       if(normalized.project){
         const aggregator=normalized.sourceId==='krisha-projects';
-        if(!aggregator&&project.name!==normalized.project.name){project.formerNames=[...new Set([...project.formerNames,project.name])];project.name=normalized.project.name;}
+        const sourceName=normalized.project.name.trim();
+        const sameName=projectSearchName(sourceName).normalize('NFKC').toLocaleLowerCase('ru')
+          ===projectSearchName(project.name).normalize('NFKC').toLocaleLowerCase('ru');
+        const localMatch=matchSourceTarget(normalized.text,{projectId:project.id,projectName:sourceName,city:project.city},normalized.url);
+        // Enrich spelling from an acquired, matched local card; this is not identity confirmation.
+        // Aggregators may improve user casing, but cannot rename a different complex or add a phase.
+        const sourcedName=['homeportal-search','homeportal-detail','krisha-projects'].includes(normalized.sourceId)
+          && sameName && localMatch.status==='matched' && !!input.document
+          && (!aggregator || project.name===project.name.toLocaleLowerCase('ru'))
+          && (!normalized.identity || normalized.identity.status==='matched' && normalized.identity.subject?.type==='project' && normalized.identity.subject.id===project.id);
+        if(sourcedName&&project.name!==sourceName){
+          project.formerNames=[...new Set([...project.formerNames,project.name])];project.name=sourceName;
+          material.metadata.canonicalProjectName={name:sourceName,projectId:project.id,sourceVersionId,rawHash:normalized.rawHash,
+            sourceUrl:normalized.url,provenance:normalized.provenance};
+        }
         if(normalized.project.address&&(!aggregator||!project.address.trim()))project.address=normalized.project.address;
         // Catalog claims remain source facts; only the native official project record changes its stage.
         if(['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;
@@ -559,6 +574,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       subject:{type:'material',id:material.id},sourceId:source.id,regionId:input.regionId??null,inputVersionIds:[sourceVersionId],
       payload:{purpose:'material_semantics',materialId:material.id,sourceVersionId,recordId,storageKey:original.key,contentType,
         materialInputStorageKey:normalized.metadata.materialInputStorageKey,rawHash:normalized.rawHash,captureHash:semanticReview.captureHash,
+        ...(input.research?{researchRequestId:input.research.requestId,researchSourceJobId:input.research.sourceJobId}:{}),
         record:{externalId:normalized.externalId,url:normalized.url,title:normalized.title,kind:normalized.kind,data:{...(input.target?{target:input.target}:{})}},
         ...(input.target?{target:input.target}:{})},
     });
@@ -829,11 +845,12 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
       ...(input.normalized?.dates.some(date=>date.kind==='published_at')?{publishedAt:sourcedDate(input.normalized.dates,['published_at'])}:{}),
       ...(input.normalized?.dates.some(date=>date.kind==='issued_at')?{sourceCreatedAt:sourcedDate(input.normalized.dates,['issued_at'])}:{}),
       metadata:{...previous.metadata,analysisInput:analysisInput??undefined,extractionWarnings:extraction.warnings,
-      ...(semanticReview?{pageReview:semanticReview,materialInputStorageKey:input.normalized?.metadata.materialInputStorageKey}:{})}});
+      ...(semanticReview?{pageReview:semanticReview,materialReadingPending:input.normalized?.metadata.materialReadingPending===true,materialInputStorageKey:input.normalized?.metadata.materialInputStorageKey}:{})}});
     if(material.currentVersionId===previous.id)material.currentVersionId=id;
     if(material.currentVersionId===id&&input.normalized){
       applySourceIdentity(state,material,input.normalized,input.target);
       material.metadata.pageReview=semanticReview;
+      material.metadata.materialReadingPending=input.normalized.metadata.materialReadingPending===true;
       material.metadata.materialInputStorageKey=input.normalized.metadata.materialInputStorageKey;
     }
     if(material.currentVersionId===id)recordOfferFactsInState(state,material);

@@ -262,8 +262,9 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     const originEvidence = { sourceId: reviewOrigin.sourceId, sourceUrl: reviewOrigin.sourceUrl, placement: reviewOrigin.placement,
       identityStatus: reviewOrigin.identityStatus, nativeProjectGallery: reviewOrigin.nativeProjectGallery,
       ...(caption ? { caption } : {}), ...(alt ? { alt } : {}) };
-    // A binary-verified CDN variant is not new identity evidence; captions and reference photos are.
-    const contextHash = createHash('sha256').update(JSON.stringify({ project: projectContext, origin: originEvidence, references: referenceAssets.map(asset => asset.sha256) })).digest('hex');
+    // A verified better variant changes the reviewed pixels/quality, not source identity.
+    const contextHash = createHash('sha256').update(JSON.stringify({ project: projectContext, origin: originEvidence,
+      imageSha256: canonical.asset.sha256, references: referenceAssets.map(asset => asset.sha256) })).digest('hex');
     const claim = await claimImageReview(origin.projectId,canonical.asset.id,reviewOrigin.id,contextHash,
       savedReview ? { reopenChangedContext: false } : undefined);
     if (claim.status === 'busy') {
@@ -274,7 +275,8 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     if (claim.status === 'cached') result = claim.result;
     else {
       review = { projectId: origin.projectId, assetId: canonical.asset.id, token: claim.token };
-      const original = savedReview || !canonical.duplicate ? bytes : await storage.get(canonical.asset.storageKey);
+      const original = canonical.asset.sha256 === createHash('sha256').update(bytes).digest('hex')
+        ? bytes : await storage.get(canonical.asset.storageKey);
       const prepared = await prepareImageForReview(original,signal);
       const references: { bytes: Uint8Array; mediaType: 'image/jpeg' }[] = [];
       for (const reference of referenceAssets) {
@@ -289,7 +291,9 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     }
     if (!savedReview) await setImageOriginStatus(job.id,'reviewed');
     const completed = { status: 'completed', assetId: canonical.asset.id, duplicate: canonical.duplicate, matchMethod: canonical.method,
-      accepted: result.verdict.relevance === 'project', category: result.verdict.category, beautyScore: result.verdict.beautyScore,
+      accepted: result.verdict.relevance === 'project' && result.verdict.displayQuality !== 'low_quality'
+        && Math.max(canonical.asset.width,canonical.asset.height)>=640 && Math.min(canonical.asset.width,canonical.asset.height)>=320,
+      category: result.verdict.category, beautyScore: result.verdict.beautyScore,
       relevance: result.verdict.relevance, reviewCached: claim.status === 'cached', model: result.model, policyVersion: result.policyVersion };
     await setJobState(job.id,{ status: 'completed', stage: 'image_complete', progress: 100, error: null, result: completed,
       costUsd: claim.status === 'cached' ? 0 : result.usage.costUsd });

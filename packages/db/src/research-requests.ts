@@ -4,8 +4,10 @@ import { getConfig } from '../../config/src/index.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
 import { canonicalUrl, normalizeText } from '../../connectors/src/hash.js';
 import { cityAliases, projectSearchName } from '../../connectors/src/entity-match.js';
+import { isServiceNavigationLink } from '../../connectors/src/adapters/public-web-links.js';
 import type { Actor, Company, DurableJob, Material, Project, Source } from '../../domain/src/index.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
+import { isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
 import { getPool, transaction } from './client.js';
 import { mayAnalyzeMaterialVersion, relevantMaterials } from './analysis-repository.js';
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
@@ -52,13 +54,13 @@ export function researchProgress(job: DurableJob): ResearchProgress {
 }
 
 /** User notes remain request context. They never become an address, participant, source URL or evidence. */
-export async function createResearchRequest(actor: Actor, input: ResearchRequestInput): Promise<{ id: string; statusUrl: string }> {
-  if (actor.role !== 'admin') throw new ResearchInputError('Требуются права администратора');
+export async function createResearchRequest(actor: Actor, input: ResearchRequestInput): Promise<{ id: string; statusUrl: string; projectId: string; projectUrl: string }> {
+  if (!actor.id || !['admin', 'analyst'].includes(actor.role)) throw new ResearchInputError('Требуется вход аналитика');
   if (getConfig().demoMode) throw new ResearchInputError('Исследование реальных источников требует DEMO_MODE=false');
   const parsed = researchRequestSchema.safeParse(input);
   if (!parsed.success) throw new ResearchInputError(parsed.error.issues[0]?.message ?? 'Проверьте поля запроса');
-  const { id, statusUrl } = await mutateState(state => createResearchRequestInState(state, actor, parsed.data), { scope: {} });
-  return { id, statusUrl };
+  const accepted = await mutateState(state => createResearchRequestInState(state, actor, parsed.data), { scope: {} });
+  return { ...accepted, projectUrl: `/projects/${encodeURIComponent(accepted.projectId)}` };
 }
 
 function createResearchRequestInState(state: StoreState, actor: { id: string; role: Actor['role'] | 'system' }, input: ResearchRequestInput,
@@ -224,7 +226,7 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
   const hidden = secrets(state.sources);
   const ids = new Set(researchMaterialIds(snapshot));
   const materials = state.materials.filter(material => {
-    if (!ids.has(material.id)) return false;
+    if (!ids.has(material.id) || isServiceNavigationLink(material.url ?? '', material.title)) return false;
     const version = material.versions.find(version => version.id === material.currentVersionId);
     if (!version) return false;
     const checks = material.metadata.identityChecks;
@@ -260,7 +262,7 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
   const status = root.cancelRequested || root.status === 'cancelled' ? 'cancelled' : root.status === 'failed' ? materials.length ? 'partial' : 'failed' : progress.status;
   return { id: root.id, name: request.name, cityId: request.cityId, city: request.city, status, createdAt: root.createdAt,
     firstResultAt: progress.firstResultAt, finishedAt: progress.finishedAt, projectId: project?.id ?? null,
-    projectUrl: project?.identityStatus === 'confirmed' ? `/projects/${encodeURIComponent(project.id)}` : null,
+    projectUrl: project ? `/projects/${encodeURIComponent(project.id)}` : null,
     reportUrl: report ? `/reports/${encodeURIComponent(report.id)}` : null, sources, materialCount: materials.length, analysisRequested: request.analysisRequested !== false,
     ...(root.error ? { error: publicText(root.error, hidden) } : {}),
     materials: materials.map((material): ResearchMaterialSummary => {
@@ -268,9 +270,12 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
       const excerpt = material.rights === 'public' ? version.fragments.filter(fragment => fragment.public).map(fragment => fragment.text).join('\n') : undefined;
       const confirmed = materialSupportsResearchProject(material, project, state.companies);
       const reading = materialReadingStatusSchema.safeParse(version.metadata?.pageReview);
-      const readingStatus = reading.success && reading.data.rawHash === version.rawHash ? reading.data.status : version.metadata?.materialCaptureStatus === 'unavailable' ? 'unavailable' as const : undefined;
+      const mediaType = String(version.metadata?.originContentType ?? version.contentType).split(';', 1)[0]!.trim().toLowerCase();
+      const jsonResponse = mediaType === 'application/json' || mediaType === 'text/json' || mediaType.endsWith('+json');
+      const readingApplicable = version.metadata?.materialReadingApplicable !== false && !jsonResponse && !isStructuredFactInput({ ...version, sourceId: material.sourceId });
+      const readingStatus = !readingApplicable ? undefined : reading.success && reading.data.rawHash === version.rawHash ? reading.data.status : version.metadata?.materialCaptureStatus === 'unavailable' ? 'unavailable' as const : undefined;
       return { id: material.id, title: publicText(material.title, hidden, 500), url: publicUrl(material.url, hidden), sourceName: material.sourceName,
-        observedAt: version.fetchedAt, association: confirmed ? 'confirmed' : 'candidate', ...(readingStatus ? { readingStatus } : {}), ...(excerpt ? { excerpt: publicText(excerpt, hidden, 1_200) } : {}) };
+        observedAt: version.fetchedAt, association: confirmed ? 'confirmed' : 'candidate', ...(readingStatus ? { readingStatus } : {}), ...(excerpt && readingApplicable ? { excerpt: publicText(excerpt, hidden, 1_200) } : {}) };
     }).sort((a, b) => a.observedAt.localeCompare(b.observedAt) || a.id.localeCompare(b.id)) };
 }
 export async function readResearchRequest(id: string): Promise<ResearchRequestDetail | null> { const snapshot = await loadResearchSnapshot(id); return snapshot ? researchDetail(snapshot) : null; }
@@ -470,8 +475,22 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
     child.result = { ...(previous ?? {}), materials: [...new Set([...(previous?.materials ?? []), saved.materialId])] };
     material.metadata.researchRequestId = requestId;
     material.metadata.researchRequestIds = [...new Set([...(Array.isArray(material.metadata.researchRequestIds) ? material.metadata.researchRequestIds.filter((id): id is string => typeof id === 'string') : []), requestId])];
+    // Keep deferred extraction in the request's cancellation/reconciliation lineage.
+    for (const extraction of state.jobs.filter(job => job.kind === 'extract' && job.subject?.type === 'material'
+      && job.subject.id === material.id && job.inputVersionIds.includes(saved.sourceVersionId))) {
+      extraction.payload.researchRequestId = requestId;
+      extraction.payload.researchSourceJobId = sourceJobId;
+    }
     const version = material.versions.find(version => version.id === material.currentVersionId);
     const project = saved.projectId ? state.projects.find(project => project.id === saved.projectId) : undefined;
+    const currentChecks = version && material.metadata.identityContentHash === version.significantHash
+      ? sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks) : null;
+    const currentMatch = project && currentChecks?.success ? currentChecks.data[`project:${project.id}`] : undefined;
+    const confirmedNative = project && version?.sourceVersionId === saved.sourceVersionId
+      && currentMatch?.status === 'matched' && currentMatch.method === 'programmatic'
+      && currentMatch.subject?.type === 'project' && currentMatch.subject.id === project.id
+      && material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id)
+      && material.metadata.researchNativeIdentityConfirmed === true && ['homeportal-search', 'homeportal-detail'].includes(material.sourceId);
     if (project && version && material.metadata.identityContentHash === version.significantHash) {
       const checks = sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
       const match = checks.success ? checks.data[`project:${project.id}`] : undefined;
@@ -481,10 +500,16 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
         if (material.url && !project.sourceUrls.includes(material.url)) project.sourceUrls.push(material.url);
       }
     }
-    if (project && material.metadata.researchNativeIdentityConfirmed === true && ['homeportal-search', 'homeportal-detail'].includes(material.sourceId)) {
+    if (project && confirmedNative) {
       project.identityStatus = 'confirmed';
       if (material.url && !project.sourceUrls.includes(material.url)) project.sourceUrls.push(material.url);
       const facts = material.metadata.sourceReported;
+      if (facts && typeof facts === 'object' && 'title' in facts && typeof facts.title === 'string'
+        && projectSearchName(facts.title).normalize('NFKC').toLocaleLowerCase('ru') === projectSearchName(project.name).normalize('NFKC').toLocaleLowerCase('ru')
+        && project.name !== facts.title) {
+        project.formerNames = [...new Set([...project.formerNames, project.name])];
+        project.name = facts.title;
+      }
       const parts = facts && typeof facts === 'object' && 'parts' in facts && Array.isArray(facts.parts) ? facts.parts : [];
       for (const part of parts) if (part && typeof part === 'object' && 'name' in part && typeof part.name === 'string' && part.name.trim() && !project.parts.some(existing => existing.name === part.name)) {
         project.parts.push({ id: `${project.id}-part-${createHash('sha256').update(part.name).digest('hex').slice(0, 16)}`, name: part.name, stage: project.stage, deadlines: [], bases: [], geometries: [] });

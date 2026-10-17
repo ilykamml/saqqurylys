@@ -7,17 +7,36 @@ import { TesseractOcrEngine } from "./ocr.js";
 import type { OcrEngine } from "./ocr.js";
 import { redactSensitiveText } from "../../../packages/analysis-contracts/src/validation.js";
 
-export async function preprocessDocument(input: ExtractDocumentInput & { materialId: string; sourceVersionId: string }, ocr: OcrEngine = new TesseractOcrEngine()): Promise<{ extraction: DocumentExtraction; evidence: EvidenceFragment[]; configurationIssue: string | null }> {
+export async function preprocessDocument(input: ExtractDocumentInput & {
+  materialId: string; sourceVersionId: string;
+  previousExtraction?: Pick<DocumentExtraction, "pages" | "needsOcrPages"> & { ocrAttemptedPages?: number[] };
+  ocrMaxPages?: number;
+}, ocr: OcrEngine = new TesseractOcrEngine()): Promise<{ extraction: DocumentExtraction; evidence: EvidenceFragment[]; configurationIssue: string | null; ocrAttemptedPages: number[] }> {
   const extraction = await extractDocument(input);
   const isPdf = input.bytes[0] === 37 && input.bytes[1] === 80 && input.bytes[2] === 68 && input.bytes[3] === 70 && input.bytes[4] === 45;
   const mediaType = isPdf ? "application/pdf" : input.mediaType.split(";")[0]!.trim().toLowerCase();
   let configurationIssue: string | null = null;
   let extractionVersion = extraction.parserVersion;
+  const attempted = new Set(input.previousExtraction?.ocrAttemptedPages ?? []);
+  // Reuse successful pages from this immutable original; never OCR the same early pages on every continuation.
+  if (input.previousExtraction) {
+    const pending = new Set(input.previousExtraction.needsOcrPages);
+    for (const page of input.previousExtraction.pages) {
+      if (pending.has(page.number) || !page.text.trim()) continue;
+      const index = extraction.pages.findIndex(entry => entry.number === page.number);
+      if (index >= 0) extraction.pages[index] = page;
+    }
+    extraction.needsOcrPages = extraction.needsOcrPages.filter(number =>
+      !input.previousExtraction!.pages.some(page => page.number === number && !pending.has(number) && page.text.trim()));
+  }
   const wasPartial = extraction.status === "partial";
   if (["image/png", "image/jpeg", "image/tiff"].includes(mediaType) && !extraction.needsOcrPages.length) extraction.needsOcrPages = [1];
-  if (extraction.needsOcrPages.length) {
-    const result = await ocr.extract({ bytes: input.bytes, mediaType, pageNumbers: extraction.needsOcrPages, signal: input.signal });
+  const requested = extraction.needsOcrPages.filter(number => !attempted.has(number));
+  if (requested.length) {
+    const maxPages = Math.max(1, Math.min(20, Math.floor(input.ocrMaxPages ?? 20)));
+    const result = await ocr.extract({ bytes: input.bytes, mediaType, pageNumbers: requested.slice(0, maxPages), signal: input.signal });
     for (const page of result.pages) {
+      attempted.add(page.number);
       const index = extraction.pages.findIndex((entry) => entry.number === page.number);
       const original = index >= 0 ? extraction.pages[index] : undefined;
       const scaleX = original?.width && page.width ? original.width / page.width : 1;
@@ -37,13 +56,21 @@ export async function preprocessDocument(input: ExtractDocumentInput & { materia
     extractionVersion += `+${result.parserVersion}`;
     extraction.parserVersion = extractionVersion;
   }
+  if (!requested.length && attempted.size) {
+    extractionVersion += `+${ocr.id}`;
+    extraction.parserVersion = extractionVersion;
+  }
+  if (input.previousExtraction || requested.length) {
+    extraction.text = extraction.pages.map(page => page.text).join("\n\n");
+    extraction.status = extraction.needsOcrPages.length || wasPartial ? "partial" : "ready";
+  }
   const evidence = extraction.pages.filter((page) => page.text.trim()).map((page): EvidenceFragment => ({
     id: `fragment_${createHash("sha256").update(`${input.sourceVersionId}:${extractionVersion}:${page.number}:${page.text}`).digest("hex").slice(0, 32)}`,
     materialId: input.materialId, sourceVersionId: input.sourceVersionId,
     page: page.number, text: page.text, locator: mediaType === "text/html" ? `section=${page.number}` : `page=${page.number}`,
     extractionVersion, bbox: page.width && page.height ? [0, 0, page.width, page.height] : null,
   }));
-  return { extraction, evidence, configurationIssue };
+  return { extraction, evidence, configurationIssue, ocrAttemptedPages: [...attempted].sort((left, right) => left - right) };
 }
 
 const CONDITION_PATTERNS: Readonly<Record<Exclude<PreparedFact["kind"], "bin" | "date">, RegExp>> = {

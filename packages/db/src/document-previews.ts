@@ -4,7 +4,7 @@ import { getConfig } from '../../config/src/index.js';
 import type { DurableJob } from '../../domain/src/index.js';
 import { getPool } from './client.js';
 import { createJobInState } from './queue.js';
-import { readJob } from './reads.js';
+import { readJob, readMaterial, readReferenceRows } from './reads.js';
 import { getPublicMaterialFileMetadata } from './service.js';
 import { emptyState } from './state.js';
 import { storage } from './storage.js';
@@ -36,6 +36,7 @@ export const documentPreviewManifestSchema = documentPreviewReferenceSchema.exte
 export type DocumentPreviewManifest = z.infer<typeof documentPreviewManifestSchema>;
 export interface PublicDocumentPreview {
   status: 'ready' | 'pending' | 'unavailable'; pageCount: number | null;
+  limitedToPages?: number;
   pages: { pageNumber: number; width: number; height: number; imageUrl: string }[];
 }
 
@@ -59,18 +60,32 @@ export function readDocumentPreviewManifest(job: DurableJob,reference: DocumentP
     ? parsed.data : null;
 }
 
-/** Same current original admission, without loading or hashing the PDF on SSR or page GET. */
-export async function readPublicDocumentPreviewOriginal(materialId: string,materialVersionId: string) {
+export interface DocumentPreviewOriginal {
+  materialId: string; materialVersionId: string; sourceVersionId: string; sourceId: string | null;
+  storageKey: string; sha256: string; contentType: string; maxPreviewPages: number | null;
+}
+/** Derivative admission is independent of ЖК association; full-file publication remains separate. */
+export async function readPublicDocumentPreviewOriginal(materialId: string,materialVersionId?: string): Promise<DocumentPreviewOriginal | null> {
   const original = await getPublicMaterialFileMetadata(materialId,materialVersionId);
-  return original?.materialVersionId === materialVersionId && original.contentType.split(';')[0]?.trim().toLowerCase() === 'application/pdf'
-    ? original : null;
+  if (original?.contentType.split(';')[0]?.trim().toLowerCase() === 'application/pdf') return { ...original,maxPreviewPages: null };
+  const material = await readMaterial(materialId);
+  if (!material || material.dataset !== 'production' || material.synthetic) return null;
+  const version = material.versions.find(item => item.id === (materialVersionId ?? material.currentVersionId));
+  if (!version || version.contentType.split(';')[0]?.trim().toLowerCase() !== 'application/pdf') return null;
+  const source = (await readReferenceRows('sources')).find(item => item.id === material.sourceId);
+  if (!source?.enabled || source.config.publicQuotations !== true) return null;
+  const hash = version.storageKey?.match(/^private\/[a-f0-9]{2}\/([a-f0-9]{64})$/u)?.[1];
+  if (!hash || hash !== version.rawHash || !version.storageKey) return null;
+  // A quotation permission admits one lightweight cover, never the entire private catalogue or raw endpoint.
+  return { materialId: material.id,materialVersionId: version.id,sourceVersionId: version.sourceVersionId,
+    sourceId: material.sourceId,storageKey: version.storageKey,sha256: hash,contentType: version.contentType,maxPreviewPages: 1 };
 }
 
 /** Source ingestion only. HTTP reads never call this function or create jobs. */
 export async function enqueuePublicDocumentPreview(materialId: string,sourceVersionId: string): Promise<boolean> {
   if (getConfig().demoMode) return false;
-  const original = await getPublicMaterialFileMetadata(materialId);
-  if (!original || original.sourceVersionId !== sourceVersionId || original.contentType.split(';')[0]?.trim().toLowerCase() !== 'application/pdf') return false;
+  const original = await readPublicDocumentPreviewOriginal(materialId);
+  if (!original || original.sourceVersionId !== sourceVersionId) return false;
   return (await persistDocumentPreview(original)).created;
 }
 
@@ -82,7 +97,7 @@ export async function enqueueSelectedPublicDocumentPreview(materialId: string,ma
   return persistDocumentPreview(original);
 }
 
-async function persistDocumentPreview(original: NonNullable<Awaited<ReturnType<typeof getPublicMaterialFileMetadata>>>): Promise<{ jobId: string; created: boolean }> {
+async function persistDocumentPreview(original: DocumentPreviewOriginal): Promise<{ jobId: string; created: boolean }> {
   const { materialId,sourceVersionId } = original;
   const reference: DocumentPreviewReference = { operation: 'image',purpose: 'document_preview',materialId,
     materialVersionId: original.materialVersionId,originalSha256: original.sha256,recipe: DOCUMENT_PREVIEW_RECIPE };
@@ -98,7 +113,7 @@ async function persistDocumentPreview(original: NonNullable<Awaited<ReturnType<t
   return { jobId: job.id,created: inserted.rowCount === 1 };
 }
 
-async function publicPreview(materialId: string,materialVersionId: string): Promise<{ job: DurableJob; manifest: DocumentPreviewManifest } | null> {
+async function publicPreview(materialId: string,materialVersionId: string): Promise<{ job: DurableJob; manifest: DocumentPreviewManifest; maxPreviewPages: number | null } | null> {
   if (getConfig().demoMode) return null;
   const original = await readPublicDocumentPreviewOriginal(materialId,materialVersionId);
   if (!original) return null;
@@ -107,25 +122,30 @@ async function publicPreview(materialId: string,materialVersionId: string): Prom
   const job = await readJob(previewId(reference));
   if (!job || job.sourceId !== original.sourceId || job.inputVersionIds.length !== 1 || job.inputVersionIds[0] !== original.sourceVersionId) return null;
   const manifest = readDocumentPreviewManifest(job,reference);
-  return manifest ? { job,manifest } : null;
+  return manifest ? { job,manifest,maxPreviewPages: original.maxPreviewPages } : null;
 }
 
 export async function getPublicDocumentPreview(materialId: string,materialVersionId: string): Promise<PublicDocumentPreview> {
   const selected = await publicPreview(materialId,materialVersionId);
   if (!selected) return { status: 'unavailable',pageCount: null,pages: [] };
-  const { job,manifest } = selected;
-  return { status: manifest.status === 'ready' ? 'ready' : !job.cancelRequested && (job.status === 'queued' || job.status === 'running') ? 'pending' : 'unavailable',
-    pageCount: manifest.pageCount,pages: manifest.pages.map(page => ({ pageNumber: page.pageNumber,width: page.width,height: page.height,
+  const { job,manifest,maxPreviewPages } = selected;
+  const pages = manifest.pages.filter(page => maxPreviewPages === null || page.pageNumber <= maxPreviewPages);
+  const complete = manifest.pageCount !== null && pages.length === Math.min(manifest.pageCount,maxPreviewPages ?? manifest.pageCount);
+  return { status: complete ? 'ready' : !job.cancelRequested && (job.status === 'queued' || job.status === 'running') ? 'pending' : 'unavailable',
+    ...(maxPreviewPages !== null ? { limitedToPages: maxPreviewPages } : {}),
+    pageCount: manifest.pageCount,pages: pages.map(page => ({ pageNumber: page.pageNumber,width: page.width,height: page.height,
       imageUrl: `/api/materials/${encodeURIComponent(materialId)}/document-pages/${encodeURIComponent(materialVersionId)}/${page.pageNumber}` })) };
 }
 
 export async function readPublicDocumentPreviewPage(materialId: string,materialVersionId: string,pageNumber: number): Promise<{ bytes: Uint8Array; mediaType: 'image/jpeg' } | null> {
   if (!Number.isSafeInteger(pageNumber) || pageNumber < 1) return null;
   const selected = await publicPreview(materialId,materialVersionId);
+  if (!selected || selected.maxPreviewPages !== null && pageNumber > selected.maxPreviewPages) return null;
   const page = selected?.manifest.pages.find(candidate => candidate.pageNumber === pageNumber);
   if (!page) return null;
   const bytes = await storage.get(`private/${page.sha256.slice(0,2)}/${page.sha256}`);
-  if (bytes.byteLength !== page.byteLength || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) {
+  if (bytes.byteLength !== page.byteLength || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9
+    || createHash('sha256').update(bytes).digest('hex') !== page.sha256) {
     throw new Error('Нарушена целостность страницы предпросмотра документа');
   }
   return { bytes,mediaType: 'image/jpeg' };

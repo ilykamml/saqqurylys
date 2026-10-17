@@ -24,6 +24,7 @@ export const imageReviewVerdictSchema = z.object({
   relevance: z.enum(['project', 'unrelated', 'uncertain']),
   category: z.enum(['construction', 'completed', 'render', 'floorplan', 'interior', 'map', 'person', 'logo', 'other']),
   beautyScore: z.number().int().min(0).max(100),
+  displayQuality: z.enum(['usable', 'low_quality']).optional(),
   confidence: z.number().min(0).max(1),
   reason: z.string().trim().min(1).max(1600),
 }).strict();
