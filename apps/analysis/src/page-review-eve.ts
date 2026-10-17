@@ -11,8 +11,25 @@ import { stopExhaustedProviderRetries } from './provider-errors.js';
 import { visualPageReviewSchema } from './page-review-contracts.js';
 import { Client, type ClientSession } from 'eve/client';
 import { checkAnalysisReadiness, getAnalysisConfiguration } from './config.js';
-import { buildPageReviewBatches, canReusePageReview, mergePageReviewBatches, pageReviewCacheKey, pageReviewFailureReason, pageReviewPrompt, PAGE_REVIEW_INSTRUCTION_FINGERPRINT, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, pageReviewModelSchema, unavailablePageReview, validateMaterialCapture, validateModelPageReview, validateStoredPageReview, type PageReviewInput, type PageReviewResult, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+import { buildPageReviewBatches, canReusePageReview, mergePageReviewBatches, pageReviewCacheKey, pageReviewFailureReason, pageReviewPrompt, PAGE_REVIEW_INSTRUCTION_FINGERPRINT, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, pageReviewModelSchema, unavailablePageReview, validateMaterialCapture, validateModelPageReview, validatePageReview, validateStoredPageReview, type PageReviewInput, type PageReviewResult, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
 import { storeSnapshot } from './snapshot.js';
+
+const scopedBatchCacheSchema = z.object({
+  cacheKey: z.string().regex(/^[a-f0-9]{64}$/), scopeHash: z.string().regex(/^[a-f0-9]{64}$/),
+  captureHash: z.string().regex(/^[a-f0-9]{64}$/),
+  contractVersion: z.literal(PAGE_REVIEW_VERSION), model: z.literal(PAGE_REVIEW_MODEL),
+  instructionFingerprint: z.literal(PAGE_REVIEW_INSTRUCTION_FINGERPRINT), result: z.unknown(),
+}).strict();
+
+/** Unknown questions remain unchanged; only completed source coverage is reusable. */
+function canReuseScopedBatch(result: PageReviewSemanticResult): boolean {
+  return result.status !== 'unavailable'
+    && result.coverage.blocks.every(block => block.status !== 'unprocessed')
+    && result.coverage.unprocessedLinkIndices.length === 0
+    && result.coverage.unprocessedImageIndices.length === 0
+    && result.coverage.unprocessedAttachmentIndices.length === 0
+    && !result.coverage.limitations.includes('Some captured metadata remains unprocessed.');
+}
 
 /** One ordinary capture is one tool-free parse; batches share one configured budget/deadline. */
 export async function runEvePageReview(input: PageReviewInput): Promise<PageReviewResult> {
@@ -55,7 +72,19 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     const scopes = buildPageReviewBatches(input.capture, config.limits.maxMaterialCharacters);
     for (const [batchIndex, scope] of scopes.entries()) {
       activeBatch = batchIndex;
-      phase = 'batch_planning';
+      phase = 'batch_cache_read';
+      const scopeHash = createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+      const batchFile = join(directory, `${key}.${scopeHash}.batch.json`);
+      try {
+        const cached = scopedBatchCacheSchema.parse(JSON.parse(await readFile(batchFile, 'utf8')));
+        if (cached.cacheKey !== key || cached.scopeHash !== scopeHash || cached.captureHash !== input.capture.captureHash) throw new Error('Page review cached batch identity mismatch');
+        const semantic = validatePageReview(input, cached.result, scope);
+        if (canReuseScopedBatch(semantic)) {
+          batches.push({ scope, result: semantic });
+          modelObserved = PAGE_REVIEW_MODEL;
+          continue;
+        }
+      } catch { /* Obsolete, incomplete or invalid scoped work is never reused. */ }
       const prompt = pageReviewPrompt(input, scope, batchIndex, scopes.length);
       // maxMaterialCharacters is a packing target, not a source cutoff. An indivisible
       // record is admitted only if the actual provider body's token/cost reservation fits.
@@ -101,7 +130,21 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
       phase = 'budget_validation';
       if (!completed || !observed || !accounted || usage.inputTokens > config.limits.maxInputTokens || usage.outputTokens > config.limits.maxOutputTokens || !Number.isFinite(usage.costUsd) || usage.costUsd < 0 || usage.costUsd > config.limits.maxCostUsd) throw new Error('Material parsing did not complete within the total configured budget');
       phase = 'batch_validation';
-      batches.push({ scope, result: validateModelPageReview(input, result, scope) });
+      const semantic = validateModelPageReview(input, result, scope);
+      batches.push({ scope, result: semantic });
+      if (canReuseScopedBatch(semantic)) {
+        phase = 'batch_cache_write';
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        const temporary = `${batchFile}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(temporary, JSON.stringify({
+            cacheKey: key, scopeHash, captureHash: input.capture.captureHash,
+            contractVersion: PAGE_REVIEW_VERSION, model: PAGE_REVIEW_MODEL,
+            instructionFingerprint: PAGE_REVIEW_INSTRUCTION_FINGERPRINT, result: semantic,
+          }), { flag: 'wx', mode: 0o600 });
+          await rename(temporary, batchFile);
+        } finally { await unlink(temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+      }
       failedStreamUpperBound = undefined;
       session = undefined;
     }

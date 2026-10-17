@@ -431,10 +431,12 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       ...(isPdfDocument(document)?{documentMaxBytes:MAX_DOCUMENT_BYTES}:{}),
       ocrMaxPages:2,previousExtraction:{pages:normalized.pages,
         needsOcrPages:Array.isArray(normalized.metadata.needsOcrPages)?normalized.metadata.needsOcrPages.filter((page):page is number=>typeof page==='number'):[],
-        ocrAttemptedPages:Array.isArray(normalized.metadata.ocrAttemptedPages)?normalized.metadata.ocrAttemptedPages.filter((page):page is number=>typeof page==='number'):[]}});
+        ocrAttemptedPages:Array.isArray(normalized.metadata.ocrAttemptedPages)?normalized.metadata.ocrAttemptedPages.filter((page):page is number=>typeof page==='number'):[],
+        ocrFailures:normalized.metadata.ocrFailures}});
     if(processed){
       applyPreprocessedDocument(normalized,processed.extraction,processed.configurationIssue);
       normalized.metadata.ocrAttemptedPages=processed.ocrAttemptedPages;
+      normalized.metadata.ocrFailures=processed.ocrFailures;
     }
     const extraction:DocumentExtraction=processed?.extraction??{text:normalized.text,pages:normalized.pages,status:normalized.extractionStatus,
       parserVersion:normalized.parserVersion,needsOcrPages:[],language:'unknown',warnings:normalized.warnings};
@@ -463,8 +465,8 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         payload:{record:attachment,...(target?{target}:{}),...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{} )}});
     },{scope:{sourceIds:[source.id]}});
     const pointer=normalized.metadata.pageReview as {retryable?:boolean};
-    const attempted=processed?.ocrAttemptedPages??[];
-    const pendingOcr=extraction.needsOcrPages.some(page=>!attempted.includes(page));
+    const pendingOcr=!!processed?.ocrPendingPages.length;
+    const ocrFailureIssue=processed?.ocrFailureIssue;
     const hasVisualReading=!!reviewed.review?.visual;
     const unreadable=!hasVisualReading&&!normalized.text.trim()&&extraction.needsOcrPages.length>0&&!pendingOcr;
     // Inventory omissions are honest partial readings, not transport failures. Repeating
@@ -475,11 +477,11 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     // The running transition increments attempts after this job snapshot was read.
     const retrySemantics=pointer.retryable===true&&!hasVisualReading&&retryReading&&job.attempts+1<job.maxAttempts;
     const pending=pendingOcr||retrySemantics;
-    const incomplete=pointer.retryable===true||review?.status==='partial';
+    const incomplete=pointer.retryable===true||review?.status==='partial'||extraction.needsOcrPages.length>0;
     const exhausted=retryReading&&pointer.retryable===true&&!hasVisualReading&&!pending;
     await setJobState(job.id,{status:processed?.configurationIssue?'needs_configuration':unreadable?'needs_user_action':exhausted?'failed':pending?'queued':'completed',
       stage:pending?'material_semantics_pending':incomplete||unreadable?'material_semantics_partial':'material_semantics_complete',progress:pending?50:100,
-      error:processed?.configurationIssue??(unreadable?'OCR выполнен, но читаемый текст не получен; оригинал сохранён.':incomplete&&!pending
+      error:processed?.configurationIssue??ocrFailureIssue??(unreadable?'OCR выполнен, но читаемый текст не получен; оригинал сохранён.':incomplete&&!pending
         ?review?.reason??'Сохранён частичный разбор; непроверенные части остаются неразобранными.'
         :pending?review?.reason??'Смысловой разбор остаётся неполным':null),
       ...(pending?{nextRunAt:new Date(Date.now()+60_000).toISOString()}:{}),result:{...reviewed.saved,attemptedReview:normalized.metadata.pageReview}});

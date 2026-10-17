@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
-import { createResearchRequest, listResearchRequests, ResearchInputError, type ResearchRequestInput } from '../../../../../../packages/db/src/research-requests';
-import { dispatchPendingJobs } from '../../../../../../packages/db/src/queue';
-import { assertCsrf, assertSameOrigin, currentStaff } from '../../../../lib/auth';
+import { createResearchRequest, listResearchRequests, ResearchInputError, type ResearchRequestInput } from '../../../../../packages/db/src/research-requests';
+import { dispatchPendingJobs } from '../../../../../packages/db/src/queue';
+import { assertCsrf, assertSameOrigin, currentStaff, readRequestSession } from '../../../lib/auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -14,7 +14,7 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try { assertSameOrigin(request); } catch { return NextResponse.json({ error: 'forbidden' }, { status: 403 }); }
-  const actor = await currentStaff();
+  const actor = await readRequestSession(request);
   if (!actor) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   try {
     if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) return NextResponse.json({ error: 'Требуется JSON' }, { status: 415 });

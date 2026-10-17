@@ -7,17 +7,38 @@ import { TesseractOcrEngine } from "./ocr.js";
 import type { OcrEngine } from "./ocr.js";
 import { redactSensitiveText } from "../../../packages/analysis-contracts/src/validation.js";
 
+// Per-page failures, not document continuations: later batches keep their own budget.
+const OCR_MAX_FAILURES = 3;
+type OcrPageFailure = { page: number; attempts: number; message: string };
+export type PreviousDocumentExtraction = Pick<DocumentExtraction, "pages" | "needsOcrPages"> & { ocrAttemptedPages?: number[]; ocrFailures?: unknown };
+export interface PreprocessedDocument {
+  extraction: DocumentExtraction;
+  evidence: EvidenceFragment[];
+  configurationIssue: string | null;
+  ocrAttemptedPages: number[];
+  ocrFailures: OcrPageFailure[];
+  ocrPendingPages: number[];
+  ocrFailureIssue: string | null;
+}
+
 export async function preprocessDocument(input: ExtractDocumentInput & {
   materialId: string; sourceVersionId: string;
-  previousExtraction?: Pick<DocumentExtraction, "pages" | "needsOcrPages"> & { ocrAttemptedPages?: number[] };
+  previousExtraction?: PreviousDocumentExtraction;
   ocrMaxPages?: number;
-}, ocr: OcrEngine = new TesseractOcrEngine()): Promise<{ extraction: DocumentExtraction; evidence: EvidenceFragment[]; configurationIssue: string | null; ocrAttemptedPages: number[] }> {
+}, ocr: OcrEngine = new TesseractOcrEngine()): Promise<PreprocessedDocument> {
   const extraction = await extractDocument(input);
   const isPdf = input.bytes[0] === 37 && input.bytes[1] === 80 && input.bytes[2] === 68 && input.bytes[3] === 70 && input.bytes[4] === 45;
   const mediaType = isPdf ? "application/pdf" : input.mediaType.split(";")[0]!.trim().toLowerCase();
   let configurationIssue: string | null = null;
   let extractionVersion = extraction.parserVersion;
   const attempted = new Set(input.previousExtraction?.ocrAttemptedPages ?? []);
+  const failures = new Map<number, OcrPageFailure>();
+  const storedFailures = input.previousExtraction?.ocrFailures;
+  if (Array.isArray(storedFailures)) for (const entry of storedFailures) {
+    if (!entry || typeof entry !== "object" || !Number.isInteger(entry.page) || entry.page < 1
+      || !Number.isInteger(entry.attempts) || entry.attempts < 1 || typeof entry.message !== "string") continue;
+    failures.set(entry.page, { page: entry.page, attempts: Math.min(OCR_MAX_FAILURES, entry.attempts), message: entry.message });
+  }
   // Reuse successful pages from this immutable original; never OCR the same early pages on every continuation.
   if (input.previousExtraction) {
     const pending = new Set(input.previousExtraction.needsOcrPages);
@@ -25,18 +46,24 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
       if (pending.has(page.number) || !page.text.trim()) continue;
       const index = extraction.pages.findIndex(entry => entry.number === page.number);
       if (index >= 0) extraction.pages[index] = page;
+      else extraction.pages.push(page);
     }
     extraction.needsOcrPages = extraction.needsOcrPages.filter(number =>
       !input.previousExtraction!.pages.some(page => page.number === number && !pending.has(number) && page.text.trim()));
   }
   const wasPartial = extraction.status === "partial";
-  if (["image/png", "image/jpeg", "image/tiff"].includes(mediaType) && !extraction.needsOcrPages.length) extraction.needsOcrPages = [1];
-  const requested = extraction.needsOcrPages.filter(number => !attempted.has(number));
+  if (["image/png", "image/jpeg", "image/tiff"].includes(mediaType) && !extraction.needsOcrPages.length
+    && !extraction.pages.some(page => page.text.trim())) extraction.needsOcrPages = [1];
+  const canRetry = (number: number) => !attempted.has(number) && (failures.get(number)?.attempts ?? 0) < OCR_MAX_FAILURES;
+  const requested = extraction.needsOcrPages.filter(canRetry);
   if (requested.length) {
     const maxPages = Math.max(1, Math.min(20, Math.floor(input.ocrMaxPages ?? 20)));
-    const result = await ocr.extract({ bytes: input.bytes, mediaType, pageNumbers: requested.slice(0, maxPages), signal: input.signal });
+    const batch = requested.slice(0, maxPages);
+    const result = await ocr.extract({ bytes: input.bytes, mediaType, pageNumbers: batch, signal: input.signal });
+    input.signal?.throwIfAborted();
     for (const page of result.pages) {
       attempted.add(page.number);
+      failures.delete(page.number);
       const index = extraction.pages.findIndex((entry) => entry.number === page.number);
       const original = index >= 0 ? extraction.pages[index] : undefined;
       const scaleX = original?.width && page.width ? original.width / page.width : 1;
@@ -52,7 +79,14 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
     extraction.status = extraction.needsOcrPages.length || wasPartial ? "partial" : "ready";
     extraction.warnings.push(...result.warnings);
     if (result.status === "needs_configuration") configurationIssue = result.message;
-    else if (result.status === "failed") extraction.warnings.push(result.message);
+    else if (result.status === "failed") {
+      // Engines may stop before the rest of a batch is touched. Charge only the
+      // failing page (or first unfinished operation for engines without detail).
+      const failedPage = result.failedPageNumber ?? batch.find(number => !result.pages.some(page => page.number === number));
+      if (failedPage !== undefined && batch.includes(failedPage) && !attempted.has(failedPage)) {
+        failures.set(failedPage, { page: failedPage, attempts: (failures.get(failedPage)?.attempts ?? 0) + 1, message: result.message });
+      }
+    }
     extractionVersion += `+${result.parserVersion}`;
     extraction.parserVersion = extractionVersion;
   }
@@ -64,13 +98,17 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
     extraction.text = extraction.pages.map(page => page.text).join("\n\n");
     extraction.status = extraction.needsOcrPages.length || wasPartial ? "partial" : "ready";
   }
+  const ocrFailures = [...failures.values()].filter(entry => extraction.needsOcrPages.includes(entry.page)).sort((a, b) => a.page - b.page);
+  const failureMessages = ocrFailures.map(entry => `OCR: страница ${entry.page}, неудачных попыток ${entry.attempts}/${OCR_MAX_FAILURES}${entry.attempts >= OCR_MAX_FAILURES ? " (лимит исчерпан)" : ""}: ${entry.message}`);
+  extraction.warnings.push(...failureMessages);
   const evidence = extraction.pages.filter((page) => page.text.trim()).map((page): EvidenceFragment => ({
     id: `fragment_${createHash("sha256").update(`${input.sourceVersionId}:${extractionVersion}:${page.number}:${page.text}`).digest("hex").slice(0, 32)}`,
     materialId: input.materialId, sourceVersionId: input.sourceVersionId,
     page: page.number, text: page.text, locator: mediaType === "text/html" ? `section=${page.number}` : `page=${page.number}`,
     extractionVersion, bbox: page.width && page.height ? [0, 0, page.width, page.height] : null,
   }));
-  return { extraction, evidence, configurationIssue, ocrAttemptedPages: [...attempted].sort((left, right) => left - right) };
+  return { extraction, evidence, configurationIssue, ocrAttemptedPages: [...attempted].sort((left, right) => left - right),
+    ocrFailures, ocrPendingPages: extraction.needsOcrPages.filter(canRetry), ocrFailureIssue: failureMessages.join("\n") || null };
 }
 
 const CONDITION_PATTERNS: Readonly<Record<Exclude<PreparedFact["kind"], "bin" | "date">, RegExp>> = {

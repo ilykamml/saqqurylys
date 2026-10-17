@@ -21,6 +21,7 @@ export function Navigation({ staff, adminHost }: { staff: { name: string; csrf: 
   const links = admin
     ? [{ path: "/admin/jobs", title: lang === "kz" ? "Агент жұмысы" : "Работа агента" }, { path: "/admin/objects", title: lang === "kz" ? "Тапсырмалар" : "Поручения" }]
     : [{ path: "/", title: lang === "kz" ? "Тұрғын үй кешендері" : "Жилые комплексы" }, { path: "/methodology", title: lang === "kz" ? "Әдістеме" : "Методика" }, ...(adminHost ? [{ path: "/demo", title: lang === "kz" ? "Дереккөздерден іздеу" : "Поиск по источникам" }] : [])];
+  if (staff) links.push({ path: "/work/materials", title: t.materials }, { path: "/work/signals", title: t.signals }, { path: "/research", title: lang === "kz" ? "Зерттеу" : "Исследование" });
   const alternate = new URLSearchParams(search.toString());
   alternate.set("lang", lang === "ru" ? "kz" : "ru");
   const catalogue = new URL(pathname === "/" ? `/?${search}` : catalogueOrigin(search.get("from") ?? "") ?? "/", "https://catalogue.invalid");

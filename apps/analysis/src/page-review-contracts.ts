@@ -286,7 +286,13 @@ export function validateModelPageReview(input: PageReviewInput, value: unknown, 
     knownEntities(statement.subjectEntityIndices) && knownEntities(statement.objectEntityIndices)
     && (statement.attributedToEntityIndex === null || entities.has(statement.attributedToEntityIndex))
     && statement.dateIndices.every(index => dates.has(index)) && proven(statement.evidence), 'statement'));
+  const scopedLinks = new Set(scope.linkIndices);
+  const capturedLinks = new Set(input.capture.links.map(link => link.index));
+  unique(result.links.map(link => link.linkIndex), 'link');
   result.links = result.links.filter(link => {
+    // A selected link must refer to captured inventory in this batch, not a URL
+    // mentioned in document text or another batch's inventory.
+    if (!scopedLinks.has(link.linkIndex) || !capturedLinks.has(link.linkIndex)) return retain(false, 'link_source_reference');
     const requiresEvidence = link.entityIndices.length > 0 || (link.relation !== 'navigation' && link.relation !== 'unknown');
     if (retain(knownEntities(link.entityIndices) && (!requiresEvidence || link.evidence.length > 0) && proven(link.evidence), 'link')) return true;
     result.coverage.unprocessedLinkIndices.push(link.linkIndex);
@@ -303,7 +309,11 @@ export function validateModelPageReview(input: PageReviewInput, value: unknown, 
     result.coverage.unprocessedImageIndices.push(image.imageIndex);
     return false;
   });
+  const scopedAttachments = new Set(scope.attachmentIndices);
+  const capturedAttachments = new Set(input.capture.attachments.map(attachment => attachment.index));
+  unique(result.attachments.map(attachment => attachment.attachmentIndex), 'attachment');
   result.attachments = result.attachments.filter(attachment => {
+    if (!scopedAttachments.has(attachment.attachmentIndex) || !capturedAttachments.has(attachment.attachmentIndex)) return retain(false, 'attachment_source_reference');
     if (retain(knownEntities(attachment.entityIndices), 'attachment')) return true;
     result.coverage.unprocessedAttachmentIndices.push(attachment.attachmentIndex);
     return false;
@@ -432,6 +442,10 @@ function promptAttachment(item: MaterialCapture['attachments'][number]) {
 /** Pack each source record once; related inventory retains its exact block context. */
 export function buildPageReviewBatches(capture: MaterialCapture, maxCharacters: number): PageReviewScope[] {
   if (!Number.isSafeInteger(maxCharacters) || maxCharacters <= 0) fail('invalid configured batch size');
+  // A configured capture allowance is not a useful single-response workload.
+  // Keep the existing practical target and bound mandatory per-record output too.
+  const batchCharacters = Math.min(maxCharacters, 24_000);
+  const maxBatchItems = 128;
   const parents = new Map<string, string>();
   for (const [kind, inventory] of [['block', capture.blocks], ['metadata', capture.metadata], ['link', capture.links], ['image', capture.images], ['attachment', capture.attachments]] as const) {
     for (const item of inventory) parents.set(`${kind}:${item.index}`, `${kind}:${item.index}`);
@@ -466,9 +480,10 @@ export function buildPageReviewBatches(capture: MaterialCapture, maxCharacters: 
     return unit;
   };
   const characters = new Map<PageReviewScope, number>();
-  const addCharacters = (unit: PageReviewScope, index: number, payload: unknown): void => {
-    // One comma in the source array and one in the corresponding scope index array.
-    characters.set(unit, (characters.get(unit) ?? 0) + JSON.stringify(payload).length + String(index).length + 2);
+  const addCharacters = (unit: PageReviewScope, index: number, payload: unknown, coverage?: unknown): void => {
+    // Include JSON framing, source/scope indices and mandatory response coverage.
+    characters.set(unit, (characters.get(unit) ?? 0) + JSON.stringify(payload).length + String(index).length + 2
+      + (coverage === undefined ? 0 : JSON.stringify(coverage).length + 1));
   };
   for (const metadata of capture.metadata) {
     const unit = unitFor(`metadata:${metadata.index}`);
@@ -478,22 +493,22 @@ export function buildPageReviewBatches(capture: MaterialCapture, maxCharacters: 
   for (const block of [...capture.blocks].sort((left, right) => left.start - right.start)) {
     const unit = unitFor(`block:${block.index}`);
     unit.blockIndices.push(block.index);
-    addCharacters(unit, block.index, promptBlock(capture, block));
+    addCharacters(unit, block.index, promptBlock(capture, block), { index: block.index, status: 'processed', reason: null });
   }
   for (const link of capture.links) {
     const unit = unitFor(`link:${link.index}`);
     unit.linkIndices.push(link.index);
-    addCharacters(unit, link.index, promptLink(link));
+    addCharacters(unit, link.index, promptLink(link), { linkIndex: link.index, relation: 'unknown', entityIndices: [], evidence: [] });
   }
   for (const image of capture.images) {
     const unit = unitFor(`image:${image.index}`);
     unit.imageIndices.push(image.index);
-    addCharacters(unit, image.index, promptImage(image));
+    addCharacters(unit, image.index, promptImage(image), image.index);
   }
   for (const attachment of capture.attachments) {
     const unit = unitFor(`attachment:${attachment.index}`);
     unit.attachmentIndices.push(attachment.index);
-    addCharacters(unit, attachment.index, promptAttachment(attachment));
+    addCharacters(unit, attachment.index, promptAttachment(attachment), attachment.index);
   }
   if (!units.size) units.set('empty', { blockIndices: [], metadataIndices: [], linkIndices: [], imageIndices: [], attachmentIndices: [] });
   const inventoryKeys = ['blockIndices', 'metadataIndices', 'linkIndices', 'imageIndices', 'attachmentIndices'] as const;
@@ -501,17 +516,24 @@ export function buildPageReviewBatches(capture: MaterialCapture, maxCharacters: 
   const scopes: PageReviewScope[] = [];
   let current: PageReviewScope | undefined;
   let currentCharacters = 0;
+  let currentItems = 0;
+  // Metadata and body-bearing units were inserted before unattached navigation.
+  // Every source record remains in exactly one scope, including later chunks.
   for (const unit of units.values()) {
     const added = characters.get(unit) ?? 0;
+    const addedItems = inventoryKeys.reduce((count, key) => count + unit[key].length, 0);
     const nonemptyArrays = inventoryKeys.filter(key => (current?.[key].length ?? 0) + unit[key].length > 0).length;
-    if (current && overhead + currentCharacters + added - 2 * nonemptyArrays > maxCharacters) {
+    if (current && (overhead + currentCharacters + added - 2 * nonemptyArrays > batchCharacters
+      || currentItems + addedItems > maxBatchItems)) {
       scopes.push(current);
       current = undefined;
       currentCharacters = 0;
+      currentItems = 0;
     }
     if (!current) current = unit;
     else for (const key of inventoryKeys) for (const index of unit[key]) current[key].push(index);
     currentCharacters += added;
+    currentItems += addedItems;
   }
   if (current) scopes.push(current);
   return scopes;
@@ -563,7 +585,7 @@ export function mergePageReviewBatches(input: PageReviewInput, batches: { scope:
     merged.material.subtype ??= result.material.subtype;
     merged.material.title ??= result.material.title;
     merged.material.language ??= result.material.language;
-    if (result.material.summary) summaries.add(result.material.summary);
+    if (result.material.summary && (scope.blockIndices.length > 0 || scope.metadataIndices.length > 0)) summaries.add(result.material.summary);
     if (!merged.material.publisher) merged.material.publisher = result.material.publisher;
     else if (result.material.publisher?.name === merged.material.publisher.name) merged.material.publisher.evidence = mergeEvidence(merged.material.publisher.evidence, result.material.publisher.evidence);
     for (const author of result.material.authors) {

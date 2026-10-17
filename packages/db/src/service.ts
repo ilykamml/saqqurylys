@@ -298,10 +298,16 @@ export async function getCompany(id: string): Promise<Company | null> {
   const company=await readCompany(id);if(!company)return null;
   if(getConfig().demoMode){
     const state=await readState();
-    company.projects=state.projects.filter(p=>p.companyId===id&&!p.redirectedTo&&p.identityStatus==='confirmed').map(projectSummary);
+    const confirmedLegalIds=new Set(company.relations.filter(relation=>relation.confirmed).map(relation=>relation.legalEntityId));
+    company.projects=state.projects.filter(p=>!p.redirectedTo&&p.identityStatus==='confirmed'&&(p.companyId===id||p.participants.some(participant=>participant.confirmed&&confirmedLegalIds.has(participant.legalEntityId)))).map(projectSummary);
     company.materialIds=[...new Set([...company.materialIds,...state.materials.filter(m=>m.links.some(l=>l.confirmed&&l.subject.type==='company'&&l.subject.id===id)).map(m=>m.id)])];
   }else{
-    const projects=await getPool().query<{payload:Project}>("SELECT payload FROM projects WHERE company_id=$1 AND dataset='production' AND redirected_to IS NULL AND identity_status='confirmed' ORDER BY created_at",[id]);
+    const projects=await getPool().query<{payload:Project}>(`SELECT p.payload FROM projects p
+      WHERE p.dataset='production' AND p.redirected_to IS NULL AND p.identity_status='confirmed'
+        AND (p.company_id=$1 OR EXISTS(
+          SELECT 1 FROM participations r JOIN brand_relations b ON b.legal_entity_id=r.legal_entity_id
+          WHERE r.project_id=p.id AND r.confirmed AND b.confirmed AND b.company_id=$1))
+      ORDER BY p.created_at`,[id]);
     company.projects=projects.rows.map(row=>projectSummary(row.payload));
     const materials=await getPool().query<{id:string}>("SELECT DISTINCT m.id FROM materials m JOIN material_links l ON l.material_id=m.id WHERE m.dataset='production' AND l.confirmed AND l.subject_type='company' AND l.subject_id=$1",[id]);
     company.materialIds=[...new Set([...company.materialIds,...materials.rows.map(m=>m.id)])];
@@ -344,6 +350,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     const shown = new Set<number>();
     const groups: { label: string; text: string }[] = [];
     if (review.status !== 'unavailable') for (const group of review.contentGroups) {
+      if (/(?:navigation|footer|menu|interface|cookie|login|related|recommend|comment|навигац|интерфейс|подвал|меню|рекоменд|комментар)/iu.test(group.role)) continue;
       const text = group.blockIndices.flatMap(index => {
         const block = blocks.get(index);
         if (!block || block.kind === 'structured_field' || !processed.has(index) || shown.has(index)) return [];
@@ -365,6 +372,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       textOrigin: capture.origin.textOrigin,
       visualPages: review.visual?.pages.map(page => page.page) ?? [],
       visualPageCount: review.visual?.pageCount ?? null,
+      title: review.status === 'unavailable' || !review.material.title ? null : publicText(review.material.title),
       summary: review.status === 'unavailable' ? null : publicText(review.material.summary), groups,
       statements: review.status !== 'unavailable' && (internalReading || source.config.publicFacts === true)
         ? review.statements.map(statement => publicText(statement.text)) : [],

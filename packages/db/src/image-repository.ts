@@ -510,7 +510,7 @@ const nativeAdOriginsSql = `SELECT origin.job_id,origin.id AS origin_id,origin.o
     jsonb_build_object('id',mv.payload#>'{metadata,id}','creativeImageStatus',mv.payload#>'{metadata,creativeImageStatus}',
       'creativeImageIdentities',mv.payload#>'{metadata,creativeImageIdentities}','transport',mv.payload#>'{metadata,transport}',
       'verifiedFilters',jsonb_build_object('country',mv.payload#>'{metadata,verifiedFilters,country}')) AS metadata,
-    substring(origin.provenance->>'locator' FROM ':capture-sha256:([a-f0-9]{64}):') AS capture_sha256,
+    substring(origin.provenance->>'locator' FROM ':capture-sha256:([a-f0-9]{64})(?::|$)') AS capture_sha256,
     a.id AS image_id,origin.observed_sha256,
     CASE WHEN origin.observed_sha256=a.sha256 THEN a.storage_key ELSE variant.storage_key END AS storage_key,
     CASE WHEN origin.observed_sha256=a.sha256 THEN a.media_type ELSE variant.media_type END AS media_type,
@@ -540,7 +540,7 @@ const nativeAdOriginsSql = `SELECT origin.job_id,origin.id AS origin_id,origin.o
     AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
     AND EXISTS(SELECT 1 FROM fetch_observations observation
       WHERE observation.source_record_id=record.id AND observation.source_version_id=version.id
-        AND observation.raw_hash=substring(origin.provenance->>'locator' FROM ':capture-sha256:([a-f0-9]{64}):')
+        AND observation.raw_hash=substring(origin.provenance->>'locator' FROM ':capture-sha256:([a-f0-9]{64})(?::|$)')
         AND observation.status='available' AND observation.http_status BETWEEN 200 AND 299)`;
 
 function nativeAdOriginProof(row: NativeAdOriginRow): { creativeId: string; captureSha256: string } | null {

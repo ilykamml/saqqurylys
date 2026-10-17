@@ -56,7 +56,7 @@ test('staff research without a preexisting project persists first native materia
     const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
     const { closeQueues: closeQueueConnections, createJobInState, dispatchPendingJobs, getQueue } = await import('../../../packages/db/src/queue.js');
     const { createResearchRequest, readResearchRequest } = await import('../../../packages/db/src/research-requests.js');
-    const { getAdapter } = await import('../../../packages/connectors/src/index.js');
+    const { getAdapter, SafeHttpClient } = await import('../../../packages/connectors/src/index.js');
     const { collectOnce, runCollectionJob, enqueueCollection, scheduleDueJobs } = await import('./worker.js');
     const { materialParser } = await import('./context.js');
     // Expected names belong to the literal captured source fixtures below; the parser has no target or catalogue access.
@@ -72,7 +72,7 @@ test('staff research without a preexisting project persists first native materia
     await migrate();
     connection = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: null });
     await connection.ping();
-    const { reconcileResearchRequest } = await import('./research-requests.js');
+    const { reconcileResearchRequest, RESEARCH_LIMITS } = await import('./research-requests.js');
     const { storage } = await import('../../../packages/db/src/storage.js');
     collectorClaim = new Worker(getQueue('collector').name, undefined, { connection, autorun: false });
     analysisClaim = new Worker(getQueue('analysis').name, undefined, { connection, autorun: false });
@@ -90,7 +90,7 @@ test('staff research without a preexisting project persists first native materia
     await getQueue('collector').add('discovery', { jobId: background.id }, { jobId: background.id });
     const name = 'Неподготовленная Набережная 728';
     const accepted = await createResearchRequest({ id: 'integration-analyst', role: 'analyst' }, { name, knownFacts: 'Непроверенный адрес: ул. Выдуманная, 999; БИН 999999999999', website: 'https://example.org/project' });
-    assert.equal(accepted.statusUrl, `/api/admin/research/${accepted.id}`);
+    assert.equal(accepted.statusUrl, `/api/research/${accepted.id}`);
     const before = await readResearchRequest(accepted.id);
     assert.equal(before?.status, 'queued'); assert.equal(before?.materialCount, 0); assert.equal(before?.firstResultAt, null);
     const pending = (await getPool().query<{ payload: Project }>('SELECT payload FROM projects WHERE id=$1', [before!.projectId])).rows[0]!.payload;
@@ -761,6 +761,57 @@ test('staff research without a preexisting project persists first native materia
             });
           }
         });
+        await st.test('a submitted website remains a seed without replacing independent public and document searches', async caseTest => {
+          const documents = createSources().find(item => item.id === 'project-documents')!;
+          documents.enabled = true; documents.discoveryEnabled = true; documents.schedule.minDelayMs = 0;
+          documents.config = { ...documents.config, automatedCollection: true, aiUse: false, maxQueries: 1, maxLandingPages: 2 };
+          const original = (await readState({ sourceIds: [source.id] })).sources[0]!;
+          await mutateState(state => {
+            state.sources.push(documents);
+            const web = state.sources.find(item => item.id === source.id)!;
+            web.config = { ...web.config, aiUse: false, maxQueries: 1, maxLandingPages: 2 };
+          }, { scope: { sourceIds: [source.id, documents.id] } });
+          try {
+            const name = 'Самостоятельный Берег 749';
+            const website = `https://example.org/submitted/${randomUUID()}`;
+            const independent = `https://example.org/independent/${randomUUID()}`;
+            const calls: string[] = [];
+            caseTest.mock.method(SafeHttpClient.prototype, 'request', async (url: string) => {
+              calls.push(url);
+              const host = new URL(url).hostname;
+              const lite = host === 'lite.duckduckgo.com';
+              const index = host === 'www.bing.com';
+              assert.ok(lite || index || url === website || url === independent, url);
+              const body = lite ? '<html><body><div class="no-results">No results found</div></body></html>'
+                : index ? `<rss><channel><item><title>${name} в Оскемене</title><link>${independent}</link><description>${name} в Оскемене — жилой комплекс.</description></item></channel></rss>`
+                : `<title>${name}</title><main>${name} в Оскемене. Жилой комплекс, цена от 650000 тенге за м2.</main>`;
+              const now = new Date().toISOString();
+              return { access: { status: 'available' as const, message: 'Captured independent search or source', checkedAt: now },
+                document: { body: new TextEncoder().encode(body), url, requestedUrl: url, contentType: index ? 'application/rss+xml' : 'text/html', fetchedAt: now, status: 200, headers: {} } };
+            });
+            const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name, cityId: 'oskemen', website });
+            await runCollectionJob(request.id);
+            const children = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=ANY($1::text[]) AND payload->'payload'->>'researchRequestId'=$2 AND payload->'payload'->>'operation'='research-source'", [[source.id, documents.id], request.id])).rows.map(row => row.payload);
+            assert.equal(children.length, 2);
+            for (const child of children) {
+              const before = calls.length;
+              await runCollectionJob(child.id);
+              const fetched = calls.slice(before);
+              assert.ok(fetched.some(url => new URL(url).hostname === 'www.bing.com'), child.sourceId);
+              assert.ok(fetched.includes(website), 'The user-supplied site remains a candidate, not a confirmed-domain grant');
+              assert.ok(fetched.includes(independent), 'The independent index result must be fetched in addition to the supplied site');
+              const captures = await getPool().query<{ normalized_url: string }>('SELECT normalized_url FROM source_records WHERE source_id=$1 AND normalized_url=ANY($2::text[])', [child.sourceId, [website, independent]]);
+              assert.deepEqual(new Set(captures.rows.map(row => row.normalized_url)), new Set([website, independent]));
+              assert.equal((await readState({ jobIds: [child.id] })).jobs[0]!.status, 'completed');
+            }
+          } finally {
+            await mutateState(state => {
+              state.sources.find(item => item.id === source.id)!.config = original.config;
+              const documentSource = state.sources.find(item => item.id === documents.id)!;
+              documentSource.enabled = false; documentSource.discoveryEnabled = false;
+            }, { scope: { sourceIds: [source.id, documents.id] } });
+          }
+        });
         await st.test('a landing not requested because of the pass budget is fetched on the resumed pass', async caseTest => {
           const original = (await readState({ sourceIds: [source.id, 'homeportal-search'] })).sources;
           const originalWeb = original.find(candidate => candidate.id === source.id)!;
@@ -856,6 +907,73 @@ test('staff research without a preexisting project persists first native materia
           assert.deepEqual(calls, [urls[0], urls[1], urls[1]]);
           assert.deepEqual(new Set((await readResearchRequest(request.id))!.materials.map(material => material.url)), new Set(urls));
           assert.equal((await readState({ jobIds: [child.id] })).jobs[0]!.status, 'completed');
+        });
+        await st.test('a repeatedly interrupted record exhausts only its own retries and preserves later records and discovery pages', async caseTest => {
+          const name = 'Самостоятельный Берег 749';
+          const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name, cityId: 'oskemen' });
+          await runCollectionJob(request.id);
+          const child = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2 AND payload->'payload'->>'operation'='research-source'", [source.id, request.id])).rows[0]!.payload;
+          const urls = ['first', 'stuck', 'tail', 'next-page'].map(part => `https://example.org/interrupted/${request.id}/${part}`);
+          const now = new Date().toISOString();
+          const cursors: (string | undefined)[] = [];
+          const adapter = getAdapter(source.adapterId)!;
+          caseTest.mock.method(adapter, 'discover', async (input: DiscoveryInput = {}) => {
+            cursors.push(input.cursor);
+            return { access: { status: 'available' as const, message: 'Captured independent source records', checkedAt: now },
+              records: (input.cursor ? [3] : [0, 1, 2]).map(index => ({ externalId: `interrupted-${index}`, url: urls[index]!, kind: 'project' as const })),
+              ...(input.cursor ? {} : { nextCursor: 'independent-tail-page' }) };
+          });
+          const setTimeoutBefore = globalThis.setTimeout;
+          let expirePass: (() => void) | undefined;
+          caseTest.mock.method(globalThis, 'setTimeout', (...args: Parameters<typeof setTimeout>) => {
+            if (args[1] === RESEARCH_LIMITS.sourceTimeoutMs) expirePass = () => Reflect.apply(args[0], undefined, args.slice(2));
+            return Reflect.apply(setTimeoutBefore, globalThis, args);
+          });
+          const calls: string[] = [];
+          caseTest.mock.method(SafeHttpClient.prototype, 'request', async (url: string) => {
+            calls.push(url);
+            assert.ok(urls.includes(url));
+            if (url === urls[1]) {
+              assert.ok(expirePass);
+              expirePass();
+              return { access: { status: 'error' as const, message: 'Captured persistent record deadline', checkedAt: now } };
+            }
+            const html = `<title>${name}</title><main>${name} в Оскемене. Жилой комплекс, цена от 650000 тенге за м2.</main>`;
+            return { access: { status: 'available' as const, message: 'Captured independent document', checkedAt: now },
+              document: { body: new TextEncoder().encode(html), url, requestedUrl: url, contentType: 'text/html', fetchedAt: now, status: 200, headers: {} } };
+          });
+          for (let attempts = 1; attempts <= 3; attempts++) {
+            await runCollectionJob(child.id); // Every pass reloads the durable checkpoint.
+            const paused = (await readState({ jobIds: [child.id] })).jobs[0]!;
+            const checkpoint = z.object({
+              pendingRecords: z.array(z.object({ record: z.object({ externalId: z.string() }), interruptedAttempts: z.number().optional() })),
+              recordFailures: z.array(z.object({ externalId: z.string(), url: z.string(), targetIndex: z.number(), attempts: z.number(), access: z.object({ status: z.string(), message: z.string() }) })).optional(),
+            }).parse(paused.result);
+            assert.equal(paused.status, 'queued', 'A slow record must not finish the source before its independent tail');
+            if (attempts < 3) {
+              assert.deepEqual(checkpoint.pendingRecords.map(item => item.record.externalId), ['interrupted-1', 'interrupted-2']);
+              assert.equal(checkpoint.pendingRecords[0]!.interruptedAttempts, attempts);
+              assert.equal(checkpoint.recordFailures, undefined);
+            } else {
+              assert.deepEqual(checkpoint.pendingRecords.map(item => item.record.externalId), ['interrupted-2']);
+              assert.equal(checkpoint.recordFailures?.length, 1);
+              assert.equal(checkpoint.recordFailures![0]!.externalId, 'interrupted-1');
+              assert.equal(checkpoint.recordFailures![0]!.url, urls[1]);
+              assert.equal(checkpoint.recordFailures![0]!.attempts, 3);
+              assert.equal(checkpoint.recordFailures![0]!.targetIndex, 0);
+              assert.equal(checkpoint.recordFailures![0]!.access.status, 'error');
+              assert.match(checkpoint.recordFailures![0]!.access.message, /Captured persistent record deadline/);
+            }
+          }
+          await runCollectionJob(child.id);
+          assert.deepEqual(cursors, [undefined, 'independent-tail-page']);
+          assert.deepEqual(calls, [urls[0], urls[1], urls[1], urls[1], urls[2], urls[3]]);
+          const detail = (await readResearchRequest(request.id))!;
+          assert.deepEqual(new Set(detail.materials.map(material => material.url)), new Set([urls[0], urls[2], urls[3]]));
+          const finished = (await readState({ jobIds: [child.id] })).jobs[0]!;
+          assert.equal(finished.status, 'failed', 'Saved independent tail materials cannot hide the skipped source record');
+          assert.equal(detail.sources.find(item => item.id === source.id)!.status, 'failed');
+          assert.match(finished.error ?? '', /пропущена после 3 прерванных проходов/);
         });
         await st.test('company collection resumes when a non-native project page establishes the company after the first empty lookup', async caseTest => {
           const companySource = createSources().find(source => source.id === 'gov4c-legal')!;

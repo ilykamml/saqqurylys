@@ -22,11 +22,12 @@ import { storage } from '../../../packages/db/src/storage.js';
 export const RESEARCH_LIMITS = { sourceTimeoutMs: 35_000, requestTimeoutMs: 12_000, requestsPerSource: 12, recordsPerSource: 4, nativeRecords: 8 } as const;
 const fastAdapters: Record<string, true> = { 'krisha-projects': true, 'homeportal-search': true, 'public-web-search': true, 'google-news': true, 'gdelt-news': true };
 const sourcePassBudgetMessage = 'Достигнут лимит обращений этого прохода источника';
+const interruptedRecordPassLimit = 3;
 interface ResearchNativePhase { partName: string; sourceVersionId: string; sourceUrl: string }
 export interface ResearchIngestOptions { requestId: string; sourceJobId: string; regionId: string; target: SourceTarget; nativeUnique?: boolean; nativeCityId?: string; nativeExpectedName?: string; nativePhase?: ResearchNativePhase }
 export type ResearchIngest = (source: Source, context: ConnectorContext, record: SourceRecord, options: ResearchIngestOptions, recordSaved: (saved: IngestSourceResult) => Promise<void>) => Promise<{ access: SourceAccess; saved?: IngestSourceResult; attachments?: SourceRecord[]; target?: SourceTarget }>;
 
-interface QueuedResearchRecord { record: SourceRecord; discoveryDocument?: StoredDiscoveryDocument; nativeUnique?: boolean }
+interface QueuedResearchRecord { record: SourceRecord; discoveryDocument?: StoredDiscoveryDocument; nativeUnique?: boolean; interruptedAttempts?: number }
 type ResearchSerializeRecords = (records: SourceRecord[]) => Promise<QueuedResearchRecord[]>;
 interface ResearchSourceProgress extends NamedCompanyProgress {
   materials: string[]; targets?: SourceTarget[]; targetIndex: number; cursor?: string; targetDone: boolean;
@@ -34,6 +35,7 @@ interface ResearchSourceProgress extends NamedCompanyProgress {
   pauseSignature?: string; stalledPasses?: number;
   legacyBudgetRecoveryUsed?: boolean;
   pendingRecords: QueuedResearchRecord[]; seenRecordIds: string[]; access?: SourceAccess;
+  recordFailures?: { externalId: string; url?: string; targetIndex: number; attempts: number; access: SourceAccess }[];
   nativeExactIds: string[]; nativeCandidate?: QueuedResearchRecord; nativeIncomplete: boolean; nativeConfirmationQueued: boolean;
   nativeVersions?: Record<string, { sourceVersionId: string; candidate: QueuedResearchRecord }>;
   namedLookup?: { key: string; complete: boolean; pending: QueuedResearchRecord[];
@@ -263,6 +265,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   const previous = (await readJob(job.id))?.result as Partial<ResearchSourceProgress> | null;
   const progress: ResearchSourceProgress = { materials: [], targetIndex: 0, targetDone: false, pendingRecords: [], seenRecordIds: [],
     nativeExactIds: [], nativeIncomplete: false, nativeConfirmationQueued: false, ...previous };
+  let activeRecord: { pending: QueuedResearchRecord; key: string } | undefined;
   // An explicit retry of a finished, failed search must actually search again.
   // Pagination resumes retain their cursor; successfully saved records remain deduplicated.
   if (job.status === 'queued' && job.stage === 'source-finished'
@@ -275,6 +278,9 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   }
   const access = (status: SourceAccess['status'], message: string): SourceAccess => ({ status, message, checkedAt: new Date().toISOString() });
   const finish = async (outcome: SourceAccess) => {
+    if (outcome.status === 'available' && progress.recordFailures?.length) {
+      outcome = access('error', `Поиск завершен с пропущенными записями: ${progress.recordFailures.length}; причины и число попыток сохранены в контрольной точке источника`);
+    }
     progress.access = outcome;
     const status = outcome.status === 'available' ? 'completed' : ['needs_configuration', 'needs_authentication'].includes(outcome.status) ? 'needs_configuration'
       : ['permission_required', 'needs_user_action', 'forbidden'].includes(outcome.status) ? 'needs_user_action' : ['no_coverage', 'not_found', 'unsupported', 'unavailable', 'rate_limited'].includes(outcome.status) ? 'waiting' : 'failed';
@@ -284,9 +290,23 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     await dispatchPendingJobs();
     return progress;
   };
+  const interruptRecord = (outcome: SourceAccess) => {
+    if (!activeRecord) return;
+    const { pending, key } = activeRecord;
+    activeRecord = undefined;
+    pending.interruptedAttempts = (pending.interruptedAttempts ?? 0) + 1;
+    if (pending.interruptedAttempts < interruptedRecordPassLimit) return;
+    const failure = access('error', `Запись ${pending.record.externalId} пропущена после ${pending.interruptedAttempts} прерванных проходов: ${outcome.message}`);
+    (progress.recordFailures ??= []).push({ externalId: pending.record.externalId, url: pending.record.url,
+      targetIndex: progress.targetIndex, attempts: pending.interruptedAttempts, access: failure });
+    progress.access = failure;
+    if (source.adapterId === 'homeportal-search') progress.nativeIncomplete = true;
+    progress.pendingRecords.shift();
+    if (!progress.seenRecordIds.includes(key)) progress.seenRecordIds.push(key);
+  };
   const continueLater = async () => {
     const signature = JSON.stringify([progress.targetIndex, progress.cursor, progress.targetDone,
-      progress.pendingRecords.map(item => item.record.externalId), progress.seenRecordIds.length]);
+      progress.pendingRecords.map(item => [item.record.externalId, item.interruptedAttempts ?? 0]), progress.seenRecordIds.length]);
     progress.stalledPasses = progress.pauseSignature === signature ? (progress.stalledPasses ?? 0) + 1 : 0;
     progress.pauseSignature = signature;
     if (progress.stalledPasses >= 2) return finish(access('error', 'Ограниченные проходы не продвигают курсор или очередь источника; продолжение сохранено, бесконечный повтор остановлен'));
@@ -346,7 +366,11 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   timer.unref();
   let requests = 0; let processed = 0; let budgetExhausted = false;
   try {
-    const budgetedContext = (base: ConnectorContext): ConnectorContext => {
+    const budgetedContext = (base: ConnectorContext, selected?: SourceTarget): ConnectorContext => {
+      if (selected?.projectId && snapshot.request.website && ['public-web-search', 'project-documents'].includes(source.adapterId)) {
+        const websites = Array.isArray(base.settings?.targetWebsiteUrls) ? base.settings.targetWebsiteUrls.filter((value): value is string => typeof value === 'string') : [];
+        base = { ...base, settings: { ...base.settings, targetWebsiteUrls: [...new Set([...websites, snapshot.request.website])] } };
+      }
       const budgetedHttp = (http: HttpClient): HttpClient => ({ async request(url, options = {}) {
         networkSignal.throwIfAborted();
         if (++requests > requestLimit) { budgetExhausted = true; return { access: access('no_coverage', sourcePassBudgetMessage) }; }
@@ -369,7 +393,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
       } } : {}) };
     };
     let contextTargetIndex = progress.targetIndex;
-    let context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, progress.targets[contextTargetIndex] ?? target));
+    let context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, progress.targets[contextTargetIndex] ?? target), progress.targets[contextTargetIndex] ?? target);
     const resolveNames = async (): Promise<'finished' | 'continue' | SourceAccess> => {
       const current = await loadResearchSnapshot(requestId);
       if (!current) throw new Error('Запрос исследования не найден');
@@ -502,13 +526,13 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
       const recordKey = (externalId: string) => source.adapterId === 'public-web-search' && !selected.projectId && selected.companyId
         ? JSON.stringify([selected.companyId, selected.bins, externalId]) : externalId;
       if (contextTargetIndex !== progress.targetIndex) {
-        context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, selected));
+        context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, selected), selected);
         contextTargetIndex = progress.targetIndex;
       }
       if (!progress.pendingRecords.length) {
         const input = discoveryDefaults(source, { target: selected, region: { id: city.id, name: city.name, externalIds: { ...city.externalIds, ...coverage?.externalIds } }, externalIds: coverage?.externalIds,
           limit: recordLimit, cursor: progress.cursor,
-          ...(!native && selected.projectId && snapshot.request.website && ['developer-page', 'project-documents', 'public-web-search'].includes(source.adapterId) ? { url: snapshot.request.website } : {}) });
+          ...(!native && selected.projectId && snapshot.request.website && source.adapterId === 'developer-page' ? { url: snapshot.request.website } : {}) });
         const discovered = await adapter.discover(input, context);
         parentSignal?.throwIfAborted();
         await recordSourceAccess(source.id, discovered.access);
@@ -545,14 +569,15 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
         continue;
       }
       const pending = progress.pendingRecords[0]!;
+      activeRecord = { pending, key: recordKey(pending.record.externalId) };
       const document = pending.discoveryDocument ? storedDiscoveryDocumentSchema.parse(pending.discoveryDocument) : undefined;
       const record: SourceRecord = { ...pending.record, ...(document ? { document: { ...document, body: await storage.get(document.storageKey) } } : {}) };
       const fetched = await ingest(source, context, record, { requestId, sourceJobId: job.id, regionId: city.id, target: selected,
         nativeUnique: pending.nativeUnique === true, nativeExpectedName: snapshot.request.name, nativePhase: progress.nativePhaseTargets?.[progress.targetIndex],
         nativeCityId: String(coverage?.externalIds?.cityId ?? city.externalIds?.['homeportal-search'] ?? '') }, recordSaved);
       parentSignal?.throwIfAborted();
-      // A pass deadline is not a failed source record. Resume it before marking it seen.
-      if (!fetched.saved && (budgetExhausted || deadline.signal.aborted)) return await continueLater();
+      // Retry only this record across bounded passes; a permanently slow head cannot discard its independent tail.
+      if (!fetched.saved && (budgetExhausted || deadline.signal.aborted)) { interruptRecord(fetched.access); return await continueLater(); }
       if (fetched.saved) {
         if (native && progress.nativeExactIds.includes(record.externalId)) {
           progress.nativeVersions ??= {};
@@ -568,6 +593,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
       progress.pendingRecords.shift();
       if (!progress.seenRecordIds.includes(recordKey(record.externalId))) progress.seenRecordIds.push(recordKey(record.externalId));
       processed++;
+      activeRecord = undefined;
       await setJobState(job.id, { stage: 'fetching', result: progress, progress: Math.min(90, processed * 10) });
     }
   } catch (error) {
@@ -576,7 +602,10 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
       await setJobState(job.id, { status: 'queued', error: error instanceof Error ? error.message : 'Сбор прерван', result: progress });
       throw error;
     }
-    if (budgetExhausted || deadline.signal.aborted) return await continueLater();
+    if (budgetExhausted || deadline.signal.aborted) {
+      interruptRecord(access('error', error instanceof Error ? error.message : 'Обработка записи прервана лимитом прохода'));
+      return await continueLater();
+    }
     return await finish(access('error', error instanceof Error ? error.message : 'Не удалось собрать источник'));
   } finally { clearTimeout(timer); }
 }

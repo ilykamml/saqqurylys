@@ -53,6 +53,19 @@ test('missing or invisible source references reject only their dependent claims'
   assert.deepEqual(validateModelPageReview(input, invisible, scope).statements, []);
 });
 
+test('foreign optional attachments do not discard supported facts or become source inventory', () => {
+  const input = inputFor('Цена квартиры — 430000 тенге за квадратный метр.');
+  const value = resultFor(input, { kind: 'block', index: 0 });
+  value.attachments = [{ attachmentIndex: 99, role: 'document', entityIndices: [] }];
+  const partial = validateModelPageReview(input, value);
+  assert.equal(partial.status, 'partial');
+  assert.equal(partial.statements[0]!.evidence[0]!.quote, input.capture.text);
+  assert.deepEqual(partial.attachments, []);
+  assert.deepEqual(partial.coverage.unprocessedAttachmentIndices, []);
+  assert.throws(() => validatePageReview(input, { ...partial, attachments: value.attachments }), /attachment/i);
+  assert.throws(() => validateModelPageReview(input, { ...value, attachments: [...value.attachments, ...value.attachments] }), /duplicate/i);
+});
+
 test('host materializes metadata and astral text without altering the source or weakening stored validation', () => {
   const input = inputFor('😀 Сип');
   input.capture.metadata = [{ index: 0, key: 'publisher', rawValue: '😀 Издатель', locator: 'meta:publisher' }];

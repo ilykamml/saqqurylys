@@ -11,5 +11,5 @@ export default async function PrintSignal({ params, searchParams }: { params: Pr
   const signal = await getSignal(id); if (!signal) notFound();
   const version = signal.versions.find(item => item.id === (one(query.version) || signal.currentVersionId)); if (!version) notFound();
   const materials = await loadMaterials(version.evidence.map(item => item.materialId), version.reportVersionId ?? undefined);
-  return <main id="main" lang={lang === "kz" ? "kk" : "ru"}><div className="no-print"><p><a href={href(`/admin/signals/${encodeURIComponent(signal.id)}`, lang, { version: version.id })}>{t.signalTitle}</a></p><PrintButton label={t.print} /><p>{t.printHint}</p></div><SignalDetails signal={signal} version={version} materials={materials} lang={lang} /></main>;
+  return <main id="main" lang={lang === "kz" ? "kk" : "ru"}><div className="no-print"><p><a href={href(`/work/signals/${encodeURIComponent(signal.id)}`, lang, { version: version.id })}>{t.signalTitle}</a></p><PrintButton label={t.print} /><p>{t.printHint}</p></div><SignalDetails signal={signal} version={version} materials={materials} lang={lang} /></main>;
 }

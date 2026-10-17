@@ -10,6 +10,7 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
   const lang = language(query.lang);
   const t = dictionary(lang);
   const selectedId = one(query.material);
+  const returnTo = href("/work/materials", lang, { material: selectedId, subject: one(query.subject) });
   const [catalogue, sources, selected] = await Promise.all([
     getAdminProjects(staff, { includeHistory: true, pageSize: 100 }),
     getSources(),
@@ -19,7 +20,7 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
     <h1>{t.materials}</h1>
     <AdminNotice query={query} lang={lang} />
     <Panel title={t.addMaterial}>
-      <AdminForm action="material-add" csrf={staff.csrf} returnTo="/admin/materials" lang={lang} submitLabel={t.addMaterial}>
+      <AdminForm endpoint="/api/work" action="material-add" csrf={staff.csrf} returnTo={returnTo} lang={lang} submitLabel={t.addMaterial}>
         <Field label={lang === "kz" ? "Бұрынғы материал ID, жаңа нұсқа үшін ғана" : "ID существующего материала, только для новой версии"}>
           <input name="materialId" defaultValue={selectedId} />
         </Field>
@@ -61,7 +62,7 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
         <h3><a href={href(`/materials/${encodeURIComponent(selected.id)}`, lang)}>{selected.title}</a></h3>
         {selected.links.map(link => <Metadata key={link.id} rows={[{ label: "ID", value: link.id }, { label: t.scope, value: `${label(link.subject.type, lang)}: ${link.subject.id}; ${link.partIds.join(", ")}` }, { label: t.attribution, value: link.basis }, { label: t.state, value: label(link.confirmed ? "confirmed" : "unverified", lang) }]} />)}
       </>}
-      <AdminForm action="material-link" csrf={staff.csrf} returnTo="/admin/materials" lang={lang} submitLabel={t.save}>
+      <AdminForm endpoint="/api/work" action="material-link" csrf={staff.csrf} returnTo={returnTo} lang={lang} submitLabel={t.save}>
         <div className="form-grid">
           <Field label={t.materialId}><input name="materialId" required defaultValue={selectedId} /></Field>
           <Field label={lang === "kz" ? "Ауыстырылатын байланыс ID, қажет болса" : "ID исправляемой связи, если применимо"}><input name="replaceLinkId" /></Field>
@@ -72,6 +73,20 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
         </div>
         <label className="check"><input name="confirmed" type="checkbox" />{label("confirmed", lang)}</label>
         <Field label={t.attribution}><textarea name="basis" required maxLength={2000} /></Field>
+        <ReasonField lang={lang} />
+      </AdminForm>
+    </Panel>
+    <Panel title={t.refresh}>
+      <p className="muted">{t.jobHint}</p>
+      <AdminForm endpoint="/api/work" action="refresh" csrf={staff.csrf} returnTo={returnTo} lang={lang} submitLabel={t.refresh}>
+        <div className="form-grid">
+          <Field label={t.action}><select name="kind" defaultValue="fetch">{["discovery", "fetch", "extract", "analysis", "history", "nightly"].map(kind => <option value={kind} key={kind}>{label(kind === "analysis" ? "analysis_job" : kind, lang)}</option>)}</select></Field>
+          <Field label={t.scope}><select name="subjectType" defaultValue="material"><option value="material">{t.material}</option><option value="company">{t.company}</option><option value="project">{t.project}</option></select></Field>
+          <Field label={lang === "kz" ? "Нысан ID" : "ID объекта"}><input name="subjectId" defaultValue={selectedId} /></Field>
+          <Field label={t.source}><select name="sourceId"><option value="">{t.notEstablished}</option>{sources.map(source => <option value={source.id} key={source.id}>{source.name}</option>)}</select></Field>
+          <Field label={lang === "kz" ? "Өңір ID, қажет болса" : "ID региона, если применимо"}><input name="regionId" /></Field>
+        </div>
+        <p className="muted">{lang === "kz" ? "Талдау үшін материал немесе компания ID көрсетіңіз. ЖК мәліметтері сақталған дереккөздерден жаңартылады." : "Для анализа укажите ID материала или компании. Сведения ЖК обновляются по сохранённым источникам."}</p>
         <ReasonField lang={lang} />
       </AdminForm>
     </Panel>

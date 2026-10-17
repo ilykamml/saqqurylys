@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { readResearchRequest } from '../../../../../../../packages/db/src/research-requests';
-import { currentStaff } from '../../../../../lib/auth';
+import { readResearchRequest } from '../../../../../../packages/db/src/research-requests';
+import { currentStaff } from '../../../../lib/auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';

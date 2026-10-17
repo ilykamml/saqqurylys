@@ -18,12 +18,12 @@ export default async function SignalPage({ params, searchParams }: { params: Pro
   if (!version) notFound();
   const materials = await loadMaterials(version.evidence.map(item => item.materialId), version.reportVersionId ?? undefined);
   return <main id="main" lang={lang === "kz" ? "kk" : "ru"}>
-    <p><a href={href("/admin/signals", lang)}>{t.signals}</a></p>
+    <p><a href={href("/work/signals", lang)}>{t.signals}</a></p>
     <AdminNotice query={query} lang={lang} />
     <SignalDetails signal={signal} version={version} materials={materials} lang={lang} />
-    <Panel title={t.versions}><ul>{signal.versions.map(item => <li key={item.id}><a href={href(`/admin/signals/${encodeURIComponent(signal.id)}`, lang, { version: item.id })}>{t.version} {item.version}</a> — {date(item.createdAt, lang)}</li>)}</ul></Panel>
+    <Panel title={t.versions}><ul>{signal.versions.map(item => <li key={item.id}><a href={href(`/work/signals/${encodeURIComponent(signal.id)}`, lang, { version: item.id })}>{t.version} {item.version}</a> — {date(item.createdAt, lang)}</li>)}</ul></Panel>
     {version.id === signal.currentVersionId && <Panel title={t.action}>
-      <AdminForm action="signal-review" csrf={staff.csrf} returnTo={`/admin/signals/${signal.id}`} lang={lang}>
+      <AdminForm endpoint="/api/work" action="signal-review" csrf={staff.csrf} returnTo={href(`/work/signals/${encodeURIComponent(signal.id)}`, lang, { version: version.id })} lang={lang}>
         <input type="hidden" name="signalId" value={signal.id} />
         <input type="hidden" name="versionId" value={version.id} />
         <ReasonField lang={lang} label={t.reviewReason} />
@@ -33,6 +33,6 @@ export default async function SignalPage({ params, searchParams }: { params: Pro
         </div>
       </AdminForm>
     </Panel>}
-    <p className="no-print"><a className="button" href={href(`/admin/signals/${encodeURIComponent(signal.id)}/print`, lang, { version: version.id })}>{t.print}</a></p>
+    <p className="no-print"><a className="button" href={href(`/work/signals/${encodeURIComponent(signal.id)}/print`, lang, { version: version.id })}>{t.print}</a></p>
   </main>;
 }

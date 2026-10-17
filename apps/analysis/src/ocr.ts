@@ -11,7 +11,7 @@ import { stopExhaustedProviderRetries } from "./provider-errors.js";
 import { MAX_DOCUMENT_BYTES, hasPdfSignature } from "../../../packages/connectors/src/documents.js";
 
 export interface OcrPage { number: number; text: string; width?: number; height?: number; fragments: { text: string; start: number; end: number; bounds?: [number, number, number, number] }[]; }
-export type OcrResult = { status: "ready" | "partial"; pages: OcrPage[]; parserVersion: string; warnings: string[] } | { status: "needs_configuration" | "failed"; pages: OcrPage[]; parserVersion: string; warnings: string[]; message: string };
+export type OcrResult = { status: "ready" | "partial"; pages: OcrPage[]; parserVersion: string; warnings: string[] } | { status: "needs_configuration" | "failed"; pages: OcrPage[]; parserVersion: string; warnings: string[]; message: string; failedPageNumber?: number };
 export interface OcrEngine {
   readonly id: string;
   extract(input: { bytes: Uint8Array; mediaType: string; pageNumbers: number[]; signal?: AbortSignal; maxDurationMs?: number }): Promise<OcrResult>;
@@ -54,12 +54,14 @@ export class TesseractOcrEngine implements OcrEngine {
     if (pages.length > 20 || pages.some((page) => !Number.isInteger(page) || page < 1 || page > 500)) return { status: "failed", pages: [], parserVersion: this.id, warnings: [], message: "OCR accepts at most 20 requested pages numbered 1 through 500" };
     const directory = await mkdtemp(join(tmpdir(), "saq-ocr-"));
     const results: OcrPage[] = [];
+    let failedPageNumber: number | undefined;
     const deadline = Date.now() + Math.min(180_000, Math.max(1_000, input.maxDurationMs ?? 120_000));
     try {
       if (!["application/pdf", "image/png", "image/jpeg", "image/tiff"].includes(input.mediaType)) throw new Error("OCR supports PDF, PNG, JPEG and TIFF only");
       const original = join(directory, input.mediaType === "application/pdf" ? "document.pdf" : "document.image");
       await writeFile(original, input.bytes, { mode: 0o600 });
       for (const number of pages) {
+        failedPageNumber = number;
         input.signal?.throwIfAborted();
         if (Date.now() >= deadline) throw new Error("OCR time limit exceeded");
         let image = original;
@@ -104,7 +106,7 @@ export class TesseractOcrEngine implements OcrEngine {
     } catch (error) {
       const message = error instanceof Error ? error.message : "OCR failed";
       const needsConfiguration = /ENOENT|Error opening data file|Failed loading language|couldn.t load any languages/i.test(message);
-      return { status: needsConfiguration ? "needs_configuration" : "failed", pages: results, parserVersion: this.id, warnings: ["Недоступные страницы нельзя считать проверенными."], message: needsConfiguration ? "Нужны poppler-utils, tesseract-ocr, tesseract-ocr-rus и tesseract-ocr-kaz." : message };
+      return { status: needsConfiguration ? "needs_configuration" : "failed", pages: results, parserVersion: this.id, warnings: ["Недоступные страницы нельзя считать проверенными."], message: needsConfiguration ? "Нужны poppler-utils, tesseract-ocr, tesseract-ocr-rus и tesseract-ocr-kaz." : message, failedPageNumber };
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 }

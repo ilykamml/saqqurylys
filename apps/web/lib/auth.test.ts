@@ -82,11 +82,12 @@ test("private auth executes real registration/login, atomic invitations, managem
     return nextResolve(specifier, specifier === "server-only" ? { ...context, conditions: [...context.conditions, "react-server"] } : context);
   } });
   // Dynamic imports are intentional: they must occur after the server-only module-loading boundary is registered.
-  const [auth, proxyModule, registrationOptionsRoute, registrationVerifyRoute, authenticationOptionsRoute, authenticationVerifyRoute, sessionRoute, logoutRoute, passkeysRoute, revokePasskeyRoute, profileRoute, invitationsRoute, revokeInvitationRoute, usersRoute, revokeUserRoute, updateUserRoute] = await Promise.all([
+  const [auth, proxyModule, registrationOptionsRoute, registrationVerifyRoute, authenticationOptionsRoute, authenticationVerifyRoute, sessionRoute, logoutRoute, passkeysRoute, revokePasskeyRoute, profileRoute, invitationsRoute, revokeInvitationRoute, usersRoute, revokeUserRoute, updateUserRoute, workActionRoute, adminActionRoute, researchRoute] = await Promise.all([
     import("./auth"), import("../proxy"), import("../app/api/auth/registration/options/route"), import("../app/api/auth/registration/verify/route"),
     import("../app/api/auth/authentication/options/route"), import("../app/api/auth/authentication/verify/route"), import("../app/api/auth/session/route"), import("../app/api/auth/logout/route"),
     import("../app/api/account/passkeys/route"), import("../app/api/account/passkeys/revoke/route"), import("../app/api/account/profile/route"),
     import("../app/api/admin/access/invitations/route"), import("../app/api/admin/access/invitations/revoke/route"), import("../app/api/admin/access/users/route"), import("../app/api/admin/access/users/revoke/route"), import("../app/api/admin/access/users/update/route"),
+    import("../app/api/work/[action]/route"), import("../app/api/admin/[action]/route"), import("../app/api/research/route"),
   ]);
   const saved = { ...process.env };
   const directory = mkdtempSync(join(tmpdir(), "saq-auth-api-"));
@@ -330,7 +331,7 @@ test("private auth executes real registration/login, atomic invitations, managem
     devCookie = cookiePair(loggedIn, "session");
     devCsrf = (await (await sessionRoute.GET(get("/api/auth/session", devCookie, appHeaders))).json()).identity.csrf;
     assert.equal((await auth.readRequestSession(get("/", devCookie, appHeaders)))?.role, "analyst");
-    for (const path of ["/?lang=ru&view=catalogue", "/api/public/projects", "/api/images/image", "/api/materials/material/file", "/account/passkeys"]) {
+    for (const path of ["/?lang=ru&view=catalogue", "/api/public/projects", "/api/images/image", "/api/materials/material/file", "/account/passkeys", "/work/materials", "/work/signals", "/work/signals/signal/print", "/research", "/api/research", "/api/work/refresh"]) {
       const response = await proxyModule.proxy(new NextRequest(`http://127.0.0.1:18080${path}`, { headers: { ...appHeaders, cookie: devCookie, rsc: "1", range: "bytes=0-100" } }));
       assert.equal(response.headers.get("x-middleware-next"), "1", path);
     }
@@ -343,6 +344,68 @@ test("private auth executes real registration/login, atomic invitations, managem
     const denied = await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", { challengeId: adminOptions.challengeId, response: authenticationResponse(devKey!, adminOptions.options.challenge) }, cookiePair(adminOptionsResponse, "challenge")));
     assert.equal(denied.status, 403);
     assert.equal(denied.headers.getSetCookie().length, 0);
+  });
+
+  await t.test("staff work preserves host sessions, login destinations, action boundaries, origin and CSRF without writing domain data", async () => {
+    const staffPages = ["/work/materials?lang=kz&material=material-a", "/work/signals/signal-a?version=version-a", "/work/signals/signal-a/print?version=version-a", "/research?lang=kz&request=job-a"];
+    const actions = ["material-add", "material-link", "refresh", "signal-review"];
+    const adminActions = ["region", "region-create", "regions-enable-all", "source", "project-create", "project-part-add", "identity-resolve", "project-merge", "project-split", "geometry-import", "job-retry", "job-cancel"];
+    const context = (action: string) => ({ params: Promise.resolve({ action }) });
+    function formPost(path: string, cookie: string, headers: Record<string, string>, csrf?: string, returnTo = "/work/materials?material=material-a&subject=project-a") {
+      const form = new FormData();
+      if (csrf !== undefined) form.set("csrf", csrf);
+      form.set("returnTo", returnTo);
+      form.set("lang", "kz");
+      // A missing required reason exercises authorization and redirect handling but never reaches a DB action.
+      return new Request(`http://127.0.0.1:18080${path}`, { method: "POST", headers: { host: hostname, origin, "sec-fetch-site": "same-origin", cookie, ...headers }, body: form });
+    }
+    for (const identity of [{ cookie: devCookie, csrf: devCsrf, headers: appHeaders, origin: appOrigin }, { cookie: ownerCookie, csrf: ownerCsrf, headers: { host: hostname, origin }, origin }]) {
+      for (const path of staffPages) {
+        const anonymous = await proxyModule.proxy(new NextRequest(`http://127.0.0.1:18080${path}`, { headers: identity.headers }));
+        assert.equal(anonymous.status, 307, path);
+        const login = new URL(anonymous.headers.get("location")!);
+        assert.equal(login.origin, identity.origin);
+        assert.equal(login.pathname, "/login");
+        assert.equal(login.searchParams.get("next"), path);
+        const signedIn = await proxyModule.proxy(new NextRequest(`http://127.0.0.1:18080${path}`, { headers: { ...identity.headers, cookie: identity.cookie } }));
+        assert.equal(signedIn.headers.get("x-middleware-next"), "1", path);
+      }
+      for (const action of actions) {
+        const path = `/api/work/${action}`;
+        assert.equal((await workActionRoute.POST(formPost(path, "", identity.headers), context(action))).status, 401);
+        for (const csrf of [undefined, "wrong"]) assert.equal((await workActionRoute.POST(formPost(path, identity.cookie, identity.headers, csrf), context(action))).status, 403);
+        assert.equal((await workActionRoute.POST(formPost(path, identity.cookie, { ...identity.headers, origin: "https://foreign.example.test" }, identity.csrf), context(action))).status, 403);
+        const authorized = await workActionRoute.POST(formPost(path, identity.cookie, identity.headers, identity.csrf), context(action));
+        assert.equal(authorized.status, 303);
+        const destination = new URL(authorized.headers.get("location")!);
+        assert.equal(destination.origin, identity.origin);
+        assert.equal(destination.pathname, "/work/materials");
+        assert.equal(destination.searchParams.get("material"), "material-a");
+        assert.equal(destination.searchParams.get("subject"), "project-a");
+        assert.equal(destination.searchParams.get("lang"), "kz");
+        assert.equal(destination.searchParams.get("notice"), "error");
+        assert.equal((await adminActionRoute.POST(formPost(`/api/admin/${action}`, identity.cookie, identity.headers, identity.csrf), context(action))).status, 404);
+      }
+      for (const action of adminActions) assert.equal((await workActionRoute.POST(formPost(`/api/work/${action}`, identity.cookie, identity.headers, identity.csrf), context(action))).status, 404);
+      assert.equal((await researchRoute.POST(post("/api/research", {}, "", identity.headers))).status, 401);
+      for (const csrf of [undefined, "wrong"]) assert.equal((await researchRoute.POST(post("/api/research", { csrf }, identity.cookie, identity.headers))).status, 403);
+      assert.equal((await researchRoute.POST(post("/api/research", { csrf: identity.csrf }, identity.cookie, { ...identity.headers, origin: "https://foreign.example.test" }))).status, 403);
+    }
+    for (const action of adminActions) {
+      const path = `/api/admin/${action}`;
+      assert.equal((await adminActionRoute.POST(formPost(path, devCookie, appHeaders, devCsrf), context(action))).status, 404);
+      assert.equal((await adminActionRoute.POST(formPost(path, devCookie, { host: hostname, origin }, devCsrf), context(action))).status, 401);
+      assert.equal((await adminActionRoute.POST(formPost(path, ownerCookie, { host: hostname, origin }, "wrong"), context(action))).status, 403);
+      assert.equal((await adminActionRoute.POST(formPost(path, ownerCookie, { host: hostname, origin: "https://foreign.example.test" }, ownerCsrf), context(action))).status, 403);
+      const authorized = await adminActionRoute.POST(formPost(path, ownerCookie, { host: hostname, origin }, ownerCsrf, "/admin/jobs"), context(action));
+      assert.equal(authorized.status, 303);
+      assert.equal(new URL(authorized.headers.get("location")!).pathname, "/admin/jobs");
+    }
+    const adminRefresh = await workActionRoute.POST(formPost("/api/work/refresh", ownerCookie, { host: hostname, origin }, ownerCsrf, "/admin/jobs?job=job-a"), context("refresh"));
+    assert.equal(new URL(adminRefresh.headers.get("location")!).pathname, "/admin/jobs");
+    assert.equal(new URL(adminRefresh.headers.get("location")!).searchParams.get("job"), "job-a");
+    const analystReturn = await workActionRoute.POST(formPost("/api/work/refresh", devCookie, appHeaders, devCsrf, "/admin/jobs"), context("refresh"));
+    assert.equal(new URL(analystReturn.headers.get("location")!).pathname, "/work/materials");
   });
 
   await t.test("an admin may use the ordinary app with an actual app RP passkey but management still requires its host", async () => {

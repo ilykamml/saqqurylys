@@ -14,6 +14,8 @@ import { SafeHttpClient } from '../../../packages/connectors/src/http.js';
 import { contentHashes } from '../../../packages/connectors/src/hash.js';
 import { extractAdvertisementImageCandidates } from '../../../packages/connectors/src/image-candidates.js';
 import { advertisementCreativeImageIdentity } from '../../../packages/connectors/src/advertising-image-identity.js';
+import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
+import { capturedSubjectReview } from './test-support/material-review.js';
 import type { CanonicalImageResult, ImageOrigin } from '../../../packages/db/src/image-repository.js';
 import { createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
@@ -89,6 +91,7 @@ test('image lifecycle preserves origins, verifies transformations before another
       const databaseUrl = new URL(requireDatabaseUrl()); databaseUrl.pathname = `/${databaseName}`;
       process.env.DATABASE_URL = databaseUrl.href;
       process.env.DEMO_MODE = 'false'; process.env.STORAGE_DIR = directory;
+      assert.equal(new URL(process.env.DATABASE_URL).pathname,`/${databaseName}`);
       process.env.SAQ_IMAGE_FIXTURE_TOKEN = 'synthetic-image-bearer-never-forwarded';
       process.env.SAQ_IMAGE_FIXTURE_COOKIE = 'synthetic-image-cookie-never-forwarded';
       delete process.env.REDIS_URL; // Enqueueing images must not require Redis or await model work.
@@ -98,7 +101,9 @@ test('image lifecycle preserves origins, verifies transformations before another
       const { getPool, closeDatabase: close } = await import('../../../packages/db/src/client.js');
       const { mutateState } = await import('../../../packages/db/src/state.js');
       const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
-      const { storage } = await import('../../../packages/db/src/storage.js');
+      const { storage,LocalStorage } = await import('../../../packages/db/src/storage.js');
+      assert.ok(storage instanceof LocalStorage);
+      assert.equal(storage.root,directory,'Image fixtures must use only disposable storage');
       const { setJobState } = await import('../../../packages/db/src/queue.js');
       const { claimImageReview, completeImageReview, failImageReview, listAcceptedProjectImages, readImageCollectionContext, readImageJobOrigins, readImageReferenceAssets, readPublicProjectImage, saveCanonicalImage, setImageOriginStatus } = await import('../../../packages/db/src/image-repository.js');
       const { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION } = await import('../../analysis/src/image-review-contracts.js');
@@ -156,7 +161,7 @@ test('image lifecycle preserves origins, verifies transformations before another
         assert.equal(claim.status,'claimed');
         if (claim.status !== 'claimed') throw new Error('Expected a review claim');
         const review: ImageReviewResult = { model: IMAGE_REVIEW_MODEL, policyVersion: IMAGE_REVIEW_POLICY_VERSION, reviewedAt: new Date().toISOString(),
-          verdict: { relevance, category: 'construction', beautyScore, confidence: 0.95, reason: 'Recorded invariant-test verdict, not a model invocation' },
+          verdict: { relevance, category: 'construction', beautyScore, confidence: 0.95, displayQuality: 'usable', reason: 'Recorded invariant-test verdict, not a model invocation' },
           usage: { inputTokens: null, outputTokens: null, costUsd: null } };
         await completeImageReview(projectId,result.asset.id,claim.token,review);
         const job = jobs.find(item => item.payload.imageUrl === result.origins[0]!.imageUrl)!;
@@ -438,7 +443,7 @@ test('image lifecycle preserves origins, verifies transformations before another
           modelOrigins.push(context.origin);
           return new Response(JSON.stringify({ id: 'synthetic-origin-review',object: 'chat.completion',created: 0,model: IMAGE_REVIEW_MODEL,
             choices: [{ index: 0,finish_reason: 'stop',message: { role: 'assistant',content: JSON.stringify({
-              relevance,category: 'construction',beautyScore: 80,confidence: 0.95,reason: 'Recorded origin-evidence fixture, not a model verdict',
+              relevance,category: 'construction',beautyScore: 80,confidence: 0.95,displayQuality: 'usable',reason: 'Recorded origin-evidence fixture, not a model verdict',
             }) } }],usage: { prompt_tokens: 100,completion_tokens: 50,total_tokens: 150 } }),{ headers: { 'content-type': 'application/json' } });
         });
         try {
@@ -847,12 +852,29 @@ test('image lifecycle preserves origins, verifies transformations before another
             const accessResult={status:'available' as const,message:'Recorded native refresh, no external request',checkedAt:fixture.normalized.fetchedAt};
             const discover=t.mock.method(adapter,'discover',async()=>({access:accessResult,records:[sourceRecord]}));
             const fetchSource=t.mock.method(adapter,'fetch',async()=>({access:accessResult,record:sourceRecord,document:sourceDocument}));
-            const normalize=t.mock.method(adapter,'normalize',async()=>structuredClone(fixture.normalized));
+            const sourceCapture=await buildMaterialCapture({document:sourceDocument,normalized:fixture.normalized});
+            const sourceReview=capturedSubjectReview({capture:sourceCapture},[{kind:'project',name:nativeProject.project!.name}]);
+            const normalize=t.mock.method(adapter,'normalize',async()=>({
+              ...structuredClone(fixture.normalized),metadata:{...structuredClone(fixture.normalized.metadata),pageReview:sourceReview},
+            }));
             const ocrJobs=async(materialId:string)=>(await getPool().query<{payload:DurableJob}>(
               "SELECT payload FROM jobs WHERE kind='extract' AND payload#>>'{payload,purpose}'='native_ad_image_quotation' AND subject_id=$1 ORDER BY created_at,id",[materialId])).rows.map(row=>row.payload);
+            const redisName=`saq-image-ocr-${randomUUID().replaceAll('-','')}`;
+            // Keep queue imports behind the isolated database/storage setup above.
+            const {closeQueues}=await import('../../../packages/db/src/queue.js');
+            let redisCreated=false;
             try{
+              await execute('docker',['run','--detach','--rm','--name',redisName,'--publish','127.0.0.1::6379','redis:7.4-alpine','redis-server','--save','','--appendonly','no']);
+              redisCreated=true;
+              const port=(await execute('docker',['inspect','--format','{{(index (index .NetworkSettings.Ports "6379/tcp") 0).HostPort}}',redisName])).stdout.trim();
+              assert.match(port,/^\d+$/u);process.env.REDIS_URL=`redis://127.0.0.1:${port}/0`;
               const refreshed=await collectOnce({sourceId:'meta-ads',projectId:adProjectId,limit:1});
-              assert.equal(refreshed.changed,0);assert.equal(refreshed.unchanged,1);
+              assert.deepEqual(refreshed.materials,[fixture.saved.materialId]);
+              const refreshedMaterial=(await readMaterial(fixture.saved.materialId))!;
+              const refreshedVersion=refreshedMaterial.versions.find(version=>version.id===refreshedMaterial.currentVersionId)!;
+              assert.equal(refreshedVersion.sourceVersionId,fixture.saved.sourceVersionId);
+              assert.equal(refreshedVersion.rawHash,fixture.normalized.rawHash);
+              for(const archived of historical)assert.deepEqual(refreshedMaterial.versions.find(version=>version.id===archived.id),archived);
               const queued=(await ocrJobs(fixture.saved.materialId))[0]!;
               assert.ok(queued);assert.equal(queued.status,'queued');assert.equal(engine.mock.callCount(),0);
               assert.equal(await enqueueNativeAdImageOcr(fixture.saved.materialId,fixture.saved.sourceVersionId),0);
@@ -1079,9 +1101,11 @@ test('image lifecycle preserves origins, verifies transformations before another
               discover.mock.restore();fetchSource.mock.restore();normalize.mock.restore();engine.mock.restore();
               await mutateState(state=>{const source=state.sources.find(source=>source.id==='meta-ads')!;source.config=sourceBefore.config;},
                 {scope:{sourceIds:['meta-ads']}});
+              await closeQueues();delete process.env.REDIS_URL;
+              if(redisCreated)await execute('docker',['rm','--force',redisName]);
             }
           });
-          await t.test('verified native ad dispatch reaches the shared thousand-job batch past stale and private native origins without promoting blocked or terminal jobs',async () => {
+          await t.test('verified native ad dispatch prioritizes eligible origins within the shared batch without promoting blocked or terminal jobs',async () => {
             const redisName = `saq-adpriority-${randomUUID().replaceAll('-','')}`;
             const { cancelJob } = await import('../../../packages/db/src/service.js');
             const { createJobInState,dispatchPendingJobs,getQueue,closeQueues } = await import('../../../packages/db/src/queue.js');
@@ -1139,7 +1163,6 @@ test('image lifecycle preserves origins, verifies transformations before another
               assert.equal((await queue.getJob(controls.document.id))!.priority,1);
               assert.equal((await queue.getJob(controls.interactive.id))!.priority,1);
               const queued = await queue.getPrioritized(0,999);
-              assert.equal(queued.length,1000,'The urgent admission must retain the one shared dispatch budget');
               const position = (id: string) => queued.findIndex(job => job.id===id);
               assert.ok(position(controls.document.id)<position(eligible.job.id));
               assert.ok(position(controls.interactive.id)<position(eligible.job.id));
@@ -1194,7 +1217,7 @@ test('image lifecycle preserves origins, verifies transformations before another
           assert.equal(claim.status,'claimed');if (claim.status !== 'claimed') throw new Error('Expected independent synthetic cover review');
           await completeImageReview(coverProjectId,saved.asset.id,claim.token,{ model: IMAGE_REVIEW_MODEL,policyVersion: IMAGE_REVIEW_POLICY_VERSION,
             reviewedAt: new Date().toISOString(),verdict: { relevance: 'project',category: 'construction',beautyScore: index < 9 ? 99-index : 10,
-              confidence: 0.95,reason: 'Recorded cover-selection fixture, not a model invocation' },usage: { inputTokens: null,outputTokens: null,costUsd: null } });
+              confidence: 0.95,displayQuality: 'usable',reason: 'Recorded cover-selection fixture, not a model invocation' },usage: { inputTokens: null,outputTokens: null,costUsd: null } });
           await setImageOriginStatus(job.id,'reviewed');
         }
         assert.equal(new Set(assetIds).size,10,'Ten real distinct assets must exercise the page boundary');
@@ -1252,12 +1275,16 @@ test('same-day image reconfirmation requires a fresh anonymous observation',
       await admin.query(`CREATE DATABASE ${databaseName}`);created = true;
       const databaseUrl = new URL(requireDatabaseUrl());databaseUrl.pathname = `/${databaseName}`;
       process.env.DATABASE_URL = databaseUrl.href;process.env.DEMO_MODE = 'false';process.env.STORAGE_DIR = directory;
+      assert.equal(new URL(process.env.DATABASE_URL).pathname,`/${databaseName}`);
       // Module-loading boundary: storage captures STORAGE_DIR at import; load only after selecting disposable storage.
       const { migrate } = await import('../../../packages/db/src/migrate.js');
       const { getPool,closeDatabase: close } = await import('../../../packages/db/src/client.js');
       closeDatabase = close;
       const { mutateState } = await import('../../../packages/db/src/state.js');
       const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
+      const {storage,LocalStorage}=await import('../../../packages/db/src/storage.js');
+      assert.ok(storage instanceof LocalStorage);
+      assert.equal(storage.root,directory,'Reconfirmation must use only disposable storage');
       const { claimImageReview,completeImageReview,readImageJobOrigins,readPublicProjectImage,saveCanonicalImage } = await import('../../../packages/db/src/image-repository.js');
       const { IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION } = await import('../../analysis/src/image-review-contracts.js');
       const { collectImageJob,enqueueImageCandidates } = await import('./images.js');

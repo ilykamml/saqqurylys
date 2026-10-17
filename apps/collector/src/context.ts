@@ -173,7 +173,7 @@ function projectMaterialImages(normalized: NormalizedSourceRecord, capture: Mate
   const names = new Set([target.projectName, ...(target.projectAliases ?? [])].map(nameKey));
   const entities = new Set(review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind) && names.has(nameKey(entity.name))).map(entity => entity.index));
   const candidates = normalized.imageCandidates ?? [];
-  const urls = new Set(candidates.map(candidate => candidate.url));
+  const candidatesByUrl = new Map(candidates.map(candidate => [candidate.url, candidate]));
   const images = new Map(capture.images.map(image => [image.index, image]));
   for (const selected of review.images) {
     if (!selected.entityIndices.some(index => entities.has(index)) || /logo|icon|tracking|avatar|navigation|advertisement|unrelated|^unknown$|^other$/iu.test(selected.role)) continue;
@@ -183,12 +183,19 @@ function projectMaterialImages(normalized: NormalizedSourceRecord, capture: Mate
     for (const [index, resource] of image.candidates.entries()) {
       if (lazy && resource.origin !== 'lazy') continue;
       const url = resource.resolvedUrl ? safeUrl(resource.resolvedUrl, capture.origin.sourceUrl) : null;
-      if (!url || urls.has(url)) continue;
-      urls.add(url);
-      candidates.push({ url, placement: 'article',
+      if (!url) continue;
+      const existing = candidatesByUrl.get(url);
+      const placement = selected.role === 'project_gallery' ? 'project_gallery' : 'article';
+      if (existing) {
+        if (placement === 'project_gallery' && ['article', 'unknown'].includes(existing.placement)) existing.placement = placement;
+        continue;
+      }
+      const candidate: NonNullable<NormalizedSourceRecord['imageCandidates']>[number] = { url, placement,
         provenance: { sourceUrl: capture.origin.sourceUrl, locator: `${image.locator}:candidate:${index}`, quote: resource.rawUrl },
         ...(image.alt ? { alt: image.alt } : {}), ...(image.caption ? { caption: image.caption } : {}),
-        ...(image.width ? { width: image.width } : {}), ...(image.height ? { height: image.height } : {}) });
+        ...(image.width ? { width: image.width } : {}), ...(image.height ? { height: image.height } : {}) };
+      candidates.push(candidate);
+      candidatesByUrl.set(url, candidate);
     }
   }
   normalized.imageCandidates = candidates;

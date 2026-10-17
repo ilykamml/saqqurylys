@@ -84,7 +84,7 @@ function createResearchRequestInState(state: StoreState, actor: { id: string; ro
     state.audit.push({ id: randomUUID(), actorId: actor.id, actorRole: actor.role, action: 'research-request', subjectType: 'project', subjectId: actualProjectId,
       reason: discovery ? 'Автономное исследование нативной региональной находки' : 'Автономное исследование по запросу администратора', before: null,
       after: { researchRequestId: root.id, name: request.name, cityId: city.id }, createdAt: now });
-    return { id: root.id, statusUrl: `/api/admin/research/${encodeURIComponent(root.id)}`, projectId: actualProjectId };
+    return { id: root.id, statusUrl: `/api/research/${encodeURIComponent(root.id)}`, projectId: actualProjectId };
 }
 
 /** Only a fetched, verified native project enters the ordinary name/city research workflow. */

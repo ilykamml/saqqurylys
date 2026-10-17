@@ -32,6 +32,7 @@ import { IMAGE_REVIEW_MODEL } from '../../../apps/analysis/src/image-review-cont
 import { filterNativeAdImageQuotationFragments, nativeAdImageOcrReadings, nativeAdImageQuotationBounds,
   nativeAdImageQuotationLocator, NATIVE_AD_IMAGE_QUOTATION_POLICY, readNativeAdImageOcrContexts, readPublicNativeAdImageQuotations,
   type NativeAdImageOcrReading } from './image-repository.js';
+import { shouldRetainMaterialReview } from './material-review-retention.js';
 
 export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
@@ -863,16 +864,11 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const current=material.versions.find(version=>version.id===material.currentVersionId);
     if(semanticReview&&current?.sourceVersionId===input.sourceVersionId&&current.rawHash===semanticReview.rawHash&&current.metadata?.pageReview){
       const attempted=await readArchivedMaterialReview(semanticReview);
-      const noReading=!attempted.review.coverage.blocks.some(block=>block.status==='processed')
-        &&(attempted.review.status==='unavailable'||attempted.review.coverage.blocks.some(block=>block.status==='unprocessed'));
-      if(noReading){
-        const retained=await readArchivedMaterialReview(current.metadata.pageReview);
-        if(retained.capture.origin.rawHash===current.rawHash&&retained.capture.captureHash===attempted.capture.captureHash
-          &&retained.review.status!=='unavailable'&&retained.review.coverage.blocks.some(block=>block.status==='processed')){
-          // The failed private archive remains the worker's attemptedReview/job error;
-          // it must not replace the readable version or its verified identity links.
-          return {materialVersionId:current.id,analysisJobId:null};
-        }
+      const retained=await readArchivedMaterialReview(current.metadata.pageReview);
+      if(retained.capture.origin.rawHash===current.rawHash&&shouldRetainMaterialReview(retained,attempted)){
+        // Keep the failed/incomparable attempt's archive and job diagnostics separate;
+        // do not replace current facts or verified links with less source coverage.
+        return {materialVersionId:current.id,analysisJobId:null};
       }
     }
     const extraction=input.extraction;
