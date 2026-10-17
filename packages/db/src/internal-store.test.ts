@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   AccessError, CHALLENGE_TTL_MS, INVITATION_TTL_MS, InternalAccessStore,
-  InternalStoreUnavailable, SESSION_TTL_MS, hashAccessToken, initializeInternalStore,
+  InternalStoreUnavailable, hashAccessToken, initializeInternalStore,
 } from './internal-store.js';
 import type { AccessInvitation, IssuedSession } from './internal-store.js';
 
@@ -42,12 +42,10 @@ test('explicit initialization is durable, private, independent of PG/Redis and n
   const issued = register(store, bootstrap.invitation, 'owner-key');
   assert.equal(issued.session.id, 'existing-actor');
   assert.equal(issued.session.role, 'admin');
-  assert.equal(issued.session.expiresAt - issued.session.issuedAt, SESSION_TTL_MS);
   const reopened = new InternalAccessStore(path);
   try {
-    assert.equal(reopened.readSession(hashAccessToken(issued.token), now + 1)?.id, 'existing-actor');
-    assert.equal(reopened.readSession(issued.token, now + 1), null);
-    assert.equal(reopened.readSession(hashAccessToken(issued.token), now + SESSION_TTL_MS), null);
+    assert.equal(reopened.readSession(hashAccessToken(issued.token))?.id, 'existing-actor');
+    assert.equal(reopened.readSession(issued.token), null);
   } finally { reopened.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -105,14 +103,14 @@ test('last-admin guards, account role checks, developer isolation and revocation
   assert.throws(() => store.createAdminInvitation(devSession.session.tokenHash, { name: 'Escalated', email: 'x@example.test', role: 'admin' }, now), error => error instanceof AccessError && error.status === 403);
   assert.throws(() => store.updateUser(devSession.session.tokenHash, { userId: 'developer', role: 'admin' }, false, now), AccessError);
   store.updateUser(devSession.session.tokenHash, { userId: 'developer', name: 'Updated', email: 'newdev@example.test' }, false, now);
-  assert.equal(store.readSession(devSession.session.tokenHash, now)?.name, 'Updated');
+  assert.equal(store.readSession(devSession.session.tokenHash)?.name, 'Updated');
   store.revokeUser(owner.session.tokenHash, 'developer', now);
-  assert.equal(store.readSession(devSession.session.tokenHash, now), null);
-  assert.equal(store.readSession(owner.session.tokenHash, now)?.id, 'existing-actor');
+  assert.equal(store.readSession(devSession.session.tokenHash), null);
+  assert.equal(store.readSession(owner.session.tokenHash)?.id, 'existing-actor');
   const nextAdmin = store.createAdminInvitation(owner.session.tokenHash, { name: 'Second Admin', email: 'admin2@example.test', role: 'admin' }, now);
   const admin2 = register(store, nextAdmin.invitation, 'second-admin-key');
   store.updateUser(owner.session.tokenHash, { userId: admin2.session.id, role: 'analyst' }, true, now);
-  assert.equal(store.readSession(admin2.session.tokenHash, now), null);
+  assert.equal(store.readSession(admin2.session.tokenHash), null);
   assert.equal(store.getUser(admin2.session.id)?.role, 'analyst');
 });
 
@@ -123,16 +121,64 @@ test('authenticated key addition binds original session; logout, revocation and 
   const credential = { id: 'second-key', publicKey: new Uint8Array([2]), counter: 0, transports: [], deviceType: 'singleDevice' as const, backedUp: false, label: 'Second' };
   assert.throws(() => store.completeRegistration({ challengeId: addition.id, browserHash, credential }, now), AccessError);
   const next = store.completeRegistration({ challengeId: addition.id, browserHash, credential, sessionHash: owner.session.tokenHash }, now);
-  assert.equal(store.readSession(owner.session.tokenHash, now), null);
+  assert.equal(store.readSession(owner.session.tokenHash), null);
   store.revokeCredential(next.session.tokenHash, 'owner-key', now);
   assert.equal(store.getCredential('owner-key')?.revokedAt, now);
   assert.throws(() => store.revokeCredential(next.session.tokenHash, 'second-key', now), /последн/u);
   const recovery = store.createOperatorInvitation({ purpose: 're-enrolment', id: owner.session.id }, now);
-  assert.equal(store.readSession(next.session.tokenHash, now), null);
+  assert.equal(store.readSession(next.session.tokenHash), null);
   assert.equal(store.listCredentials(owner.session.id).length, 0);
   const recovered = register(store, recovery.invitation, 'recovered-key');
   assert.equal(recovered.session.id, owner.session.id);
   assert.equal(recovered.session.role, 'admin');
   store.revokeSession(recovered.session.tokenHash, now);
-  assert.equal(store.readSession(recovered.session.tokenHash, now), null);
+  assert.equal(store.readSession(recovered.session.tokenHash), null);
+});
+
+test('a session survives a long work period but logout still revokes it immediately', t => {
+  const { store, bootstrap } = fixture(t);
+  const owner = register(store, bootstrap.invitation, 'owner-key');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  t.mock.timers.setTime(now + 48 * 60 * 60 * 1000);
+  assert.equal(store.readSession(owner.session.tokenHash)?.id, owner.session.id);
+  store.revokeSession(owner.session.tokenHash);
+  assert.equal(store.readSession(owner.session.tokenHash), null);
+});
+
+test('explicit legacy migration preserves keys and live sessions without reviving expired or revoked sessions', t => {
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const directory = mkdtempSync(join(tmpdir(), 'saq-access-migration-'));
+  const path = join(directory, 'internal.sqlite');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  initializeInternalStore(path);
+  const previous = new InternalAccessStore(path);
+  let owner: IssuedSession;
+  try {
+    const bootstrap = previous.createOperatorInvitation({ purpose: 'bootstrap', id: 'owner', name: 'Owner', email: 'owner@example.test' }, now);
+    owner = register(previous, bootstrap.invitation, 'owner-key');
+  } finally { previous.close(); }
+  const expiredHash = hashAccessToken('expired');
+  const revokedHash = hashAccessToken('revoked');
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.exec('ALTER TABLE sessions ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 1;');
+    legacy.prepare('UPDATE sessions SET expires_at=?').run(now + 30 * 60 * 1000);
+    legacy.prepare('INSERT INTO sessions(token_hash,user_id,credential_id,csrf,issued_at,expires_at,revoked_at) SELECT ?,user_id,credential_id,csrf,issued_at,?,? FROM sessions WHERE token_hash=?')
+      .run(expiredHash, now - 1, null, owner.session.tokenHash);
+    legacy.prepare('INSERT INTO sessions(token_hash,user_id,credential_id,csrf,issued_at,expires_at,revoked_at) SELECT ?,user_id,credential_id,csrf,issued_at,?,? FROM sessions WHERE token_hash=?')
+      .run(revokedHash, now + 30 * 60 * 1000, now - 1, owner.session.tokenHash);
+  } finally { legacy.close(); }
+  assert.throws(() => new InternalAccessStore(path), InternalStoreUnavailable);
+  initializeInternalStore(path);
+  initializeInternalStore(path);
+  const migrated = new InternalAccessStore(path);
+  try {
+    t.mock.timers.setTime(now + 48 * 60 * 60 * 1000);
+    assert.equal(migrated.readSession(owner.session.tokenHash)?.id, 'owner');
+    assert.equal(migrated.readSession(expiredHash), null);
+    assert.equal(migrated.readSession(revokedHash), null);
+    assert.deepEqual(migrated.getCredential('owner-key')?.publicKey, new Uint8Array([1, 2, 3]));
+    assert.equal(migrated.getCredential('owner-key')?.userId, 'owner');
+    assert.equal(migrated.listUsers()[0]?.role, 'admin');
+  } finally { migrated.close(); }
 });

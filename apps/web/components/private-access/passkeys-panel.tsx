@@ -95,6 +95,6 @@ export function PasskeysPanel({ identity }: { identity: AccessIdentity }) {
         <p className={styles.status} role="status">{phase === "options" ? "Подготовка запроса…" : phase === "authenticator" ? "Подтвердите создание ключа в окне устройства…" : phase === "verify" ? "Проверяем ключ на сервере…" : phase === "success" ? "Ключ добавлен. Обновляем сессию…" : ""}</p>
       </form>
     </section>
-    <section className={styles.section} aria-labelledby="session-notice"><h2 id="session-notice">О сессии</h2><p className={styles.lead}>Сессия действует 30 минут с момента входа и не продлевается запросами. Новая вкладка того же профиля браузера может использовать текущую сессию; закрытие вкладки и восстановление браузера не гарантируют выход. Для немедленного завершения используйте «Выйти».</p></section>
+    <section className={styles.section} aria-labelledby="session-notice"><h2 id="session-notice">О сессии</h2><p className={styles.lead}>Сессия не ограничена временем работы. Для немедленного завершения используйте «Выйти»; администратор также может отозвать доступ. Новая вкладка того же профиля браузера может использовать текущую сессию; закрытие вкладки и восстановление браузера не гарантируют выход.</p></section>
   </main>;
 }

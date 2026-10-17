@@ -6,7 +6,6 @@ import { getInternalDbPath } from '../../config/src/index.js';
 
 export type AccessRole = 'admin' | 'analyst';
 export type InvitationPurpose = 'bootstrap' | 'signup' | 're-enrolment';
-export const SESSION_TTL_MS = 30 * 60 * 1000;
 export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const INVITATION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -37,7 +36,7 @@ export interface AccessChallenge {
 }
 export interface AccessSession {
   tokenHash: string; credentialId: string; id: string; email: string; name: string; role: AccessRole;
-  csrf: string; issuedAt: number; expiresAt: number;
+  csrf: string; issuedAt: number;
 }
 export interface IssuedSession { token: string; session: AccessSession }
 export interface VerifiedCredential {
@@ -91,7 +90,7 @@ CREATE INDEX invitations_user ON invitations(user_id);
 CREATE TABLE sessions (
   token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
   credential_id TEXT NOT NULL REFERENCES credentials(id), csrf TEXT NOT NULL,
-  issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
+  issued_at INTEGER NOT NULL, revoked_at INTEGER
 ) STRICT;
 CREATE INDEX sessions_user ON sessions(user_id);
 CREATE TABLE challenges (
@@ -106,7 +105,7 @@ CREATE INDEX challenges_expiry ON challenges(expires_at);
 CREATE TABLE access_audit (
   id INTEGER PRIMARY KEY, actor_id TEXT, action TEXT NOT NULL, target_id TEXT NOT NULL, at INTEGER NOT NULL
 ) STRICT;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 `;
 
 /** Explicit operator action only. Runtime constructors never create or migrate a store. */
@@ -128,7 +127,12 @@ export function initializeInternalStore(path = getInternalDbPath()): void {
         const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get();
         if (table) throw new InternalStoreUnavailable();
         db.exec(schema);
-      } else if (version !== 1) throw new InternalStoreUnavailable();
+      } else if (version === 1) {
+        const now = Date.now();
+        // Preserve live sessions, but never revive a cookie that had already expired.
+        db.prepare('UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND expires_at<=?').run(now, now);
+        db.exec('ALTER TABLE sessions DROP COLUMN expires_at; PRAGMA user_version = 2;');
+      } else if (version !== 2) throw new InternalStoreUnavailable();
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   } finally { db.close(); }
@@ -143,13 +147,13 @@ export class InternalAccessStore {
       if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) throw new InternalStoreUnavailable();
       db = new DatabaseSync(path, { timeout: 3000, enableForeignKeyConstraints: true });
       db.exec('PRAGMA synchronous = FULL;');
-      if (db.prepare('PRAGMA user_version').get()?.user_version !== 1 || db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') throw new InternalStoreUnavailable();
+      if (db.prepare('PRAGMA user_version').get()?.user_version !== 2 || db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') throw new InternalStoreUnavailable();
       // Validate the complete auth schema without scanning data or running domain migrations.
       db.prepare(`SELECT ${userColumns} FROM users LIMIT 0`);
       db.prepare(`SELECT ${credentialColumns} FROM credentials LIMIT 0`);
       db.prepare(`SELECT ${invitationColumns} FROM invitations LIMIT 0`);
       db.prepare(`SELECT ${challengeColumns} FROM challenges LIMIT 0`);
-      db.prepare('SELECT token_hash,user_id,credential_id,csrf,issued_at,expires_at,revoked_at FROM sessions LIMIT 0');
+      db.prepare('SELECT token_hash,user_id,credential_id,csrf,issued_at,revoked_at FROM sessions LIMIT 0');
       db.prepare('SELECT id,actor_id,action,target_id,at FROM access_audit LIMIT 0');
       this.db = db;
     } catch { db?.close(); throw new InternalStoreUnavailable(); }
@@ -185,15 +189,15 @@ export class InternalAccessStore {
     return rows.map(row => ({ ...row, transports: JSON.parse(row.transports as string), backedUp: row.backedUp === 1 }) as unknown as AccessCredential);
   }
 
-  readSession(tokenHash: string, now = Date.now()): AccessSession | null {
+  readSession(tokenHash: string): AccessSession | null {
     return this.db.prepare(`SELECT s.token_hash AS tokenHash, s.credential_id AS credentialId, u.id, u.email, u.name, u.role,
-      s.csrf, s.issued_at AS issuedAt, s.expires_at AS expiresAt
+      s.csrf, s.issued_at AS issuedAt
       FROM sessions s JOIN users u ON u.id=s.user_id JOIN credentials c ON c.id=s.credential_id AND c.user_id=u.id
-      WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.disabled_at IS NULL AND c.revoked_at IS NULL`).get(tokenHash, now) as unknown as AccessSession | undefined ?? null;
+      WHERE s.token_hash=? AND s.revoked_at IS NULL AND u.disabled_at IS NULL AND c.revoked_at IS NULL`).get(tokenHash) as unknown as AccessSession | undefined ?? null;
   }
 
-  private requiredSession(tokenHash: string, now: number, admin = false): AccessSession {
-    const session = this.readSession(tokenHash, now);
+  private requiredSession(tokenHash: string, admin = false): AccessSession {
+    const session = this.readSession(tokenHash);
     if (!session) throw new AccessError('Требуется вход', 401);
     if (admin && session.role !== 'admin') throw new AccessError('Недостаточно прав', 403);
     return session;
@@ -223,7 +227,7 @@ export class InternalAccessStore {
         const invitation = this.activeInvitation(input.invitationId, now);
         if (invitation.userId !== input.userId) throw new AccessError('Приглашение недействительно');
       }
-      if (input.sessionHash && this.requiredSession(input.sessionHash, now).id !== input.userId) throw new AccessError('Требуется вход', 401);
+      if (input.sessionHash && this.requiredSession(input.sessionHash).id !== input.userId) throw new AccessError('Требуется вход', 401);
       this.db.prepare('DELETE FROM challenges WHERE expires_at <= ?').run(now);
       const pending = this.db.prepare('SELECT COUNT(*) AS count FROM challenges WHERE browser_hash=? AND consumed_at IS NULL').get(input.browserHash)?.count as number;
       if (pending >= 20) throw new AccessError('Слишком много незавершённых проверок. Повторите через пять минут.', 429);
@@ -242,8 +246,8 @@ export class InternalAccessStore {
   private issueSession(user: AccessUser, credentialId: string, now: number, replacedHash?: string | null): IssuedSession {
     if (replacedHash) this.db.prepare('UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL').run(now, replacedHash);
     const token = randomBytes(32).toString('base64url');
-    const session: AccessSession = { tokenHash: hashAccessToken(token), credentialId, id: user.id, email: user.email, name: user.name, role: user.role, csrf: randomBytes(32).toString('base64url'), issuedAt: now, expiresAt: now + SESSION_TTL_MS };
-    this.db.prepare('INSERT INTO sessions(token_hash,user_id,credential_id,csrf,issued_at,expires_at) VALUES (?,?,?,?,?,?)').run(session.tokenHash, user.id, credentialId, session.csrf, now, session.expiresAt);
+    const session: AccessSession = { tokenHash: hashAccessToken(token), credentialId, id: user.id, email: user.email, name: user.name, role: user.role, csrf: randomBytes(32).toString('base64url'), issuedAt: now };
+    this.db.prepare('INSERT INTO sessions(token_hash,user_id,credential_id,csrf,issued_at) VALUES (?,?,?,?,?)').run(session.tokenHash, user.id, credentialId, session.csrf, now);
     return { token, session };
   }
 
@@ -269,7 +273,7 @@ export class InternalAccessStore {
         if (consumed.changes !== 1) throw new AccessError('Приглашение уже использовано', 409);
       } else {
         if (!challenge.sessionHash || challenge.sessionHash !== input.sessionHash) throw new AccessError('Требуется исходная сессия', 401);
-        const actor = this.requiredSession(challenge.sessionHash, now);
+        const actor = this.requiredSession(challenge.sessionHash);
         if (actor.id !== challenge.userId) throw new AccessError('Недействительная сессия', 401);
         user = this.getUser(actor.id)!;
       }
@@ -302,7 +306,7 @@ export class InternalAccessStore {
 
   revokeSession(tokenHash: string, now = Date.now()): void {
     this.transaction(() => {
-      const session = this.readSession(tokenHash, now);
+      const session = this.readSession(tokenHash);
       this.db.prepare('UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL').run(now, tokenHash);
       if (session) this.audit(session.id, 'session.revoked', session.credentialId, now);
     });
@@ -340,7 +344,7 @@ export class InternalAccessStore {
 
   createAdminInvitation(sessionHash: string, input: { name: string; email: string; role: string }, now = Date.now()): { token: string; invitation: AccessInvitation } {
     return this.transaction(() => {
-      const actor = this.requiredSession(sessionHash, now, true);
+      const actor = this.requiredSession(sessionHash, true);
       const profile = validateAccessProfile({ ...input, id: randomUUID() });
       return this.createInvitation(profile, 'signup', actor.id, now);
     });
@@ -352,7 +356,7 @@ export class InternalAccessStore {
 
   revokeInvitation(id: string, sessionHash: string | null, now = Date.now()): void {
     this.transaction(() => {
-      const actor = sessionHash ? this.requiredSession(sessionHash, now, true) : null;
+      const actor = sessionHash ? this.requiredSession(sessionHash, true) : null;
       if (!this.db.prepare('SELECT id FROM invitations WHERE id=?').get(id)) throw new AccessError('Приглашение не найдено', 404);
       this.db.prepare('UPDATE invitations SET revoked_at=? WHERE id=? AND consumed_at IS NULL AND revoked_at IS NULL').run(now, id);
       this.audit(actor?.id ?? null, 'invitation.revoked', id, now);
@@ -374,7 +378,7 @@ export class InternalAccessStore {
 
   revokeCredential(sessionHash: string, credentialId: string, now = Date.now()): void {
     this.transaction(() => {
-      const actor = this.requiredSession(sessionHash, now);
+      const actor = this.requiredSession(sessionHash);
       const credential = this.getCredential(credentialId);
       if (!credential || credential.userId !== actor.id) throw new AccessError('Ключ не найден', 404);
       if (credential.revokedAt !== null) return;
@@ -387,7 +391,7 @@ export class InternalAccessStore {
 
   revokeUser(sessionHash: string, userId: string, now = Date.now()): void {
     this.transaction(() => {
-      const actor = this.requiredSession(sessionHash, now, true);
+      const actor = this.requiredSession(sessionHash, true);
       const user = this.getUser(userId);
       if (!user) throw new AccessError('Пользователь не найден', 404);
       this.protectLastAdmin(userId);
@@ -401,7 +405,7 @@ export class InternalAccessStore {
 
   updateUser(sessionHash: string, input: { userId: string; name?: string; email?: string; role?: string }, admin: boolean, now = Date.now()): void {
     this.transaction(() => {
-      const actor = this.requiredSession(sessionHash, now, admin);
+      const actor = this.requiredSession(sessionHash, admin);
       if (!admin && (input.userId !== actor.id || input.role !== undefined)) throw new AccessError('Недостаточно прав', 403);
       const user = this.getUser(input.userId);
       if (!user || user.disabledAt !== null) throw new AccessError('Пользователь не найден', 404);

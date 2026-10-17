@@ -167,7 +167,6 @@ test("private auth executes real registration/login, atomic invitations, managem
     const success = await winner.json();
     assert.deepEqual(success.identity, { id: "owner-existing-actor", name: "Owner", email: "owner@example.test", role: "admin" });
     assert.equal(success.ok, true);
-    assert.equal(typeof success.expiresAt, "string");
     assert.equal(success.identity.csrf, undefined);
     const users = withInternalStore(store => store.listUsers());
     assert.equal(users.length, 1);
@@ -184,7 +183,7 @@ test("private auth executes real registration/login, atomic invitations, managem
     assert.equal(await auth.readRequestSession(get("/", `${ownerCookie}; ${ownerCookie}`)), null);
   });
 
-  await t.test("discoverable login verifies real signatures, origin, UV, handle, binding and fixed TTL without positive caching", async () => {
+  await t.test("discoverable login verifies real signatures, origin, UV, handle and binding without positive caching", async () => {
     const optionsResponse = await authenticationOptionsRoute.POST(post("/api/auth/authentication/options", {}, ownerBinding));
     const options = await optionsResponse.json() as AuthenticationOptions;
     assert.equal(options.options.userVerification, "required");
@@ -205,10 +204,19 @@ test("private auth executes real registration/login, atomic invitations, managem
     ownerCsrf = (await (await sessionRoute.GET(get("/api/auth/session", ownerCookie))).json()).identity.csrf;
     assert.equal(await auth.readRequestSession(get("/", previousCookie)), null);
     assert.equal((await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", { challengeId: options.challengeId, response: valid }, ownerBinding))).status, 400);
-    const stored = withInternalStore(store => store.readSession(hashAccessToken(ownerCookie.split("=")[1]!)))!;
-    assert.equal(stored.expiresAt - stored.issuedAt, 30 * 60 * 1000);
-    assert.equal(withInternalStore(store => store.readSession(stored.tokenHash, stored.expiresAt)), null);
     assert.equal(withInternalStore(store => store.getCredential(ownerKey!.id))?.counter, 0); // Synced passkeys may legitimately keep zero counters.
+  });
+
+  await t.test("the same authenticated browser stays signed in after two days without a new ceremony", async context => {
+    const before = await sessionRoute.GET(get("/api/auth/session", ownerCookie));
+    assert.equal(before.status, 200);
+    const identity = (await before.json()).identity;
+    context.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    context.mock.timers.tick(48 * 60 * 60 * 1000);
+    const after = await sessionRoute.GET(get("/api/auth/session", ownerCookie));
+    assert.equal(after.status, 200);
+    assert.deepEqual((await after.json()).identity, identity);
+    assert.equal((await auth.readRequestSession(get("/", ownerCookie)))?.id, identity.id);
   });
 
   let devCookie = "";

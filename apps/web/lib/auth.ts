@@ -23,7 +23,7 @@ export function authCookiePolicy() {
   return { session: secure ? "__Host-saq_session" : "saq_session", binding: secure ? "__Host-saq_challenge" : "saq_challenge", secure };
 }
 
-/** No Domain and no issuance expiry: the browser cookie is session-only; SQLite enforces the fixed TTL. */
+/** No Domain or issuance expiry: session-only cookie, with immediate server-side revocation. */
 export function setAuthCookie(response: Response, kind: "session" | "binding", token: string | null): void {
   const policy = authCookiePolicy();
   if (token !== null && !/^[A-Za-z0-9_-]{43}$/u.test(token)) throw new Error("Invalid access cookie");
@@ -152,7 +152,7 @@ function browserBinding(request: Request, required: boolean): { token: string; h
 
 function successfulCeremony(issued: IssuedSession): Response {
   const { csrf: _csrf, ...identity } = staffIdentity(issued.session);
-  const response = authJson({ ok: true, identity, expiresAt: new Date(issued.session.expiresAt).toISOString() });
+  const response = authJson({ ok: true, identity });
   setAuthCookie(response, "session", issued.token);
   return response;
 }
