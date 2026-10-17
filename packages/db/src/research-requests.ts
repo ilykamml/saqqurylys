@@ -13,7 +13,7 @@ import { mayAnalyzeMaterialVersion, relevantMaterials } from './analysis-reposit
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
 import { mutateState, type StoreState } from './state.js';
 import { loadScopedState } from './scope.js';
-import type { IngestSourceResult } from './ingest.js';
+import { addCompanyForParticipant, type IngestSourceResult } from './ingest.js';
 import { sourceIdentityChecksSchema } from './source-links.js';
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
 
@@ -444,8 +444,85 @@ function reconcileHistoricalResearchProjects(state: StoreState, root: DurableJob
   if (changed.size) ensureResearchMaterialAnalysesInState(state, root, [...changed]);
 }
 
+const nativePhaseFactsSchema = z.object({
+  title: z.string(), warrantyNumber: z.string(), parts: z.array(z.object({ name: z.string() })),
+  participants: z.array(z.object({ name: z.string(), bin: z.string().regex(/^\d{12}$/u),
+    role: z.enum(['developer', 'authorized_company', 'general_contractor', 'customer', 'brand_owner', 'designer_supervisor', 'technical_supervisor']) })),
+});
+
+/** Exact notifications on an already verified native complex link official phases, never their claims. */
+function reconcileNativePhaseParticipants(state: StoreState, root: DurableJob): void {
+  const project = state.projects.find(project => project.id === root.payload.projectId && !project.redirectedTo);
+  if (!project) return;
+  const nameKey = (name: string) => projectSearchName(name).normalize('NFKC').toLocaleLowerCase('ru').replace(/[^\p{L}\p{N}]/gu, '');
+  const cityId = state.regions.find(city => city.id === project.cityId)?.externalIds?.['homeportal-search'];
+  if (cityId == null) return;
+  const retained = researchProgress(root).materialIds.flatMap(id => {
+    const material = state.materials.find(material => material.id === id);
+    const version = material?.versions.find(version => version.id === material.currentVersionId);
+    return material && version ? [{ material, version }] : [];
+  });
+  for (const bridge of retained.filter(item => item.material.sourceId === 'krisha-projects')) {
+    const checks = sourceIdentityChecksSchema.safeParse(bridge.material.metadata.identityChecks);
+    const match = checks.success ? checks.data[`project:${project.id}`] : undefined;
+    const reported = z.object({ name: z.string(), documents: z.object({ items: z.array(z.string()) }) }).safeParse(bridge.material.metadata.sourceReported);
+    if (bridge.material.metadata.nativeIdentityVerified !== true || !reported.success
+      || bridge.material.metadata.identityContentHash !== bridge.version.significantHash
+      || match?.status !== 'matched' || match.method !== 'programmatic' || match.subject?.type !== 'project' || match.subject.id !== project.id
+      || !bridge.material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id)
+      || nameKey(reported.data.name) !== nameKey(project.name)) continue;
+    const numbers = [...new Set(reported.data.documents.items.flatMap(item => item.match(/\bKZ\d{2}VWE\d{8}\b/giu) ?? []).map(number => number.toUpperCase()))];
+    if (numbers.length < 2) continue;
+    const phases = numbers.flatMap(number => {
+      const candidates = retained.flatMap(item => {
+        if (!['homeportal-search', 'homeportal-detail'].includes(item.material.sourceId)) return [];
+        const facts = nativePhaseFactsSchema.safeParse(item.material.metadata.sourceReported);
+        const city = z.object({ id: z.union([z.string(), z.number()]) }).safeParse(item.material.metadata.sourceCity);
+        return facts.success && city.success && String(city.data.id) === String(cityId)
+          && facts.data.warrantyNumber.toUpperCase() === number && nameKey(facts.data.title) === nameKey(project.name)
+          && facts.data.parts.length === 1 ? [{ ...item, facts: facts.data, number }] : [];
+      });
+      return candidates.length === 1 ? candidates : [];
+    });
+    // A partial bridge cannot turn one phase's participants into whole-complex assertions.
+    if (phases.length !== numbers.length || new Set(phases.map(phase => phase.facts.parts[0]!.name)).size !== phases.length) continue;
+    const common = phases[0]!.facts.participants.filter(person => phases.every(phase =>
+      phase.facts.participants.some(candidate => candidate.bin === person.bin && candidate.role === person.role)));
+    if (!common.length) continue;
+    for (const phase of phases) phase.material.metadata.researchNativePhaseLink = {
+      projectId: project.id, bridgeMaterialId: bridge.material.id, bridgeSourceVersionId: bridge.version.sourceVersionId,
+      officialSourceVersionId: phase.version.sourceVersionId, notification: phase.number, partName: phase.facts.parts[0]!.name,
+      scope: 'common_participants_only',
+    };
+    for (const person of common) {
+      const company = addCompanyForParticipant(state, person.bin, person.name);
+      const entity = company.legalEntities.find(entity => entity.bin === person.bin)!;
+      if (!project.participants.some(existing => existing.confirmed && existing.bin === person.bin && existing.role === person.role)) {
+        project.participants.push({ id: randomUUID(), legalEntityId: entity.id, legalEntityName: entity.name, bin: entity.bin,
+          role: person.role, projectId: project.id, partIds: [], validFrom: null, validTo: null, confirmed: true,
+          evidenceIds: [...new Set(phases.flatMap(phase => phase.version.fragments.filter(fragment => fragment.text.includes(person.bin)).map(fragment => fragment.id)))],
+          basis: `Одна и та же роль подтверждена во всех официальных очередях ЖК. Номера уведомлений ${numbers.join(', ')} совпадают с документами в подтверждённой карточке ЖК. Параметры и события разных очередей не объединены.` });
+      }
+      if (person.role === 'developer' && !project.companyId) { project.companyId = company.id; project.companyName = company.name; }
+      if (!company.projectIds.includes(project.id)) company.projectIds.push(project.id);
+    }
+    const officialName = phases[0]!.facts.title;
+    if (phases.every(phase => phase.facts.title === officialName) && project.name !== officialName) {
+      project.formerNames = [...new Set([...project.formerNames, project.name])]; project.name = officialName;
+    }
+  }
+}
+
 /** Record each real ingestion before the next source/record is attempted, not at the end of a sweep. */
 export async function recordResearchMaterial(requestId: string, sourceJobId: string, saved: IngestSourceResult): Promise<void> {
+  const acquired = await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [saved.materialId]);
+  const nativeCapture = acquired.rows.some(row => ['krisha-projects', 'homeportal-search', 'homeportal-detail'].includes(row.payload.sourceId));
+  const snapshot = nativeCapture ? await loadResearchSnapshot(requestId) : null;
+  const nativeMaterials = nativeCapture ? [...(snapshot?.state.materials ?? []), ...acquired.rows.map(row => row.payload)] : [];
+  const nativeBins = nativeMaterials.flatMap(material => {
+    const facts = nativePhaseFactsSchema.safeParse(material.metadata.sourceReported);
+    return facts.success ? facts.data.participants.map(person => person.bin) : [];
+  });
   // Candidate scope is native-card lineage only. Name/city are checked again under the project locks.
   const duplicates = saved.projectId ? await getPool().query<{ id: string }>(`
     SELECT p.id FROM projects p JOIN projects canonical ON canonical.id=$1
@@ -516,6 +593,9 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
       }
     }
     if (project && version?.sourceVersionId === saved.sourceVersionId) reconcileHistoricalResearchProjects(state, root, project, material);
+    if (nativeCapture) reconcileNativePhaseParticipants(state, root);
     ensureResearchMaterialAnalysesInState(state, root, [material.id]);
-  }, { scope: { jobIds: [requestId, sourceJobId], materialIds: [saved.materialId], projectIds: saved.projectId ? [saved.projectId, ...duplicates.rows.map(row => row.id)] : [] } });
+  }, { scope: { jobIds: [requestId, sourceJobId], materialIds: [...new Set([saved.materialId, ...nativeMaterials.map(material => material.id)])],
+    projectIds: [...new Set([...(saved.projectId ? [saved.projectId, ...duplicates.rows.map(row => row.id)] : []), ...(snapshot?.project ? [snapshot.project.id] : [])])],
+    bins: nativeBins, expandSubjects: true } });
 }

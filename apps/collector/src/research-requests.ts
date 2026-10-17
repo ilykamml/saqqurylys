@@ -184,8 +184,11 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
     }
   }
   if (krisha) {
-    // The caller reparses actual bytes if the canonical scope changed; never relabel a native verdict from text alone.
-    guardResearchPhase(normalized, target);
+    // Catalogue identity belongs to its native name, not advertising prose about constituent phases.
+    // Phase-specific claims keep their independent guards; canonical changes are reparsed by the caller.
+    const scoped = { text: normalized.project!.name, title: normalized.project!.name, url: normalized.url, identity: normalized.identity };
+    guardResearchPhase(scoped, target);
+    normalized.identity = scoped.identity;
   } else {
     normalized.identity = { status: 'matched', subject: { type: 'project', id: target.projectId! }, method: 'programmatic',
       evidence: [{ sourceUrl: normalized.url, locator: 'json:$.data.basicData.name', quote: normalized.project!.name }],
@@ -554,9 +557,9 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
         if (child.status !== 'needs_configuration' || child.cancelRequested) continue;
         if (source?.adapterId === 'egkn' && source.enabled && source.discoveryEnabled) {
           const currentTarget = projectTarget(project, state.companies);
-          const spatial = (target: SourceTarget) => !!(target.cadastralNumbers?.length || target.point || target.address?.trim());
           // Only a previously absent prerequisite wakes this source, not missing credentials or an empty result.
-          if (previous?.targets?.length && previous.targets.every(target => !spatial(target)) && spatial(currentTarget)) {
+          if (previous?.targets?.length && previous.targets.every(target => !(target.cadastralNumbers?.length || target.point || target.address?.trim()))
+            && (currentTarget.cadastralNumbers?.length || currentTarget.point || currentTarget.address?.trim())) {
             child.result = { ...previous, targets: [currentTarget], targetIndex: 0, targetDone: false, cursor: undefined, access: undefined };
             child.status = 'queued'; child.stage = null; child.progress = 0;
             child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();

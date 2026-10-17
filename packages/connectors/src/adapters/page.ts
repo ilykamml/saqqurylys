@@ -66,8 +66,7 @@ function pageDocumentLinks(html: string, sourceUrl: string): { url: string; text
 /** Crawl relevance is a candidate gate, never a promotion to confirmed identity. */
 function pageTargetContext(text: string, target: SourceTarget, sourceUrl: string): boolean {
   const identity = matchSourceTarget(text, target, sourceUrl, "publication");
-  if (identity.status === "unrelated") return false;
-  if (identity.evidence.length) return true;
+  if (identity.status !== "unrelated" && identity.evidence.length) return true;
   return (target.cadastralNumbers ?? []).some(number => {
     const escaped = number.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
     return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").test(text);
@@ -90,15 +89,26 @@ function relevantPageLinks(document: FetchedDocument, target: SourceTarget | und
       const url = canonicalUrl(new URL(raw, document.url).toString());
       // Do not climb to a directory/body whose other entries happen to name the target.
       const block = element.closest("p,li,tr,article,section,div");
-      const text = normalizeText(block.text());
+      let text = normalizeText(block.text());
+      // A short card/accordion heading can disambiguate a name-only attachment without
+      // inheriting the text (or attachments) of the enclosing directory.
+      for (const parent of element.parents().slice(0, 4).toArray()) {
+        if ($(parent).is("main,body,html")) break;
+        const lead = $(parent).children().first();
+        const heading = normalizeText(lead.text());
+        if (lead.is("a") || lead.find("a").length || heading.length > 300) continue;
+        if (matchSourceTarget(heading, target, document.url, "publication").evidence.length) {
+          text = `${heading} ${text}`;
+          break;
+        }
+      }
       if (text.length <= 1_200 && !element.parents("nav,header,footer,aside").length) {
         local.set(url, [...(local.get(url) ?? []), text]);
       }
     } catch { /* Only observed, valid references can supply context. */ }
   });
   return link => !isServiceNavigationLink(link.url, link.text) && (dedicated ||
-    pageTargetContext(link.text, target, document.url) ||
-    (local.get(canonicalUrl(link.url)) ?? []).some(text => pageTargetContext(text, target, document.url)));
+    (local.get(canonicalUrl(link.url)) ?? [link.text]).some(text => pageTargetContext(text, target, document.url)));
 }
 
 async function acquirePage(url: string, domains: string[], context?: ConnectorContext, documentCapture = false): Promise<Omit<FetchResult, "record">> {

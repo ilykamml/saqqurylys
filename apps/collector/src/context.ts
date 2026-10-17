@@ -15,6 +15,7 @@ import { sourceCredentials } from './targets.js';
 import { searchNativeWebUrls } from './native-web-search.js';
 import { loadTargetWebPresence } from '../../../packages/db/src/web-presence.js';
 import { runEvePageReview } from '../../analysis/src/page-review-eve.js';
+import { hasPdfSignature } from '../../../packages/connectors/src/documents.js';
 
 const httpClient = new SafeHttpClient();
 
@@ -115,8 +116,11 @@ export async function processCollectedMaterial<T>(input: {
   }
   const capture = await buildMaterialCapture({ document, normalized, extraction: input.extraction });
   if (capture.origin.rawHash !== normalized.rawHash) throw new Error('MATERIAL_CAPTURE_RAW_HASH_MISMATCH');
+  const visualDocument = hasPdfSignature(document.body)
+    ? { bytes: document.body, pageCount: Math.max(1, (input.extraction?.pages ?? normalized.pages).length) }
+    : undefined;
   // Retention precedes the paid model call, including for unlinked/unreadable material.
-  if (document?.body.length) await storage.put(document.body, 'private', document.contentType.includes('pdf') ? { documentMaxBytes: document.body.length } : undefined);
+  if (document.body.length) await storage.put(document.body, 'private', visualDocument ? { documentMaxBytes: document.body.length } : undefined);
   await storage.put(Buffer.from(JSON.stringify(capture), 'utf8'), 'private');
   let review: PageReviewResult | undefined;
   if (normalized.metadata.pageReview) {
@@ -137,10 +141,10 @@ export async function processCollectedMaterial<T>(input: {
     } else if (input.deferSemantics) {
       normalized.metadata.materialReadingPending = true;
       review = unavailablePageReview({ capture }, 'Оригинал сохранён; смысловой разбор продолжится отдельным заданием извлечения.');
-    } else if (!capture.blocks.length) {
+    } else if (!capture.blocks.length && !visualDocument) {
       review = unavailablePageReview({ capture }, 'Читаемый текст оригинала пока отсутствует; требуется извлечение или OCR.');
     } else {
-      try { review = validateStoredPageReview({ capture }, await (context.extractMaterial ?? materialParser.run)({ capture, signal: context.signal })); }
+      try { review = validateStoredPageReview({ capture }, await (context.extractMaterial ?? materialParser.run)({ capture, ...(visualDocument ? { document: visualDocument } : {}), signal: context.signal })); }
       catch { context.signal?.throwIfAborted(); review = unavailablePageReview({ capture }, 'Семантическое извлечение не завершилось; оригинал и полный capture сохранены для повторного разбора.'); }
     }
   }

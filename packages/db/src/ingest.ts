@@ -114,7 +114,7 @@ function sourcedDate(dates:SourceDate[],kinds:string[]):SourcedDate {
   return {value:date.value,precision:date.precision==='quarter'?'interval':date.precision,provenance:`${date.provenance.sourceUrl}, ${date.provenance.locator}${date.provenance.quote?`: ${date.provenance.quote}`:''}`,...(date.timeZone?{timezone:date.timeZone}:{})};
 }
 
-function addCompanyForParticipant(state:StoreState,bin:string,name:string):Company {
+export function addCompanyForParticipant(state:StoreState,bin:string,name:string):Company {
   const existing=state.companies.find(c=>c.legalEntities.some(e=>e.bin===bin));
   if(existing)return existing;
   const id=`company-${state.dataset}-${bin}`;

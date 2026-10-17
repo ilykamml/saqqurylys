@@ -54,7 +54,7 @@ export async function reviewProjectImage(input: ImageReviewInput, parentSignal?:
   const result = await generateText({
     model: provider(IMAGE_REVIEW_MODEL), system: instructions,
     messages: [{ role: 'user', content }],
-    output: Output.object({ schema: imageReviewVerdictSchema, name: 'project_image_review' }),
+    output: Output.object({ schema: imageReviewVerdictSchema.required({ displayQuality: true }), name: 'project_image_review' }),
     maxOutputTokens: Math.min(config.limits.maxOutputTokens, 1800),
     maxRetries: 0, abortSignal: signal,
   });

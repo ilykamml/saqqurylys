@@ -315,14 +315,26 @@ export function validateModelPageReview(input: PageReviewInput, value: unknown, 
 }
 
 const usageSchema = z.object({ inputTokens: index, outputTokens: index, costUsd: z.number().finite().nonnegative(), durationMs: z.number().finite().nonnegative(), toolCalls: z.literal(0), accounting: z.enum(['provider', 'upper_bound']) }).strict();
-const storedPageReviewSchema = pageReviewSchema.extend({ contractVersion: z.literal(PAGE_REVIEW_VERSION), captureHash: z.string().regex(/^[a-f0-9]{64}$/i), modelRequested: z.literal(PAGE_REVIEW_MODEL), modelObserved: z.literal(PAGE_REVIEW_MODEL).nullable(), parsedAt: z.string().datetime(), usage: usageSchema, instructionFingerprint: z.literal(PAGE_REVIEW_INSTRUCTION_FINGERPRINT) }).strict();
+export const visualPageReviewSchema = z.object({
+  rawHash: z.string().regex(/^[a-f0-9]{64}$/i), pageCount: z.number().int().positive().max(100_000),
+  pages: z.array(z.object({ page: z.number().int().positive(), imageHash: z.string().regex(/^[a-f0-9]{64}$/i), inputBytes: z.number().int().positive().max(2 * 1024 * 1024), description: label }).strict()).min(1).max(2),
+  unreadPages: z.array(z.number().int().positive()),
+}).strict();
+const storedPageReviewSchema = pageReviewSchema.extend({ visual: visualPageReviewSchema.optional(), contractVersion: z.literal(PAGE_REVIEW_VERSION), captureHash: z.string().regex(/^[a-f0-9]{64}$/i), modelRequested: z.literal(PAGE_REVIEW_MODEL), modelObserved: z.literal(PAGE_REVIEW_MODEL).nullable(), parsedAt: z.string().datetime(), usage: usageSchema, instructionFingerprint: z.literal(PAGE_REVIEW_INSTRUCTION_FINGERPRINT) }).strict();
 
 export function validateStoredPageReview(input: PageReviewInput, value: unknown): PageReviewResult {
   const stored = storedPageReviewSchema.parse(value);
   if (stored.captureHash !== input.capture.captureHash) fail('cached capture hash mismatch');
   if (stored.status !== 'unavailable' && stored.modelObserved !== PAGE_REVIEW_MODEL) fail('cached model observation is missing');
-  const { contractVersion, captureHash, modelRequested, modelObserved, parsedAt, usage, instructionFingerprint, ...semantic } = stored;
-  return { ...validatePageReview(input, semantic), contractVersion, captureHash, modelRequested, modelObserved, parsedAt, usage, instructionFingerprint };
+  const { contractVersion, captureHash, modelRequested, modelObserved, parsedAt, usage, instructionFingerprint, visual, ...semantic } = stored;
+  if (visual) {
+    if (visual.rawHash !== input.capture.origin.rawHash || stored.status !== 'partial') fail('visual provenance or partial status mismatch');
+    const viewed = unique(visual.pages.map(page => page.page), 'visual page');
+    const unread = unique(visual.unreadPages, 'visual unread page');
+    if (viewed.size + unread.size !== visual.pageCount || [...viewed, ...unread].some(page => page > visual.pageCount)
+      || [...viewed].some(page => unread.has(page))) fail('visual page coverage mismatch');
+  }
+  return { ...validatePageReview(input, semantic), ...(visual ? { visual } : {}), contractVersion, captureHash, modelRequested, modelObserved, parsedAt, usage, instructionFingerprint };
 }
 
 /** Transport-partial captures are immutable; model-unprocessed coverage must be retryable. */

@@ -12,6 +12,7 @@ import { catalogueOrigin, documentReturnLocation } from "../../../lib/catalogue-
 import { externalUrl, loadMaterials, materialContextViews, materialReport, publicMaterialCitation, sourcedDate, timelineViews } from "../../../lib/present";
 import { isDocumentMedia, isStructuredMaterial, mapStructuredMaterialFields } from "../../../lib/structured-material";
 import { redactSensitiveText } from "../../../../../packages/analysis-contracts/src/validation";
+import { requireStaff } from "../../../lib/auth";
 
 function materialReadingMetadata(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -20,7 +21,8 @@ function materialReadingMetadata(value: unknown) {
   const groups = Array.isArray(reading.groups) ? reading.groups.filter((group): group is { label: string; text: string } =>
     !!group && typeof group === "object" && typeof group.label === "string" && typeof group.text === "string" && !!group.text.trim()) : [];
   const statements = Array.isArray(reading.statements) ? reading.statements.filter((text): text is string => typeof text === "string" && !!text.trim()) : [];
-  return { status: String(reading.status), textOrigin: typeof reading.textOrigin === "string" ? reading.textOrigin : null, summary: typeof reading.summary === "string" ? reading.summary : null, groups, statements };
+  const visualPages = Array.isArray(reading.visualPages) ? reading.visualPages.filter((page): page is number => typeof page === "number" && Number.isInteger(page) && page > 0) : [];
+  return { status: String(reading.status), textOrigin: typeof reading.textOrigin === "string" ? reading.textOrigin : null, summary: typeof reading.summary === "string" ? reading.summary : null, groups, statements, visualPages, visualPageCount: typeof reading.visualPageCount === "number" && Number.isInteger(reading.visualPageCount) && reading.visualPageCount > 0 ? reading.visualPageCount : null };
 }
 
 function saleListingMetadata(value: unknown) {
@@ -61,11 +63,12 @@ async function materialImages(projectIds: string[], sourceUrls: string[]): Promi
 }
 
 export default async function MaterialPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
+  const staff = await requireStaff();
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const lang = language(query.lang); const t = dictionary(lang); const versionId = one(query.version);
   const from = documentReturnLocation(one(query.from), `/materials/${encodeURIComponent(id)}`);
   const catalogueFrom = catalogueOrigin(from ?? "");
-  const material = await getMaterial(id, { versionId, includeReading: true }).catch(error => {
+  const material = await getMaterial(id, { versionId, includeReading: true, readingActor: staff }).catch(error => {
     if (error instanceof DataError && error.status === 404) return null;
     throw error;
   }); if (!material) notFound();
@@ -164,6 +167,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     {advertisementImages.length > 0 && <section aria-label={lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}><h2>{lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}</h2>{advertisementImages.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${lang === "kz" ? "Жарнамалық креатив" : "Рекламный креатив"}: ${material.sourceName}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /><figcaption>{material.sourceName}</figcaption></figure>)}</section>}
     {reading && <section><p className="eyebrow">{lang === "kz" ? "Қысқаша сипаттама" : "Краткое описание"}</p>
       {reading.summary && <p style={{ whiteSpace: "pre-wrap" }}>{reading.summary}</p>}
+      {!!reading.visualPages.length && <p className="muted">{lang === "kz" ? `Көрнекі сипаттама ${reading.visualPageCount ?? "?"} беттің ${reading.visualPages.join(", ")} беттеріне негізделген. Бұл мәтіннің дәйексөзі емес.` : `Визуальное описание основано на страницах ${reading.visualPages.join(", ")} из ${reading.visualPageCount ?? "?"}. Это не дословная цитата текста.`}</p>}
       {reading.status === "pending" ? <p className="muted" role="status">{lang === "kz" ? "Материал алынды. Қысқаша сипаттама дайындалуда; бет автоматты түрде жаңартылады." : "Материал получен. Готовим краткое описание; страница обновится автоматически."}</p>
         : reading.status === "unavailable" ? <p className="muted" role="status">{lang === "kz" ? "Сақталған материалдың мазмұндық сипаттамасы қолжетімсіз." : "Содержательное описание сохранённого материала недоступно."}</p>
         : reading.textOrigin === "index_only" ? <p className="muted" role="status">{lang === "kz" ? "Тек іздеу үзіндісі оқылды; жарияланымның толық мәтіні алынбаған." : "Прочитан только поисковый фрагмент; полный текст публикации не получен."}</p>
@@ -171,6 +175,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
       {original && <p><a href={original} target="_blank" rel="noreferrer">{material.sourceName} ↗</a></p>}
     </section>}
     {!!reading?.statements.length && <section><h2>{lang === "kz" ? "Дереккөздегі мәліметтер" : "Сведения из источника"}</h2><ul>{reading.statements.map((text, index) => <li key={index}>{text}</li>)}</ul></section>}
+    {!!reading?.groups.length && <section aria-label={lang === "kz" ? "Сақталған материалдың мазмұны" : "Содержание сохранённого материала"}>{publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}{reading.groups.map((group, index) => <section key={index}><h2>{group.label}</h2><p style={{ whiteSpace: "pre-wrap" }}>{group.text}</p></section>)}</section>}
     {isStructured ? <div className="source-layout"><div>
       {publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
       {structuredCitationAnchors && Array.from(structuredCitationAnchors, anchor => <span id={anchor} key={anchor} />)}
@@ -187,10 +192,9 @@ export default async function MaterialPage({ params, searchParams }: { params: P
       <div className="evidence">
         {imageFigures}
         {description && <p style={{ whiteSpace: "pre-wrap" }}>{description}</p>}
-        {!!reading?.groups.length && <section>{publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}{reading.groups.map((group, index) => <section key={index}><h2>{group.label}</h2><p style={{ whiteSpace: "pre-wrap" }}>{group.text}</p></section>)}</section>}
         {!reading?.groups.length && hasPublicPublicationText && (description ? <details><summary>{lang === "kz" ? "Жариялауға рұқсат етілген мәтін" : "Разрешённый к публикации текст"}</summary>{publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>}</details> : publicFragments.length ? publicFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>)}
         {(hasPublicPublicationText || description || !!reading?.groups.length) && <p>{original ? <a href={original} target="_blank" rel="noreferrer">{attribution?.publisher ?? material.sourceName} ↗</a> : attribution?.publisher ?? material.sourceName}</p>}
-        {!hasPublicPublicationText && !description && !reading?.groups.length && reading?.status !== "pending" && images.length === 0 && <p className="muted">{textNotice}</p>}
+        {!hasPublicPublicationText && !description && !reading?.groups.length && !reading?.statements.length && reading?.status !== "pending" && images.length === 0 && <p className="muted">{textNotice}</p>}
       </div>
       <aside className="source-aside"><Metadata rows={metadata} />{dateSources.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{lang === "kz" ? "Күн туралы дереккөз" : "Источник сведений о дате"} ↗</a></p>)}{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside>
     </div> : publicText && version && (publicFragments.length || version.text) ? <SourceReader key={version.id} fragments={publicFragments} fullText={version.text} terms={version.terms} metadata={metadata} reportHref={reportHref} lang={lang} /> : <div className="source-layout"><div className="empty-state"><h2>{publicText ? t.noText : (lang === "kz" ? "Ашық карточкадағы мәтін" : "Текст в публичной карточке")}</h2><p>{textNotice}</p>{fileHref ? <p><a href={fileHref}>{lang === "kz" ? "Сақталған түпнұсқаны жүктеу" : "Скачать сохранённый оригинал"} →</a></p> : originalRestriction ? <p>{originalRestriction}</p> : original ? <p>{lang === "kz" ? "Сервистегі файлдың ашық көшірмесі әзірге қолжетімсіз. Түпнұсқаны дереккөзден ашуға болады." : "Публичная копия файла в сервисе пока недоступна. Оригинал можно открыть у источника."}</p> : <p>{t.originalMissing}</p>}</div><aside className="source-aside"><Metadata rows={metadata} />{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside></div>}

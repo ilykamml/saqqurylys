@@ -427,6 +427,12 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         return saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target});
       }});
     if((await readJob(job.id))?.cancelRequested)throw new Error('Задание остановлено оператором');
+    await enqueueImageCandidates({normalized,saved:{
+      materialId,sourceVersionId,
+      projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
+      changed:false,extractionChanged:reviewed.saved.materialVersionId!==previous.id,analysisJobId:reviewed.saved.analysisJobId,
+    },target});
+    await dispatchPendingJobs();
     if(reviewed.attachments.length&&normalized.metadata.materialContinuation!==true)await mutateState(state=>{
       for(const attachment of reviewed.attachments)createJobInState(state,{kind:'fetch',
         key:`material-document-${materialId}-${attachment.data?.parentCaptureHash}-${attachment.externalId}`,
@@ -436,8 +442,9 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const pointer=normalized.metadata.pageReview as {retryable?:boolean};
     const attempted=processed?.ocrAttemptedPages??[];
     const pendingOcr=extraction.needsOcrPages.some(page=>!attempted.includes(page));
-    const unreadable=!normalized.text.trim()&&extraction.needsOcrPages.length>0&&!pendingOcr;
-    const pending=pointer.retryable===true||pendingOcr;
+    const hasVisualReading=!!reviewed.review?.visual;
+    const unreadable=!hasVisualReading&&!normalized.text.trim()&&extraction.needsOcrPages.length>0&&!pendingOcr;
+    const pending=(pointer.retryable===true&&!hasVisualReading)||pendingOcr;
     await setJobState(job.id,{status:processed?.configurationIssue?'needs_configuration':unreadable?'needs_user_action':pending?'queued':'completed',
       stage:pending?'material_semantics_pending':'material_semantics_complete',progress:pending?50:100,
       error:processed?.configurationIssue??(unreadable?'OCR выполнен, но читаемый текст не получен; оригинал сохранён.':pending?reviewed.review?.reason??'Смысловой разбор остаётся неполным':null),

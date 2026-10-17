@@ -23,6 +23,7 @@ import { hasNativeAdvertisementQuotationPurpose, type NativeAdvertisementQuotati
 import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, readPublicNativeAdImageQuotations } from './image-repository.js';
 import { isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
 import { redactSensitiveText } from '../../analysis-contracts/src/validation.js';
+import { mayUseMaterialInAi } from './ai-permissions.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -285,7 +286,8 @@ export async function getCompany(id: string): Promise<Company | null> {
   company.projectIds=company.projects.map(p=>p.id);
   return company;
 }
-export async function getMaterial(id: string, options?: {versionId?:string; includeReading?:boolean}): Promise<Material | null> {
+export async function getMaterial(id: string, options?: {versionId?:string; includeReading?:boolean; readingActor?:Actor}): Promise<Material | null> {
+  if (options?.readingActor) authorize(options.readingActor);
   const material = await readMaterial(id);
   if (!material) return null;
   if (options?.versionId && !material.versions.some(v => v.id === options.versionId || v.sourceVersionId === options.versionId)) throw new DataError('Версия материала не найдена',404);
@@ -295,17 +297,23 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
   const visible = result.versions.find(v => v.id === version?.id);
   if (!version?.metadata?.pageReview || !visible || version.metadata.materialReadingApplicable === false
-    || isStructuredFactInput({ sourceId: material.sourceId, ...version })
     || /^(?:application|text)\/(?:[^;]+\+)?json(?:;|$)/iu.test(String(version.metadata.originContentType ?? ''))) return result;
   const source = (await readReferenceRows('sources')).find(source => source.id === material.sourceId);
-  if (!source?.enabled || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true)) return result;
+  // Publication flags govern redistribution, not an authenticated employee's saved reading.
+  // Keep explicit source/capture AI revocation effective for the saved semantic review.
+  const internalReading = !!options?.readingActor && !!source
+    && material.rights !== 'restricted' && version.extractionStatus !== 'restricted'
+    && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata });
+  if (!source?.enabled || (options?.readingActor ? !internalReading
+    : !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
   try {
     const { readArchivedMaterialReview } = await import('./ingest.js');
     const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
     if (capture.origin.rawHash !== version.rawHash) throw new Error('MATERIAL_REVIEW_VERSION_MISMATCH');
-    if (capture.origin.textOrigin === 'api' || /^(?:application|text)\/(?:[^;]+\+)?json(?:;|$)/iu.test(capture.origin.contentType)) return result;
-    // Semantic descriptions are not raw publication or a confirmed link to a researched project.
-    // Keep archive text private unless the existing publication projection already admits it.
+    if (capture.origin.textOrigin === 'api' || isStructuredFactInput({ sourceId: material.sourceId,
+      contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
+    // Only the authorized reading projection may admit processed private capture blocks.
+    // Original files, private metadata and report evidence retain their publication projection.
     const publicText = (text: string) => redactSensitiveText(text, []).replace(/https?:\/\/[^\s<>]+/giu, '[ссылка]');
     const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
     const blocks = new Map(capture.blocks.map(block => [block.index, block]));
@@ -316,18 +324,25 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
         const block = blocks.get(index);
         if (!block || block.kind === 'structured_field' || !processed.has(index) || shown.has(index)) return [];
         const text = capture.text.slice(block.start, block.end);
-        if (!visible.text.includes(text) && !visible.fragments.some(fragment => fragment.text.includes(text))) return [];
+        if (!internalReading && !visible.text.includes(text) && !visible.fragments.some(fragment => fragment.text.includes(text))) return [];
         shown.add(index);
         return [block];
       }).sort((a, b) => a.start - b.start).map(block => capture.text.slice(block.start, block.end)).join('\n\n');
-      if (text) groups.push({ label: publicText(group.label), text });
+      if (text) groups.push({ label: publicText(group.label), text: publicText(text) });
+    }
+    if (internalReading && !groups.length && version.metadata.materialReadingPending === true) {
+      const acquired = capture.blocks.filter(block => block.kind !== 'structured_field')
+        .map(block => capture.text.slice(block.start, block.end)).join('\n\n').trim();
+      if (acquired) groups.push({ label: 'Полученный текст источника', text: publicText(acquired) });
     }
     visible.metadata = { ...visible.metadata, materialReading: {
       status: version.metadata.materialReadingPending === true ? 'pending' : review.status === 'unavailable' ? 'unavailable'
         : review.status === 'partial' || capture.origin.textOrigin === 'index_only' || capture.completeness.text !== 'complete' || capture.completeness.missingPages.length ? 'partial' : 'reviewed',
       textOrigin: capture.origin.textOrigin,
+      visualPages: review.visual?.pages.map(page => page.page) ?? [],
+      visualPageCount: review.visual?.pageCount ?? null,
       summary: review.status === 'unavailable' ? null : publicText(review.material.summary), groups,
-      statements: review.status !== 'unavailable' && source.config.publicFacts === true
+      statements: review.status !== 'unavailable' && (internalReading || source.config.publicFacts === true)
         ? review.statements.map(statement => publicText(statement.text)) : [],
     } };
   } catch {

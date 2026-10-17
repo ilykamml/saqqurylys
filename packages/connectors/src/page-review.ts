@@ -29,6 +29,8 @@ export interface CaptureEvidence {
 
 export interface PageReviewInput {
   capture: MaterialCapture;
+  /** Private transient PDF bytes; never persisted in snapshots or model-visible JSON. */
+  document?: { bytes: Uint8Array; pageCount: number };
   signal?: AbortSignal;
 }
 
@@ -91,6 +93,13 @@ export interface PageReviewSemanticResult {
 
 /** Host-owned envelope: none of these fields are accepted from the model. */
 export interface PageReviewResult extends PageReviewSemanticResult {
+  /** Visual observations, not literal source quotations or evidence for extracted claims. */
+  visual?: {
+    rawHash: string;
+    pageCount: number;
+    pages: { page: number; imageHash: string; inputBytes: number; description: string }[];
+    unreadPages: number[];
+  };
   contractVersion: string;
   captureHash: string;
   modelRequested: string;

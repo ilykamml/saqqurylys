@@ -17,7 +17,7 @@ export interface OcrEngine {
   extract(input: { bytes: Uint8Array; mediaType: string; pageNumbers: number[]; signal?: AbortSignal; maxDurationMs?: number }): Promise<OcrResult>;
 }
 
-async function runBinary(binary: string, args: string[], options: { cwd: string; signal?: AbortSignal; timeoutMs: number; maxBytes?: number }): Promise<string> {
+export async function runBinary(binary: string, args: string[], options: { cwd: string; signal?: AbortSignal; timeoutMs: number; maxBytes?: number }): Promise<string> {
   const { promise, resolve, reject } = Promise.withResolvers<string>();
   const child = spawn(binary, args, { cwd: options.cwd, shell: false, stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", NODE_ENV: "production", LANG: "C.UTF-8", OMP_THREAD_LIMIT: "1" } });
   let stdout = ""; let stderr = ""; let failure: Error | null = null;
