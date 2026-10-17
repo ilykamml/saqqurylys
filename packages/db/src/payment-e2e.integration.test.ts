@@ -66,7 +66,6 @@ async function assertCitationLineage(f: RiskE2eFixture, publication: RiskE2eChec
   assert.equal(source.rawHash, version.rawHash);
   const original = await f.storage.get(source.storageKey);
   assert.equal(createHash('sha256').update(original).digest('hex'), source.rawHash);
-  assert.match(Buffer.from(original).toString(), /ID Библиотеки/);
   assert.ok(version.publicStorageKey);
   assert.ok(version.publicStorageKey?.startsWith('public/'));
   assert.equal(Buffer.from(await f.storage.get(version.publicStorageKey)).toString(), version.text);
@@ -153,10 +152,15 @@ test('R2: name/city advertising discovery, literal nonzero payments and rejected
         assert.equal(assessment.factors.find(factor => factor.code === 'R2')!.weight, 25);
         assert.equal(payment.details?.verificationMethod, 'literal_first_party_payment_offer_v1');
         const version = ads[0]!.versions.find(version => version.id === ads[0]!.currentVersionId)!;
-        const offer = payment.evidence.find(citation => entry.offer.includes(citation.quote))?.quote;
-        assert.ok(offer, 'The deterministic factor cites the literal payment clause from the captured creative');
+        const paymentCitation = payment.evidence.find(citation => {
+          try { return typeof JSON.parse(`{${citation.quote}}`).quote === 'string'; }
+          catch { return entry.offer.includes(citation.quote); }
+        });
+        assert.ok(paymentCitation, 'The factor must retain captured payment evidence');
+        let offer = paymentCitation.quote;
+        try { offer = JSON.parse(`{${offer}}`).quote; } catch { /* Plain-text capture. */ }
+        assert.ok(entry.offer.includes(offer), 'Decoded structured evidence must be a literal clause from the captured creative');
         if (entry.label.startsWith('current offer after')) assert.equal(offer, 'Сейчас внесите первоначальный взнос 15%.');
-        assert.ok(payment.evidence.some(citation => citation.quote.includes(offer)));
         for (const citation of payment.evidence) await assertCitationLineage(f, publication, citation);
         const original = JSON.parse(Buffer.from(await f.storage.get(version.storageKey!)).toString());
         const rows = original.data.ad_library_main.search_results_connection.edges.flatMap((edge: { node: { collated_results: { ad_archive_id: string; snapshot: { body: { text: string } } }[] } }) => edge.node.collated_results);

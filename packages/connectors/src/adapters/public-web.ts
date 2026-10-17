@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { resolve } from "node:path";
+import { promisify } from "node:util";
 import { load } from "cheerio";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, normalizeFetchedDocument, sourceAccess, sourceCoverage } from "../common.js";
 import { cityAliases, matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
@@ -19,7 +22,7 @@ import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, 
 
 const VERSION = "public-web-13";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
-const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: настроенный SearXNG JSON API, иначе DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
+const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: настроенный SearXNG JSON API с готовым резервом DDGS, иначе DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
   "Поиск неполон: пустая выдача, старый материал и недоступный источник не доказывают отсутствие разрешения на другую дату, адрес или очередь.",
   "Найденный домен не признаётся официальным сайтом застройщика; права первичного сайта и поискового индекса проверяются отдельно.",
@@ -28,7 +31,7 @@ const coverage = sourceCoverage("Ограниченный программный
 ]);
 type AdapterId = "public-web-search" | "project-documents";
 export const PUBLIC_WEB_SEARCH_PROVIDERS = ["duckduckgo-lite", "bing-rss", "seznam", "google-web"] as const;
-type Provider = typeof PUBLIC_WEB_SEARCH_PROVIDERS[number] | "searxng";
+type Provider = typeof PUBLIC_WEB_SEARCH_PROVIDERS[number] | "searxng" | "ddgs";
 interface SearchReference {
   provider: Provider | "native-web-search";
   indexUrl: string | null;
@@ -263,7 +266,39 @@ async function searchSearxng(query: string, context: ConnectorContext): Promise<
   }
 }
 
+/** Ready search library only: original pages still use the ordinary guarded transport. */
+async function searchDdgs(query: string, context?: ConnectorContext): Promise<IndexResult> {
+  try {
+    const root = process.env.SAQ_ROOT_DIR || process.cwd();
+    const { stdout } = await promisify(execFile)(
+      process.env.DDGS_PYTHON_EXECUTABLE || process.env.HTML_PYTHON_EXECUTABLE || resolve(root, ".eve/html-venv/bin/python"),
+      ["-I", "-B", resolve(root, "packages/connectors/ddgs_search.py"), query],
+      { encoding: "utf8", timeout: 20_000, maxBuffer: 512 * 1024, signal: context?.signal,
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+    const payload: unknown = JSON.parse(stdout);
+    if (!object(payload) || !Array.isArray(payload.results)) throw new Error("Invalid DDGS response");
+    if (payload.status !== "available") return { access: sourceAccess(payload.status === "needs_configuration" ? "needs_configuration" : "error",
+      `DDGS: ${typeof payload.error === "string" ? payload.error.slice(0, 300) : "search unavailable"}; empty coverage is not confirmed.`), hits: [], indexUrl: "" };
+    const hits: SearchHit[] = [];
+    const discoveredAt = new Date().toISOString();
+    for (const [index, result] of payload.results.entries()) {
+      if (!object(result)) continue;
+      const url = safeUrl(typeof result.href === "string" ? result.href : typeof result.url === "string" ? result.url : "");
+      if (!url) continue;
+      hits.push({ url, reference: { provider: "ddgs", indexUrl: null, locator: `ddgs.text[${index}]`, query,
+        title: typeof result.title === "string" ? normalizeText(result.title).slice(0, 600) : "",
+        description: typeof result.body === "string" ? normalizeText(result.body).slice(0, 1_200) : "",
+        discoveredAt, indexPublishedRaw: null, copyright: null } });
+    }
+    return { access: sourceAccess(hits.length ? "available" : "error", `DDGS returned ${hits.length} public URL candidates; search is incomplete.`),
+      hits, indexUrl: "", limitations: ["DDGS uses a bounded search of up to 20 results; its snippets are not publisher evidence."] };
+  } catch {
+    return { access: sourceAccess(context?.signal?.aborted ? "unavailable" : "error", "DDGS search did not complete; empty coverage is not confirmed."), hits: [], indexUrl: "" };
+  }
+}
+
 export async function searchIndex(provider: Provider, query: string, context?: ConnectorContext): Promise<IndexResult> {
+  if (provider === "ddgs") return searchDdgs(query, context);
   if (provider === "searxng") return context?.searxngUrl ? searchSearxng(query, context) :
     { access: sourceAccess("needs_configuration", "Configure the operator-controlled SEARXNG_URL."), hits: [], indexUrl: "" };
   if (provider === "duckduckgo-lite") {
@@ -298,8 +333,8 @@ function references(record: SourceRecord): SearchReference[] {
   const search = record.data?.webSearch;
   if (!object(search) || !Array.isArray(search.references)) return [];
   return search.references.filter((entry): entry is SearchReference => object(entry) &&
-    (PUBLIC_WEB_SEARCH_PROVIDERS.some(provider => provider === entry.provider) || entry.provider === "searxng" || entry.provider === "native-web-search") &&
-    (typeof entry.indexUrl === "string" || entry.provider === "native-web-search" && entry.indexUrl === null) &&
+    (PUBLIC_WEB_SEARCH_PROVIDERS.some(provider => provider === entry.provider) || entry.provider === "searxng" || entry.provider === "ddgs" || entry.provider === "native-web-search") &&
+    (typeof entry.indexUrl === "string" || ["native-web-search", "ddgs"].includes(String(entry.provider)) && entry.indexUrl === null) &&
     ["locator", "query", "title", "description", "discoveredAt"].every(key => typeof entry[key] === "string"));
 }
 function recordFor(url: string, target: SourceTarget | undefined, kind: "project" | "document", refs: SearchReference[] = [], extra: Record<string, unknown> = {}): SourceRecord {
@@ -410,8 +445,8 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       if (input.query && input.query.length > 500) return failedDiscovery(sourceAccess("needs_configuration", "Public search query exceeds 500 characters."), coverage);
       const queries = searchQueries(input, target, id === "project-documents", maximum, identifiers);
       if (!queries.length || queries.some(query => query.length > 1_200)) return failedDiscovery(sourceAccess("needs_configuration", "Provide a bounded query or a target with project, city/address and/or company identifiers."), coverage);
-      // A configured ready API replaces the custom chain and never incurs model search cost.
-      const providers: Provider[] = context?.searxngUrl ? ["searxng"] :
+      // Use ready search components; a failed or unrelated primary result can use DDGS.
+      const providers: Provider[] = context?.searxngUrl ? ["searxng", "ddgs"] :
         PUBLIC_WEB_SEARCH_PROVIDERS.filter(provider => provider !== "google-web" || context?.browser);
       const disabled = new Set<Provider>();
       for (const query of queries) {

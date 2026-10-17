@@ -101,6 +101,22 @@ test('Krisha native identity cannot be manufactured from matching advertising te
   }
 });
 
+test('a phase-scoped parcel query remains candidate evidence instead of asserting a whole-project parcel', async () => {
+  const target = { projectId: 'root-project', projectName: 'Берег — Очередь 1', city: 'Оскемен', cadastralNumbers: ['05-085-102-2617'] };
+  const normalized: NormalizedSourceRecord = {
+    sourceId: 'egkn', externalId: 'parcel', url: 'https://map.gov4c.kz/geoserver/wfs', title: 'Участок очереди',
+    kind: 'geometry', fetchedAt: new Date().toISOString(), rawHash: 'a'.repeat(64), significantHash: 'b'.repeat(64),
+    normalizedHash: 'c'.repeat(64), parserVersion: 'test', text: '05-085-102-2617', pages: [], extractionStatus: 'ready',
+    dates: [], participants: [], geometries: [], provenance: [], metadata: {}, warnings: [],
+    identity: { status: 'matched', subject: { type: 'project', id: target.projectId }, method: 'programmatic', evidence: [], reasons: ['Exact query number'] },
+  };
+  const phase = { partName: 'Очередь 1', sourceVersionId: 'official-version', sourceUrl: 'https://api.homeportal.kz/api/v1/objects-detail/1331' };
+  assert.deepEqual(await prepareResearchNormalized(normalized, { requestId: 'request', sourceJobId: 'source', regionId: 'oskemen', target, nativePhase: phase }), target);
+  assert.equal(normalized.identity?.status, 'ambiguous');
+  assert.equal(normalized.identity?.subject, null);
+  assert.deepEqual(normalized.metadata.researchNativePhaseQuery, phase);
+});
+
 test('source-backed supervision participants are query targets, never promoted developer names', () => {
   const data = createDemoData();
   const project = structuredClone(data.projects[0]!);
@@ -170,7 +186,7 @@ test('research detail reports saved candidates and actual source failures withou
     assert.equal(detail.materials[0]?.url, null);
     assert.equal(detail.sources[0]?.status, 'failed');
     assert.equal(detail.sources[0]?.count, 1);
-    assert.equal(detail.projectUrl, null);
+    assert.equal(detail.projectUrl, `/projects/${encodeURIComponent(project.id)}`, 'The project card is available immediately, even while its materials remain candidates');
     assert.equal(JSON.stringify(detail).includes(process.env.SAQ_RESEARCH_TEST_SECRET!), false);
     assert.equal(JSON.stringify(detail).includes('/home/service'), false);
     assert.equal(JSON.stringify(detail).includes('Непроверенное утверждение'), false);

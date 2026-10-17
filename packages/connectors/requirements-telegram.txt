@@ -1,0 +1,2 @@
+# Optional authorized Telegram transport; public previews do not need this dependency.
+Telethon==1.42.0

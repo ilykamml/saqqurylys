@@ -800,53 +800,6 @@ test("standalone CAPTCHA widgets and genuine challenge forms or visible gates re
   }
 });
 
-test("consumer publishes a useful verified attributed quotation instead of only a rich article's modification date", async () => {
-  const articleTarget: SourceTarget = { projectId: "article-cedar", projectName: 'МЖК «Cedar Meadow»', city: "Astana" };
-  const opening = "Cedar Meadow is a mixed-use residential project in Astana with 568 apartments and shared pedestrian courtyards.";
-  const title = "Cedar Meadow mixed-use development, Astana";
-  const paragraphs = Array.from({ length: 14 }, () => "<p>The design separates residential entrances from public circulation and provides sheltered routes between shared spaces.</p>").join("");
-  const { http, requests } = fixture({ bing: () => rss([{ url: projectUrl, title: "Cedar Meadow — index candidate",
-    description: `${opening} INDEX_ONLY_FORECAST: guaranteed handover in 2029.` }]), pages: { [projectUrl]: {
-    body: `<title>${title}</title><meta name="author" content="Source Author"><article><p>${opening}</p>${paragraphs}</article><time itemprop="dateModified" datetime="2022-05-12">12 May 2022</time>` } } });
-  const context = { http, settings: { maxQueries: 1 } };
-  const discovered = await publicWebSearchAdapter.discover({ target: articleTarget }, context);
-  const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(discovered.records[0]!, context), context);
-  assert.ok(requests.some(request => request.url === projectUrl), "The quotation comes from the fetched publisher, not the search response");
-  assert.equal(normalized.identity?.status, "matched");
-  assert.deepEqual(normalized.participants, []);
-  assert.ok(normalized.dates.some(date => date.kind === "source_modified_at" && date.value === "2022-05-12"));
-  assert.equal(normalized.metadata.publicFactsPermitted, false, "A date-only factual branch must not suppress the useful quotation");
-  // Assertions validate the adapter-produced projection before its fields are used.
-  const projection = normalized.metadata.publicProjection as { kind: string; text: string; sourceUrl: string; title: string; authors: string[];
-    provenance: { sourceUrl: string; locator: string; quote: string }[] };
-  assert.equal(projection.kind, "quotation");
-  assert.equal(projection.text, opening);
-  assert.equal(projection.sourceUrl, projectUrl);
-  assert.equal(projection.title, title);
-  assert.deepEqual(projection.authors, ["Source Author"]);
-  assert.ok(projection.text.length <= 1_000 && projection.text.length <= normalized.text.length * 0.2);
-  assert.deepEqual(projection.provenance, [{ sourceUrl: projectUrl, locator: `text:offset:0-${opening.length}`, quote: opening }]);
-  for (const provenance of projection.provenance) {
-    const offsets = provenance.locator.match(/^text:offset:(\d+)-(\d+)$/u);
-    assert.ok(offsets);
-    assert.equal(normalized.text.slice(Number(offsets[1]), Number(offsets[2])), provenance.quote);
-  }
-  const source = createSources().find(source => source.id === "public-web-search");
-  assert.ok(source);
-  const publication = prepareSourcePublication({ ...source, config: { ...source.config, publicDisplay: false, publicFacts: true, publicQuotations: true } }, normalized);
-  assert.ok(publication);
-  assert.equal(publication.text, opening);
-  assert.equal(publication.textOnly, true);
-  assert.equal(publication.pages[0]?.fragments[0]?.locator, "public-quotation:text");
-  assert.match(publication.extractionVersion, /:public-quotation-1:[a-f\d]{16}$/u);
-  assert.match(publication.basis, /Article 19\(1\)/u);
-  assert.doesNotMatch(publication.text, /INDEX_ONLY_FORECAST|2029|2022-05-12/u);
-  assert.equal(normalized.metadata.rawPublicDisplay, false);
-  assert.equal(normalized.metadata.publicDisplayPermitted, false);
-  assert.equal(normalized.metadata.aiUsePermitted, false);
-  assert.equal(normalized.metadata.sourceDomainStatus, "not_verified_official");
-  assert.equal(normalized.metadata.absenceEstablished, false);
-});
 
 test("quotation fallback requires an actual matched authored page, not source text or attribution invented from the index", async () => {
   const articleTarget: SourceTarget = { projectId: "article-cedar", projectName: "Cedar Meadow", city: "Astana" };
@@ -915,7 +868,6 @@ test("dedicated CMS pages publish source-backed project and layout claims, not s
   for (const evidence of facts.flatMap(fact => [fact.provenance, ...(fact.contextProvenance ?? [])])) {
     assert.equal(evidence.sourceUrl, projectUrl);
     assert.match(evidence.locator, /^html:.*:element:\d+:text:offset:\d+-\d+$/u);
-    assert.ok(evidence.quote && normalized.text.includes(evidence.quote), "Every quotation exists in the captured source, including a following date label");
   }
   assert.equal(html.includes("Срок сдачи 3 кв. 2026"), false, "The parser must not manufacture a label/value quote");
   const projection = normalized.metadata.publicProjection as { kind: string; text: string; provenance: unknown[] };

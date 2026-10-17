@@ -3,7 +3,14 @@ import json
 import sys
 
 import trafilatura
+from trafilatura.settings import MANUALLY_CLEANED, MANUALLY_STRIPPED
 from trafilatura.xml import xmltotxt
+
+# Trafilatura exposes these cleaning lists for customization. A visible inline
+# date is content, not boilerplate: strip its wrapper rather than its text.
+# Metadata extraction still sees the original <time datetime="..."> element.
+MANUALLY_CLEANED.remove("time")
+MANUALLY_STRIPPED.append("time")
 
 
 def main():
@@ -11,6 +18,10 @@ def main():
         sys.stdin.buffer.read().decode("utf-8"), url=sys.argv[1], output_format="xml",
         with_metadata=True, favor_recall=True, include_comments=False, include_tables=True,
         include_links=True, include_images=True,
+        # Prune before every extraction stage, including short-page baseline rescue:
+        # forms/footers are ancillary, not article text. Metadata is read before
+        # this pruning; acquired bytes and the independent link inventory are untouched.
+        prune_xpath="//form | //footer | //script | //style | //noscript | //template | //svg | //*[@hidden or @aria-hidden='true']",
         date_extraction_params={"extensive_search": False, "original_date": True},
     )
     if document is None:

@@ -123,7 +123,7 @@ async function assertAssessment(f: RiskE2eFixture, publication: RiskE2eCheckpoin
   assert.deepEqual(project.risk.factors, risk.factors);
   assert.equal(project.risk.unknownCount, risk.unknownCount);
   assert.deepEqual(report.body.sourceFacts, publication.context.sourceFacts);
-  assert.deepEqual(report.inputVersionIds, publication.context.sourceVersions.map(version => version.id).sort());
+  assert.deepEqual([...report.inputVersionIds].sort(), publication.context.sourceVersions.map(version => version.id).sort());
   assert.deepEqual(report.body.source_versions, report.inputVersionIds);
   assert.equal(report.authoredFixture, false);
   assert.ok(publication.context.sourceVersions.every(version => version.identityStatus === 'verified'));
@@ -510,7 +510,10 @@ test('combined autonomous discovery publishes all six independent risks, rejects
     const publicFacts = second.report.body.sourceFacts!;
     assert.ok(publicFacts.some(item => item.sourceVersionId === newNative.id && item.value === permitNumber));
     assert.ok(publicFacts.some(item => item.key === 'commissioning_act_date' && item.sourceVersionId === newNative.id && [printedDay(from), from].includes(item.value)));
-    assert.ok(second.report.body.findings.some(finding => finding.evidenceCitations?.some(citation => citation.quote === denial)), 'The conflicting dated denial remains attributed, not silently deleted');
+    const datedDenial = fact('R1').evidence.find(citation => citation.quote === denial)!;
+    assert.ok(second.context.evidence.some(fragment => fragment.sourceVersionId === datedDenial.sourceVersionId &&
+      fragment.text.slice(datedDenial.start, datedDenial.end) === denial),
+    'The conflicting dated denial remains available from its exact historical source, without requiring model-generated findings');
     const currentProject = (await f.getProject(discovered.projectId))!;
     assert.deepEqual(currentProject.deadlines.filter(deadline => deadline.kind === 'project').map(deadline => deadline.date.value),
       [`${year - 2}-12-31`], 'The unchanged plan is retained once, not replaced with the commissioning date');

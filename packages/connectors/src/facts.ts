@@ -110,7 +110,14 @@ export function extractStructuredFacts(input: StructuredFactsInput): StructuredF
       const parsed = parseSourceDate(match[0]);
       if (!parsed) continue;
       const start = match.index!;
-      const context = text.slice(Math.max(0, start - 90), start).split(/[\n;]+/).at(-1) ?? "";
+      const prefix = text.slice(Math.max(0, start - 90), start);
+      const lines = prefix.split(/[\n;]+/);
+      let context = lines.at(-1) ?? "";
+      // Readers can put an inline <time> on its own line. Inherit only an adjacent
+      // standalone date label, never another project's prose or a masked span.
+      if (!context.trim() && /(?:^|\n)[ \t]*(?:(?:плановый\s+)?ввод(?:\s+в\s+эксплуатацию)?|(?:срок|дата)\s+(?:сдачи|ввода|завершения)|сдача|завершение)[ \t]*:?[ \t]*\n[ \t]*$/iu.test(prefix)) {
+        context = lines.at(-2) ?? "";
+      }
       const kind = /по состоянию|жағдай бойынша/i.test(context) ? "as_of" : /ввод|завершени|сдач|пайдалануға/i.test(context) ? "planned_completion" :
         /выдач|берілген/i.test(context) ? "issued_at" : /подписан|қол қой/i.test(context) ? "signed_at" : /опублик|жариялан/i.test(context) ? "published_at" : "mentioned_at";
       const fragment = page.fragments.find((part) => part.start <= start && part.end >= start);

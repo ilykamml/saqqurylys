@@ -30,7 +30,7 @@ import { capturedSubjectReview } from './test-support/material-review.js';
 const execute = promisify(execFile);
 
 /** Captured source responses; real adapters' normalization, PostgreSQL, storage, queue delivery and coordinator. */
-test('admin research without a preexisting project persists first native material before other sources and analyses it immediately; target budgets resume their cursor', { skip: process.env.SAQ_COLLECTOR_INTEGRATION !== '1', timeout: 120_000 }, async t => {
+test('staff research without a preexisting project persists first native material before other sources and analyses it immediately; target budgets resume their cursor', { skip: process.env.SAQ_COLLECTOR_INTEGRATION !== '1', timeout: 120_000 }, async t => {
   const environment = { ...process.env };
   const suffix = randomUUID().replaceAll('-', '');
   const databaseName = `saq_research_${suffix}`;
@@ -89,7 +89,7 @@ test('admin research without a preexisting project persists first native materia
     const background = await mutateState(state => createJobInState(state, { kind: 'discovery', key: 'old-fifo-work', sourceId: 'developer-page', regionId: 'oskemen' }), { scope: {} });
     await getQueue('collector').add('discovery', { jobId: background.id }, { jobId: background.id });
     const name = 'Неподготовленная Набережная 728';
-    const accepted = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name, knownFacts: 'Непроверенный адрес: ул. Выдуманная, 999; БИН 999999999999', website: 'https://example.org/project' });
+    const accepted = await createResearchRequest({ id: 'integration-analyst', role: 'analyst' }, { name, knownFacts: 'Непроверенный адрес: ул. Выдуманная, 999; БИН 999999999999', website: 'https://example.org/project' });
     assert.equal(accepted.statusUrl, `/api/admin/research/${accepted.id}`);
     const before = await readResearchRequest(accepted.id);
     assert.equal(before?.status, 'queued'); assert.equal(before?.materialCount, 0); assert.equal(before?.firstResultAt, null);
@@ -98,7 +98,6 @@ test('admin research without a preexisting project persists first native materia
     assert.deepEqual(pending.participants, []); assert.deepEqual(pending.sourceUrls, []); assert.equal(pending.companyId, null);
     assert.equal(JSON.stringify(pending).includes('Выдуманная'), false);
     await assert.rejects(createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name, cityId: 'almaty' }), /мониторинг выключен/);
-    await assert.rejects(createResearchRequest({ id: 'analyst', role: 'analyst' }, { name }), /администратора/);
     await dispatchPendingJobs();
     const rootDelivery = await collectorClaim.getNextJob('research-root-claim');
     assert.equal(rootDelivery?.id, accepted.id, 'interactive intake must be claimed ahead of older FIFO background work');
@@ -107,7 +106,7 @@ test('admin research without a preexisting project persists first native materia
     assert.equal(children.length, 2);
     const nativeJob = children.find(job => job.sourceId === 'homeportal-search')!;
     const slowJob = children.find(job => job.sourceId === 'developer-page')!;
-    assert.equal(slowJob.status, 'waiting'); assert.equal(slowJob.stage, 'waiting-native');
+    assert.equal(slowJob.status, 'queued'); assert.equal(slowJob.stage, null, 'Independent sources are queued immediately rather than gated on native discovery');
     const nativeDelivery = await collectorClaim.getNextJob('research-native-claim');
     assert.equal(nativeDelivery?.id, nativeJob.id, 'native discovery must also beat the still-unclaimed legacy sweep');
     const native = getAdapter('homeportal-search')!;
@@ -126,7 +125,8 @@ test('admin research without a preexisting project persists first native materia
     assert.ok(Date.parse(partial!.firstResultAt!) >= startedAt);
     assert.equal(partial?.sources.find(source => source.id === 'developer-page')?.status, 'queued');
     assert.equal(partial?.sources.find(source => source.id === 'homeportal-search')?.count, 1);
-    assert.equal(partial?.materials[0]?.association, 'confirmed'); assert.match(partial?.materials[0]?.excerpt ?? '', /Источниковая/);
+    assert.equal(partial?.materials[0]?.association, 'confirmed');
+    assert.equal(partial?.materials[0]?.excerpt, undefined, 'Confirmed native identity does not expose unreviewed source text');
     const materials = await getPool().query<{ material_id: string; project_id: string; storage_key: string }>('SELECT r.material_id,r.project_id,v.storage_key FROM source_records r JOIN source_versions v ON v.source_record_id=r.id WHERE r.source_id=$1', ['homeportal-search']);
     assert.equal(materials.rowCount, 1); assert.equal(materials.rows[0]!.material_id, partial!.materials[0]!.id); assert.ok(materials.rows[0]!.storage_key);
     const savedProject = (await getPool().query<{ payload: Project }>('SELECT payload FROM projects WHERE id=$1', [partial!.projectId])).rows[0]!.payload;
@@ -628,6 +628,7 @@ test('admin research without a preexisting project persists first native materia
         await mutateState(state => { state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = true; }, { scope: { sourceIds: ['homeportal-search'] } });
       }
     });
+
 
     await t.test('native uniqueness is decided across all resumed pages, never from the first saved candidate', async st => {
       for (const duplicate of [false, true]) await st.test(duplicate ? 'two exact source objects stay separate candidates' : 'one exact object is promoted only after the final page', async pageTest => {

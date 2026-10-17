@@ -87,7 +87,7 @@ export function createSources(): Source[] {
     rights: id === 'krisha-projects'
       ? 'Открытый доступ без ключа не означает лицензию на сайт или фотографии. Оригиналы и изображения сохраняются отдельно; публикуются только ограниченные фактические сведения с указанием Krisha.kz. Рекламные заявления и отметка площадки о документах не являются самостоятельной юридической проверкой.'
       : 'Исходные материалы хранятся отдельно от разрешённых к публикации фактов и цитат.',
-    enabled: true, discoveryEnabled: !internal.has(id), lastAttemptAt: null, lastSuccessAt: null, lastError: null,
+    enabled: id !== 'ashyq-mio', discoveryEnabled: !internal.has(id) && id !== 'ashyq-mio', lastAttemptAt: null, lastSuccessAt: null, lastError: null,
     schedule: { intervalHours: 24, analysisHour: 1, timezone: 'Asia/Almaty', concurrency: 1, minDelayMs: 1000, maxRequestsPerRun: 20 },
     config: { automatedCollection: !internal.has(id), aiUse: true, publicDisplay: false, publicFacts: true, searchable: !internal.has(id),
       collectionScope: companies.has(id) ? 'company' : 'project', targetRequirements: companies.has(id) ? 'bin' : 'project', maxTargetsPerRun: 5, ...structuredClone(settings[id] ?? {}) },

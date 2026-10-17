@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { load } from "cheerio";
 import { z } from "zod";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, sourceAccess, sourceCoverage } from "../common.js";
@@ -9,9 +10,10 @@ import { matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "..
 import { bestImageSrcset, createImageCandidate } from "../image-candidates.js";
 import { publicFactualProjection } from "./page.js";
 import { publicWebSearchAdapter } from "./public-web.js";
+import { collectTelegramHistory } from "../telegram-history.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, NormalizedSourceRecord, SourceAdapter, SourceIdentityMatch, SourceRecord, SourceTarget } from "../types.js";
 
-const COVERAGE = sourceCoverage("Публичные превью настроенных каналов Telegram или не более пяти каналов, найденных двумя запросами публичного веб-поиска по ЖК и городу; продолжение — курсором before.", [
+const COVERAGE = sourceCoverage("Публичные превью или явно настроенная авторизованная история доступных публичных каналов через Telethon; продолжение — курсором before. Без списка каналов — не более пяти кандидатов двух запросов веб-поиска.", [
   "Превью и поиск не подтверждают полноту истории канала, редактирований или медиа; недоступность страницы не означает отсутствие публикаций.",
   "Публичный просмотр не является правом использовать сообщения для обучения или работы ИИ.",
   "Bot API не предоставляет произвольную чужую историю.",
@@ -51,11 +53,13 @@ function publicChannelUrl(value: string): { url: URL; channel: string } {
   return { url, channel };
 }
 
-function telegramScope(channels: string[], query: string, target: SourceTarget | undefined, automatic: boolean): string {
-  return sha256(JSON.stringify({ channels: channels.map(value => value.toLowerCase()), query, target: target ?? null, automatic }));
+function telegramScope(channels: string[], query: string, target: SourceTarget | undefined, automatic: boolean, transport = "public"): string {
+  return sha256(JSON.stringify({ channels: channels.map(value => value.toLowerCase()), query, target: target ?? null, automatic, transport }));
 }
 
 function telegramSelection(input: DiscoveryInput, context?: ConnectorContext) {
+  const transport = context?.settings?.telegramTransport ?? process.env.TELEGRAM_TRANSPORT ?? "public";
+  if (transport !== "public" && transport !== "telethon") throw new Error("telegramTransport должен быть public или telethon.");
   const configured = context?.settings?.channels;
   if (configured !== undefined && (!Array.isArray(configured) || configured.length > 32 || configured.some(value => !channelSchema.safeParse(value).success))) {
     throw new Error("channels должен содержать не более 32 публичных имен каналов Telegram; пустой список включает разрешенное автоматическое обнаружение.");
@@ -94,12 +98,12 @@ function telegramSelection(input: DiscoveryInput, context?: ConnectorContext) {
         if (!cursor.channels || new Set(cursor.channels.map(value => value.toLowerCase())).size !== cursor.channels.length) throw new Error("Курсор не содержит допустимый набор обнаруженных каналов.");
         channels = cursor.channels;
       } else if (cursor.channels) throw new Error("Курсор автоматического обнаружения не относится к настроенным каналам.");
-      if (cursor.scope !== telegramScope(channels, query, target, automatic) || cursor.index >= channels.length) throw new Error("Курсор не относится к выбранным каналам, целевому ЖК и поиску.");
+      if (cursor.scope !== telegramScope(channels, query, target, automatic, transport) || cursor.index >= channels.length) throw new Error("Курсор не относится к выбранным каналам, целевому ЖК, транспорту и поиску.");
       index = cursor.index;
       before = cursor.before;
     }
   }
-  return { channels, query, target, name, automatic, scope: telegramScope(channels, query, target, automatic), index, before };
+  return { channels, query, target, name, automatic, transport, scope: telegramScope(channels, query, target, automatic, transport), index, before };
 }
 
 async function discoverTelegramChannels(target: SourceTarget, context: ConnectorContext) {
@@ -160,7 +164,7 @@ function postPublication(post: TelegramPost, target: SourceTarget | undefined, i
 }
 
 export const telegramPreviewAdapter: SourceAdapter = {
-  id: "telegram-web", name: "Telegram, публичные превью и ограниченное обнаружение каналов",
+  id: "telegram-web", name: "Telegram, публичные превью или авторизованная история Telethon",
   capabilities: adapterCapabilities({ transports: ["html", "http", "import"], discovery: true, access: "public", coverage: COVERAGE.description,
     rights: { status: "permission_required", note: "Требуется применимое разрешение на автоматический сбор; право AI-использования и публичного показа учитывается отдельно." }, limitations: COVERAGE.limitations }),
   async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
@@ -168,6 +172,12 @@ export const telegramPreviewAdapter: SourceAdapter = {
       { action: "Подтвердить применимое разрешение на сбор выбранных каналов. AI-использование включается отдельно." }), COVERAGE);
     try {
       const selection = telegramSelection(input, context);
+      const sessionPresent = selection.transport !== "telethon" || !!process.env.TELEGRAM_SESSION_PATH &&
+        await stat(process.env.TELEGRAM_SESSION_PATH).then(file => file.isFile() && (file.mode & 0o077) === 0).catch(() => false);
+      if (selection.transport === "telethon" && (!process.env.TELEGRAM_API_ID || !process.env.TELEGRAM_API_HASH || !sessionPresent)) {
+        return failedDiscovery(sourceAccess("needs_configuration", "Для Telethon нужны TELEGRAM_API_ID, TELEGRAM_API_HASH и существующий TELEGRAM_SESSION_PATH вне репозитория с правами 0600.",
+          { action: "Оператор получает собственные API credentials на my.telegram.org и один раз запускает packages/connectors/telegram_collect.py --authorize в терминале; см. README." }), COVERAGE);
+      }
       let coverage = COVERAGE;
       if (selection.automatic && !selection.channels.length) {
         if (!selection.target?.city || !selection.name) return failedDiscovery(sourceAccess("needs_configuration", "Для автоматического поиска нужен целевой ЖК с отличительным именем и городом либо явный публичный URL/канал."), coverage);
@@ -175,9 +185,34 @@ export const telegramPreviewAdapter: SourceAdapter = {
         coverage = discovered.coverage;
         if (!discovered.channels.length) return failedDiscovery(discovered.access, coverage);
         selection.channels = discovered.channels;
-        selection.scope = telegramScope(selection.channels, selection.query, selection.target, true);
+        selection.scope = telegramScope(selection.channels, selection.query, selection.target, true, selection.transport);
       }
       const channel = selection.channels[selection.index]!;
+      if (selection.transport === "telethon") {
+        const limit = Math.min(100, Math.max(1, Math.trunc(input.limit ?? 100)));
+        const result = await collectTelegramHistory(channel, selection.query, selection.before, limit, context.signal);
+        if (result.status !== "available") return failedDiscovery(sourceAccess(result.status, result.message), coverage);
+        const records: SourceRecord[] = [];
+        const seen = new Set<string>();
+        for (const value of result.posts) {
+          const post = telegramPostSchema.parse(value);
+          if (post.channel.toLowerCase() !== channel.toLowerCase() || post.url !== `https://t.me/${post.channel}/${post.id}` ||
+            seen.has(post.id) || selection.before && Number(post.id) >= Number(selection.before)) throw new Error("Telethon вернул неподтвержденную идентичность публикации или курсор.");
+          seen.add(post.id);
+          if (selection.target && postIdentity(post, selection.target).status === "unrelated") continue;
+          const document = { body: Buffer.from(JSON.stringify({ format: "telethon-message-capture-1", post })), url: post.url, requestedUrl: post.url,
+            contentType: "application/json", fetchedAt: result.fetchedAt, status: 200, headers: {} };
+          records.push({ externalId: `${post.channel}/${post.id}`, url: post.url, title: post.text.slice(0, 120) || `Telegram ${post.channel} №${post.id}`, kind: "telegram_post",
+            data: { post, target: selection.target, searchQuery: selection.query, channel: post.channel, automaticDiscovery: selection.automatic, telegramTransport: "telethon" }, document });
+        }
+        if (result.before && (selection.before && Number(result.before) >= Number(selection.before) || !seen.has(result.before))) throw new Error("Telethon вернул неподтвержденное продолжение.");
+        const cursorChannels = selection.automatic ? { channels: selection.channels } : {};
+        const continuation = result.before ? { index: selection.index, before: result.before } :
+          selection.index + 1 < selection.channels.length ? { index: selection.index + 1 } : undefined;
+        const nextCursor = continuation ? Buffer.from(JSON.stringify({ v: 1, scope: selection.scope, ...continuation, ...cursorChannels })).toString("base64url") : undefined;
+        return { access: sourceAccess("available", result.message, { checkedAt: result.fetchedAt }), coverage,
+          records: records.sort((a, b) => Number(a.externalId.split("/")[1]) - Number(b.externalId.split("/")[1])), ...(nextCursor ? { nextCursor } : {}) };
+      }
       const url = new URL(`https://t.me/s/${channel}`);
       if (selection.query) url.searchParams.set("q", selection.query);
       if (selection.before) url.searchParams.set("before", selection.before);
@@ -269,7 +304,7 @@ export const telegramPreviewAdapter: SourceAdapter = {
         const post = telegramPostSchema.parse(record.data.post);
         validatePublicUrl(record.document.url, ["t.me"]);
         if (`${post.channel}/${post.id}`.toLowerCase() !== record.externalId.toLowerCase() || post.url !== record.url) throw new Error("Публикация не совпадает с сохраненным идентификатором.");
-        return { access: sourceAccess("available", "Публикация сохранена из публичного превью.", { checkedAt: record.document.fetchedAt }), record, document: record.document, payload: post };
+        return { access: sourceAccess("available", record.data.telegramTransport === "telethon" ? "Публикация сохранена через авторизованный Telethon." : "Публикация сохранена из публичного превью.", { checkedAt: record.document.fetchedAt }), record, document: record.document, payload: post };
       } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Недопустимая публикация."), record }; }
     }
     const match = record.externalId.match(/^([A-Za-z0-9_]{5,32})\/(\d{1,12})$/);
@@ -290,20 +325,23 @@ export const telegramPreviewAdapter: SourceAdapter = {
       channelName: post.channelName, forwardUrl: post.forwardUrl, forwardName: post.forwardName, destinationUrls: post.destinationUrls, mediaTypes: post.media.map((media) => media.type) };
     const target = sourceTargetFromRecord(fetched.record);
     const identity = target ? postIdentity(post, target) : undefined;
+    const telethon = fetched.record.data.telegramTransport === "telethon";
+    const locator = telethon ? `telethon:message:${fetched.record.externalId}` : `html:[data-post='${fetched.record.externalId}']`;
     return { sourceId: "telegram-web", externalId: fetched.record.externalId, url: post.url, title: fetched.record.title ?? `Telegram ${post.channel} №${post.id}`,
-      kind: "telegram_post", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "telegram-preview-3", text: post.text,
-      pages: extraction.pages, extractionStatus: post.text ? "ready" : "partial", dates: [...facts.dates, ...(published ? [{ ...published, kind: "published_at", provenance: { sourceUrl: post.url, locator: "html:time[datetime]", quote: post.publishedAt! } }] : [])],
-      participants: facts.participants, geometries: [], provenance: [{ sourceUrl: post.url, locator: `html:[data-post='${fetched.record.externalId}']`, quote: post.text }],
+      kind: "telegram_post", fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: telethon ? "telegram-telethon-1" : "telegram-preview-3", text: post.text,
+      pages: extraction.pages, extractionStatus: post.text ? "ready" : "partial", dates: [...facts.dates, ...(published ? [{ ...published, kind: "published_at", provenance: { sourceUrl: post.url, locator: telethon ? `${locator}:date` : "html:time[datetime]", quote: post.publishedAt! } }] : [])],
+      participants: facts.participants, geometries: [], provenance: [{ sourceUrl: post.url, locator, quote: post.text }],
       imageCandidates: post.media.flatMap((media, index) => {
         if (media.type !== "image") return [];
         const candidate = createImageCandidate(media.url, post.url, { placement: "article",
-          provenance: { sourceUrl: post.url, locator: `html:[data-post='${fetched.record.externalId}']:media:${index}`, ...(media.url ? { quote: media.url } : {}) },
+          provenance: { sourceUrl: post.url, locator: `${locator}:media:${index}`, ...(media.url ? { quote: media.url } : {}) },
           ...(post.author ?? post.channelName ? { author: (post.author ?? post.channelName)! } : {}) });
         return candidate ? [candidate] : [];
       }),
       ...(identity ? { identity } : {}),
       metadata: { channel: post.channel, channelName: post.channelName, author: post.author, publishedAt: published?.value ?? null, sourceModifiedAt: null, destinationUrls: post.destinationUrls,
         target: target ?? null, searchQuery: fetched.record.data.searchQuery ?? null,
+        telegramTransport: telethon ? "telethon" : "public", captureFormat: telethon ? "telethon-message-capture-1" : "html",
         forwardedFrom: post.forwardUrl || post.forwardName ? { url: post.forwardUrl, name: post.forwardName } : null,
         originalClaimKey: post.forwardUrl ?? post.url, contentFingerprint: sha256(post.text), media: post.media,
         automaticDiscovery: fetched.record.data.automaticDiscovery === true, sourceDomainStatus: "not_verified_official", indexSnippetsAreEvidence: false,

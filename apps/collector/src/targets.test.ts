@@ -5,7 +5,7 @@ import { createJobInState } from '../../../packages/db/src/queue.js';
 import { emptyState } from '../../../packages/db/src/state.js';
 import { createDemoData } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
-import { activeCities, automaticCollectionSchema, collectionRequestSchema, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceCredentials, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord } from './targets.js';
+import { activeCities, automaticCollectionSchema, collectionRequestSchema, companyTarget, discoveryDefaults, projectTarget, researchPhaseParcelTargets, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceCredentials, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord } from './targets.js';
 
 function fixture() {
   const data = createDemoData();
@@ -23,6 +23,44 @@ function fixture() {
   state.sources = [source];
   return { state, source, project, company };
 }
+
+test('verified native phase parcels become separate bounded query targets, not root location facts', () => {
+  const { project, company } = fixture();
+  const sample = createDemoData().materials[0]!;
+  const bridge = structuredClone(sample);
+  bridge.id = 'bridge'; bridge.sourceId = 'krisha-projects';
+  const bridgeVersion = bridge.versions.find(version => version.id === bridge.currentVersionId)!;
+  bridge.metadata = { nativeIdentityVerified: true, identityContentHash: bridgeVersion.significantHash,
+    identityChecks: { [`project:${project.id}`]: { status: 'matched', method: 'programmatic', subject: { type: 'project', id: project.id } } } };
+  bridge.links = [{ ...bridge.links[0]!, confirmed: true, subject: { type: 'project', id: project.id } }];
+  const phases = ['1', '2'].map((number, index) => {
+    const material = structuredClone(sample);
+    material.id = `phase-${number}`; material.sourceId = 'homeportal-search';
+    material.url = `https://api.homeportal.kz/api/v1/objects-detail/${index + 1}`;
+    const version = material.versions.find(version => version.id === material.currentVersionId)!;
+    material.metadata = {
+      sourceReported: { warrantyNumber: `notification-${number}`, cadastralNumber: `05-085-102-261${number}`,
+        address: `ул. Источниковая, ${number}`, parts: [{ name: `Очередь ${number}` }],
+        coordinates: [{ type: 'Point', coordinates: [82.61 + index / 1000, 49.88] }] },
+      researchNativePhaseLink: { projectId: project.id, bridgeMaterialId: bridge.id,
+        bridgeSourceVersionId: bridgeVersion.sourceVersionId, officialSourceVersionId: version.sourceVersionId,
+        notification: `notification-${number}`, partName: `Очередь ${number}`, scope: 'common_participants_only' },
+    };
+    return material;
+  });
+  const before = structuredClone(project);
+  const targets = researchPhaseParcelTargets(project, [company], [bridge, ...phases]);
+  assert.equal(targets.length, 2);
+  assert.deepEqual(targets.map(item => item.target.cadastralNumbers), [['05-085-102-2611'], ['05-085-102-2612']]);
+  assert.deepEqual(targets.map(item => item.target.address), ['ул. Источниковая, 1', 'ул. Источниковая, 2']);
+  assert.deepEqual(targets.map(item => item.target.point), [[82.61, 49.88], [82.611, 49.88]]);
+  assert.ok(targets.every(item => item.target.sourceUrls?.length === 0 && item.phase.sourceUrl.startsWith('https://api.homeportal.kz/')));
+  assert.deepEqual(project, before);
+  const stale = structuredClone(phases);
+  stale[0]!.metadata.researchNativePhaseLink = { ...stale[0]!.metadata.researchNativePhaseLink as object, officialSourceVersionId: 'withdrawn' };
+  assert.equal(researchPhaseParcelTargets(project, [company], [bridge, ...stale]).length, 1);
+  assert.deepEqual(researchPhaseParcelTargets(project, [company], phases), [], 'An unbridged same-name native phase is not query evidence');
+});
 
 test('collection parameters and persisted queue payloads are runtime validated', () => {
   assert.equal(collectionRequestSchema.safeParse({ sourceId: 'news', limit: '2' }).success, false);

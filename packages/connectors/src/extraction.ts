@@ -45,7 +45,7 @@ export async function extractReadableHtml(bytes: Uint8Array, sourceUrl: string, 
   const text = parts.join("");
   return { status: limited || !text || result.warnings.length ? "partial" : "ready", text,
     pages: [{ number: 1, text, fragments }], needsOcrPages: [], language: detectLanguage(text),
-    parserVersion: `trafilatura-${result.version}/readable-html-2`, title: result.metadata.title ?? "",
+    parserVersion: `trafilatura-${result.version}/readable-html-3`, title: result.metadata.title ?? "",
     metadata: result.metadata, links: extractHtmlLinks(decodeText(bytes), sourceUrl),
     warnings: [...result.warnings, ...(limited ? ["HTML main text character limit reached"] : []),
       ...(!text ? ["Trafilatura did not extract readable main content; original bytes and reference inventory remain available."] : [])] };

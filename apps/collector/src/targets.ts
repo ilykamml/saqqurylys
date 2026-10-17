@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { DiscoveryInput, FetchedDocument, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
-import type { Company, DurableJob, Project, Region, Source, Subject } from '../../../packages/domain/src/index.js';
+import type { Company, DurableJob, Material, Project, Region, Source, Subject } from '../../../packages/domain/src/index.js';
 
 const identifier = z.string().trim().min(1).max(200);
 const text = z.string().trim().min(1).max(1_000);
@@ -81,6 +81,51 @@ export function companyTarget(company: Company, city?: Region): SourceTarget {
     developerNames: names([company.name, ...company.formerNames, ...company.legalEntities.flatMap(entity => [entity.name, ...entity.formerNames])]),
     bins: names(company.legalEntities.map(entity => entity.bin)).filter(bin => /^\d{12}$/.test(bin)),
     companies: [{ id: company.id, names: names([company.name, ...company.formerNames, ...company.legalEntities.flatMap(entity => [entity.name, ...entity.formerNames])]), bins: names(company.legalEntities.map(entity => entity.bin)).filter(bin => /^\d{12}$/.test(bin)) }],
+  });
+}
+
+const nativePhaseParcelSchema = z.object({
+  projectId: z.string(), bridgeMaterialId: z.string(), bridgeSourceVersionId: z.string(),
+  officialSourceVersionId: z.string(), notification: z.string(), partName: z.string(),
+  scope: z.literal('common_participants_only'),
+});
+const nativeParcelFactsSchema = z.object({
+  warrantyNumber: z.string(), cadastralNumber: z.string().regex(/^\d{2}[-:]\d{3}[-:]\d{3}[-:]\d{4}$/u),
+  address: z.string().optional(), parts: z.array(z.object({ name: z.string() })).length(1),
+  coordinates: z.array(z.object({ type: z.literal('Point'), coordinates: sourceTargetSchema.shape.point.unwrap() })).optional(),
+});
+const nativePhaseChecksSchema = z.record(z.string(), z.unknown());
+const nativePhaseIdentitySchema = z.object({ status: z.literal('matched'), method: z.literal('programmatic'),
+  subject: z.object({ type: z.literal('project'), id: z.string() }) });
+
+/** A verified notification bridge permits phase-specific lookup, not a whole-complex parcel assertion. */
+export function researchPhaseParcelTargets(project: Project, companies: Company[], materials: Material[]) {
+  const target = projectTarget(project, companies);
+  return materials.flatMap(material => {
+    if (!['homeportal-search', 'homeportal-detail'].includes(material.sourceId)) return [];
+    const link = nativePhaseParcelSchema.safeParse(material.metadata.researchNativePhaseLink);
+    const facts = nativeParcelFactsSchema.safeParse(material.metadata.sourceReported);
+    const version = material.versions.find(version => version.id === material.currentVersionId);
+    if (!link.success || !facts.success || !version || link.data.projectId !== project.id
+      || link.data.officialSourceVersionId !== version.sourceVersionId || link.data.notification !== facts.data.warrantyNumber
+      || link.data.partName !== facts.data.parts[0]!.name || !material.url) return [];
+    const bridge = materials.find(candidate => candidate.id === link.data.bridgeMaterialId);
+    const bridgeVersion = bridge?.versions.find(version => version.id === bridge.currentVersionId);
+    if (!bridge || bridge.sourceId !== 'krisha-projects' || bridge.metadata.nativeIdentityVerified !== true
+      || bridgeVersion?.sourceVersionId !== link.data.bridgeSourceVersionId
+      || bridge.metadata.identityContentHash !== bridgeVersion.significantHash
+      || !bridge.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id)) return [];
+    const checks = nativePhaseChecksSchema.safeParse(bridge.metadata.identityChecks);
+    const identity = nativePhaseIdentitySchema.safeParse(checks.success ? checks.data[`project:${project.id}`] : undefined);
+    if (!identity.success || identity.data.subject.id !== project.id) return [];
+    const phase = { partName: link.data.partName, sourceVersionId: version.sourceVersionId, sourceUrl: material.url };
+    return [{ phase, target: sourceTargetSchema.parse({ ...target,
+      projectName: `${project.name} — ${phase.partName}`, projectAliases: [],
+      address: facts.data.address?.trim() || undefined,
+      point: facts.data.coordinates?.length === 1 ? facts.data.coordinates[0]!.coordinates : undefined,
+      // The saved phase capture is the query provenance, not a root-project native identity anchor.
+      cadastralNumbers: [facts.data.cadastralNumber], sourceUrls: [],
+    }) }];
   });
 }
 

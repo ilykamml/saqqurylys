@@ -16,18 +16,23 @@ import { guardResearchPhase, sourceIdentityChecksSchema } from '../../../package
 import { ensureResearchMaterialAnalysesInState, isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchDetail, researchProgress } from '../../../packages/db/src/research-requests.js';
 import { refreshProjectRisk } from '../../../packages/db/src/analysis-repository.js';
 import { createConnectorContext, processCollectedMaterial, withTargetWebPresence } from './context.js';
-import { companyTarget, discoveryDefaults, projectTarget, storedDiscoveryDocumentSchema, type StoredDiscoveryDocument } from './targets.js';
+import { companyTarget, discoveryDefaults, projectTarget, researchPhaseParcelTargets, storedDiscoveryDocumentSchema, type StoredDiscoveryDocument } from './targets.js';
 import { storage } from '../../../packages/db/src/storage.js';
 
 export const RESEARCH_LIMITS = { sourceTimeoutMs: 35_000, requestTimeoutMs: 12_000, requestsPerSource: 12, recordsPerSource: 4, nativeRecords: 8 } as const;
 const fastAdapters: Record<string, true> = { 'krisha-projects': true, 'homeportal-search': true, 'public-web-search': true, 'google-news': true, 'gdelt-news': true };
-export interface ResearchIngestOptions { requestId: string; sourceJobId: string; regionId: string; target: SourceTarget; nativeUnique?: boolean; nativeCityId?: string; nativeExpectedName?: string }
+const sourcePassBudgetMessage = 'Достигнут лимит обращений этого прохода источника';
+interface ResearchNativePhase { partName: string; sourceVersionId: string; sourceUrl: string }
+export interface ResearchIngestOptions { requestId: string; sourceJobId: string; regionId: string; target: SourceTarget; nativeUnique?: boolean; nativeCityId?: string; nativeExpectedName?: string; nativePhase?: ResearchNativePhase }
 export type ResearchIngest = (source: Source, context: ConnectorContext, record: SourceRecord, options: ResearchIngestOptions, recordSaved: (saved: IngestSourceResult) => Promise<void>) => Promise<{ access: SourceAccess; saved?: IngestSourceResult; attachments?: SourceRecord[]; target?: SourceTarget }>;
 
 interface QueuedResearchRecord { record: SourceRecord; discoveryDocument?: StoredDiscoveryDocument; nativeUnique?: boolean }
 type ResearchSerializeRecords = (records: SourceRecord[]) => Promise<QueuedResearchRecord[]>;
 interface ResearchSourceProgress extends NamedCompanyProgress {
   materials: string[]; targets?: SourceTarget[]; targetIndex: number; cursor?: string; targetDone: boolean;
+  nativePhaseTargets?: Record<number, ResearchNativePhase>;
+  pauseSignature?: string; stalledPasses?: number;
+  legacyBudgetRecoveryUsed?: boolean;
   pendingRecords: QueuedResearchRecord[]; seenRecordIds: string[]; access?: SourceAccess;
   nativeExactIds: string[]; nativeCandidate?: QueuedResearchRecord; nativeIncomplete: boolean; nativeConfirmationQueued: boolean;
   nativeVersions?: Record<string, { sourceVersionId: string; candidate: QueuedResearchRecord }>;
@@ -69,6 +74,14 @@ function homeportalObjectAnchor(externalId: string, metadata: Record<string, unk
 /** Native IDs and source-side city distinguish a discovered object from a same-name/phase candidate. */
 export async function prepareResearchNormalized(normalized: NormalizedSourceRecord, options: ResearchIngestOptions): Promise<SourceTarget> {
   normalized.metadata.researchRequestId = options.requestId;
+  if (options.nativePhase) {
+    // A phase parcel lookup is useful evidence, but its number is not a root-project parcel claim.
+    normalized.metadata.researchNativePhaseQuery = options.nativePhase;
+    normalized.identity = { status: 'ambiguous', subject: null, method: 'programmatic',
+      evidence: normalized.identity?.evidence ?? [], reasons: [`Кадастровый запрос относится только к ${options.nativePhase.partName}; принадлежность участка всему ЖК не устанавливалась.`] };
+    for (const geometry of normalized.geometries) geometry.relation = 'candidate';
+    return options.target;
+  }
   const native = ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId) && !!normalized.project;
   const sourceCity = normalized.metadata.sourceCity;
   const sourceCityId = sourceCity && typeof sourceCity === 'object' && 'id' in sourceCity ? String(sourceCity.id) : undefined;
@@ -201,10 +214,12 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
 }
 
 export async function runResearchCoordinator(job: DurableJob): Promise<unknown> {
+  const resuming = job.status === 'queued' && !!researchProgress(job).finishedAt;
   await setJobState(job.id, { status: 'running', stage: 'research-planning', error: null });
   await mutateState(state => {
     const root = state.jobs.find(candidate => candidate.id === job.id)!;
     const progress = researchProgress(root);
+    if (resuming) { progress.finishedAt = null; progress.status = 'collecting'; }
     if (!progress.planned) {
       const request = root.payload.request as { cityId: string; website?: string };
       const origins = new Set<string>();
@@ -230,6 +245,7 @@ export async function runResearchCoordinator(job: DurableJob): Promise<unknown> 
     }
     root.result = progress; root.status = progress.finishedAt ? 'failed' : 'waiting'; root.stage = 'research'; root.finishedAt = progress.finishedAt;
   }, { scope: { jobIds: [job.id] } });
+  if (resuming) await reconcileResearchRequest(job.id, { recoverLegacyBudget: true });
   await dispatchPendingJobs();
   return { researchRequestId: job.id, planned: true };
 }
@@ -259,6 +275,11 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     return progress;
   };
   const continueLater = async () => {
+    const signature = JSON.stringify([progress.targetIndex, progress.cursor, progress.targetDone,
+      progress.pendingRecords.map(item => item.record.externalId), progress.seenRecordIds.length]);
+    progress.stalledPasses = progress.pauseSignature === signature ? (progress.stalledPasses ?? 0) + 1 : 0;
+    progress.pauseSignature = signature;
+    if (progress.stalledPasses >= 2) return finish(access('error', 'Ограниченные проходы не продвигают курсор или очередь источника; продолжение сохранено, бесконечный повтор остановлен'));
     await setJobState(job.id, { status: 'queued', stage: 'source-pagination', nextRunAt: new Date(Date.now() + source.schedule.minDelayMs).toISOString(), result: progress, error: null });
     await reconcileResearchRequest(requestId);
     await dispatchPendingJobs();
@@ -291,6 +312,18 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     if (source.config.targetRequirements === 'url' && !snapshot.request.website && typeof source.config.url !== 'string') return finish(access('needs_configuration', 'Источник требует конкретную ссылку на документ или карточку'));
     // Freeze only the discovery query context. Ingestion re-reads the actual root identity after every fetch.
     progress.targets = targets.length ? targets : source.adapterId === 'data-egov' ? [] : [target];
+    if (source.adapterId === 'public-web-search') {
+      progress.targets.push(...(target.companies ?? []).flatMap(mapping => {
+        const company = snapshot.state.companies.find(company => company.id === mapping.id);
+        return company && mapping.bins.length ? [companyTarget(company, city)] : [];
+      }));
+    }
+    if (source.adapterId === 'egkn') {
+      for (const phase of researchPhaseParcelTargets(project, snapshot.state.companies, snapshot.state.materials)) {
+        (progress.nativePhaseTargets ??= {})[progress.targets.length] = phase.phase;
+        progress.targets.push(phase.target);
+      }
+    }
   }
   const native = source.adapterId === 'homeportal-search';
   const recordLimit = native ? RESEARCH_LIMITS.nativeRecords : RESEARCH_LIMITS.recordsPerSource;
@@ -306,7 +339,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     const budgetedContext = (base: ConnectorContext): ConnectorContext => {
       const budgetedHttp = (http: HttpClient): HttpClient => ({ async request(url, options = {}) {
         networkSignal.throwIfAborted();
-        if (++requests > requestLimit) { budgetExhausted = true; return { access: access('no_coverage', 'Достигнут лимит обращений этого прохода источника') }; }
+        if (++requests > requestLimit) { budgetExhausted = true; return { access: access('no_coverage', sourcePassBudgetMessage) }; }
         const documentMaxBytes = documentByteLimit(options.documentMaxBytes);
         return http.request(url, { ...options, documentMaxBytes, signal: options.signal ? AbortSignal.any([networkSignal, options.signal]) : networkSignal,
           limits: { ...options.limits, timeoutMs: Math.min(options.limits?.timeoutMs ?? Infinity, documentMaxBytes === undefined ? RESEARCH_LIMITS.requestTimeoutMs : RESEARCH_LIMITS.sourceTimeoutMs),
@@ -456,6 +489,8 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
         return await finish(progress.access ?? access('available', 'Поиск источника завершен; отсутствие находок не доказывает отсутствие фактов'));
       }
       const selected = progress.targets[progress.targetIndex]!;
+      const recordKey = (externalId: string) => source.adapterId === 'public-web-search' && !selected.projectId && selected.companyId
+        ? JSON.stringify([selected.companyId, selected.bins, externalId]) : externalId;
       if (contextTargetIndex !== progress.targetIndex) {
         context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, selected));
         contextTargetIndex = progress.targetIndex;
@@ -463,7 +498,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
       if (!progress.pendingRecords.length) {
         const input = discoveryDefaults(source, { target: selected, region: { id: city.id, name: city.name, externalIds: { ...city.externalIds, ...coverage?.externalIds } }, externalIds: coverage?.externalIds,
           limit: recordLimit, cursor: progress.cursor,
-          ...(!native && snapshot.request.website && ['developer-page', 'project-documents', 'public-web-search'].includes(source.adapterId) ? { url: snapshot.request.website } : {}) });
+          ...(!native && selected.projectId && snapshot.request.website && ['developer-page', 'project-documents', 'public-web-search'].includes(source.adapterId) ? { url: snapshot.request.website } : {}) });
         const discovered = await adapter.discover(input, context);
         parentSignal?.throwIfAborted();
         await recordSourceAccess(source.id, discovered.access);
@@ -472,11 +507,13 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
         if (budgetExhausted && !discovered.records.length && !discovered.nextCursor) return await continueLater();
         const records = await serialize(discovered.records);
         parentSignal?.throwIfAborted();
-        if (discovered.access.status !== 'available') { progress.access = discovered.access; if (native) progress.nativeIncomplete = true; }
-        if (discovered.nextCursor && discovered.nextCursor === progress.cursor) {
+        const passInterrupted = budgetExhausted || deadline.signal.aborted;
+        // Local budget failures are transport interruptions, not a terminal source access result.
+        if (discovered.access.status !== 'available' && !passInterrupted) { progress.access = discovered.access; if (native) progress.nativeIncomplete = true; }
+        if (discovered.nextCursor && discovered.nextCursor === progress.cursor && !passInterrupted) {
           progress.access = access('error', 'Источник вернул тот же курсор следующей страницы; неполная история не выдается за полный поиск');
           progress.nativeIncomplete = true; progress.targetDone = true;
-        } else { progress.targetDone = !discovered.nextCursor; progress.cursor = discovered.nextCursor; }
+        } else { progress.targetDone = !discovered.nextCursor && !passInterrupted; progress.cursor = discovered.nextCursor ?? (passInterrupted ? progress.cursor : undefined); }
         if (native) {
           const key = (name: string) => projectSearchName(name).normalize('NFKC').toLocaleLowerCase('ru').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
           for (const candidate of records.filter(item => item.record.title && key(item.record.title) === key(snapshot.request.name))) {
@@ -491,16 +528,18 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
             progress.nativeConfirmationQueued = true;
           }
         }
-        progress.pendingRecords = records.filter(item => item.nativeUnique || !progress.seenRecordIds.includes(item.record.externalId));
+        progress.pendingRecords = records.filter(item => item.nativeUnique || !progress.seenRecordIds.includes(recordKey(item.record.externalId)));
         // Persist the whole page before fetching: a crash can replay a record, never lose a cursor or its native candidates.
         await setJobState(job.id, { stage: 'fetching', result: progress });
+        if (passInterrupted) return await continueLater();
         continue;
       }
       const pending = progress.pendingRecords[0]!;
       const document = pending.discoveryDocument ? storedDiscoveryDocumentSchema.parse(pending.discoveryDocument) : undefined;
       const record: SourceRecord = { ...pending.record, ...(document ? { document: { ...document, body: await storage.get(document.storageKey) } } : {}) };
       const fetched = await ingest(source, context, record, { requestId, sourceJobId: job.id, regionId: city.id, target: selected,
-        nativeUnique: pending.nativeUnique === true, nativeExpectedName: snapshot.request.name, nativeCityId: String(coverage?.externalIds?.cityId ?? city.externalIds?.['homeportal-search'] ?? '') }, recordSaved);
+        nativeUnique: pending.nativeUnique === true, nativeExpectedName: snapshot.request.name, nativePhase: progress.nativePhaseTargets?.[progress.targetIndex],
+        nativeCityId: String(coverage?.externalIds?.cityId ?? city.externalIds?.['homeportal-search'] ?? '') }, recordSaved);
       parentSignal?.throwIfAborted();
       // A pass deadline is not a failed source record. Resume it before marking it seen.
       if (!fetched.saved && (budgetExhausted || deadline.signal.aborted)) return await continueLater();
@@ -510,14 +549,14 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
           progress.nativeVersions[record.externalId] = { sourceVersionId: fetched.saved.sourceVersionId, candidate: pending };
         }
         if (fetched.attachments?.length && record.data?.materialContinuation !== true) {
-          const unseen = fetched.attachments.filter(record => !progress.seenRecordIds.includes(record.externalId) && !progress.pendingRecords.some(item => item.record.externalId === record.externalId));
+          const unseen = fetched.attachments.filter(record => !progress.seenRecordIds.includes(recordKey(record.externalId)) && !progress.pendingRecords.some(item => item.record.externalId === record.externalId));
           const attachments = await serialize(unseen);
           parentSignal?.throwIfAborted();
           progress.pendingRecords.push(...attachments);
         }
       } else progress.access = fetched.access;
       progress.pendingRecords.shift();
-      if (!progress.seenRecordIds.includes(record.externalId)) progress.seenRecordIds.push(record.externalId);
+      if (!progress.seenRecordIds.includes(recordKey(record.externalId))) progress.seenRecordIds.push(recordKey(record.externalId));
       processed++;
       await setJobState(job.id, { stage: 'fetching', result: progress, progress: Math.min(90, processed * 10) });
     }
@@ -532,7 +571,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   } finally { clearTimeout(timer); }
 }
 
-export async function reconcileResearchRequest(id: string): Promise<void> {
+export async function reconcileResearchRequest(id: string, options: { recoverLegacyBudget?: boolean } = {}): Promise<void> {
   const snapshot = await loadResearchSnapshot(id);
   if (!snapshot || snapshot.progress.finishedAt || !snapshot.progress.planned) return;
   await mutateState(state => {
@@ -556,8 +595,36 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
             child.nextRunAt = new Date().toISOString();
           }
         }
-        if (child.status !== 'needs_configuration' || child.cancelRequested) continue;
-        if (source?.adapterId === 'egkn' && source.enabled && source.discoveryEnabled) {
+        if (child.cancelRequested || ['queued', 'running', 'cancelled'].includes(child.status)) continue;
+        // Old collectors could finish after their own HTTP budget erased the cursor.
+        // Only an explicit root resume may replay that last frozen target, once, with its dedup history intact.
+        if (options.recoverLegacyBudget && source?.enabled && source.discoveryEnabled
+          && ['project-documents', 'gov-publications'].includes(source.adapterId)
+          && child.status === 'waiting' && child.stage === 'source-finished' && child.error === sourcePassBudgetMessage
+          && previous?.access?.status === 'no_coverage' && previous.access.message === sourcePassBudgetMessage
+          && !previous.legacyBudgetRecoveryUsed && previous.targets?.length
+          && previous.targetIndex === previous.targets.length && previous.cursor === undefined
+          && previous.targetDone === false && previous.pendingRecords?.length === 0) {
+          child.result = { ...previous, targetIndex: previous.targets.length - 1, targetDone: false,
+            access: undefined, pauseSignature: undefined, stalledPasses: 0, legacyBudgetRecoveryUsed: true };
+          child.status = 'queued'; child.stage = 'source-pagination'; child.progress = 0;
+          child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
+          continue;
+        }
+        if (source?.adapterId === 'egkn' && source.enabled && source.discoveryEnabled
+          && !['needs_authentication', 'permission_required', 'needs_user_action', 'forbidden'].includes(previous?.access?.status ?? '')) {
+          const phases = researchPhaseParcelTargets(project, state.companies, state.materials);
+          const added = phases.filter(phase => !previous?.targets?.some(target => isDeepStrictEqual(target, phase.target)));
+          if (added.length) {
+            const targets = [...(previous?.targets ?? [])];
+            const nativePhaseTargets = { ...previous?.nativePhaseTargets };
+            for (const phase of added) { nativePhaseTargets[targets.length] = phase.phase; targets.push(phase.target); }
+            child.result = { ...previous, targets, nativePhaseTargets, access: undefined };
+            child.status = 'queued'; child.stage = null; child.progress = 0;
+            child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
+            continue;
+          }
+          if (child.status !== 'needs_configuration') continue;
           const currentTarget = projectTarget(project, state.companies);
           // Only a previously absent prerequisite wakes this source, not missing credentials or an empty result.
           if (previous?.targets?.length && previous.targets.every(target => !(target.cadastralNumbers?.length || target.point || target.address?.trim()))
@@ -568,6 +635,26 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
           }
           continue;
         }
+        // A denied project page is target-local: completed queries stay behind the cursor while new companies advance.
+        // Explicit authentication/collection permission barriers still stop source-wide access.
+        if (source?.adapterId === 'public-web-search' && source.enabled && source.discoveryEnabled
+          && !['needs_authentication', 'permission_required'].includes(previous?.access?.status ?? '')) {
+          const currentTarget = projectTarget(project, state.companies);
+          const targets = [...(previous?.targets ?? [currentTarget])];
+          const additions = (currentTarget.companies ?? []).flatMap(mapping => {
+            const company = state.companies.find(company => company.id === mapping.id);
+            if (!company || !mapping.bins.length || targets.some(target => !target.projectId && target.companyId === company.id
+              && mapping.bins.every(bin => target.bins?.includes(bin)))) return [];
+            return [companyTarget(company, state.regions.find(region => region.id === snapshot.request.cityId))];
+          });
+          if (additions.length) {
+            child.result = { ...previous, targets: [...targets, ...additions], access: undefined };
+            child.status = 'queued'; child.stage = null; child.progress = 0;
+            child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
+            continue;
+          }
+        }
+        if (child.status !== 'needs_configuration') continue;
         // A source that never had a company query must resume when another source establishes its BIN.
         // Configured queries (including missing credentials) keep their own result and are not retried here.
         if (!source?.enabled || !source.discoveryEnabled || source.config.collectionScope !== 'company' ||
