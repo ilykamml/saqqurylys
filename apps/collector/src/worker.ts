@@ -393,20 +393,31 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const document:FetchedDocument={body:bytes,url:retainedCapture?.origin.sourceUrl??material.url??'',requestedUrl:retainedCapture?.origin.requestedUrl??material.url??'',
       contentType:retainedCapture?.origin.contentType??String(job.payload.contentType??state.sourceVersions.find(version=>version.id===sourceVersionId)?.contentType??previous.contentType),fetchedAt:previous.fetchedAt,status:200,headers:retainedHeaders,
       ...(typeof filename==='string'?{filename}:{})};
-    const snapshotKey=previous.metadata?.materialInputStorageKey??job.payload.materialInputStorageKey;
+    // A shared immutable extraction may belong to another request's target.
+    // Reparsed HTML continues this job's acquisition witnesses, not that target's snapshot.
+    const requestHtml=research&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
+      &&['public-web-search','project-documents'].includes(source.adapterId);
+    const snapshotKey=requestHtml
+      ? job.payload.materialInputStorageKey??previous.metadata?.materialInputStorageKey
+      : previous.metadata?.materialInputStorageKey??job.payload.materialInputStorageKey;
     let normalized:NormalizedSourceRecord=typeof snapshotKey==='string'
       ? JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord
       : await adapter.normalize({access:{status:'available',message:'Повторное извлечение сохранённого оригинала',checkedAt:new Date().toISOString()},
         record:{externalId:String(material.metadata.sourceExternalId??material.id),url:document.url},document},context);
     if(normalized.rawHash!==previous.rawHash||normalized.sourceId!==source.id)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+    // Keep the same scope as acquisition: a separately captured corporate
+    // self-name is not a candidate project page merely because its job has a parent request.
+    if(normalized.metadata.publisherIdentificationOnly===true)target=undefined;
     if(typeof snapshotKey==='string'&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
       &&['public-web-search','project-documents'].includes(source.adapterId)){
       // Retry the parser against the immutable original, not its obsolete normalized text.
       // Keep acquisition witnesses, but never copy stale extracted facts into the new input.
+      // Developer-link witnesses include a separately acquired corporate self-name;
+      // the adapter must revalidate the anchor URL, locator and text against this DOM.
       const snapshot=normalized;
       const data=Object.fromEntries(Object.entries(snapshot.metadata).filter(([key])=>[
         'target','discoveredOn','linkLocator','linkText','linkRelation','discoveryChain','searchAttempts',
-        'publisherIdentificationOnly','projectTraversal',
+        'publisherIdentificationOnly','projectTraversal','developerLinks',
         'projectWebsiteOrigin','websiteLinkOrigin','knownTargetWebsite','materialContinuation',
       ].includes(key)));
       data.webSearch={references:Array.isArray(snapshot.metadata.searchReferences)?snapshot.metadata.searchReferences:[]};
@@ -414,7 +425,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       normalized=await adapter.normalize({
         access:{status:'available',message:'Повторная нормализация сохранённого HTML',checkedAt:new Date().toISOString()},
         record:targetRecord({externalId:snapshot.externalId,url:snapshot.url,kind:snapshot.kind,data},
-          retainedTarget.success?retainedTarget.data:target),
+          research?target:retainedTarget.success?retainedTarget.data:target),
         document,
       },{...context,extractMaterial:undefined});
       if(normalized.rawHash!==snapshot.rawHash||normalized.sourceId!==snapshot.sourceId
@@ -449,7 +460,20 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
           const root=await readJob(job.payload.researchRequestId);
           if(!root||root.cancelRequested||root.status==='cancelled')throw new Error('Исследование остановлено оператором');
         }
-        return saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target});
+        const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target,research});
+        if(research){
+          const state=await readState({materialIds:[materialId]});
+          const material=state.materials.find(item=>item.id===materialId);
+          const selected=material?.versions.find(version=>version.id===material.currentVersionId);
+          const attempted=value.metadata.pageReview as {fingerprint?:string}|undefined;
+          const retained=selected?.metadata?.pageReview as {fingerprint?:string}|undefined;
+          if(selected?.id===saved.materialVersionId&&selected.rawHash===value.rawHash
+            &&attempted?.fingerprint===retained?.fingerprint)await recordResearchMaterial(research.requestId,research.sourceJobId,{
+              materialId,sourceVersionId,projectId:value.identity?.status==='matched'&&value.identity.subject?.type==='project'?value.identity.subject.id:null,
+              changed:false,extractionChanged:saved.materialVersionId!==previous.id,analysisJobId:saved.analysisJobId,
+            });
+        }
+        return saved;
       }});
     if((await readJob(job.id))?.cancelRequested)throw new Error('Задание остановлено оператором');
     await enqueueImageCandidates({normalized,saved:{

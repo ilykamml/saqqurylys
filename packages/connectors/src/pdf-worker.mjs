@@ -29,15 +29,17 @@ try {
         const x = item.transform[4];
         const y = viewport.height - item.transform[5] - Math.abs(item.height);
         const bounds = [x, y, Math.abs(item.width), Math.abs(item.height)];
-        const newLine = previous && (Math.abs(previous.y - y) > Math.max(2, Math.abs(item.height) * 0.6) || x < previous.x - 2);
-        const separator = text && !/\s$/.test(text) ? (newLine ? "\n" : " ") : "";
+        // PDF.js emits zero-height whitespace items. Their top edge is not a new baseline.
+        const baseline = item.transform[5];
+        const newLine = previous && (Math.abs(previous.baseline - baseline) > Math.max(2, Math.abs(item.height) * 0.6) || x < previous.x - 2);
+        const separator = text ? newLine && !text.endsWith("\n") ? "\n" : !/\s$/.test(text) ? " " : "" : "";
         if (characters + text.length + separator.length + value.length > maxTextCharacters) { limited = true; break; }
         text += separator;
         const start = text.length;
         text += value;
         fragments.push({ text: value, start, end: text.length, bounds, locator: `page:${number}:text:${start}-${text.length}` });
         if (item.hasEOL && !text.endsWith("\n")) text += "\n";
-        previous = { x, y };
+        previous = { x, baseline };
       }
       const visible = text.replace(/\s/g, "");
       const damaged = (text.match(/\ufffd/g) ?? []).length;

@@ -35,7 +35,7 @@ interface ResearchSourceProgress extends NamedCompanyProgress {
   pauseSignature?: string; stalledPasses?: number;
   legacyBudgetRecoveryUsed?: boolean;
   pendingRecords: QueuedResearchRecord[]; seenRecordIds: string[]; access?: SourceAccess;
-  recordFailures?: { externalId: string; url?: string; targetIndex: number; attempts: number; access: SourceAccess }[];
+  recordFailures?: { key: string; externalId: string; url?: string; targetIndex: number; attempts: number; access: SourceAccess }[];
   nativeExactIds: string[]; nativeCandidate?: QueuedResearchRecord; nativeIncomplete: boolean; nativeConfirmationQueued: boolean;
   nativeVersions?: Record<string, { sourceVersionId: string; candidate: QueuedResearchRecord }>;
   namedLookup?: { key: string; complete: boolean; pending: QueuedResearchRecord[];
@@ -273,6 +273,11 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     && progress.targets?.length && progress.targetIndex >= progress.targets.length
     && !progress.pendingRecords.length && !progress.cursor
     && ['error', 'unavailable', 'rate_limited'].includes(progress.access?.status ?? '')) {
+    if (progress.recordFailures?.length) {
+      const failedKeys = new Set(progress.recordFailures.map(failure => failure.key));
+      progress.seenRecordIds = progress.seenRecordIds.filter(key => !failedKeys.has(key));
+      delete progress.recordFailures;
+    }
     progress.targetIndex = 0; progress.targetDone = false;
     progress.access = undefined; progress.pauseSignature = undefined; progress.stalledPasses = 0;
   }
@@ -297,7 +302,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     pending.interruptedAttempts = (pending.interruptedAttempts ?? 0) + 1;
     if (pending.interruptedAttempts < interruptedRecordPassLimit) return;
     const failure = access('error', `Запись ${pending.record.externalId} пропущена после ${pending.interruptedAttempts} прерванных проходов: ${outcome.message}`);
-    (progress.recordFailures ??= []).push({ externalId: pending.record.externalId, url: pending.record.url,
+    (progress.recordFailures ??= []).push({ key, externalId: pending.record.externalId, url: pending.record.url,
       targetIndex: progress.targetIndex, attempts: pending.interruptedAttempts, access: failure });
     progress.access = failure;
     if (source.adapterId === 'homeportal-search') progress.nativeIncomplete = true;
@@ -441,7 +446,10 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
           const { saved } = await processCollectedMaterial({ source, context, normalized, document: fetched.document, deferSemantics: true,
             persist: value => ingestSourceRecord({ normalized: value, document: fetched.document, regionId: city.id, immediateAnalysis: true }) });
           await recordSaved(saved);
-          lookupProgress.captures.push({ inputStorageKey: String(normalized.metadata.materialInputStorageKey),
+          // Registry JSON bypasses semantic reading, so it has no material retry
+          // snapshot. The bounded lookup owns its durable normalized row input.
+          const inputStorageKey = (await storage.put(Buffer.from(JSON.stringify(normalized), 'utf8'), 'private')).key;
+          lookupProgress.captures.push({ inputStorageKey,
             capture: { materialId: saved.materialId, sourceVersionId: saved.sourceVersionId, rawHash: normalized.rawHash, significantHash: normalized.significantHash } });
           lookupProgress.pending.shift();
           await setJobState(job.id, { stage: 'resolving-company-name', result: progress });

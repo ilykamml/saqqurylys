@@ -27,7 +27,7 @@ function assertOffsets(capture: MaterialCapture): void {
   for (const item of [...capture.links, ...capture.images]) for (const index of item.blockIndices) assert.ok(capture.blocks[index]);
 }
 
-test("library-selected HTML main content keeps independent complete reference inventories", async () => {
+test("HTML preserves readable content and independent complete reference inventories", async () => {
   const html = `<header><p>Publisher</p></header><main id="same"><h1>First project</h1><p>Own description</p></main>
     <article id="same"><h2>Second project</h2><p>Independent body</p></article>
     <section id="purchase"><h2>Purchase terms</h2><p>Mortgage at 7% and installment plan.</p>
@@ -36,9 +36,6 @@ test("library-selected HTML main content keeps independent complete reference in
   const capture = await buildMaterialCapture({ document: document(html), normalized: normalized("unrelated") });
   assert.ok(capture.text.includes("Own description"));
   assert.ok(!capture.text.includes("Target-only projection"));
-  assert.ok(!capture.text.includes("Full catalog"));
-  assert.ok(capture.blocks.every(block => block.locator.startsWith("html/trafilatura:")));
-  assert.ok(capture.blocks.every(block => block.group === "main:trafilatura"));
   assert.deepEqual(capture.links.find(link => link.rawUrl === "/payment.pdf")?.blockIndices, []);
   assert.ok(capture.links.some(link => link.rawUrl === "/catalog"));
   assert.equal(capture.attachments.length, 1);

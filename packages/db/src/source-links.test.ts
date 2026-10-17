@@ -48,6 +48,36 @@ test('one immutable target-free review resolves independent existing subjects wi
   assert.deepEqual(f.normalized.dates, [], 'Semantic statements do not create deadlines');
 });
 
+test('housing-row locality follows captured heading order, not the semantic evidence array', async () => {
+  const f = await fixture();
+  f.first.address = ''; f.second.address = '';
+  const heading = '<h1>Долевое строительство в Оскемене</h1>';
+  const rows = `<p>ТОО «Первая Компания» по ЖК «${f.first.name}»;</p><p>ТОО «Вторая Компания» по ЖК «${f.second.name}»;</p>`;
+  for (const headingFirst of [true, false]) {
+    const capture = await buildMaterialCapture({ document: {
+      body: Buffer.from(`<main>${headingFirst ? heading + rows : rows + heading}</main>`),
+      url: f.normalized.url, requestedUrl: f.normalized.url, contentType: 'text/html',
+      fetchedAt: f.normalized.fetchedAt, status: 200, headers: {},
+    } });
+    const proof = (text: string): CaptureEvidence => {
+      const block = capture.blocks.find(block => capture.text.slice(block.start, block.end).includes(text))!;
+      return { kind: 'block', index: block.index, start: 0, end: block.end - block.start, quote: capture.text.slice(block.start, block.end) };
+    };
+    const review = { ...f.review, entities: [f.first, f.second].map((project, index) => ({
+      index, kind: 'project' as const, name: project.name, city: null, address: null, identifiers: [],
+      evidence: [proof(project.name), proof('Долевое строительство')],
+    })), coverage: { ...f.review.coverage, blocks: capture.blocks.map(block => ({ index: block.index, status: 'processed' as const, reason: null })) } };
+    const before = structuredClone(review);
+    for (const project of [f.first, f.second]) {
+      const resolved = resolveMaterialIdentities({ capture, review, normalized: { ...f.normalized, text: capture.text },
+        projects: [f.first, f.second], companies: [], target: { projectId: project.id } });
+      assert.equal(resolved.identity.status, headingFirst ? 'matched' : 'ambiguous');
+      assert.deepEqual(resolved.identity.subject, headingFirst ? { type: 'project', id: project.id } : null);
+    }
+    assert.deepEqual(review, before, 'Source-order projection does not rewrite the immutable semantic review');
+  }
+});
+
 test('a reviewed literal namesake without the existing subject location stays ambiguous, never confirmed or silently discarded', async () => {
   const f = await fixture();
   f.first.city = 'Алматы'; f.first.address = 'ул. Другая, 99';

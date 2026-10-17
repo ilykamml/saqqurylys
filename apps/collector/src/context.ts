@@ -2,6 +2,7 @@ import { createPlaywrightBrowserBridge, DEFAULT_HTTP_LIMITS, documentByteLimit, 
 import { GOOGLE_SEARCH_PAGE_HOSTS } from '../../../packages/connectors/src/adapters/google-search.js';
 import type { ConnectorContext, DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import type { MaterialCapture, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
+import { reviewedMaterialKind } from '../../../packages/connectors/src/page-review.js';
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
 import { canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
 import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
@@ -154,6 +155,7 @@ export async function processCollectedMaterial<T>(input: {
   const resolved = resolveMaterialIdentities({ capture, review, normalized, target, ...candidates });
   normalized.identity = resolved.identity;
   normalized.identityChecks = resolved.checks;
+  normalized.kind = reviewedMaterialKind(review, normalized.kind);
   projectMaterialDates(normalized, capture, review);
   projectMaterialImages(normalized, capture, review, target);
   normalized.metadata.pageReview = await archiveMaterialReview(capture, review);

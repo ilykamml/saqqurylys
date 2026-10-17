@@ -10,7 +10,8 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
   const lang = language(query.lang);
   const t = dictionary(lang);
   const selectedId = one(query.material);
-  const returnTo = href("/work/materials", lang, { material: selectedId, subject: one(query.subject) });
+  const subjectType = ["project", "company", "material"].includes(one(query.subjectType) ?? "") ? one(query.subjectType)! : "project";
+  const returnTo = href("/work/materials", lang, { material: selectedId, subject: one(query.subject), subjectType });
   const [catalogue, sources, selected] = await Promise.all([
     getAdminProjects(staff, { includeHistory: true, pageSize: 100 }),
     getSources(),
@@ -42,7 +43,7 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
           <p className="muted">court: caseNumber, companyRole, subject, instance, outcome, effective, appeal. procedure: authority, procedure, projectName, parcel, result. publication: account, externalId, messageType, firstShownAt, lastShownAt, activeObservedAt.</p>
         </details>
         <div className="form-grid">
-          <Field label={t.scope}><select name="subjectType"><option value="project">{t.project}</option><option value="company">{t.company}</option><option value="material">{t.material}</option></select></Field>
+          <Field label={t.scope}><select name="subjectType" defaultValue={subjectType}><option value="project">{t.project}</option><option value="company">{t.company}</option><option value="material">{t.material}</option></select></Field>
           <Field label={lang === "kz" ? "Субъект ID, қажет болса" : "ID субъекта, если применимо"}><input name="subjectId" list="material-projects" defaultValue={one(query.subject)} /></Field>
           <Field label={t.partIds}><input name="partIds" /></Field>
           <Field label={lang === "kz" ? "Заңды тұлға ID, қажет болса" : "ID юридического лица, если применимо"}><input name="legalEntityId" /></Field>
@@ -55,6 +56,8 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
     <Panel title={t.linkMaterial}>
       <form method="get" className="inline-controls">
         <input type="hidden" name="lang" value={lang} />
+        <input type="hidden" name="subject" value={one(query.subject) ?? ""} />
+        <input type="hidden" name="subjectType" value={subjectType} />
         <Field label={t.materialId}><input name="material" defaultValue={selectedId} required /></Field>
         <button>{t.details}</button>
       </form>
@@ -66,7 +69,7 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
         <div className="form-grid">
           <Field label={t.materialId}><input name="materialId" required defaultValue={selectedId} /></Field>
           <Field label={lang === "kz" ? "Ауыстырылатын байланыс ID, қажет болса" : "ID исправляемой связи, если применимо"}><input name="replaceLinkId" /></Field>
-          <Field label={t.scope}><select name="subjectType"><option value="project">{t.project}</option><option value="company">{t.company}</option><option value="material">{t.material}</option></select></Field>
+          <Field label={t.scope}><select name="subjectType" defaultValue={subjectType}><option value="project">{t.project}</option><option value="company">{t.company}</option><option value="material">{t.material}</option></select></Field>
           <Field label={lang === "kz" ? "Субъект ID" : "ID субъекта"}><input name="subjectId" required list="material-projects" defaultValue={one(query.subject)} /></Field>
           <Field label={t.partIds}><input name="partIds" /></Field>
           <Field label={lang === "kz" ? "Заңды тұлға ID, қажет болса" : "ID юридического лица, если применимо"}><input name="legalEntityId" /></Field>

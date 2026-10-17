@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type pg from 'pg';
 import { z } from 'zod';
 import type { NormalizedSourceRecord, Provenance, SourceIdentityMatch, SourceTarget } from '../../connectors/src/types.js';
 import type { CaptureEvidence, MaterialCapture, PageReviewResult } from '../../connectors/src/page-review.js';
@@ -133,14 +134,14 @@ export function materialEvidence(capture: MaterialCapture, evidence: CaptureEvid
 
 /** Read only existing exact-name/BIN/native-ID candidates; extraction never creates catalogue cards. */
 export async function loadMaterialIdentityCandidates(capture: MaterialCapture, review: PageReviewResult,
-  normalized: NormalizedSourceRecord, target?: SourceTarget): Promise<{ projects: Project[]; companies: Company[] }> {
+  normalized: NormalizedSourceRecord, target?: SourceTarget, client: Pick<pg.PoolClient, 'query'> = getPool()): Promise<{ projects: Project[]; companies: Company[] }> {
   const projectNames = [...new Set(review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind)).map(entity => identityName(entity.name)).filter(Boolean))];
   const companyNames = [...new Set(review.entities.filter(entity => ['company', 'legal_entity'].includes(entity.kind))
     .map(entity => legalNameKey(entity.name).replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]+/gu, '')).filter(Boolean))];
   const bins = [...new Set(review.entities.flatMap(entity => entity.identifiers.filter(identifier => /^(?:bin|бин)$/iu.test(identifier.kind)
     && /^\d{12}$/u.test(identifier.value) && identifier.evidence.some(evidence => materialEvidence(capture, evidence)?.quote?.includes(identifier.value))).map(identifier => identifier.value)))];
   const native = ['krisha-projects', 'homeportal-search', 'homeportal-detail'].includes(normalized.sourceId);
-  const projects = await getPool().query<{ payload: Project }>(`SELECT p.payload FROM projects p
+  const projects = await client.query<{ payload: Project }>(`SELECT p.payload FROM projects p
     WHERE p.dataset='production' AND p.redirected_to IS NULL
       AND (p.id=$1 OR p.id NOT LIKE 'project-research-%' OR p.identity_status='confirmed' AND cardinality(p.source_urls)>0)
       AND (p.id=$1 OR
@@ -149,7 +150,7 @@ export async function loadMaterialIdentityCandidates(capture: MaterialCapture, r
       EXISTS(SELECT 1 FROM source_records r WHERE r.dataset=p.dataset AND r.project_id=p.id AND r.source_id=$3 AND r.external_id=$4))`,
   [target?.projectId ?? null, projectNames, native ? normalized.sourceId : null, native ? normalized.externalId : null]);
   const legalPrefix = '^(ТОО|НАО|АО|АҚ|ЖШС|LLP|LLC|JSC|товарищество с ограниченной ответственностью|акционерное общество|жауапкершілігі шектеулі серіктестігі|жауапкершілігі шектеулі серіктестік)[[:space:]«"]+';
-  const companies = await getPool().query<{ payload: Company }>(`SELECT c.payload FROM companies c
+  const companies = await client.query<{ payload: Company }>(`SELECT c.payload FROM companies c
     WHERE c.dataset='production' AND (c.id=$1 OR c.id=ANY($2::text[]) OR
       lower(regexp_replace(replace(regexp_replace(c.name,'${legalPrefix}','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($3::text[]) OR
       EXISTS(SELECT 1 FROM unnest(c.former_names) alias WHERE lower(regexp_replace(replace(regexp_replace(alias,'${legalPrefix}','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($3::text[])) OR
@@ -187,7 +188,6 @@ export function resolveMaterialIdentities(input: {
       ...review.statements.filter(statement => statement.subjectEntityIndices.includes(entity.index) || statement.objectEntityIndices.includes(entity.index)).flatMap(statement => statement.evidence)]
       .filter(evidenceAllowed);
     const blocks = [...new Set(evidence.filter(evidence => evidence.kind === 'block').map(evidence => evidence.index))];
-    const literal = evidence.map(evidence => evidence.quote).join('\n');
     if (entity.kind === 'company' || entity.kind === 'legal_entity') {
       const entityBins = entity.identifiers.filter(identifier => /^(?:bin|бин)$/iu.test(identifier.kind) && /^\d{12}$/u.test(identifier.value)
         && identifier.evidence.some(proof => evidenceAllowed(proof) && proof.quote.includes(identifier.value))).map(identifier => identifier.value);
@@ -202,6 +202,12 @@ export function resolveMaterialIdentities(input: {
       }
       continue;
     }
+    // Evidence arrays select source occurrences; their model-supplied order cannot
+    // move a locality heading below its housing rows (or above later prose).
+    const literal = evidence.map(proof => ({
+      quote: proof.quote,
+      position: proof.kind === 'block' ? capture.blocks.find(block => block.index === proof.index)!.start + proof.start : Number.POSITIVE_INFINITY,
+    })).sort((left, right) => left.position - right.position).map(proof => proof.quote).join('\n');
     for (const project of input.projects.filter(project => !project.redirectedTo &&
       [project.name, ...project.formerNames].some(name => identityName(name) === identityName(entity.name)))) {
       const localTarget: SourceTarget = { projectId: project.id, projectName: project.name,
@@ -241,4 +247,20 @@ export function resolveMaterialIdentities(input: {
   if (key && !checks[key]) checks[key] = fallback;
   const identity = key ? checks[key]! : Object.values(checks).length === 1 ? Object.values(checks)[0]! : { ...fallback, status: 'ambiguous' as const };
   return { identity, checks };
+}
+
+export interface MaterialIdentityInput {
+  capture: MaterialCapture; review: PageReviewResult; normalized: NormalizedSourceRecord; target?: SourceTarget;
+}
+
+/** Recheck current bindings as candidates, never retain their old verdicts without source evidence. */
+export function revalidateMaterialIdentity(state: StoreState, material: Material | undefined,
+  input: MaterialIdentityInput): void {
+  const boundProjects = new Set(material?.links.filter(link => link.confirmed && link.subject.type === 'project').map(link => link.subject.id));
+  const projects = state.projects.filter(project => !project.id.startsWith('project-research-')
+    || project.id === input.target?.projectId || project.identityStatus === 'confirmed' && project.sourceUrls.length > 0
+    || boundProjects.has(project.id));
+  const resolved = resolveMaterialIdentities({ ...input, projects, companies: state.companies });
+  input.normalized.identity = resolved.identity;
+  input.normalized.identityChecks = resolved.checks;
 }

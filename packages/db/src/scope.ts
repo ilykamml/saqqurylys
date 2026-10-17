@@ -6,7 +6,7 @@ import { loadCollectionSubject, loadSchedulerTargets } from './scheduler-targets
 import { projectStateReports } from './report-projection.js';
 import { namedCompanyClaims } from './named-company-resolution.js';
 import { canonicalUrl } from '../../connectors/src/hash.js';
-import { sourceIdentityChecksSchema } from './source-links.js';
+import { loadMaterialIdentityCandidates, sourceIdentityChecksSchema, type MaterialIdentityInput } from './source-links.js';
 
 export interface StateScope {
   collectionSubject?: Subject;
@@ -25,6 +25,7 @@ export interface StateScope {
   bins?: string[];
   record?: { sourceId:string;externalId?:string;recordId?:string;projectId?:string|null;materialId?:string|null };
   namedCompanyProofs?: boolean;
+  materialIdentity?: MaterialIdentityInput;
   runId?:string;
   runKey?:string;
   pendingJobs?:boolean;
@@ -92,6 +93,14 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
         }
       }
     }
+  }
+  if(scope.materialIdentity){
+    // Candidate discovery follows the source lock, then joins the normal ordered entity locks.
+    // Never freeze a second pre-transaction snapshot of the catalogue.
+    const input=scope.materialIdentity;
+    const candidates=await loadMaterialIdentityCandidates(input.capture,input.review,input.normalized,input.target,client);
+    for(const project of candidates.projects)projectIds.add(project.id);
+    for(const company of candidates.companies)companyIds.add(company.id);
   }
   const rootCompanyIds=scope.expandSubjects?subjects.filter(subject=>subject.type==='company').map(subject=>subject.id):[];
   if(scope.analysisDependents){

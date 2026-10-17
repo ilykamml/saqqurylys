@@ -508,7 +508,8 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
     material.metadata.researchRequestIds = [...new Set([...(Array.isArray(material.metadata.researchRequestIds) ? material.metadata.researchRequestIds.filter((id): id is string => typeof id === 'string') : []), requestId])];
     // Keep deferred extraction in the request's cancellation/reconciliation lineage.
     for (const extraction of state.jobs.filter(job => job.kind === 'extract' && job.subject?.type === 'material'
-      && job.subject.id === material.id && job.inputVersionIds.includes(saved.sourceVersionId))) {
+      && job.subject.id === material.id && job.inputVersionIds.includes(saved.sourceVersionId)
+      && (job.payload.researchRequestId == null || job.payload.researchRequestId === requestId && job.payload.researchSourceJobId === sourceJobId))) {
       extraction.payload.researchRequestId = requestId;
       extraction.payload.researchSourceJobId = sourceJobId;
     }

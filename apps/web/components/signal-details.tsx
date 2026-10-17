@@ -1,21 +1,21 @@
 import type { Material, Signal, SignalVersion } from "@saq/domain";
 import { Badge, EvidenceList, Metadata, Panel, type EvidenceView } from "@saq/ui";
 import { date, dictionary, href, label, type Language } from "../lib/i18n";
+import { evidenceViews } from "../lib/present";
 
 export function SignalDetails({ signal, version, materials, lang }: { signal: Signal; version: SignalVersion; materials: Material[]; lang: Language }) {
   const t = dictionary(lang);
   const decisions = signal.decisions.filter(decision => decision.signalVersionId === version.id);
   const latestDecision = decisions.at(-1);
   const status = latestDecision ? latestDecision.action === "confirm" ? "confirmed" : "returned" : "new";
-  const evidence: EvidenceView[] = version.evidence.filter(fragment => fragment.public).map(fragment => {
+  const evidence: EvidenceView[] = version.evidence.filter(fragment => fragment.public).flatMap(fragment => {
     const material = materials.find(item => item.id === fragment.materialId);
-    const materialVersion = material?.versions.find(item => item.sourceVersionId === fragment.sourceVersionId);
-    return {
-      id: fragment.id, quote: fragment.text, title: material?.title ?? fragment.materialId,
-      locator: `${fragment.page ? `${t.page} ${fragment.page}, ` : ""}${fragment.locator}`,
-      version: `${fragment.sourceVersionId} — ${fragment.extractionVersion}`,
-      href: `${href(`/materials/${encodeURIComponent(fragment.materialId)}`, lang, { version: materialVersion?.id ?? fragment.sourceVersionId })}#fragment-${encodeURIComponent(fragment.id)}`,
-    };
+    const materialVersion = material?.versions.find(item => item.sourceVersionId === fragment.sourceVersionId
+      && item.extractionVersion === fragment.extractionVersion
+      && item.fragments.some(stored => stored.id === fragment.id && stored.public && stored.text === fragment.text));
+    if (!material || !materialVersion) return [];
+    return evidenceViews([{ ...material, versions: [materialVersion] }], lang, version.reportVersionId ?? undefined)
+      .filter(item => item.id === fragment.id);
   });
   return <>
     <h1>{t.signalTitle}: {signal.projectName}</h1>

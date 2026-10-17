@@ -23,6 +23,18 @@ export function SourceReader({ fragments, fullText, terms, metadata, reportHref,
   const previousPage = useRef(page);
   const selected = fragments.find(fragment => fragment.id === selectedId);
   const visible = fragments.filter(fragment => fragment.page === page);
+  const pageText = page === null ? fullText : fullText?.split("\n\f\n")[page - 1];
+  let previousEnd: number | null = null;
+  const passages = visible.map(fragment => {
+    const offsets = /^page:\d+:text:(\d+)-(\d+)$/u.exec(fragment.locator);
+    const start = offsets ? Number(offsets[1]) : null;
+    const end = offsets ? Number(offsets[2]) : null;
+    const exact = start !== null && end !== null && pageText?.slice(start, end) === fragment.text;
+    const gap = exact && previousEnd !== null && start! >= previousEnd ? pageText!.slice(previousEnd, start!) : null;
+    const separator = previousEnd === null && exact && start === 0 ? "" : gap !== null && /^\s*$/u.test(gap) ? gap : "\n\n";
+    previousEnd = exact ? end : null;
+    return { fragment, separator };
+  });
   const selectedTerms = terms.filter(term => !selectedId || term.evidenceIds.includes(selectedId));
   const pageIndex = groups.indexOf(page);
 
@@ -74,13 +86,13 @@ export function SourceReader({ fragments, fullText, terms, metadata, reportHref,
           const match = fragments.find(fragment => fragment.text.toLocaleLowerCase("ru").includes(query.toLocaleLowerCase("ru")));
           if (match) { setPage(match.page); setSelectedId(match.id); }
         }}><label className="field"><span>{lang === "kz" ? "Құжаттағы сөз" : "Найти в тексте"}</span><input value={query} onChange={event => setQuery(event.target.value)} type="search" /></label><button type="submit" className="text-button">{t.search}</button></form>}
-        <div className="document-paper-scroll"><div ref={paper} className="document-paper" style={{ fontSize: `${18 * zoom / 100}px` }}>{visible.length ? visible.map(fragment => <article className={`fragment ${selectedId === fragment.id ? "selected-fragment" : ""}`} id={`fragment-${fragment.id}`} key={fragment.id}><blockquote>{highlighted(fragment.text)}</blockquote><a href={`#fragment-${encodeURIComponent(fragment.id)}`} onClick={() => setSelectedId(fragment.id)}>{fragment.locator}</a></article>) : fullText ? <div className="text-content">{highlighted(fullText)}</div> : <p>{t.noText}</p>}</div></div>
+        <div className="document-paper-scroll"><div ref={paper} className="document-paper" style={{ fontSize: `${18 * zoom / 100}px` }}>{visible.length ? <div className="text-content">{passages.map(({ fragment, separator }) => <span key={fragment.id}>{separator}<a id={`fragment-${fragment.id}`} href={`#fragment-${encodeURIComponent(fragment.id)}`} onClick={() => setSelectedId(fragment.id)} aria-label={`${fragment.page === null ? t.text : `${t.page} ${fragment.page}`} — ${lang === "kz" ? "үзіндіні таңдау" : "выбрать фрагмент"}`} style={{ color: "inherit", textDecoration: "none", background: selectedId === fragment.id ? "#f0e0e5" : undefined }}>{highlighted(fragment.text)}</a></span>)}</div> : fullText ? <div className="text-content">{highlighted(fullText)}</div> : <p>{t.noText}</p>}</div></div>
       </div>
     </div>
     <aside className="source-aside"><div className="detail-nav"><button className="text-button" aria-pressed={tab === "analysis"} onClick={() => setTab("analysis")}>{lang === "kz" ? "Талдау" : "Разбор"}</button><button className="text-button" aria-pressed={tab === "metadata"} onClick={() => setTab("metadata")}>{lang === "kz" ? "Деректемелер" : "Реквизиты"}</button></div>
-      {tab === "analysis" ? <>{selected && <p className="eyebrow brand-color">{selected.locator}</p>}{selectedTerms.length ? selectedTerms.map((term, index) => <section key={index}><h2>{term.label}</h2><p>{term.value}</p><div className="actions">{term.evidenceIds.map(id => {
+      {tab === "analysis" ? <>{selected && <p className="eyebrow brand-color">{selected.page === null ? t.text : `${t.page} ${selected.page}`}</p>}{selectedTerms.length ? selectedTerms.map((term, index) => <section key={index}><h2>{term.label}</h2><p>{term.value}</p><div className="actions">{term.evidenceIds.map(id => {
         const fragment = fragments.find(item => item.id === id);
-        return fragment ? <a key={id} href={`#fragment-${encodeURIComponent(id)}`} onClick={() => { setPage(fragment.page); setSelectedId(id); }}>{fragment.locator} →</a> : null;
+        return fragment ? <a key={id} href={`#fragment-${encodeURIComponent(id)}`} onClick={() => { setPage(fragment.page); setSelectedId(id); }}>{fragment.page === null ? t.text : `${t.page} ${fragment.page}`} →</a> : null;
       })}</div></section>) : <p className="muted">{t.notEstablished}</p>}{reportHref && <p><Link href={reportHref}>{lang === "kz" ? "Есептегі қорытындыға" : "К выводу в отчёте"} →</Link></p>}<Metadata rows={metadata.slice(0, 3)} /></> : <Metadata rows={metadata} />}
     </aside>
   </div>;

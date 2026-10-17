@@ -1,3 +1,5 @@
+import type { MaterialKind } from './types.js';
+
 /** Exact, target-independent inventory of one acquired source; original bytes stay private. */
 export interface MaterialCapture {
   captureHash: string;
@@ -107,4 +109,20 @@ export interface PageReviewResult extends PageReviewSemanticResult {
   parsedAt: string;
   usage: { inputTokens: number; outputTokens: number; costUsd: number; durationMs: number; toolCalls: number; accounting: 'provider' | 'upper_bound' };
   instructionFingerprint: string;
+}
+
+const reviewedKinds: Readonly<Record<string, MaterialKind>> = {
+  advertisement: 'advertisement', advertising: 'advertisement', ad: 'advertisement',
+  news: 'news', article: 'news', news_article: 'news', social_media_post: 'news',
+  social_media_profile: 'news', social_post: 'news', social_profile: 'news',
+  document: 'document', public_hearing_protocol: 'document', visual_document: 'document',
+  official_notice: 'official_notice', public_notice: 'official_notice',
+  court_act: 'court_act', telegram_post: 'telegram_post',
+};
+
+/** Project a validated capture review, never the connector's operator/source category. */
+export function reviewedMaterialKind(review: PageReviewResult, fallback: MaterialKind): MaterialKind {
+  if (review.status === 'unavailable' || !review.modelObserved) return fallback;
+  const kind = review.material.kind.trim().toLowerCase().replace(/[\s-]+/gu, '_');
+  return Object.hasOwn(reviewedKinds, kind) ? reviewedKinds[kind]! : fallback;
 }

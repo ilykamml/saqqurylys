@@ -14,7 +14,7 @@ import { recordOfferFactsInState } from './offer-facts.js';
 import { refreshProjectRisk } from './analysis-repository.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { prepareSourcePublication, quotationPublicationSize } from './publication.js';
-import { applySourceIdentity, sourceIdentityChecksSchema } from './source-links.js';
+import { applySourceIdentity, revalidateMaterialIdentity, sourceIdentityChecksSchema } from './source-links.js';
 import { storeSourceReading, withSourceReadingVersion } from './analysis-input.js';
 import { legalNameKey, selectNamedRegistration } from '../../connectors/src/legal-identity.js';
 import { canonicalJson, canonicalUrl } from '../../connectors/src/hash.js';
@@ -60,8 +60,12 @@ function materialReviewPointer(capture: MaterialCapture, review: PageReviewResul
     retryable: !canReusePageReview(review) || capture.completeness.missingPages.length > 0 || capture.completeness.text === 'unavailable' };
 }
 
+export interface ArchivedMaterialReview {
+  capture: MaterialCapture; review: PageReviewResult; pointer: StoredMaterialReview;
+}
+
 /** Validated private archive reader; callers still bind rawHash/captureHash to their selected immutable version. */
-export async function readArchivedMaterialReview(value: unknown): Promise<{ capture: MaterialCapture; review: PageReviewResult; pointer: StoredMaterialReview }> {
+export async function readArchivedMaterialReview(value: unknown): Promise<ArchivedMaterialReview> {
   const pointer = z.object({ storageKey: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/u),
     fingerprint: z.string(), captureHash: z.string(), rawHash: z.string() }).passthrough().parse(value);
   if (pointer.storageKey !== `private/${pointer.sha256.slice(0, 2)}/${pointer.sha256}`) throw new Error('MATERIAL_REVIEW_PRIVATE_KEY_MISMATCH');
@@ -98,7 +102,7 @@ export async function findReusableMaterialReview(normalized: NormalizedSourceRec
   return undefined;
 }
 
-async function verifyMaterialReview(normalized: NormalizedSourceRecord): Promise<StoredMaterialReview | undefined> {
+async function verifyMaterialReview(normalized: NormalizedSourceRecord): Promise<ArchivedMaterialReview | undefined> {
   const parsed = z.object({ storageKey: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/u), fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
     captureHash: z.string(), rawHash: z.string() }).passthrough().safeParse(normalized.metadata.pageReview);
   if (!parsed.success) {
@@ -108,10 +112,10 @@ async function verifyMaterialReview(normalized: NormalizedSourceRecord): Promise
   }
   const pointer = parsed.data;
   if (pointer.storageKey !== `private/${pointer.sha256.slice(0, 2)}/${pointer.sha256}` || pointer.rawHash !== normalized.rawHash) throw new Error('MATERIAL_REVIEW_CAPTURE_MISMATCH');
-  const { pointer: checked } = await readArchivedMaterialReview(pointer);
-  if (checked.rawHash !== normalized.rawHash) throw new Error('MATERIAL_REVIEW_POINTER_MISMATCH');
-  normalized.metadata.pageReview = checked;
-  return checked;
+  const archived = await readArchivedMaterialReview(pointer);
+  if (archived.pointer.rawHash !== normalized.rawHash) throw new Error('MATERIAL_REVIEW_POINTER_MISMATCH');
+  normalized.metadata.pageReview = archived.pointer;
+  return archived;
 }
 
 function materialReviewVersion(version: string, review: StoredMaterialReview | undefined): string {
@@ -371,10 +375,69 @@ function invalidateUnsupportedNamedLinks(state: StoreState, refreshed: { materia
   return [...affected.values()].flatMap(subject=>subject.type==='project'?[subject.id]:[]);
 }
 
+function applySourceProjectFacts(state: StoreState, project: Project, material: Material, normalized: NormalizedSourceRecord,
+  sourceVersionId: string, evidence: Evidence[], acquired: boolean): void {
+      const reported = normalized.metadata.sourceReported;
+      if (normalized.project && ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId)
+        && reported && typeof reported === 'object' && 'cadastralNumber' in reported) {
+        const cadastral = typeof reported.cadastralNumber === 'string' ? reported.cadastralNumber.replace(/[-:\s]/g, '') : '';
+        project.cadastralNumbers = /^\d{12}$/.test(cadastral)
+          ? [`${cadastral.slice(0, 2)}-${cadastral.slice(2, 5)}-${cadastral.slice(5, 8)}-${cadastral.slice(8)}`] : [];
+      }
+      if(normalized.project){
+        const aggregator=normalized.sourceId==='krisha-projects';
+        const sourceName=normalized.project.name.trim();
+        const sameName=projectSearchName(sourceName).normalize('NFKC').toLocaleLowerCase('ru')
+          ===projectSearchName(project.name).normalize('NFKC').toLocaleLowerCase('ru');
+        const localMatch=matchSourceTarget(normalized.text,{projectId:project.id,projectName:sourceName,city:project.city},normalized.url);
+        // Enrich spelling from an acquired, matched local card; this is not identity confirmation.
+        // Aggregators may improve user casing, but cannot rename a different complex or add a phase.
+        const sourcedName=['homeportal-search','homeportal-detail','krisha-projects'].includes(normalized.sourceId)
+          && sameName && localMatch.status==='matched' && acquired
+          && (!aggregator || project.name===project.name.toLocaleLowerCase('ru'))
+          && (!normalized.identity || normalized.identity.status==='matched' && normalized.identity.subject?.type==='project' && normalized.identity.subject.id===project.id);
+        if(sourcedName&&project.name!==sourceName){
+          project.formerNames=[...new Set([...project.formerNames,project.name])];project.name=sourceName;
+          material.metadata.canonicalProjectName={name:sourceName,projectId:project.id,sourceVersionId,rawHash:normalized.rawHash,
+            sourceUrl:normalized.url,provenance:normalized.provenance};
+        }
+        if(normalized.project.address&&(!aggregator||!project.address.trim()))project.address=normalized.project.address;
+        // Catalog claims remain source facts; only the native official project record changes its stage.
+        if(['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;
+      }
+      if(material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id)){
+        if(!project.materialIds.includes(material.id))project.materialIds.push(material.id);
+      }else project.materialIds=project.materialIds.filter(id=>id!==material.id);
+      const scopedParticipants=scopedNamedParticipants(normalized,project.id);
+      // Generic and DOM parsers may report the same mentioned BIN with different locators.
+      // Only the validated target-local assertion owns this newly supported path.
+      for(const person of [...normalized.participants.filter(person=>person.role!=='mentioned'),
+        ...scopedParticipants.filter(person=>person.role==='mentioned')]){
+        if(!person.bin||!/^\d{12}$/.test(person.bin)||!person.name)continue;
+        const roles=['developer','authorized_company','general_contractor','customer','brand_owner','designer_supervisor','technical_supervisor','mentioned'];
+        if(!roles.includes(person.role))continue;
+        const company=addCompanyForParticipant(state,person.bin,person.name);
+        const entity=company.legalEntities.find(e=>e.bin===person.bin)!;
+        const ownedMention=person.role==='mentioned';
+        const basis=ownedMention?`auto:named-company-bin:${material.id}; capture:${material.currentVersionId}; БИН и связь с ЖК указаны источником: ${person.provenance.locator}`
+          :`БИН и роль указаны источником: ${person.provenance.locator}`;
+        if(!project.participants.some(p=>p.confirmed&&p.legalEntityId===entity.id&&p.role===person.role
+          &&(!ownsNamedParticipation(p.basis)||ownedMention&&namedBinCapture(p.basis)?.[1]===material.id))){
+          project.participants.push({id:randomUUID(),legalEntityId:entity.id,legalEntityName:entity.name,bin:entity.bin,role:person.role as Project['participants'][number]['role'],projectId:project.id,partIds:[],validFrom:null,validTo:null,evidenceIds:evidence.filter(e=>e.text.includes(person.bin!)).map(e=>e.id),basis,confirmed:true});
+        }
+        if(person.role==='developer'&&(!project.companyId||project.companyId===company.id)){
+          project.companyId=company.id;project.companyName=company.name;delete project.namedCompanyPrimaryClaimId;
+        }
+        if(!company.projectIds.includes(project.id))company.projectIds.push(project.id);
+      }
+}
+
 export async function ingestSourceRecord(input:IngestSourceInput):Promise<IngestSourceResult>{
   if(getConfig().demoMode)throw new Error('Сбор реальных источников запрещен в DEMO_MODE. Укажите DEMO_MODE=false для производственной базы.');
   const normalized={...input.normalized,metadata:{...input.normalized.metadata}};
-  const semanticReview=await verifyMaterialReview(normalized);
+  const verifiedReview=await verifyMaterialReview(normalized);
+  const semanticReview=verifiedReview?.pointer;
+  const materialIdentity=verifiedReview?{capture:verifiedReview.capture,review:verifiedReview.review,normalized,target:input.target}:undefined;
   if(!/^[a-f0-9]{64}$/.test(normalized.rawHash)||!/^[a-f0-9]{64}$/.test(normalized.significantHash)||!/^[a-f0-9]{64}$/.test(normalized.normalizedHash))throw new Error('Адаптер должен вернуть SHA-256 исходного и значимого содержимого');
   const contentType=normalized.kind==='document'&&input.document&&isPdfDocument(input.document)?'application/pdf':input.document?.contentType||'text/plain; charset=utf-8';
   const raw=input.document?.body||(normalized.metadata.materialCaptureStatus==='unavailable'?new Uint8Array():Buffer.from(normalized.text,'utf8'));
@@ -386,7 +449,8 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const recordId=input.recordId||state.records.find(r=>r.sourceId===normalized.sourceId&&r.externalId===normalized.externalId)?.id||`record-${createHash('sha256').update(`${state.dataset}:${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,40)}`;
     let record=state.records.find(r=>r.id===recordId);
     const newRecord=!record;
-    const project=identifyProject(state,input,recordId);
+    if(materialIdentity)revalidateMaterialIdentity(state,state.materials.find(material=>material.id===(input.materialId||record?.materialId)),materialIdentity);
+    const project=identifyProject(state,{...input,normalized},recordId);
     if(project)affectedProjectIds.add(project.id);
     let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
     const priorVersionId=material?.currentVersionId;
@@ -516,59 +580,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(existingExtraction){material.currentVersionId=existingExtraction.id;material.title=existingExtraction.title;}
     material.kind=normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind];
     if(project){
-      const reported = normalized.metadata.sourceReported;
-      if (normalized.project && ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId)
-        && reported && typeof reported === 'object' && 'cadastralNumber' in reported) {
-        const cadastral = typeof reported.cadastralNumber === 'string' ? reported.cadastralNumber.replace(/[-:\s]/g, '') : '';
-        project.cadastralNumbers = /^\d{12}$/.test(cadastral)
-          ? [`${cadastral.slice(0, 2)}-${cadastral.slice(2, 5)}-${cadastral.slice(5, 8)}-${cadastral.slice(8)}`] : [];
-      }
-      if(normalized.project){
-        const aggregator=normalized.sourceId==='krisha-projects';
-        const sourceName=normalized.project.name.trim();
-        const sameName=projectSearchName(sourceName).normalize('NFKC').toLocaleLowerCase('ru')
-          ===projectSearchName(project.name).normalize('NFKC').toLocaleLowerCase('ru');
-        const localMatch=matchSourceTarget(normalized.text,{projectId:project.id,projectName:sourceName,city:project.city},normalized.url);
-        // Enrich spelling from an acquired, matched local card; this is not identity confirmation.
-        // Aggregators may improve user casing, but cannot rename a different complex or add a phase.
-        const sourcedName=['homeportal-search','homeportal-detail','krisha-projects'].includes(normalized.sourceId)
-          && sameName && localMatch.status==='matched' && !!input.document
-          && (!aggregator || project.name===project.name.toLocaleLowerCase('ru'))
-          && (!normalized.identity || normalized.identity.status==='matched' && normalized.identity.subject?.type==='project' && normalized.identity.subject.id===project.id);
-        if(sourcedName&&project.name!==sourceName){
-          project.formerNames=[...new Set([...project.formerNames,project.name])];project.name=sourceName;
-          material.metadata.canonicalProjectName={name:sourceName,projectId:project.id,sourceVersionId,rawHash:normalized.rawHash,
-            sourceUrl:normalized.url,provenance:normalized.provenance};
-        }
-        if(normalized.project.address&&(!aggregator||!project.address.trim()))project.address=normalized.project.address;
-        // Catalog claims remain source facts; only the native official project record changes its stage.
-        if(['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;
-      }
-      if(material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id)){
-        if(!project.materialIds.includes(material.id))project.materialIds.push(material.id);
-      }else project.materialIds=project.materialIds.filter(id=>id!==material.id);
-      const scopedParticipants=scopedNamedParticipants(normalized,project.id);
-      // Generic and DOM parsers may report the same mentioned BIN with different locators.
-      // Only the validated target-local assertion owns this newly supported path.
-      for(const person of [...normalized.participants.filter(person=>person.role!=='mentioned'),
-        ...scopedParticipants.filter(person=>person.role==='mentioned')]){
-        if(!person.bin||!/^\d{12}$/.test(person.bin)||!person.name)continue;
-        const roles=['developer','authorized_company','general_contractor','customer','brand_owner','designer_supervisor','technical_supervisor','mentioned'];
-        if(!roles.includes(person.role))continue;
-        const company=addCompanyForParticipant(state,person.bin,person.name);
-        const entity=company.legalEntities.find(e=>e.bin===person.bin)!;
-        const ownedMention=person.role==='mentioned';
-        const basis=ownedMention?`auto:named-company-bin:${material.id}; capture:${material.currentVersionId}; БИН и связь с ЖК указаны источником: ${person.provenance.locator}`
-          :`БИН и роль указаны источником: ${person.provenance.locator}`;
-        if(!project.participants.some(p=>p.confirmed&&p.legalEntityId===entity.id&&p.role===person.role
-          &&(!ownsNamedParticipation(p.basis)||ownedMention&&namedBinCapture(p.basis)?.[1]===material.id))){
-          project.participants.push({id:randomUUID(),legalEntityId:entity.id,legalEntityName:entity.name,bin:entity.bin,role:person.role as Project['participants'][number]['role'],projectId:project.id,partIds:[],validFrom:null,validTo:null,evidenceIds:evidence.filter(e=>e.text.includes(person.bin!)).map(e=>e.id),basis,confirmed:true});
-        }
-        if(person.role==='developer'&&(!project.companyId||project.companyId===company.id)){
-          project.companyId=company.id;project.companyName=company.name;delete project.namedCompanyPrimaryClaimId;
-        }
-        if(!company.projectIds.includes(project.id))company.projectIds.push(project.id);
-      }
+      applySourceProjectFacts(state,project,material,normalized,sourceVersionId,evidence,!!input.document);
       for(const geo of normalized.geometries.filter(g=>g.validation==='valid')){
         const id=`geometry-${createHash('sha256').update(`${sourceVersionId}:${JSON.stringify(geo.geometry)}:${geo.kind}`).digest('hex').slice(0,40)}`;
         const previousGeometry=project.geometries.find(g=>g.id===id);
@@ -599,7 +611,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(input.research)observeNamedCompanies(state,normalized,input.target,input.research,material.id,sourceVersionId);
     for(const projectId of invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized}))affectedProjectIds.add(projectId);
     if(semanticReview?.retryable&&original&&source.config.automatedCollection===true&&allowedAi)createJobInState(state,{
-      kind:'extract',key:`material-semantic-${material.id}-${semanticReview.captureHash}-${semanticReview.contractVersion}-${semanticReview.instructionFingerprint}`,
+      kind:'extract',key:`material-semantic-${material.id}-${semanticReview.captureHash}-${semanticReview.contractVersion}-${semanticReview.instructionFingerprint}${input.research?`-${input.research.requestId}-${input.research.sourceJobId}`:''}`,
       subject:{type:'material',id:material.id},sourceId:source.id,regionId:input.regionId??null,inputVersionIds:[sourceVersionId],
       payload:{purpose:'material_semantics',materialId:material.id,sourceVersionId,recordId,storageKey:original.key,contentType,
         materialInputStorageKey:normalized.metadata.materialInputStorageKey,rawHash:normalized.rawHash,captureHash:semanticReview.captureHash,
@@ -616,7 +628,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     projectIds:Object.values(normalized.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='project'?[check.subject.id]:[]),
     companyIds:[...new Set([...(normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='company'?[normalized.identity.subject.id]:[]),
       ...Object.values(normalized.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='company'?[check.subject.id]:[])])],
-    bins:normalized.participants.flatMap(participant=>participant.bin?[participant.bin]:[]),jobIds:input.research?[input.research.requestId,input.research.sourceJobId]:[],namedCompanyProofs:true}});
+    bins:normalized.participants.flatMap(participant=>participant.bin?[participant.bin]:[]),jobIds:input.research?[input.research.requestId,input.research.sourceJobId]:[],namedCompanyProofs:true,materialIdentity}});
   for(const projectId of affectedProjectIds)await refreshProjectRisk(projectId);
   return result;
 }
@@ -849,8 +861,10 @@ function synchronizeMaterialRecordProject(state: StoreState, material: Material)
   for(const record of state.records)if(record.materialId===material.id)record.projectId=projectId;
 }
 
-export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
-  const semanticReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
+export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget;research?:IngestSourceInput['research']}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
+  const verifiedReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
+  const semanticReview=verifiedReview?.pointer;
+  const materialIdentity=verifiedReview&&input.normalized?{capture:verifiedReview.capture,review:verifiedReview.review,normalized:input.normalized,target:input.target}:undefined;
   const affectedProjectIds=new Set<string>();
   const result=await mutateState(async state=>{
     const material=state.materials.find(m=>m.id===input.materialId);if(!material)throw new Error('Материал извлечения не найден');
@@ -863,7 +877,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     if(input.normalized&&(input.normalized.rawHash!==previous.rawHash||input.normalized.sourceId!==material.sourceId))throw new Error('MATERIAL_EXTRACTION_CAPTURE_MISMATCH');
     const current=material.versions.find(version=>version.id===material.currentVersionId);
     if(semanticReview&&current?.sourceVersionId===input.sourceVersionId&&current.rawHash===semanticReview.rawHash&&current.metadata?.pageReview){
-      const attempted=await readArchivedMaterialReview(semanticReview);
+      const attempted=verifiedReview!;
       const retained=await readArchivedMaterialReview(current.metadata.pageReview);
       if(retained.capture.origin.rawHash===current.rawHash&&shouldRetainMaterialReview(retained,attempted)){
         // Keep the failed/incomparable attempt's archive and job diagnostics separate;
@@ -871,6 +885,27 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
         return {materialVersionId:current.id,analysisJobId:null};
       }
     }
+    const continueCurrent = (version: Material['versions'][number]): void => {
+      const normalized=input.normalized;
+      if(!normalized||material.currentVersionId!==version.id||version.rawHash!==normalized.rawHash)return;
+      material.kind=normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind];
+      const previousLinks=structuredClone(material.links);
+      if(materialIdentity)revalidateMaterialIdentity(state,material,materialIdentity);
+      refreshNamedPublisherIdentity(state,material,normalized);
+      applySourceIdentity(state,material,normalized,input.target);
+      synchronizeMaterialRecordProject(state,material);
+      const projectId=normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'
+        ? normalized.identity.subject.id:undefined;
+      const project=state.projects.find(project=>project.id===projectId&&!project.redirectedTo);
+      if(project)applySourceProjectFacts(state,project,material,normalized,input.sourceVersionId,version.fragments,!!version.storageKey);
+      material.metadata.pageReview=semanticReview;
+      material.metadata.materialReadingPending=normalized.metadata.materialReadingPending===true;
+      material.metadata.materialInputStorageKey=normalized.metadata.materialInputStorageKey;
+      if(input.research)observeNamedCompanies(state,normalized,input.target,input.research,material.id,input.sourceVersionId);
+      for(const id of invalidateRemovedSourceLinks(state,material,previousLinks,normalized.significantHash))affectedProjectIds.add(id);
+      for(const id of invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized}))affectedProjectIds.add(id);
+      recordOfferFactsInState(state,material);
+    };
     const extraction=input.extraction;
     const projected=previous.metadata?.publicTextOnly===true;
     const source=state.sources.find(item=>item.id===material.sourceId);
@@ -882,10 +917,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
     const existing=material.versions.find(v=>v.sourceVersionId===input.sourceVersionId&&v.extractionVersion===extractionVersion);
     if(existing){
-      if(material.currentVersionId===existing.id&&input.normalized){
-        applySourceIdentity(state,material,input.normalized,input.target);
-        synchronizeMaterialRecordProject(state,material);
-      }
+      continueCurrent(existing);
       return {materialVersionId:existing.id,analysisJobId:null};
     }
     const number=material.versions.length+1;const id=`${material.id}-v${number}`;
@@ -901,21 +933,17 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     material.versions.push({...previous,id,version:number,text:projected?previous.text:extraction.text,extractionVersion,extractionStatus:extraction.status==='unsupported'?'failed':extraction.status,fragments,createdAt:new Date().toISOString(),
       ...(input.normalized?.dates.some(date=>date.kind==='published_at')?{publishedAt:sourcedDate(input.normalized.dates,['published_at'])}:{}),
       ...(input.normalized?.dates.some(date=>date.kind==='issued_at')?{sourceCreatedAt:sourcedDate(input.normalized.dates,['issued_at'])}:{}),
-      metadata:{...previous.metadata,analysisInput:analysisInput??undefined,extractionWarnings:extraction.warnings,
+      metadata:{...previous.metadata,...input.normalized?.metadata,analysisInput:analysisInput??undefined,extractionWarnings:extraction.warnings,
       ...(semanticReview?{pageReview:semanticReview,materialReadingPending:input.normalized?.metadata.materialReadingPending===true,materialInputStorageKey:input.normalized?.metadata.materialInputStorageKey}:{})}});
     if(material.currentVersionId===previous.id)material.currentVersionId=id;
-    if(material.currentVersionId===id&&input.normalized){
-      applySourceIdentity(state,material,input.normalized,input.target);
-      synchronizeMaterialRecordProject(state,material);
-      material.metadata.pageReview=semanticReview;
-      material.metadata.materialReadingPending=input.normalized.metadata.materialReadingPending===true;
-      material.metadata.materialInputStorageKey=input.normalized.metadata.materialInputStorageKey;
-    }
-    if(material.currentVersionId===id)recordOfferFactsInState(state,material);
+    continueCurrent(material.versions.at(-1)!);
+    if(material.currentVersionId===id&&!input.normalized)recordOfferFactsInState(state,material);
     const job=allowedAi&&material.currentVersionId===id&&fragments.some(fragment=>fragment.public)?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
   },{scope:{materialIds:[input.materialId],expandSubjects:true,
     subjects:[input.normalized?.identity,...Object.values(input.normalized?.identityChecks??{})]
-      .flatMap(check=>check?.status==='matched'&&check.subject?[check.subject]:[])}});
+      .flatMap(check=>check?.status==='matched'&&check.subject?[check.subject]:[]),
+    bins:input.normalized?.participants.flatMap(participant=>participant.bin?[participant.bin]:[]),
+    jobIds:input.research?[input.research.requestId,input.research.sourceJobId]:[],namedCompanyProofs:true,materialIdentity}});
   for(const projectId of affectedProjectIds)await refreshProjectRisk(projectId);
   return result;
 }

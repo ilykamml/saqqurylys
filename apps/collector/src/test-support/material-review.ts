@@ -9,12 +9,15 @@ export function capturedSubjectReview(input: PageReviewInput, subjects: { kind: 
   Object.assign(review, { status: 'reviewed', reason: null, modelObserved: PAGE_REVIEW_MODEL });
   review.coverage = { blocks: capture.blocks.map(block => ({ index: block.index, status: 'processed', reason: null })), unprocessedLinkIndices: [], unprocessedImageIndices: [], unprocessedAttachmentIndices: [], limitations: [] };
   for (const subject of subjects) {
-    const block = capture.blocks.filter(block => capture.text.slice(block.start, block.end).toLocaleLowerCase().includes(subject.name.toLocaleLowerCase())).sort((left, right) => (right.end - right.start) - (left.end - left.start))[0];
-    if (!block) continue;
-    const quote = capture.text.slice(block.start, block.end);
-    if (subject.kind === 'project' && /эко-отел|гостиниц|автомобил/iu.test(quote)) continue;
-    const evidence: CaptureEvidence[] = [{ kind: 'block', index: block.index, start: 0, end: quote.length, quote }];
-    if (subject.kind === 'project' && !/Оскемен|Усть-Каменогорск/iu.test(quote)) {
+    const blocks = capture.blocks.filter(block => {
+      const text = capture.text.slice(block.start, block.end);
+      return text.toLocaleLowerCase().includes(subject.name.toLocaleLowerCase())
+        && !(subject.kind === 'project' && /эко-отел|гостиниц|автомобил/iu.test(text));
+    });
+    if (!blocks.length) continue;
+    const evidence: CaptureEvidence[] = blocks.map(block => ({ kind: 'block', index: block.index, start: 0,
+      end: block.end - block.start, quote: capture.text.slice(block.start, block.end) }));
+    if (subject.kind === 'project' && !evidence.some(proof => /Оскемен|Усть-Каменогорск/iu.test(proof.quote))) {
       const cityHeading = capture.blocks.find(item => item.kind === 'heading' && /Оскемен|Усть-Каменогорск/iu.test(capture.text.slice(item.start, item.end)));
       if (cityHeading) evidence.push({ kind: 'block', index: cityHeading.index, start: 0, end: cityHeading.end - cityHeading.start, quote: capture.text.slice(cityHeading.start, cityHeading.end) });
     }

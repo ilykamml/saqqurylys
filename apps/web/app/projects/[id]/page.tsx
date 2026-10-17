@@ -24,7 +24,8 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   const lang = language(query.lang); const t = dictionary(lang);
   const project = await getProject(id);
   if (!project) notFound();
-  if (project.identityStatus !== "confirmed" && !(await currentStaff())) notFound();
+  const staff = await currentStaff();
+  if (project.identityStatus !== "confirmed" && !staff) notFound();
   const reportId = one(query.report);
   if (project.redirectedTo && !reportId) redirect(href(`/projects/${encodeURIComponent(project.redirectedTo)}`, lang, { from: one(query.from), tab: one(query.tab), part: one(query.part) }));
   const selectedReport = reportId ? await getReport(reportId) : null;
@@ -111,6 +112,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
     <CollectionRefresh active={project.collectionActive === true} />
     <BackLink to={catalogueHref}>{t.catalogue}</BackLink>
     <div className="page-heading"><div><h1>{project.name}</h1><div className="page-meta"><span>{project.address || project.city}</span>{project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName} →</Link> : project.companyName && <span>{project.companyName}</span>}{project.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div>{project.identityStatus === "confirmed" && <CompareToggle id={project.id} name={project.name} lang={lang} />}</div>
+    {staff && <div className="actions"><Link className="button" href={href("/work/materials", lang, { subject: project.id, subjectType: "project" })}>{t.addMaterial}</Link></div>}
     {selectedReport && <p className="notice">{lang === "kz" ? "Тарихи нұсқа төменде таңдалған. Нысан деректері мен жоғарғы бағалау ағымдағы бетке жатады." : "Ниже выбрана историческая версия. Сведения об объекте и оценка в шапке относятся к текущей странице."}</p>}
     <div className="project-hero"><ImageGallery projectId={project.id} name={project.name} initial={gallery} lang={lang} /><aside className="project-summary-card">
       {displayStage !== "unknown" && displayStage !== "commissioned" && <Badge>{label(displayStage, lang)}</Badge>}

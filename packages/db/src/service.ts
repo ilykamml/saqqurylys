@@ -28,6 +28,8 @@ import { redactSensitiveText } from '../../analysis-contracts/src/validation.js'
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { isHomeportalRegistryMaterial } from './homeportal-registry.js';
 import { HOMEPORTAL_REGISTRY_URL } from '../../connectors/src/homeportal-registry.js';
+import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
+import { materialEvidence } from './source-links.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -342,28 +344,48 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     if (capture.origin.rawHash !== version.rawHash) throw new Error('MATERIAL_REVIEW_VERSION_MISMATCH');
     if (capture.origin.textOrigin === 'api' || isStructuredFactInput({ sourceId: material.sourceId,
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
+    if (material.kind !== 'law' && material.kind !== 'observation') {
+      const reviewedKind = reviewedMaterialKind(review, material.kind === 'telegram' ? 'telegram_post' : material.kind);
+      result.kind = reviewedKind === 'telegram_post' ? 'telegram' : reviewedKind === 'project' || reviewedKind === 'geometry' ? material.kind : reviewedKind;
+    }
     // Only the authorized reading projection may admit processed private capture blocks.
     // Original files, private metadata and report evidence retain their publication projection.
-    const publicText = (text: string) => redactSensitiveText(removeMarkdown(text), []).replace(/https?:\/\/[^\s<>]+/giu, '[ссылка]');
     const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
     const blocks = new Map(capture.blocks.map(block => [block.index, block]));
+    // Only a source-evidenced corporate BIN, explicitly identified as such, may bypass personal-ID masking.
+    const companyBins = review.entities.filter(entity => entity.kind === 'company' || entity.kind === 'legal_entity')
+      .flatMap(entity => entity.identifiers.filter(identifier => /^(?:бин|bin|бсн)$/iu.test(identifier.kind.trim())
+        && /^\d{4}[4-6]\d{7}$/u.test(identifier.value)
+        && identifier.evidence.length > 0 && identifier.evidence.every(proof => materialEvidence(capture, proof)
+          && (proof.kind !== 'block' || processed.has(proof.index)))
+        && /(?:БИН|BIN|БСН)/iu.test(identifier.evidence.map(proof => proof.quote).join(' '))
+        && identifier.evidence.some(proof => proof.quote.includes(identifier.value))).map(identifier => identifier.value));
+    const publicText = (text: string) => redactSensitiveText(removeMarkdown(text), companyBins).replace(/https?:\/\/[^\s<>]+/giu, '[ссылка]');
+    // Keep the extractor's whitespace (including page/column breaks), not a paragraph per PDF text item.
+    // Omitted non-whitespace content stays omitted; it must not leak through a selected group's gaps.
+    const blockText = (selected: typeof capture.blocks): string => selected.sort((a, b) => a.start - b.start)
+      .map((block, index, ordered) => {
+        const previous = ordered[index - 1];
+        const gap = previous ? capture.text.slice(previous.end, block.start) : '';
+        return (previous ? /^\s*$/u.test(gap) ? gap : '\n\n' : '') + capture.text.slice(block.start, block.end);
+      }).join('');
     const shown = new Set<number>();
     const groups: { label: string; text: string }[] = [];
     if (review.status !== 'unavailable') for (const group of review.contentGroups) {
       if (/(?:navigation|footer|menu|interface|cookie|login|related|recommend|comment|навигац|интерфейс|подвал|меню|рекоменд|комментар)/iu.test(group.role)) continue;
-      const text = group.blockIndices.flatMap(index => {
+      const selected = group.blockIndices.flatMap(index => {
         const block = blocks.get(index);
         if (!block || block.kind === 'structured_field' || !processed.has(index) || shown.has(index)) return [];
         const text = capture.text.slice(block.start, block.end);
         if (!internalReading && !visible.text.includes(text) && !visible.fragments.some(fragment => fragment.text.includes(text))) return [];
         shown.add(index);
         return [block];
-      }).sort((a, b) => a.start - b.start).map(block => capture.text.slice(block.start, block.end)).join('\n\n');
+      });
+      const text = blockText(selected);
       if (text) groups.push({ label: publicText(group.label), text: publicText(text) });
     }
     if (internalReading && !groups.length && version.metadata.materialReadingPending === true) {
-      const acquired = capture.blocks.filter(block => block.kind !== 'structured_field')
-        .map(block => capture.text.slice(block.start, block.end)).join('\n\n').trim();
+      const acquired = blockText(capture.blocks.filter(block => block.kind !== 'structured_field')).trim();
       if (acquired) groups.push({ label: 'Полученный текст источника', text: publicText(acquired) });
     }
     visible.metadata = { ...visible.metadata, materialReading: {
@@ -417,12 +439,7 @@ export async function compareProjects(ids: string[]): Promise<Comparison> {
   const unique=[...new Set(ids)];if(unique.length<2||unique.length>4)throw new DataError('Выберите от двух до четырех разных ЖК');
   const current=await Promise.all(unique.map(readProject));
   if(current.some(p=>!p||p.identityStatus!=='confirmed'||p.redirectedTo))throw new DataError('Один из проектов не опубликован или не найден',404);
-  const projects=current.map(entity=>{
-    const project=entity!;const snapshot=project.report.report?.body.projectSnapshot;
-    if(snapshot)return {...structuredClone(snapshot),report:project.report};
-    return {...project,parts:[],participants:[],deadlines:[],bases:[],geometries:[],materialIds:[],timeline:[],risk:null,score:null,zone:null,unknownCount:6,dataAvailability:'missing' as const,highlights:['Опубликованного отчета с зафиксированными данными пока нет.']};
-  });
-  return {projects:projects.map(publicProject),generatedAt:new Date().toISOString(),mode:getConfig().demoMode?'demo':'production'};
+  return {projects:current.map(project=>publicProject(project!)),generatedAt:new Date().toISOString(),mode:getConfig().demoMode?'demo':'production'};
 }
 export async function getRegions() { return readReferenceRows('regions'); }
 export async function getSources() { return readReferenceRows('sources'); }

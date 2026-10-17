@@ -5,7 +5,7 @@ import { documentByteLimit, isPdfDocument } from "./documents.js";
 import type { DocumentExtraction, ExtractDocumentInput, ExtractedPage, TextFragment } from "./types.js";
 import { readableHtml } from "./readable-html.js";
 
-export const EXTRACTION_VERSION = "deterministic-document-1";
+export const EXTRACTION_VERSION = "deterministic-document-2";
 
 export function detectLanguage(text: string): DocumentExtraction["language"] {
   const kazakh = (text.match(/[әғқңөұүһіӘҒҚҢӨҰҮҺІ]/g) ?? []).length;
