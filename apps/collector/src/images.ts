@@ -164,7 +164,8 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       throw new Error('MIME и сигнатура изображения не совпадают либо превышен лимит размера');
     }
     await setJobState(job.id,{ stage: 'image_deduplication', progress: 20 });
-    const canonical = await saveCanonicalImage({ bytes, mediaType: mime as typeof imageTypes[number], originIds: origins.map(item => item.id), anonymous: !authenticated },signal);
+    const canonical = await saveCanonicalImage({ bytes, mediaType: mime as typeof imageTypes[number], originIds: origins.map(item => item.id), anonymous: !authenticated,
+      deduplication: adContext && !authenticated ? 'exact-sha256' : undefined },signal);
     const permittedOrigins = origins.filter(item => item.aiUsePermitted);
     if (!permittedOrigins.length || !mayUseMaterialInAi(context.source,context.metadata ?? {})) {
       const message = 'Использование изображения в ИИ не разрешено настройками источника';

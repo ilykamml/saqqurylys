@@ -235,7 +235,9 @@ test("Google advertiser discovery activates visible native suggestions and obtai
   const origin = "https://adstransparency.google.com";
   agent.get(origin).intercept({ path: "/?region=KZ" }).reply(200, `<!doctype html><body>
     <button>Kazakhstan</button>
-    <input placeholder="Находите просмотренную рекламу по имени рекламодателя или сайту" oninput="document.querySelector('[role=listbox]').hidden=false">
+    <!-- Native search control observed on 2026-10-17 in /tmp/saq-google-native-dom-initial.html: aria-labelledby, no placeholder. -->
+    <span id="advertiser-search-label">Находите просмотренную рекламу по имени рекламодателя или сайту</span>
+    <input aria-labelledby="advertiser-search-label" oninput="document.querySelector('[role=listbox]').hidden=false">
     <div role="listbox" hidden>
       <button role="option" onclick="location.href='/advertiser/AR987654?region=KZ'">Компания Сынақ — Казахстан</button>
       <button role="option" onclick="location.href='/advertiser/AR111111?region=KZ'">Другая компания Сынақ</button>

@@ -52,6 +52,10 @@ else:
     if transform == 'mirror': im = ImageOps.mirror(im)
     elif transform == 'crop': im = im.crop((120,90,880,650)).resize((960,720))
     elif transform == 'colour': im = ImageEnhance.Brightness(ImageEnhance.Color(im).enhance(0.45)).enhance(1.12)
+    elif transform in ('ad-first','ad-second'):
+        d = ImageDraw.Draw(im)
+        d.rectangle((20,650,600,700),fill=(245,245,245))
+        d.text((30,660),'PUBLIC OFFER ALPHA 12 MONTHS' if transform == 'ad-first' else 'PUBLIC OFFER BETA 24 MONTHS',fill=(10,20,30))
     else: raise ValueError('unknown fixture transformation')
     output = io.BytesIO()
     im.save(output,format='JPEG',quality=72)
@@ -599,9 +603,9 @@ test('image lifecycle preserves origins, verifies transformations before another
           for (const region of state.regions) if (region.id === 'oskemen' || region.id === 'east-kazakhstan') region.publicEnabled = true;
         },{ forceDatabase: true });
         const imageUrl = (id: string) => `https://scontent.example.fbcdn.net/v/t39.35426-6/${id}_456_789_n.jpg?oh=synthetic`;
-        const capture = async (id: string,nonce: string,legacy = false) => {
+        const capture = async (id: string,nonce: string,legacy = false,textSuffix = '') => {
           const url = `https://www.facebook.com/ads/library/?id=${id}&country=KZ`;
-          const text = `${nativeProject.project!.name}, Оскемен. Synthetic public advertisement.`;
+          const text = `${nativeProject.project!.name}, Оскемен. Synthetic public advertisement.${textSuffix}`;
           const html = `<html><body><div data-saq-advertisement-id="${id}" data-capture="${nonce}">Library ID: ${id}<div data-testid="ad-library-dynamic-content-container"><p>${text}</p><img src="${imageUrl(id)}"></div></div></body></html>`;
           const ad = { id,url,text,creativeText: text,advertiserId: 'synthetic-advertiser',destinationUrls: [],provenance: { sourceUrl: url,locator: `html:library-id:${id}`,quote: text } };
           const candidates = extractAdvertisementImageCandidates(html,url,ad).map(candidate => legacy
@@ -715,6 +719,151 @@ test('image lifecycle preserves origins, verifies transformations before another
           await finish(uncertain,uncertainImage.asset.id,createHash('sha256').update(images.uncertain!).digest('hex'),true,0.4);
           assert.equal((await api(uncertain.saved.materialId,uncertain.versionId,uncertainImage.asset.id)).status,404);
           assert.equal(noRemote.mock.callCount(),0);
+          await t.test('similar native ad JPEGs with different offer text preserve their own bytes, privacy decisions and exact repeat cache',async () => {
+            const { computeImageFingerprint,findVisualMatches,verifyVisualDuplicate } = await import('../../../packages/images/src/index.js');
+            const { retryJob } = await import('../../../packages/db/src/service.js');
+            const first = await capture('123459','distinct-first-offer');
+            const second = await capture('123460','distinct-second-offer');
+            const frames = await Promise.all(['ad-first','ad-second'].map(async transform =>
+              (await execute('python3',['-c',fixtureImage,'313',transform],{ encoding: 'buffer',maxBuffer: 20*1024*1024 })).stdout));
+            const hashes = frames.map(frame => createHash('sha256').update(frame).digest('hex'));
+            assert.notEqual(hashes[0],hashes[1]);
+            const fingerprints = await Promise.all(frames.map(frame => computeImageFingerprint(frame)));
+            const hypotheses = await findVisualMatches(fingerprints[1]!,[{ id: 'same-underlying-photo',fingerprint: fingerprints[0]! }]);
+            assert.ok(hypotheses.length);
+            assert.equal((await verifyVisualDuplicate(frames[1]!,frames[0]!,hypotheses[0]!)).duplicate,true,
+              'Photo deduplication would combine these frames, but their independent native advertising text must survive');
+            const fixtures = [first,second];
+            const bodies = new Map(fixtures.map((fixture,index) => [fixture.origins[0]!.imageUrl,frames[index]!]));
+            const acquire = t.mock.method(SafeHttpClient.prototype,'request',async (url: string,options?: HttpRequestOptions) => {
+              assert.equal(options?.authentication,undefined);
+              const body = bodies.get(url);assert.ok(body);
+              return { access: { status: 'available' as const,message: 'Recorded anonymous native JPEG transport',checkedAt: new Date().toISOString() },
+                document: { requestedUrl: url,url,status: 200,headers: {},contentType: 'image/jpeg',body,fetchedAt: new Date().toISOString() } };
+            });
+            try {
+              // A real current AI revocation stops before model invocation, but must not collapse already downloaded distinct creative bytes.
+              await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.aiUse = false; },{ scope: { sourceIds: ['meta-ads'] } });
+              for (const fixture of fixtures) assert.equal((await collectImageJob(fixture.job) as { status: string }).status,'needs_configuration');
+              const assets = (await getPool().query<{ id: string;sha256: string;storage_key: string }>(
+                'SELECT id,sha256,storage_key FROM image_assets WHERE sha256=ANY($1::text[]) ORDER BY sha256',[hashes])).rows;
+              assert.equal(assets.length,2);
+              for (const [index,fixture] of fixtures.entries()) {
+                const id = `image-${hashes[index]}`;
+                const stored = assets.find(asset => asset.id===id);assert.ok(stored);
+                assert.deepEqual(await storage.get(stored.storage_key),frames[index]);
+                assert.equal((await api(fixture.saved.materialId,fixture.versionId,id)).status,404,'Unchecked advertising bytes stay private');
+              }
+              await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.aiUse = true; },{ scope: { sourceIds: ['meta-ads'] } });
+              for (const [index,fixture] of fixtures.entries()) {
+                const id = `image-${hashes[index]}`;
+                await finish(fixture,id,hashes[index]!,true);
+                await retryJob({ id: 'native-ad-test-operator',role: 'admin' },fixture.job.id,'Recorded restored AI permission');
+                const completed = await collectImageJob(fixture.job) as { status: string;assetId: string;reviewCached: boolean };
+                assert.equal(completed.status,'completed');assert.equal(completed.assetId,id);assert.equal(completed.reviewCached,true);
+                const beforeRepeat = (await getPool().query('SELECT attempts,finished_at FROM jobs WHERE id=$1',[fixture.job.id])).rows[0];
+                assert.deepEqual(await collectImageJob(fixture.job),completed);
+                assert.deepEqual((await getPool().query('SELECT attempts,finished_at FROM jobs WHERE id=$1',[fixture.job.id])).rows[0],beforeRepeat);
+                const response = await api(fixture.saved.materialId,fixture.versionId,id);
+                assert.equal(response.status,200);
+                const actual = Buffer.from(await response.arrayBuffer());
+                assert.deepEqual(actual,frames[index]);
+                assert.equal(actual.byteLength,frames[index]!.byteLength);
+                assert.equal(createHash('sha256').update(actual).digest('hex'),hashes[index]);
+                assert.equal((await api(fixture.saved.materialId,fixture.versionId,`image-${hashes[1-index]}`)).status,404);
+                assert.equal(await readPublicProjectImage(adProjectId,id),null);
+              }
+              assert.equal(acquire.mock.callCount(),4);
+              const unauthorized = await GET(new Request(`${access.origin}/api/materials/${first.saved.materialId}/advertisement-images/${first.versionId}/image-${hashes[0]}`,{ headers: { host: access.host } }),
+                { params: Promise.resolve({ id: first.saved.materialId,versionId: first.versionId,imageId: `image-${hashes[0]}` }) });
+              assert.equal(unauthorized.status,401);
+              assert.equal((await listAcceptedProjectImages(adProjectId)).total,0);
+              await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.publicImages = false; },{ scope: { sourceIds: ['meta-ads'] } });
+              for (const [index,fixture] of fixtures.entries()) assert.equal((await api(fixture.saved.materialId,fixture.versionId,`image-${hashes[index]}`)).status,404);
+              assert.equal(noRemote.mock.callCount(),0);
+            } finally {
+              acquire.mock.restore();
+              await mutateState(state => {
+                const source = state.sources.find(source => source.id === 'meta-ads')!;source.config.aiUse = true;delete source.config.publicImages;
+              },{ scope: { sourceIds: ['meta-ads'] } });
+            }
+          });
+          await t.test('verified native ad dispatch reaches the shared thousand-job batch past stale and private native origins without promoting blocked or terminal jobs',async () => {
+            const redisName = `saq-adpriority-${randomUUID().replaceAll('-','')}`;
+            const { cancelJob } = await import('../../../packages/db/src/service.js');
+            const { createJobInState,dispatchPendingJobs,getQueue,closeQueues } = await import('../../../packages/db/src/queue.js');
+            const { readPriorityNativeAdPreviewJobs } = await import('../../../packages/db/src/image-repository.js');
+            let redisCreated = false;
+            try {
+              await execute('docker',['run','--detach','--rm','--name',redisName,'--publish','127.0.0.1::6379','redis:7.4-alpine','redis-server','--save','','--appendonly','no']);
+              redisCreated = true;
+              const port = (await execute('docker',['inspect','--format','{{(index (index .NetworkSettings.Ports "6379/tcp") 0).HostPort}}',redisName])).stdout.trim();
+              assert.match(port,/^\d+$/u);process.env.REDIS_URL = `redis://127.0.0.1:${port}/0`;
+              const stale = await capture('123461','stale-priority-origin');
+              const replacement = await capture('123461','current-priority-origin',false,' Updated independently captured offer.');
+              assert.notEqual(stale.saved.sourceVersionId,replacement.saved.sourceVersionId);
+              await cancelJob({ id: 'native-ad-priority-operator',role: 'admin' },replacement.job.id,'Synthetic superseding capture control');
+              await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.publicImages = false; },{ scope: { sourceIds: ['meta-ads'] } });
+              const restricted = await capture('123462','private-priority-origin');
+              await mutateState(state => { delete state.sources.find(source => source.id === 'meta-ads')!.config.publicImages; },{ scope: { sourceIds: ['meta-ads'] } });
+              const blocked = await capture('123463','dependency-blocked-priority-origin');
+              await getPool().query(`UPDATE jobs SET dependencies=ARRAY['missing-native-ad-prerequisite'],
+                payload=jsonb_set(payload,'{dependencies}','["missing-native-ad-prerequisite"]'::jsonb) WHERE id=$1`,[blocked.job.id]);
+              const failed = await capture('123465','failed-priority-origin');
+              await setJobState(failed.job.id,{ status: 'failed',error: 'Synthetic terminal failure' });
+              const old = '2000-01-01T00:00:00.000Z';
+              // Real captured templates retain their current-version and private-origin failures before the candidate limit.
+              await getPool().query(`INSERT INTO jobs(id,dataset,kind,status,idempotency_key,subject_type,subject_id,source_id,region_id,input_version_ids,
+                attempts,max_attempts,progress,stage,error,created_at,started_at,finished_at,next_run_at,cancel_requested,dependencies,cost_usd,payload)
+                SELECT 'job-ad-priority-ineligible-'||n.number,job.dataset,job.kind,'queued','ad-priority-ineligible-'||n.number,
+                  job.subject_type,job.subject_id,job.source_id,job.region_id,job.input_version_ids,
+                  0,job.max_attempts,0,NULL,NULL,$3::timestamptz,NULL,NULL,$3::timestamptz,false,ARRAY[]::text[],NULL,
+                  job.payload||jsonb_build_object('id','job-ad-priority-ineligible-'||n.number,'idempotencyKey','ad-priority-ineligible-'||n.number,
+                    'status','queued','attempts',0,'progress',0,'stage',NULL,'error',NULL,'result',NULL,'createdAt',$3::text,'startedAt',NULL,
+                    'finishedAt',NULL,'nextRunAt',$3::text,'cancelRequested',false,'dependencies','[]'::jsonb)
+                FROM generate_series(1,1030) n(number) JOIN jobs job ON job.id=CASE WHEN n.number%2=0 THEN $1 ELSE $2 END`,
+              [stale.job.id,restricted.job.id,old]);
+              await getPool().query(`INSERT INTO image_origins(id,job_id,project_id,source_id,source_version_id,asset_id,source_url,image_url,provenance,placement,
+                caption,alt,author,declared_width,declared_height,identity_status,native_project_gallery,ai_use_permitted,public_display_permitted,observed_sha256,status,observed_at)
+                SELECT 'image-origin-ad-priority-ineligible-'||n.number,'job-ad-priority-ineligible-'||n.number,
+                  origin.project_id,origin.source_id,origin.source_version_id,NULL,origin.source_url,origin.image_url,origin.provenance,origin.placement,
+                  origin.caption,origin.alt,origin.author,origin.declared_width,origin.declared_height,origin.identity_status,origin.native_project_gallery,
+                  origin.ai_use_permitted,origin.public_display_permitted,NULL,'queued',$3::timestamptz
+                FROM generate_series(1,1030) n(number) JOIN image_origins origin ON origin.job_id=CASE WHEN n.number%2=0 THEN $1 ELSE $2 END`,
+              [stale.job.id,restricted.job.id,old]);
+              const eligible = await capture('123464','late-eligible-priority-origin');
+              assert.equal((await getPool().query('SELECT asset_id FROM image_origins WHERE job_id=$1',[eligible.job.id])).rows[0]!.asset_id,null);
+              const urgency = await readPriorityNativeAdPreviewJobs();
+              assert.deepEqual([...urgency],[eligible.job.id],'First-time preparation cannot require an already accepted JPEG; unsuitable origins must not consume the candidate limit');
+              const controls = await mutateState(state => ({
+                document: createJobInState(state,{ kind: 'fetch',key: 'ad-priority-document-control',payload: { operation: 'image',purpose: 'document_preview' } }),
+                interactive: createJobInState(state,{ kind: 'fetch',key: 'ad-priority-interactive-control',payload: { operation: 'image',critical: true } }),
+              }),{ forceDatabase: true });
+              const queue = getQueue('images');
+              await queue.add(eligible.job.kind,{ jobId: eligible.job.id },{ jobId: eligible.job.id,priority: 100 });
+              const dispatch = await dispatchPendingJobs();assert.ok(dispatch.dispatched>0 && dispatch.dispatched<=1000);
+              assert.equal((await queue.getJob(eligible.job.id))!.priority,5);
+              assert.equal((await queue.getJob(controls.document.id))!.priority,1);
+              assert.equal((await queue.getJob(controls.interactive.id))!.priority,1);
+              const queued = await queue.getPrioritized(0,999);
+              assert.equal(queued.length,1000,'The urgent admission must retain the one shared dispatch budget');
+              const position = (id: string) => queued.findIndex(job => job.id===id);
+              assert.ok(position(controls.document.id)<position(eligible.job.id));
+              assert.ok(position(controls.interactive.id)<position(eligible.job.id));
+              assert.deepEqual(queued.filter(job => job.priority===5).map(job => job.id),[eligible.job.id]);
+              assert.ok(queued.filter(job => job.id?.startsWith('job-ad-priority-ineligible-')).length>900);
+              for (const job of queued) if (job.id?.startsWith('job-ad-priority-ineligible-')) assert.equal(job.priority,100);
+              assert.equal(await queue.getJob(blocked.job.id),undefined);
+              assert.equal(await queue.getJob(replacement.job.id),undefined);
+              assert.equal(await queue.getJob(failed.job.id),undefined);
+              assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1',[replacement.job.id])).rows[0]!.status,'cancelled');
+              assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1',[failed.job.id])).rows[0]!.status,'failed');
+              assert.equal(noRemote.mock.callCount(),0);
+            } finally {
+              await closeQueues();delete process.env.REDIS_URL;
+              if (redisCreated) await execute('docker',['rm','--force',redisName]);
+            }
+          });
         } finally { transport.mock.restore(); noRemote.mock.restore(); }
       });
       await t.test('public cover pagination cannot be hidden by nine higher-ranked metadata-only images and still revokes actual bytes',async () => {

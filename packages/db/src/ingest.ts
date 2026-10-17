@@ -321,7 +321,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       if(material)for(const published of state.materials){
         if(published.id!==material.id&&published.originalPublicationId!==material.id)continue;
         for(const version of published.versions){
-          const copy=version.metadata.nativeCreativeTextProof;
+          const copy=version.metadata?.nativeCreativeTextProof;
           if(!copy||typeof copy!=='object'||!('copyTextHash'in copy)||copy.copyTextHash!==nativeQuotation.creativeCopy.copyTextHash)continue;
           for(const fragment of version.fragments)if(fragment.public&&fragment.locator?.startsWith('public-native-ad-quotation:'))publishedQuotations.push(fragment.text);
         }

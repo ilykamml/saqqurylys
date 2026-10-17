@@ -482,7 +482,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
         if (input.advertiserQuery !== undefined && (primaryAccess ?? primaryAttemptAccess)?.status === "available" &&
           !searchGate?.challenge && !searchGate?.authentication && !searchGate?.consent) {
           const query = input.advertiserQuery.trim();
-          const searchInput = page.getByPlaceholder(/имени рекламодателя|advertiser name|жарнама беруші/i);
+          const searchInput = page.getByRole("textbox", { name: /имени рекламодателя|advertiser (?:name|or website)|жарнама беруші/i });
           await searchInput.fill(query);
           // Read and activate the public controls. No unpublished RPC response or numeric field schema is consumed.
           await page.waitForFunction(() => [...document.querySelectorAll<HTMLElement>("[role='option'], [role='listbox'] a[href], a[href*='/advertiser/']")]

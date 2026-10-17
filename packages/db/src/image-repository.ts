@@ -116,9 +116,8 @@ export async function readImageJobOrigins(jobId: string): Promise<ImageOrigin[]>
 }
 
 /** Prioritize confirmed native galleries before news that need their reference photographs, not before interactive work. */
-export async function readPriorityNativeGalleryJobs(jobIds: string[]): Promise<Set<string>> {
-  if (!jobIds.length) return new Set();
-  const result = await getPool().query<{ job_id: string }>(`SELECT DISTINCT origin.job_id
+export async function readPriorityNativeGalleryJobs(): Promise<Set<string>> {
+  const result = await getPool().query<{ job_id: string }>(`SELECT DISTINCT origin.job_id,job.next_run_at
     FROM image_origins origin JOIN jobs job ON job.id=origin.job_id
     JOIN source_versions capture ON capture.id=origin.source_version_id AND capture.source_id=origin.source_id
     JOIN material_versions version ON version.source_version_id=capture.id
@@ -128,17 +127,21 @@ export async function readPriorityNativeGalleryJobs(jobIds: string[]): Promise<S
     JOIN sources source ON source.id=origin.source_id
     JOIN regions city ON city.id=project.city_id AND city.public_enabled
     JOIN regions region ON region.id=project.region_id AND region.public_enabled
-    WHERE origin.job_id=ANY($1::text[]) AND origin.native_project_gallery AND origin.placement='project_gallery'
+    WHERE origin.native_project_gallery AND origin.placement='project_gallery'
       AND origin.identity_status='matched' AND origin.public_display_permitted AND origin.ai_use_permitted
       AND job.dataset='production' AND job.kind='fetch' AND job.status IN ('queued','running') AND NOT job.cancel_requested
       AND job.subject_type='project' AND job.subject_id=origin.project_id AND job.source_id=origin.source_id
       AND origin.source_version_id=ANY(job.input_version_ids) AND job.payload#>>'{payload,operation}'='image'
+      AND NOT EXISTS(SELECT 1 FROM unnest(job.dependencies) dependency_id(id) LEFT JOIN jobs dependency ON dependency.id=dependency_id.id
+        WHERE dependency.status IS DISTINCT FROM 'completed')
       AND project.dataset='production' AND project.redirected_to IS NULL AND project.payload->>'identityStatus'='confirmed'
       AND COALESCE(project.payload->>'synthetic','false') <> 'true' AND source.enabled
       AND source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
       AND COALESCE(source.payload#>>'{config,publicImages}','true') <> 'false'
       AND COALESCE(source.payload#>>'{config,aiUse}','true') <> 'false'
-      AND COALESCE(version.payload#>>'{metadata,publicImagesPermitted}','true') <> 'false'`,[jobIds]);
+      AND COALESCE(version.payload#>>'{metadata,publicImagesPermitted}','true') <> 'false'
+      AND COALESCE(version.payload#>>'{metadata,aiUsePermitted}','true') <> 'false'
+    ORDER BY job.next_run_at,origin.job_id LIMIT 1000`);
   return new Set(result.rows.map(row => row.job_id));
 }
 
@@ -157,7 +160,7 @@ export interface CanonicalImageResult {
 
 /** Scan and geometric verification are outside the lock. Under the lock, a changed tail causes another optimistic scan. */
 export async function saveCanonicalImage(input: {
-  bytes: Uint8Array; mediaType: ImageAsset['mediaType']; originIds: string[]; anonymous: boolean;
+  bytes: Uint8Array; mediaType: ImageAsset['mediaType']; originIds: string[]; anonymous: boolean; deduplication?: 'exact-sha256';
 }, signal?: AbortSignal): Promise<CanonicalImageResult> {
   if (!input.originIds.length) throw new Error('Изображение должно иметь сохранённое происхождение');
   const hash = createHash('sha256').update(input.bytes).digest('hex');
@@ -166,10 +169,11 @@ export async function saveCanonicalImage(input: {
   if (!canonical && hash !== fingerprint.sha256) throw new Error('Отпечаток не соответствует исходному изображению');
   let method = 'sha256';
   let score = 1;
+  const visualDeduplication = input.deduplication !== 'exact-sha256';
   let scannedThrough = '0';
   for (;;) {
     signal?.throwIfAborted();
-    if (!canonical) {
+    if (!canonical && visualDeduplication) {
       const through = (await getPool().query<{ sequence: string }>("SELECT COALESCE(max(sequence),0)::text AS sequence FROM image_assets")).rows[0]!.sequence;
       let cursor = scannedThrough;
       while (BigInt(cursor) < BigInt(through)) {
@@ -196,8 +200,10 @@ export async function saveCanonicalImage(input: {
       signal?.throwIfAborted();
       const exact = await exactAsset(client, hash);
       if (exact) { canonical = exact; method = 'sha256'; score = 1; }
-      const currentSequence = (await client.query<{ sequence: string }>("SELECT COALESCE(max(sequence),0)::text AS sequence FROM image_assets")).rows[0]!.sequence;
-      if (!canonical && BigInt(currentSequence) > BigInt(scannedThrough)) return null;
+      if (!canonical && visualDeduplication) {
+        const currentSequence = (await client.query<{ sequence: string }>("SELECT COALESCE(max(sequence),0)::text AS sequence FROM image_assets")).rows[0]!.sequence;
+        if (BigInt(currentSequence) > BigInt(scannedThrough)) return null;
+      }
       const duplicate = canonical !== null;
       if (!canonical) {
         const stored = await storage.put(input.bytes, 'private');
@@ -441,7 +447,7 @@ export async function failNativeAdPreviewReview(projectId: string, assetId: stri
 }
 
 interface NativeAdOriginRow {
-  origin_id: string; source_id: string; source_url: string; material_url: string; image_url: string; observed_at: Date;
+  job_id: string; origin_id: string; source_id: string; source_url: string; material_url: string; image_url: string; observed_at: Date;
   provenance: SourceImageCandidate['provenance']; placement: SourceImageCandidate['placement']; metadata: Record<string,unknown>;
   external_id: string; capture_sha256: string;
   image_id: string | null; observed_sha256: string | null; storage_key: string | null; media_type: ImageAsset['mediaType'] | null;
@@ -450,7 +456,7 @@ interface NativeAdOriginRow {
 
 // Exact capture bytes are linked through immutable observations, not the first canonical source-version hash.
 // checkedAt and document.fetchedAt can differ; equality of timestamps is not capture identity.
-const nativeAdOriginsSql = `SELECT origin.id AS origin_id,origin.observed_at,origin.source_id,origin.source_url,origin.image_url,
+const nativeAdOriginsSql = `SELECT origin.job_id,origin.id AS origin_id,origin.observed_at,origin.source_id,origin.source_url,origin.image_url,
     origin.provenance,origin.placement,record.external_id,m.payload->>'url' AS material_url,
     jsonb_build_object('id',mv.payload#>'{metadata,id}','creativeImageStatus',mv.payload#>'{metadata,creativeImageStatus}',
       'creativeImageIdentities',mv.payload#>'{metadata,creativeImageIdentities}','transport',mv.payload#>'{metadata,transport}',
@@ -495,10 +501,7 @@ function nativeAdOriginProof(row: NativeAdOriginRow): { creativeId: string; capt
   return proof && proof.creativeId === row.external_id && proof.captureSha256 === row.capture_sha256 ? proof : null;
 }
 
-/** Collection-only lookup; it neither creates an origin nor grants access to an unverified candidate. */
-export async function readNativeAdPreviewJobContext(jobId: string, originIds: string[]): Promise<{ creativeId: string; observedSha256: string | null } | null> {
-  if (!originIds.length) return null;
-  const rows = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql} AND origin.job_id=$1 AND mv.id=m.current_version_id`,[jobId])).rows;
+function nativeAdPreviewContext(rows: NativeAdOriginRow[],originIds: string[]): { creativeId: string; observedSha256: string | null } | null {
   const verified = rows.flatMap(row => {
     const proof = nativeAdOriginProof(row);
     return proof ? [{ id: row.origin_id,creativeId: proof.creativeId,observedSha256: row.observed_sha256 }] : [];
@@ -507,6 +510,52 @@ export async function readNativeAdPreviewJobContext(jobId: string, originIds: st
   return first && originIds.every(id => verified.some(row => row.id === id))
     && verified.every(row => row.creativeId === first.creativeId && row.observedSha256 === first.observedSha256)
     ? { creativeId: first.creativeId,observedSha256: first.observedSha256 } : null;
+}
+
+/** Collection-only lookup; it neither creates an origin nor grants access to an unverified candidate. */
+export async function readNativeAdPreviewJobContext(jobId: string, originIds: string[]): Promise<{ creativeId: string; observedSha256: string | null } | null> {
+  if (!originIds.length) return null;
+  const rows = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql} AND origin.job_id=$1 AND mv.id=m.current_version_id`,[jobId])).rows;
+  return nativeAdPreviewContext(rows,originIds);
+}
+
+/** Admit only complete current native origins before the shared dispatcher limit; no downloaded JPEG is required. */
+export async function readPriorityNativeAdPreviewJobs(): Promise<Set<string>> {
+  const result = await getPool().query<NativeAdOriginRow & { origin_ids: string[] }>(`WITH pending_ad_jobs AS (
+    SELECT job.id,job.subject_id,job.source_id,job.input_version_ids,job.next_run_at FROM jobs job
+    WHERE job.dataset='production' AND job.kind='fetch' AND job.status IN ('queued','running') AND NOT job.cancel_requested
+      AND job.subject_type='project' AND job.source_id IN ('meta-ads','google-ads')
+      AND job.payload#>>'{payload,operation}'='image' AND job.payload#>>'{payload,reviewPurpose}'='advertisement_preview'
+      AND NOT EXISTS(SELECT 1 FROM unnest(job.dependencies) dependency_id(id) LEFT JOIN jobs dependency ON dependency.id=dependency_id.id
+        WHERE dependency.status IS DISTINCT FROM 'completed')
+  ), native_origins AS (
+    ${nativeAdOriginsSql}
+      AND mv.id=m.current_version_id AND source.payload#>'{config,aiUse}'='true'::jsonb
+      AND mv.payload#>'{metadata,aiUsePermitted}'='true'::jsonb
+      AND EXISTS(SELECT 1 FROM pending_ad_jobs job WHERE job.id=origin.job_id AND job.subject_id=origin.project_id
+        AND job.source_id=origin.source_id AND origin.source_version_id=ANY(job.input_version_ids))
+      AND (review.result IS NULL OR review.result->>'observedSha256' IS DISTINCT FROM origin.observed_sha256
+        OR (review.result#>'{verdict,safeForPublicAdPreview}'='true'::jsonb
+          AND CASE WHEN jsonb_typeof(review.result#>'{verdict,confidence}')='number'
+            THEN (review.result#>>'{verdict,confidence}')::numeric BETWEEN 0.8 AND 1 ELSE false END))
+  ), job_origins AS (
+    SELECT origin.job_id,array_agg(origin.id ORDER BY origin.id) AS origin_ids
+    FROM image_origins origin JOIN pending_ad_jobs job ON job.id=origin.job_id GROUP BY origin.job_id
+  ), candidates AS (
+    SELECT job.id,origins.origin_ids FROM pending_ad_jobs job JOIN job_origins origins ON origins.job_id=job.id
+    WHERE NOT EXISTS(SELECT 1 FROM unnest(origins.origin_ids) expected(id)
+      WHERE NOT EXISTS(SELECT 1 FROM native_origins proof WHERE proof.job_id=job.id AND proof.origin_id=expected.id))
+    ORDER BY job.next_run_at,job.id LIMIT 1000
+  )
+  SELECT proof.*,candidate.origin_ids FROM native_origins proof JOIN candidates candidate ON candidate.id=proof.job_id`);
+  const groups = new Map<string,typeof result.rows>();
+  for (const row of result.rows) {
+    const group = groups.get(row.job_id) ?? [];
+    group.push(row);groups.set(row.job_id,group);
+  }
+  const admitted = new Set<string>();
+  for (const [jobId,rows] of groups) if (nativeAdPreviewContext(rows,rows[0]!.origin_ids)) admitted.add(jobId);
+  return admitted;
 }
 
 async function publicMaterialAdImages(materialId: string,selectedMaterialVersionId: string,imageId?: string): Promise<NativeAdOriginRow[]> {
