@@ -49,9 +49,11 @@ export function ComparisonTray({ lang }: { lang: Language }) {
   const selection = useContext(Context);
   const path = usePathname();
   const tray = useRef<HTMLDivElement>(null);
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   const count = selection?.items.length ?? 0;
-  useEffect(() => { if (count) moveIn(tray.current); }, [count]);
-  if (!selection || !count || path === "/compare" || path.startsWith("/admin")) return null;
+  useEffect(() => { if (mounted && count) moveIn(tray.current); }, [mounted, count]);
+  if (!mounted || !selection || !count || path === "/compare" || path.startsWith("/admin")) return null;
   return <div ref={tray} className="comparison-tray no-print" aria-label={dictionary(lang).compare}>
     <div><strong>{lang === "kz" ? "Салыстыру" : "В сравнении"}</strong><span>{selection.items.map(item => item.name).join(", ")}</span></div>
     <Link className="button" href={href("/compare", lang, { ids: selection.items.map(item => item.id).join(",") })}>{dictionary(lang).compare} <span className="button-count">{count}</span></Link>
