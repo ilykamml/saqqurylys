@@ -394,11 +394,34 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       contentType:retainedCapture?.origin.contentType??String(job.payload.contentType??state.sourceVersions.find(version=>version.id===sourceVersionId)?.contentType??previous.contentType),fetchedAt:previous.fetchedAt,status:200,headers:retainedHeaders,
       ...(typeof filename==='string'?{filename}:{})};
     const snapshotKey=previous.metadata?.materialInputStorageKey??job.payload.materialInputStorageKey;
-    const normalized:NormalizedSourceRecord=typeof snapshotKey==='string'
+    let normalized:NormalizedSourceRecord=typeof snapshotKey==='string'
       ? JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord
       : await adapter.normalize({access:{status:'available',message:'Повторное извлечение сохранённого оригинала',checkedAt:new Date().toISOString()},
         record:{externalId:String(material.metadata.sourceExternalId??material.id),url:document.url},document},context);
     if(normalized.rawHash!==previous.rawHash||normalized.sourceId!==source.id)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+    if(typeof snapshotKey==='string'&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
+      &&['public-web-search','project-documents'].includes(source.adapterId)){
+      // Retry the parser against the immutable original, not its obsolete normalized text.
+      // Keep acquisition witnesses, but never copy stale extracted facts into the new input.
+      const snapshot=normalized;
+      const data=Object.fromEntries(Object.entries(snapshot.metadata).filter(([key])=>[
+        'target','discoveredOn','linkLocator','linkText','linkRelation','discoveryChain','searchAttempts',
+        'publisherIdentificationOnly','projectTraversal',
+        'projectWebsiteOrigin','websiteLinkOrigin','knownTargetWebsite','materialContinuation',
+      ].includes(key)));
+      data.webSearch={references:Array.isArray(snapshot.metadata.searchReferences)?snapshot.metadata.searchReferences:[]};
+      const retainedTarget=sourceTargetSchema.safeParse(data.target);
+      normalized=await adapter.normalize({
+        access:{status:'available',message:'Повторная нормализация сохранённого HTML',checkedAt:new Date().toISOString()},
+        record:targetRecord({externalId:snapshot.externalId,url:snapshot.url,kind:snapshot.kind,data},
+          retainedTarget.success?retainedTarget.data:target),
+        document,
+      },{...context,extractMaterial:undefined});
+      if(normalized.rawHash!==snapshot.rawHash||normalized.sourceId!==snapshot.sourceId
+        ||normalized.externalId!==snapshot.externalId||normalized.url!==snapshot.url)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+      if(snapshot.metadata.pageReview)normalized.metadata.pageReview=snapshot.metadata.pageReview;
+      if(snapshot.metadata.materialContinuation===true)normalized.metadata.materialContinuation=true;
+    }
     const scannedImage=['image/png','image/jpeg','image/tiff'].includes(document.contentType.split(';')[0]!.trim().toLowerCase());
     const pendingDocument=scannedImage||isPdfDocument(document)&&['needs_ocr','partial'].includes(normalized.extractionStatus)
       &&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim());

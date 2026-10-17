@@ -269,7 +269,17 @@ export function validateModelPageReview(input: PageReviewInput, value: unknown, 
   const entities = new Set(result.entities.map(entity => entity.index));
   const knownEntities = (indices: number[]): boolean => indices.every(index => entities.has(index));
   result.mentions = result.mentions.filter(mention => retain(entities.has(mention.entityIndex) && proven(mention.evidence), 'mention'));
-  result.dates = result.dates.filter(date => retain(proven(date.evidence), 'date'));
+  result.dates = result.dates.filter(date => {
+    if (!retain(proven(date.evidence), 'date')) return false;
+    // A malformed optional date must not discard unrelated, supported page facts.
+    // Apply the existing nullable timezone default before checking date semantics;
+    // never repair a value, precision or raw quotation supplied by the model.
+    const parsed = pageReviewSchema.shape.dates.element.safeParse(date);
+    if (!parsed.success) return retain(false, 'date');
+    try { validateDate(parsed.data); }
+    catch { return retain(false, 'date'); }
+    return true;
+  });
   const dates = new Set(result.dates.map(date => date.index));
   // Never remove an owner or a date from a claim and publish a meaningfully different claim.
   result.statements = result.statements.filter(statement => retain(
@@ -282,7 +292,13 @@ export function validateModelPageReview(input: PageReviewInput, value: unknown, 
     result.coverage.unprocessedLinkIndices.push(link.linkIndex);
     return false;
   });
+  const scopedImages = new Set(scope.imageIndices);
+  const capturedImages = new Set(input.capture.images.map(image => image.index));
+  unique(result.images.map(image => image.imageIndex), 'image');
   result.images = result.images.filter(image => {
+    // A selected image outside this batch is not evidence, even if another
+    // batch contains that index. Do not insert it into this batch's coverage.
+    if (!scopedImages.has(image.imageIndex) || !capturedImages.has(image.imageIndex)) return retain(false, 'image_source_reference');
     if (retain(knownEntities(image.entityIndices), 'image')) return true;
     result.coverage.unprocessedImageIndices.push(image.imageIndex);
     return false;

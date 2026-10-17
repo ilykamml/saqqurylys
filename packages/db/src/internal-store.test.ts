@@ -12,13 +12,18 @@ import type { AccessInvitation, IssuedSession } from './internal-store.js';
 
 const now = 1_800_000_000_000;
 const browserHash = hashAccessToken('store-test-browser');
+const origin = 'https://admin.example.test';
+const rpId = new URL(origin).hostname;
 
 function register(store: InternalAccessStore, invitation: AccessInvitation, credentialId: string, at = now): IssuedSession {
   const challenge = store.createChallenge({ purpose: 'registration', challenge: `registration-${credentialId}`, browserHash, userId: invitation.userId, invitationId: invitation.id, sessionHash: null }, at);
-  return store.completeRegistration({ challengeId: challenge.id, browserHash, credential: { id: credentialId, publicKey: new Uint8Array([1, 2, 3]), counter: 0, transports: ['internal'], deviceType: 'multiDevice', backedUp: true, label: 'Test key' } }, at);
+  return store.completeRegistration({ challengeId: challenge.id, browserHash, origin, credential: { id: credentialId, rpId, publicKey: new Uint8Array([1, 2, 3]), counter: 0, transports: ['internal'], deviceType: 'multiDevice', backedUp: true, label: 'Test key' } }, at);
 }
 
 function fixture(t: { after: (callback: () => void) => void }) {
+  const previousOrigin = process.env.ADMIN_ORIGIN;
+  process.env.ADMIN_ORIGIN = origin;
+  t.after(() => { if (previousOrigin === undefined) delete process.env.ADMIN_ORIGIN; else process.env.ADMIN_ORIGIN = previousOrigin; });
   const directory = mkdtempSync(join(tmpdir(), 'saq-access-store-'));
   const path = join(directory, 'access', 'internal.sqlite');
   initializeInternalStore(path);
@@ -63,12 +68,12 @@ test('options do not consume invites; browser/purpose/expiry binding and atomic 
   assert.throws(() => store.getChallenge(first.id, 'other-browser', 'registration', now), AccessError);
   assert.throws(() => store.getChallenge(first.id, browserHash, 'authentication', now), AccessError);
   assert.throws(() => store.getChallenge(first.id, browserHash, 'registration', now + CHALLENGE_TTL_MS), AccessError);
-  const credential = { id: 'winner-key', publicKey: new Uint8Array([1]), counter: 0, transports: [], deviceType: 'singleDevice' as const, backedUp: false, label: 'Owner' };
+  const credential = { id: 'winner-key', rpId, publicKey: new Uint8Array([1]), counter: 0, transports: [], deviceType: 'singleDevice' as const, backedUp: false, label: 'Owner' };
   const competing = new InternalAccessStore(path);
   try {
-    store.completeRegistration({ challengeId: first.id, browserHash, credential }, now);
-    assert.throws(() => competing.completeRegistration({ challengeId: second.id, browserHash, credential: { ...credential, id: 'loser-key' } }, now), AccessError);
-    assert.throws(() => store.completeRegistration({ challengeId: first.id, browserHash, credential }, now), AccessError);
+    store.completeRegistration({ challengeId: first.id, browserHash, origin, credential }, now);
+    assert.throws(() => competing.completeRegistration({ challengeId: second.id, browserHash, origin, credential: { ...credential, id: 'loser-key' } }, now), AccessError);
+    assert.throws(() => store.completeRegistration({ challengeId: first.id, browserHash, origin, credential }, now), AccessError);
     assert.equal(competing.listUsers().length, 1);
     assert.equal(competing.listCredentials('existing-actor').length, 1);
     assert.equal(competing.getCredential('loser-key'), null);
@@ -81,14 +86,14 @@ test('credential conflicts roll back invite/challenge consumption and invitation
   const owner = register(store, bootstrap.invitation, 'owner-key');
   const invitation = store.createAdminInvitation(owner.session.tokenHash, { name: 'Analyst', email: 'analyst@example.test', role: 'analyst' }, now);
   const challenge = store.createChallenge({ purpose: 'registration', challenge: 'analyst', browserHash, userId: invitation.invitation.userId, invitationId: invitation.invitation.id, sessionHash: null }, now);
-  const credential = { id: 'owner-key', publicKey: new Uint8Array([1]), counter: 0, transports: [], deviceType: 'singleDevice' as const, backedUp: false, label: 'Analyst' };
-  assert.throws(() => store.completeRegistration({ challengeId: challenge.id, browserHash, credential }, now), AccessError);
+  const credential = { id: 'owner-key', rpId, publicKey: new Uint8Array([1]), counter: 0, transports: [], deviceType: 'singleDevice' as const, backedUp: false, label: 'Analyst' };
+  assert.throws(() => store.completeRegistration({ challengeId: challenge.id, browserHash, origin, credential }, now), AccessError);
   assert.equal(store.getUser(invitation.invitation.userId), null);
   assert.equal(store.invitationByToken(hashAccessToken(invitation.token), now).consumedAt, null);
   assert.equal(store.getChallenge(challenge.id, browserHash, 'registration', now).consumedAt, null);
   assert.throws(() => store.invitationByToken(hashAccessToken(invitation.token), now + INVITATION_TTL_MS), AccessError);
   store.revokeInvitation(invitation.invitation.id, owner.session.tokenHash, now);
-  assert.throws(() => store.completeRegistration({ challengeId: challenge.id, browserHash, credential: { ...credential, id: 'analyst-key' } }, now), AccessError);
+  assert.throws(() => store.completeRegistration({ challengeId: challenge.id, browserHash, origin, credential: { ...credential, id: 'analyst-key' } }, now), AccessError);
 });
 
 test('last-admin guards, account role checks, developer isolation and revocation use current durable state', t => {
@@ -118,9 +123,9 @@ test('authenticated key addition binds original session; logout, revocation and 
   const { store, bootstrap } = fixture(t);
   const owner = register(store, bootstrap.invitation, 'owner-key');
   const addition = store.createChallenge({ purpose: 'registration', challenge: 'additional', browserHash, userId: owner.session.id, invitationId: null, sessionHash: owner.session.tokenHash }, now);
-  const credential = { id: 'second-key', publicKey: new Uint8Array([2]), counter: 0, transports: [], deviceType: 'singleDevice' as const, backedUp: false, label: 'Second' };
-  assert.throws(() => store.completeRegistration({ challengeId: addition.id, browserHash, credential }, now), AccessError);
-  const next = store.completeRegistration({ challengeId: addition.id, browserHash, credential, sessionHash: owner.session.tokenHash }, now);
+  const credential = { id: 'second-key', rpId, publicKey: new Uint8Array([2]), counter: 0, transports: [], deviceType: 'singleDevice' as const, backedUp: false, label: 'Second' };
+  assert.throws(() => store.completeRegistration({ challengeId: addition.id, browserHash, origin, credential }, now), AccessError);
+  const next = store.completeRegistration({ challengeId: addition.id, browserHash, origin, credential, sessionHash: owner.session.tokenHash }, now);
   assert.equal(store.readSession(owner.session.tokenHash), null);
   store.revokeCredential(next.session.tokenHash, 'owner-key', now);
   assert.equal(store.getCredential('owner-key')?.revokedAt, now);
@@ -161,7 +166,8 @@ test('explicit legacy migration preserves keys and live sessions without revivin
   const revokedHash = hashAccessToken('revoked');
   const legacy = new DatabaseSync(path);
   try {
-    legacy.exec('ALTER TABLE sessions ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 1;');
+    // Reconstruct the pre-host-binding schema, not a v3 schema with an old version flag.
+    legacy.exec('ALTER TABLE credentials DROP COLUMN rp_id; ALTER TABLE sessions DROP COLUMN origin; ALTER TABLE sessions ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 1;');
     legacy.prepare('UPDATE sessions SET expires_at=?').run(now + 30 * 60 * 1000);
     legacy.prepare('INSERT INTO sessions(token_hash,user_id,credential_id,csrf,issued_at,expires_at,revoked_at) SELECT ?,user_id,credential_id,csrf,issued_at,?,? FROM sessions WHERE token_hash=?')
       .run(expiredHash, now - 1, null, owner.session.tokenHash);
@@ -169,16 +175,19 @@ test('explicit legacy migration preserves keys and live sessions without revivin
       .run(revokedHash, now + 30 * 60 * 1000, now - 1, owner.session.tokenHash);
   } finally { legacy.close(); }
   assert.throws(() => new InternalAccessStore(path), InternalStoreUnavailable);
-  initializeInternalStore(path);
-  initializeInternalStore(path);
+  assert.throws(() => initializeInternalStore(path), /ADMIN_ORIGIN/u);
+  initializeInternalStore(path, { legacyAdminOrigin: origin });
+  initializeInternalStore(path, { legacyAdminOrigin: origin });
   const migrated = new InternalAccessStore(path);
   try {
     t.mock.timers.setTime(now + 48 * 60 * 60 * 1000);
     assert.equal(migrated.readSession(owner.session.tokenHash)?.id, 'owner');
+    assert.equal(migrated.readSession(owner.session.tokenHash)?.origin, origin);
     assert.equal(migrated.readSession(expiredHash), null);
     assert.equal(migrated.readSession(revokedHash), null);
     assert.deepEqual(migrated.getCredential('owner-key')?.publicKey, new Uint8Array([1, 2, 3]));
     assert.equal(migrated.getCredential('owner-key')?.userId, 'owner');
+    assert.equal(migrated.getCredential('owner-key')?.rpId, rpId);
     assert.equal(migrated.listUsers()[0]?.role, 'admin');
   } finally { migrated.close(); }
 });

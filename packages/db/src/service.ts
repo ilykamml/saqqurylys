@@ -12,6 +12,7 @@ import { storage } from './storage.js';
 import { validateGeometry } from '../../connectors/src/adapters/wfs.js';
 import { getPool } from './client.js';
 import { readCatalog, readCompany, readJob, readMaterial, readProject, readReferenceRows, readReport } from './reads.js';
+import type { ProjectPhaseSource } from './project-location.js';
 import type { LegalChunk } from '../../analysis-contracts/src/types.js';
 import { recordOfferFactsInState } from './offer-facts.js';
 import { refreshProjectRisk } from './analysis-repository.js';
@@ -255,7 +256,7 @@ export async function getCatalog(filters: CatalogFilters = {}, options: { includ
 }
 
 /** Request acquisitions are a display-only list, not confirmed project evidence or report input. */
-export async function getProject(id: string): Promise<(Project & { acquiredMaterialIds?: string[]; collectionActive?: boolean }) | null> {
+export async function getProject(id: string): Promise<(Project & { phaseSources?: ProjectPhaseSource[]; acquiredMaterialIds?: string[]; collectionActive?: boolean; materialProcessingStatuses?: Record<string, 'active' | 'failed' | 'completed'> }) | null> {
   const project=await readProject(id);if(!project)return null;
   const visible=publicProject(project);
   if(getConfig().demoMode)return visible;
@@ -272,8 +273,26 @@ export async function getProject(id: string): Promise<(Project & { acquiredMater
     ) item),'[]'::jsonb) AS materials,EXISTS(SELECT 1 FROM requests WHERE NOT cancel_requested
       AND status IN ('queued','running','waiting') AND payload#>>'{result,finishedAt}' IS NULL) AS active`,[id]);
   const current=acquired.rows[0]!;
-  return {...visible,acquiredMaterialIds:current.materials.filter(material=>!visible.materialIds.includes(material.id)
-    &&!isServiceNavigationLink(material.url??'',material.title)).map(material=>material.id),collectionActive:current.active};
+  const acquiredMaterialIds=current.materials.filter(material=>!visible.materialIds.includes(material.id)
+    &&!isServiceNavigationLink(material.url??'',material.title)).map(material=>material.id);
+  const processing=await getPool().query<{id:string;status:'active'|'failed'|'completed'}>(`
+    SELECT m.id,CASE WHEN latest.status IN ('queued','running','waiting') AND NOT latest.cancel_requested THEN 'active'
+      WHEN latest.status='completed' THEN 'completed' ELSE 'failed' END AS status
+    FROM materials m JOIN material_versions v ON v.id=m.current_version_id
+    CROSS JOIN LATERAL (
+      SELECT j.status,j.cancel_requested FROM jobs j
+      WHERE j.dataset=m.dataset AND j.kind='extract'
+        AND j.payload#>>'{subject,type}'='material' AND j.payload#>>'{subject,id}'=m.id
+        AND (j.payload#>>'{payload,sourceVersionId}'=v.source_version_id
+          OR j.payload->'inputVersionIds' ? v.source_version_id)
+        AND (j.payload#>>'{payload,rawHash}' IS NULL OR j.payload#>>'{payload,rawHash}'=v.payload->>'rawHash')
+      ORDER BY j.payload->>'createdAt' DESC,j.id DESC LIMIT 1
+    ) latest WHERE m.dataset='production' AND m.id=ANY($1::text[])
+      AND latest.status IN ('queued','running','waiting','completed','failed')
+      AND (NOT latest.cancel_requested OR latest.status IN ('completed','failed'))`,
+  [[...new Set([...visible.materialIds,...acquiredMaterialIds])]]);
+  return {...visible,phaseSources:project.phaseSources,acquiredMaterialIds,collectionActive:current.active,
+    materialProcessingStatuses:Object.fromEntries(processing.rows.map(row=>[row.id,row.status]))};
 }
 export async function getCompany(id: string): Promise<Company | null> {
   const company=await readCompany(id);if(!company)return null;

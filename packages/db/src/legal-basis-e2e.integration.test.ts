@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import type { AnalysisRunner, EvidenceCitation, Finding } from '../../analysis-contracts/src/types.js';
+import type { AnalysisRunner, EvidenceCitation, Finding, AnalysisContext } from '../../analysis-contracts/src/types.js';
 import { mockPublicHttp } from '../../connectors/src/test-support/http.js';
 import type { DurableJob, MaterialVersion, Project, SourceVersion } from '../../domain/src/index.js';
 import { recordedResult } from './test-support/recovery-fixture.js';
@@ -399,7 +399,7 @@ test('name and city discover dated official legal-route evidence before publishi
         && fact.key === 'basicData.warranty_number' && fact.value === input.permit!.number);
       assert.ok(permitSourceFact, 'The contrary lawful basis remains visible as an attributed deterministic source fact');
       for (const citation of permitSourceFact.evidence) {
-        const fragment = current.context.evidence.find(fragment => fragment.id === citation.evidenceId && fragment.sourceVersionId === permit.id);
+        const fragment: AnalysisContext['evidence'][number] | undefined = current.context.evidence.find(fragment => fragment.id === citation.evidenceId && fragment.sourceVersionId === permit.id);
         assert.ok(fragment);
         assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
       }

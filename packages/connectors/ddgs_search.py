@@ -14,8 +14,6 @@ def main():
     try:
         with DDGS(timeout=8) as search:
             results = search.text(query, backend='auto', max_results=20)
-        if not results:
-            return {'status': 'error', 'error': 'No results returned; empty coverage is not confirmed', 'results': []}
         return {'status': 'available', 'results': results}
     except Exception as error:
         return {'status': 'error', 'error': type(error).__name__, 'results': []}

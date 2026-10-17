@@ -290,7 +290,7 @@ async function searchDdgs(query: string, context?: ConnectorContext): Promise<In
         description: typeof result.body === "string" ? normalizeText(result.body).slice(0, 1_200) : "",
         discoveredAt, indexPublishedRaw: null, copyright: null } });
     }
-    return { access: sourceAccess(hits.length ? "available" : "error", `DDGS returned ${hits.length} public URL candidates; search is incomplete.`),
+    return { access: sourceAccess(!hits.length && payload.results.length ? "error" : "available", `DDGS returned ${hits.length} public URL candidates; search is incomplete.`),
       hits, indexUrl: "", limitations: ["DDGS uses a bounded search of up to 20 results; its snippets are not publisher evidence."] };
   } catch {
     return { access: sourceAccess(context?.signal?.aborted ? "unavailable" : "error", "DDGS search did not complete; empty coverage is not confirmed."), hits: [], indexUrl: "" };

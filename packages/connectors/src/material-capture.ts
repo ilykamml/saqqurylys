@@ -167,7 +167,7 @@ async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: str
   for (const [key, value] of Object.entries(extracted.metadata)) builder.meta(`trafilatura:${key}`, String(value), "trafilatura:metadata");
   for (const warning of extracted.warnings) builder.limit(warning);
   if (!extracted.blocks.length) builder.limit("Trafilatura did not extract main content; original HTML and observed references are retained.");
-  builder.meta("capture:main_text_extractor", `trafilatura-${extracted.version}/readable-html-1`, "trafilatura:version");
+  builder.meta("capture:main_text_extractor", `trafilatura-${extracted.version}/readable-html-5`, "trafilatura:version");
   builder.meta("capture:selection_policy", "Library-selected main content; full-page reference observations have no inferred article-block bindings.", "trafilatura:policy");
   const $ = load(html, { scriptingEnabled: false });
   const locations = new Map<AnyNode, string>();

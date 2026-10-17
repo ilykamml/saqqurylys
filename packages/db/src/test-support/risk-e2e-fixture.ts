@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { execFile } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough, Writable } from 'node:stream';
 import type { TestContext } from 'node:test';
@@ -60,9 +58,9 @@ export function recordMetaCollection(t: TestContext, response: (request: MetaCol
   const originalSpawn = childProcess.spawn;
   const mocked = t.mock.method(childProcess, 'spawn', ((command: string, args: readonly string[] = [], options?: childProcess.SpawnOptions) => {
     if (!Array.isArray(args) || !args.some(arg => String(arg).endsWith('/packages/connectors/meta_ads_collect.py'))) {
-      return originalSpawn(command, args, options);
+      return originalSpawn(command, args, options ?? {});
     }
-    const child = new EventEmitter();
+    const child = new childProcess.ChildProcess();
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     const chunks: Buffer[] = [];
@@ -103,7 +101,7 @@ export function recordMetaCollection(t: TestContext, response: (request: MetaCol
         callback();
       },
     });
-    return Object.assign(child, { stdin, stdout, stderr, kill: () => true }) as ChildProcess;
+    return Object.assign(child, { stdin, stdout, stderr, kill: () => true });
   }) as typeof childProcess.spawn);
   syncBuiltinESMExports();
   t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });

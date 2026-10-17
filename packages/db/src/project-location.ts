@@ -4,7 +4,13 @@ import type { Geometry, Material, Project } from '../../domain/src/index.js';
 import { validateGeometry } from '../../connectors/src/adapters/wfs.js';
 import { getPool } from './client.js';
 
-export interface ProjectLocation { point: Project['point']; calculatedMarker?: Geometry }
+/** Validated display-only pairing; never a project identity or land-rights assertion. */
+export interface ProjectPhaseSource {
+  partId: string; partName: string;
+  official: { materialId: string; sourceVersionId: string; sourceUrl: string };
+  parcel: { materialId: string; sourceVersionId: string };
+}
+export interface ProjectLocation { point: Project['point']; calculatedMarker?: Geometry; phaseSources: ProjectPhaseSource[] }
 const CALCULATED_POINT = 'postgis:ST_PointOnSurface:confirmed-land-parcel:';
 
 const PHASE_AREA = 'geometry-phase-';
@@ -37,10 +43,11 @@ const parcelKey = (value: unknown): string => typeof value === 'string' && /^\d{
   ? value.replace(/[-:]/gu, '') : '';
 
 /** Derived display scope only: never establishes land rights or a whole-complex identity/link. */
-function projectPhaseParcelAreas(project: Project, materials: readonly Material[]): void {
+function projectPhaseParcelAreas(project: Project, materials: readonly Material[]): ProjectPhaseSource[] {
+  const phaseSources: ProjectPhaseSource[] = [];
   // Rebuild only this projection's areas: stale current evidence cannot leave an active boundary.
   for (const part of project.parts) part.geometries = part.geometries.filter(geometry => !geometry.id.startsWith(PHASE_AREA));
-  if (project.redirectedTo || project.identityStatus !== 'confirmed') return;
+  if (project.redirectedTo || project.identityStatus !== 'confirmed') return phaseSources;
   const today = new Date().toISOString().slice(0, 10);
   for (const parcel of materials) {
     const version = parcel.versions.find(version => version.id === parcel.currentVersionId);
@@ -89,11 +96,18 @@ function projectPhaseParcelAreas(project: Project, materials: readonly Material[
       original: feature.originalGeometry ?? feature.geometry,
       method: `${query.partName}, участок ${facts.data.cadastralNumber} — границы отдельной очереди, не всего ЖК; права на землю не подтверждены`,
     });
+    phaseSources.push({
+      partId, partName: query.partName,
+      official: { materialId: official.id, sourceVersionId: officialVersion.sourceVersionId, sourceUrl: query.sourceUrl },
+      parcel: { materialId: parcel.id, sourceVersionId: version.sourceVersionId },
+    });
   }
+  return phaseSources;
 }
 
 /** One bounded batch for a card or catalogue page. Source geometries remain immutable observations. */
 export async function selectProjectLocations(projects: readonly Project[], pendingMaterials: readonly Material[] = []): Promise<Map<string, ProjectLocation>> {
+  const phaseSources = new Map<string, ProjectPhaseSource[]>();
   if (projects.length) {
     const ids = projects.map(project => project.id);
     const captures = await getPool().query<{ payload: Material }>(`SELECT m.payload FROM materials m WHERE m.dataset='production' AND (
@@ -101,12 +115,12 @@ export async function selectProjectLocations(projects: readonly Project[], pendi
       OR (m.source_id IN ('homeportal-search','homeportal-detail') AND m.payload#>>'{metadata,researchNativePhaseLink,projectId}'=ANY($1::text[]))
       OR (m.source_id='krisha-projects' AND EXISTS(SELECT 1 FROM material_links l WHERE l.material_id=m.id AND l.subject_type='project' AND l.subject_id=ANY($1::text[]) AND l.confirmed)))`, [ids]);
     const materials = [...new Map([...captures.rows.map(row => row.payload), ...pendingMaterials].map(material => [material.id, material])).values()];
-    for (const project of projects) projectPhaseParcelAreas(project, materials);
+    for (const project of projects) phaseSources.set(project.id, projectPhaseParcelAreas(project, materials));
   }
   const result = new Map<string, ProjectLocation>();
   const inputs = projects.map(project => {
     const managed = project.geometries.some(geometry => geometry.sourceVersionId && (geometry.kind === 'project_point' || geometry.kind === 'land_parcel' && geometry.relation === 'confirmed'));
-    result.set(project.id, { point: managed ? null : project.point });
+    result.set(project.id, { point: managed ? null : project.point, phaseSources: phaseSources.get(project.id) ?? [] });
     return { id: project.id, cityId: project.cityId, regionId: project.regionId,
       geometries: project.geometries.filter(geometry => geometry.sourceVersionId && geometry.relation === 'confirmed' && !geometry.method.startsWith(CALCULATED_POINT)
         && (geometry.kind === 'project_point' && geometry.geojson.type === 'Point' || geometry.kind === 'land_parcel' && geometry.accuracy === 'official' && /^(?:Multi)?Polygon$/u.test(geometry.geojson.type))
@@ -169,7 +183,7 @@ export async function selectProjectLocations(projects: readonly Project[], pendi
   for (const row of rows.rows) {
     const project = projects.find(project => project.id === row.project_id)!;
     const parcel = row.calculated ? project.geometries.find(geometry => geometry.id === row.geometry_id)! : undefined;
-    result.set(row.project_id, { point: row.coordinates, ...(parcel ? { calculatedMarker: {
+    result.set(row.project_id, { ...result.get(row.project_id)!, point: row.coordinates, ...(parcel ? { calculatedMarker: {
       id: `calculated-point-${parcel.id}`, kind: 'project_point', geojson: { type: 'Point', coordinates: row.coordinates }, sourceCrs: 'EPSG:4326',
       sourceId: parcel.sourceId, sourceVersionId: parcel.sourceVersionId, accuracy: 'approximate', relation: 'confirmed',
       method: `${CALCULATED_POINT}${parcel.id}; расчётная метка внутри подтверждённого участка, не исходная точка портала`,

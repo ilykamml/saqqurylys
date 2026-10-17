@@ -3,10 +3,10 @@ import type { CatalogFilters, CatalogResult, Company, DurableJob, Material, Proj
 import { getPool } from './client.js';
 import { readState } from './state.js';
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
-import { selectProjectLocations } from './project-location.js';
+import { selectProjectLocations, type ProjectPhaseSource } from './project-location.js';
 
 /** Production reads use indexed entity queries, never load a national snapshot or create work. */
-export async function readProject(id:string):Promise<Project|null>{
+export async function readProject(id:string):Promise<(Project & { phaseSources?: ProjectPhaseSource[] })|null>{
   if(getConfig().demoMode)return (await readState()).projects.find(p=>p.id===id)||null;
   const result=await getPool().query<{payload:Project;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT e.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM projects e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,'production']);
   const row=result.rows[0];if(!row)return null;
@@ -14,7 +14,7 @@ export async function readProject(id:string):Promise<Project|null>{
   const location=(await selectProjectLocations([row.payload])).get(row.payload.id)!;
   row.payload.point=location.point;
   if(location.calculatedMarker)row.payload.geometries.push(location.calculatedMarker);
-  return row.payload;
+  return {...row.payload,phaseSources:location.phaseSources};
 }
 export async function readCompany(id:string):Promise<Company|null>{
   if(getConfig().demoMode)return (await readState()).companies.find(c=>c.id===id)||null;

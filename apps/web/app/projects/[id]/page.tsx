@@ -47,10 +47,50 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   const geometries = [...project.geometries, ...project.parts.flatMap(part => part.geometries)].filter((item, index, all) => all.findIndex(other => other.id === item.id) === index).map(mapGeometryView);
   const materialIds = new Set(selectedPart?.bases.flatMap(basis => basis.materialId ? [basis.materialId] : []) ?? []);
   const currentMaterials = materials.filter(material => visibleMaterialIds.includes(material.id) && !material.metadata?.supersededByMaterialId);
-  const scopedMaterials = selectedPart ? currentMaterials.filter(material => materialIds.has(material.id) || material.links.some(link => link.subject.id === project.id && (!link.partIds.length || link.partIds.includes(selectedPart.id)))) : currentMaterials;
-  const pendingMaterialIds = new Set<string>();
+  // Pair only the read model's validated current phase evidence; private capture metadata is not a public contract.
+  const phaseSourceIds = new Map<string, string[]>();
+  for (const source of project.phaseSources ?? []) {
+    const part = project.parts.find(part => part.id === source.partId && part.name === source.partName);
+    if (!part) continue;
+    const official = currentMaterials.find(material => material.id === source.official.materialId && material.url === source.official.sourceUrl
+      && ["homeportal-search", "homeportal-detail"].includes(material.sourceId)
+      && material.versions.some(version => version.id === material.currentVersionId && version.sourceVersionId === source.official.sourceVersionId));
+    const parcel = currentMaterials.find(material => material.id === source.parcel.materialId && material.sourceId === "egkn"
+      && material.versions.some(version => version.id === material.currentVersionId && version.sourceVersionId === source.parcel.sourceVersionId)
+      && part.geometries.some(geometry => geometry.id.startsWith("geometry-phase-") && geometry.sourceVersionId === source.parcel.sourceVersionId));
+    if (!official || !parcel) continue;
+    for (const material of [official, parcel]) phaseSourceIds.set(material.id, [...new Set([...(phaseSourceIds.get(material.id) ?? []), part.id])]);
+  }
+  const scopedCandidates = selectedPart ? currentMaterials.filter(material => materialIds.has(material.id) || phaseSourceIds.get(material.id)?.includes(selectedPart.id) || material.links.some(link => link.subject.id === project.id && (!link.partIds.length || link.partIds.includes(selectedPart.id)))) : currentMaterials;
+  const rejectedMaterials = scopedCandidates.filter(material => {
+    if (project.materialProcessingStatuses?.[material.id] === "active" || phaseSourceIds.has(material.id)
+      || material.links.some(link => link.confirmed && (link.subject.type === "company" || link.subject.type === "project" && link.subject.id === project.id))) return false;
+    const version = material.versions.find(version => version.id === material.currentVersionId);
+    const checks = material.metadata.identityChecks;
+    if (!version || material.metadata.identityContentHash !== version.significantHash || !checks || typeof checks !== "object") return false;
+    const check = Reflect.get(checks, `project:${project.id}`);
+    return check && typeof check === "object" && "status" in check && check.status === "unrelated";
+  });
+  const rejectedIds = new Set(rejectedMaterials.map(material => material.id));
+  const scopedMaterials = scopedCandidates.filter(material => !rejectedIds.has(material.id));
+  const materialStatusLabels: Record<string, string> = Object.fromEntries(rejectedMaterials.map(material => [material.id,
+    lang === "kz" ? "Талдау бойынша ЖК-ге қатысы жоқ" : "По разбору не относится к ЖК"]));
   for (const material of scopedMaterials) {
-    if (!material.links.some(link => link.confirmed && link.subject.type === "project" && link.subject.id === project.id)) pendingMaterialIds.add(material.id);
+    const direct = material.links.some(link => link.confirmed && link.subject.type === "project" && link.subject.id === project.id
+      && (!selectedPart || !link.partIds.length || link.partIds.includes(selectedPart.id)));
+    const companyOnly = !direct && material.links.some(link => link.confirmed && link.subject.type === "company");
+    const processing = project.materialProcessingStatuses?.[material.id];
+    const version = material.versions.find(version => version.id === material.currentVersionId);
+    const state = processing === "active" ? (lang === "kz" ? "Өңделуде" : "Обрабатывается")
+      : processing === "failed" || version?.extractionStatus === "failed" ? (lang === "kz" ? "Өңдеу қатесі" : "Ошибка обработки")
+      : "";
+    const relation = direct ? "" : companyOnly
+      ? (lang === "kz" ? "Компания материалы" : "Материал компании")
+      : phaseSourceIds.has(material.id)
+        ? (lang === "kz" ? "Кезек дереккөзі" : "Источник очереди")
+        : (lang === "kz" ? "Байланысы анықталмаған" : "Связь не установлена");
+    const status = [state, relation].filter(Boolean).join(", ");
+    if (status) materialStatusLabels[material.id] = status;
   }
   const confirmedProjectMaterials = scopedMaterials.filter(material => material.links.some(link => link.confirmed && link.subject.type === "project" && link.subject.id === project.id && (!selectedPart || !link.partIds.length || link.partIds.includes(selectedPart.id))));
   const historyHref = `${projectHref}&tab=history`;
@@ -104,7 +144,8 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
         <section className="panel" data-reveal><h2>{lang === "kz" ? "Соңғы өзгерістер" : "Последние изменения"}</h2><Timeline items={scopedEvents.slice(0, 3)} labels={t} /><Link href={historyHref} scroll={false}>{lang === "kz" ? "Жобаның толық тарихы" : "Вся история проекта"} →</Link></section>
       </> },
       { id: "documents", label: lang === "kz" ? "Материалдар" : "Материалы", content: <>
-        <section id="documents" className="panel" data-reveal><h2>{lang === "kz" ? "Құжаттар және басқа материалдар" : "Документы и другие материалы"}</h2><SourceList materials={scopedMaterials.filter(material => material.sourceId !== "neighborhood-data")} pendingMaterialIds={pendingMaterialIds} lang={lang} from={`${projectHref}&tab=documents#documents`} /></section>
+        <section id="documents" className="panel" data-reveal><h2>{lang === "kz" ? "Құжаттар және басқа материалдар" : "Документы и другие материалы"}</h2><SourceList materials={scopedMaterials.filter(material => material.sourceId !== "neighborhood-data")} materialStatusLabels={materialStatusLabels} lang={lang} from={`${projectHref}&tab=documents#documents`} /></section>
+        {rejectedMaterials.length > 0 && <details className="panel"><summary>{lang === "kz" ? "ЖК-ге қатысы жоқ материалдар" : "Материалы, не отнесённые к ЖК"} ({rejectedMaterials.length})</summary><SourceList materials={rejectedMaterials} materialStatusLabels={materialStatusLabels} lang={lang} from={`${projectHref}&tab=documents#documents`} /></details>}
         {project.sourceUrls.length > 0 && <details id={selectedReport ? "live-sources" : "sources"} className="panel"><summary>{t.sources}</summary><ul>{project.sourceUrls.map(url => <li key={url}>{externalUrl(url) ? <a href={externalUrl(url)!} rel="noreferrer">{url}</a> : <span>{url}</span>}</li>)}</ul></details>}
       </> },
       { id: "construction", label: lang === "kz" ? "Құрылыс барысы" : "Ход строительства", content: <section id={selectedReport ? "live-construction" : "construction"} className="panel" data-reveal><h2>{lang === "kz" ? "Мерзімдер" : "Сроки"}</h2><Deadlines items={selectedPart?.deadlines ?? project.deadlines} evidence={evidence} lang={lang} prefix="live-deadline" /></section> },
