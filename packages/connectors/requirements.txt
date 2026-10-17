@@ -1,4 +1,6 @@
 trafilatura==2.3.1
+google-ads-transparency-mcp==0.3.0
+meta-ads-collector==1.6.0
 babel==2.18.0
 certifi==2026.7.22
 charset-normalizer==3.5.2

@@ -288,6 +288,8 @@ export interface SearchUrlCandidatesResult {
 export interface ConnectorContext {
   http?: HttpClient;
   signal?: AbortSignal;
+  /** Operator-controlled trusted search service, never taken from a target or publisher URL. */
+  searxngUrl?: string;
   permissions?: {
     automatedCollection?: boolean;
     aiUse?: boolean;

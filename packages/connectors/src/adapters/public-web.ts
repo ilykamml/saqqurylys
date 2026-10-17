@@ -17,9 +17,9 @@ import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjec
 import { capturedDocument, isDocumentFileLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
-const VERSION = "public-web-11";
+const VERSION = "public-web-12";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
-const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: DuckDuckGo Lite, затем Bing RSS, Seznam и Google; при отсутствии кандидатов — один настроенный native web_search.", [
+const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: настроенный SearXNG JSON API, иначе DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
   "Поиск неполон: пустая выдача, старый материал и недоступный источник не доказывают отсутствие разрешения на другую дату, адрес или очередь.",
   "Найденный домен не признаётся официальным сайтом застройщика; права первичного сайта и поискового индекса проверяются отдельно.",
@@ -28,7 +28,7 @@ const coverage = sourceCoverage("Ограниченный программный
 ]);
 type AdapterId = "public-web-search" | "project-documents";
 export const PUBLIC_WEB_SEARCH_PROVIDERS = ["duckduckgo-lite", "bing-rss", "seznam", "google-web"] as const;
-type Provider = typeof PUBLIC_WEB_SEARCH_PROVIDERS[number];
+type Provider = typeof PUBLIC_WEB_SEARCH_PROVIDERS[number] | "searxng";
 interface SearchReference {
   provider: Provider | "native-web-search";
   indexUrl: string | null;
@@ -43,7 +43,8 @@ interface SearchReference {
   destinationResolution?: "href" | "http-redirect";
 }
 interface SearchHit { url: string; reference: SearchReference; document?: FetchedDocument }
-interface SearchAttempt { provider: SearchReference["provider"]; indexUrl: string | null; query: string; access: SourceAccess; candidates: number }
+interface SearchAttempt { provider: SearchReference["provider"]; indexUrl: string | null; query: string; access: SourceAccess; candidates: number; limitations?: string[] }
+interface IndexResult { access: SourceAccess; hits: SearchHit[]; indexUrl: string; limitations?: string[] }
 interface PublisherIdentification { name: string; bin: string | null; provenance: Provenance; rawHash: string; fetchedAt: string; requestedUrl: string }
 
 /** The corporate hop's publisher statement is separate from the project's developer anchor. */
@@ -201,7 +202,70 @@ function parseSeznam(document: FetchedDocument, query: string): SearchHit[] {
   return hits;
 }
 
-export async function searchIndex(provider: Provider, query: string, context?: ConnectorContext): Promise<{ access: SourceAccess; hits: SearchHit[]; indexUrl: string }> {
+/** Only the operator's service bypasses public-publisher transport; destinations never do. */
+async function searchSearxng(query: string, context: ConnectorContext): Promise<IndexResult> {
+  let indexUrl = "";
+  try {
+    const base = new URL(context.searxngUrl!);
+    if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
+      return { access: sourceAccess("needs_configuration", "SEARXNG_URL must be an HTTP(S) service base URL without credentials, query or fragment."), hits: [], indexUrl };
+    }
+    const url = new URL(`${base.pathname.replace(/\/$/u, "")}/search`, base.origin);
+    url.search = new URLSearchParams({ q: query, format: "json", pageno: "1" }).toString();
+    indexUrl = url.toString();
+    const deadline = AbortSignal.timeout(15_000);
+    const response = await fetch(indexUrl, { redirect: "error", signal: context.signal ? AbortSignal.any([context.signal, deadline]) : deadline,
+      headers: { accept: "application/json" } });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { access: sourceAccess(response.status === 429 ? "rate_limited" : "error", `SearXNG HTTP ${response.status}; search is incomplete.`, { httpStatus: response.status }), hits: [], indexUrl };
+    }
+    if (!response.headers.get("content-type")?.includes("application/json") || !response.body) {
+      await response.body?.cancel();
+      throw new Error("SearXNG did not return JSON.");
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 2 * 1024 * 1024) throw new Error("SearXNG JSON exceeds 2 MiB.");
+        chunks.push(value);
+      }
+    } finally { await reader.cancel(); }
+    const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!object(payload) || !Array.isArray(payload.results)) throw new Error("SearXNG JSON has no results array; empty coverage is not confirmed.");
+    const upstream = [
+      ...(Array.isArray(payload.unresponsive_engines) ? payload.unresponsive_engines : []),
+      ...(Array.isArray(payload.errors) ? payload.errors : payload.errors ? [payload.errors] : []),
+      ...(payload.error ? [payload.error] : []),
+    ];
+    const limitations = upstream.length ? [`SearXNG upstream failures: ${JSON.stringify(upstream).slice(0, 2_000)}; search is incomplete.`] : [];
+    const hits: SearchHit[] = [];
+    for (const [index, result] of payload.results.entries()) {
+      if (!object(result) || typeof result.url !== "string") continue;
+      const destination = safeUrl(result.url);
+      if (!destination) continue;
+      hits.push({ url: destination, reference: { provider: "searxng", indexUrl, locator: `results[${index}]`, query,
+        title: typeof result.title === "string" ? normalizeText(result.title).slice(0, 600) : "",
+        description: typeof result.content === "string" ? normalizeText(result.content).slice(0, 1_200) : "",
+        discoveredAt: new Date().toISOString(), indexPublishedRaw: null, copyright: null } });
+    }
+    return { access: sourceAccess(!hits.length && (upstream.length || payload.results.length) ? "error" : "available",
+      `SearXNG returned ${hits.length} public URL candidates.${limitations.length ? ` ${limitations.join(" ")}` : ""}`),
+      hits, indexUrl, limitations };
+  } catch (error) {
+    return { access: sourceAccess(context.signal?.aborted ? "unavailable" : "error",
+      `SearXNG search failed: ${error instanceof Error ? error.message : "unknown transport error"}; empty coverage is not confirmed.`), hits: [], indexUrl };
+  }
+}
+
+export async function searchIndex(provider: Provider, query: string, context?: ConnectorContext): Promise<IndexResult> {
+  if (provider === "searxng") return context?.searxngUrl ? searchSearxng(query, context) :
+    { access: sourceAccess("needs_configuration", "Configure the operator-controlled SEARXNG_URL."), hits: [], indexUrl: "" };
   if (provider === "duckduckgo-lite") {
     const result = await searchDuckDuckGoLite(query, context);
     return { access: result.access, indexUrl: result.indexUrl, hits: result.hits.map(hit => ({ url: hit.url, reference: {
@@ -234,7 +298,7 @@ function references(record: SourceRecord): SearchReference[] {
   const search = record.data?.webSearch;
   if (!object(search) || !Array.isArray(search.references)) return [];
   return search.references.filter((entry): entry is SearchReference => object(entry) &&
-    (PUBLIC_WEB_SEARCH_PROVIDERS.some(provider => provider === entry.provider) || entry.provider === "native-web-search") &&
+    (PUBLIC_WEB_SEARCH_PROVIDERS.some(provider => provider === entry.provider) || entry.provider === "searxng" || entry.provider === "native-web-search") &&
     (typeof entry.indexUrl === "string" || entry.provider === "native-web-search" && entry.indexUrl === null) &&
     ["locator", "query", "title", "description", "discoveredAt"].every(key => typeof entry[key] === "string"));
 }
@@ -345,9 +409,9 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       if (input.query && input.query.length > 500) return failedDiscovery(sourceAccess("needs_configuration", "Public search query exceeds 500 characters."), coverage);
       const queries = searchQueries(input, target, id === "project-documents", maximum, identifiers);
       if (!queries.length || queries.some(query => query.length > 1_200)) return failedDiscovery(sourceAccess("needs_configuration", "Provide a bounded query or a target with project, city/address and/or company identifiers."), coverage);
-      // HTTP-only callers keep their deterministic keyless chain; no browser is
-      // created implicitly and its absence is not reported as a failed request.
-      const providers = PUBLIC_WEB_SEARCH_PROVIDERS.filter(provider => provider !== "google-web" || context?.browser);
+      // A configured ready API replaces the custom chain and never incurs model search cost.
+      const providers: Provider[] = context?.searxngUrl ? ["searxng"] :
+        PUBLIC_WEB_SEARCH_PROVIDERS.filter(provider => provider !== "google-web" || context?.browser);
       const disabled = new Set<Provider>();
       for (const query of queries) {
         for (const provider of providers) {
@@ -358,7 +422,11 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
           const candidates = hits.filter(({ match }) => !match || match.status !== "unrelated");
           const corroborated = candidates.some(({ match }) => !match || match.status === "matched");
           corroboratedIndexHit ||= corroborated;
-          attempts.push({ provider, indexUrl: result.indexUrl, query, access: result.access, candidates: candidates.length });
+          const excess = records.size + new Set(candidates.map(({ hit }) => hit.url).filter(url => !records.has(url))).size - 80;
+          if (excess > 0) result.limitations = [...(result.limitations ?? []),
+            `Discovery inventory limit (80 candidates) reached: ${excess} additional URLs from this query were not retained; search is incomplete.`];
+          attempts.push({ provider, indexUrl: result.indexUrl, query, access: result.access, candidates: candidates.length,
+            ...(result.limitations?.length ? { limitations: result.limitations } : {}) });
           if (result.access.status !== "available") disabled.add(provider); // Never retry a CAPTCHA/rate limit within this discovery.
           for (const { hit } of candidates) add(hit);
           if (context?.signal?.aborted) break;
@@ -366,7 +434,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         }
         if (context?.signal?.aborted || disabled.size === providers.length) break;
       }
-      if (!corroboratedIndexHit && !context?.signal?.aborted) {
+      if (!context?.searxngUrl && !corroboratedIndexHit && !context?.signal?.aborted) {
         const query = domain ? `${queries[0]!} site:${domain}` : queries[0]!;
         if (context?.permissions?.aiUse === false) {
           fallbackLimitations.push("native-web-search: permission_required — AI-поиск запрещён эффективными разрешениями контекста; он не выполнялся, отсутствие источников не установлено.");
@@ -505,6 +573,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     }
     const failures = attempts.filter(attempt => attempt.access.status !== "available");
     const resultCoverage = { ...coverage, limitations: [...coverage.limitations,
+      ...attempts.flatMap(attempt => attempt.limitations ?? []),
       ...failures.map(attempt => `${attempt.provider}: ${attempt.access.status} — ${attempt.access.message}`), ...fallbackLimitations, ...landingFailures] };
     const selected = [...records.values()].sort((left, right) =>
       Number(references(right).some(ref => ref.provider === "native-web-search")) - Number(references(left).some(ref => ref.provider === "native-web-search")));

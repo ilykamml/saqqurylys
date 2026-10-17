@@ -25,8 +25,10 @@ export function nativeAdvertisementImageCapture(input: {
         || !/^\/ads\/library\/?$/u.test(url.pathname) || !/^\/ads\/library\/?$/u.test(origin.pathname)
         || url.searchParams.get('id') !== metadata.id || origin.searchParams.get('country') !== 'KZ'
         || origin.searchParams.has('id') && origin.searchParams.get('id') !== metadata.id
-        || metadata.transport !== 'browser') return null;
-      const match = /^html:library-id:(\d{3,30}):native-creative:capture-sha256:([a-f0-9]{64}):\[data-saq-image-region\]:\d+:/u.exec(candidate.provenance.locator);
+        || metadata.transport !== 'browser' && metadata.transport !== 'meta-ready-collector') return null;
+      const match = metadata.transport === 'meta-ready-collector'
+        ? /^json:meta-ad:(\d{3,30}):creative:\d+:(?:image_url|thumbnail_url):capture-sha256:([a-f0-9]{64})$/u.exec(candidate.provenance.locator)
+        : /^html:library-id:(\d{3,30}):native-creative:capture-sha256:([a-f0-9]{64}):\[data-saq-image-region\]:\d+:/u.exec(candidate.provenance.locator);
       return match?.[1] === metadata.id ? { creativeId: metadata.id,captureSha256: match[2]! } : null;
     }
     if (!/^CR\d+$/u.test(metadata.id) || url.origin !== 'https://adstransparency.google.com'

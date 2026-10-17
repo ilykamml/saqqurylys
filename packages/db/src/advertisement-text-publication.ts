@@ -12,8 +12,8 @@ const creativeCopySchema = z.object({
   nativeId: z.string().max(32),
   advertiserId: z.string().max(32),
   country: z.literal('KZ'),
-  countryProof: z.enum(['visible-native-country-filter', 'lookup:1.17[1=2398]']),
-  transport: z.enum(['browser', 'google-native-http']),
+  countryProof: z.enum(['visible-native-country-filter', 'lookup:1.17[1=2398]', 'request:countries=[KZ]']),
+  transport: z.enum(['browser', 'google-native-http', 'meta-ready-collector']),
   sourceUrl: z.string().url().max(4096),
   captureUrl: z.string().url().max(4096),
   captureRawHash: hash,
@@ -59,12 +59,14 @@ function capturedCopy(sourceId: string, metadata: Record<string, unknown>, rawHa
   const capture = new URL(proof.captureUrl);
   if ([url, capture].some(value => value.protocol !== 'https:' || value.username || value.password || value.port || value.hash)) return;
   if (proof.platform === 'meta-ads') {
-    if (!/^\d{3,30}$/.test(proof.nativeId) || !/^\d{1,30}$/.test(proof.advertiserId) || proof.transport !== 'browser' || proof.countryProof !== 'visible-native-country-filter'
+    const ready = proof.transport === 'meta-ready-collector';
+    if (!/^\d{3,30}$/.test(proof.nativeId) || !/^\d{1,30}$/.test(proof.advertiserId)
+      || (ready ? proof.countryProof !== 'request:countries=[KZ]' : proof.transport !== 'browser' || proof.countryProof !== 'visible-native-country-filter')
       || ![url, capture].every(value => /^(?:www\.)?facebook\.com$/.test(value.hostname) && value.pathname === '/ads/library/' && value.searchParams.getAll('country').length === 1 && value.searchParams.get('country') === 'KZ')
       || url.searchParams.getAll('id').length !== 1 || url.searchParams.get('id') !== proof.nativeId
       || [...url.searchParams.keys()].some(key => !['id', 'country'].includes(key))
       || capture.searchParams.has('id') && capture.searchParams.get('id') !== proof.nativeId
-      || !proof.locator.startsWith(`html:library-id:${proof.nativeId}`)) return;
+      || (ready ? proof.locator !== `json:meta-ad:${proof.nativeId}` : !proof.locator.startsWith(`html:library-id:${proof.nativeId}`))) return;
   } else {
     const lookup = metadata.googleNative;
     if (!/^CR\d{1,30}$/.test(proof.nativeId) || !/^AR\d{1,30}$/.test(proof.advertiserId) || proof.transport !== 'google-native-http' || proof.countryProof !== 'lookup:1.17[1=2398]'
@@ -102,11 +104,12 @@ function savedQuotation(source: Source, metadata: Record<string, unknown>, rawHa
 
 /** Ingestion separately checks the current project/region and the cumulative already-public quote union. */
 export function prepareNativeAdvertisementQuotation(source: Source, normalized: NormalizedSourceRecord, target?: SourceTarget, document?: FetchedDocument): NativeAdvertisementQuotation | undefined {
-  if (!permittedSource(source) || normalized.sourceId !== source.id || normalized.kind !== 'advertisement' || normalized.parserVersion !== 'advertising-8'
+  const readyMeta = source.id === 'meta-ads' && normalized.parserVersion === 'meta-ready-1' && normalized.metadata.transport === 'meta-ready-collector';
+  if (!permittedSource(source) || normalized.sourceId !== source.id || normalized.kind !== 'advertisement' || !readyMeta && normalized.parserVersion !== 'advertising-8'
     || normalized.extractionStatus !== 'ready' || !target?.projectId || normalized.identity?.status !== 'matched' || normalized.identity.subject?.type !== 'project'
     || normalized.identity.subject.id !== target.projectId || !document || document.status !== 200 || sha256(document.body) !== normalized.rawHash) return;
   const proof = capturedCopy(source.id, normalized.metadata, normalized.rawHash, normalized.text, normalized.url);
-  if (!proof || proof.captureUrl !== document.url || (proof.platform === 'meta-ads' ? document.contentType !== 'text/html' : document.contentType !== 'application/json')) return;
+  if (!proof || proof.captureUrl !== document.url || (proof.platform === 'meta-ads' && !readyMeta ? document.contentType !== 'text/html' : document.contentType !== 'application/json')) return;
   const publisher = proof.platform === 'meta-ads' ? `Meta Ad Library — страница ${proof.advertiserId}` : `Google Ads Transparency — рекламодатель ${proof.advertiserId}`;
   const title = `${normalized.title}${proof.mode === 'ocr_frame_text' ? ' — распознанный текст кадра' : ''}`;
   const selected = publicAttributedQuotation({ text: normalized.text, target, sourceUrl: normalized.url, title, publisher, authors: [], evidence: normalized.identity.evidence });

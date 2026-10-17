@@ -5,6 +5,7 @@ import type { MaterialCapture, PageReviewResult } from '../../../packages/connec
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
 import { canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
 import { isDocumentFileLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
+import { projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { canReusePageReview, unavailablePageReview, validateStoredPageReview } from '../../analysis/src/page-review-contracts.js';
 import { archiveMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
 import { loadMaterialIdentityCandidates, materialEvidence, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
@@ -43,6 +44,7 @@ export function createConnectorContext(source: Source, signal?: AbortSignal): Co
       minIntervalMs: Math.max(source.schedule.minDelayMs, options.limits?.minIntervalMs || 0),
       maxBytes: Math.min(30 * 1024 * 1024, options.limits?.maxBytes ?? DEFAULT_HTTP_LIMITS.maxBytes) } }) },
     signal, settings: source.config, credentials: sourceCredentials(source),
+    ...(googleSearch && process.env.SEARXNG_URL?.trim() ? { searxngUrl: process.env.SEARXNG_URL.trim() } : {}),
     saveDiscoveryContinuation: async value => (await storage.put(Buffer.from(JSON.stringify(value), 'utf8'), 'private')).key,
     loadDiscoveryContinuation: async key => {
       if (!/^private\/[a-f0-9]{2}\/[a-f0-9]{64}$/u.test(key)) throw new Error('INVALID_DISCOVERY_CONTINUATION_KEY');
@@ -133,6 +135,7 @@ export async function processCollectedMaterial<T>(input: {
   normalized.identity = resolved.identity;
   normalized.identityChecks = resolved.checks;
   projectMaterialDates(normalized, capture, review);
+  projectMaterialImages(normalized, capture, review, target);
   normalized.metadata.pageReview = await archiveMaterialReview(capture, review);
   const retryInput = { ...normalized, metadata: { ...normalized.metadata } };
   delete retryInput.metadata.materialInputStorageKey;
@@ -141,6 +144,34 @@ export async function processCollectedMaterial<T>(input: {
   const saved = await input.persist(normalized);
   const attachments = collectedMaterialAttachments(source, capture, review, normalized, target);
   return { saved, capture, review, attachments };
+}
+
+/** The model selects observed resources; existing image jobs still download and visually verify them. */
+function projectMaterialImages(normalized: NormalizedSourceRecord, capture: MaterialCapture, review: PageReviewResult, target?: SourceTarget): void {
+  if (!target?.projectName || review.status === 'unavailable' || !capture.origin.contentType.includes('html')) return;
+  const nameKey = (name: string) => projectSearchName(name).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const names = new Set([target.projectName, ...(target.projectAliases ?? [])].map(nameKey));
+  const entities = new Set(review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind) && names.has(nameKey(entity.name))).map(entity => entity.index));
+  const candidates = normalized.imageCandidates ?? [];
+  const urls = new Set(candidates.map(candidate => candidate.url));
+  const images = new Map(capture.images.map(image => [image.index, image]));
+  for (const selected of review.images) {
+    if (!selected.entityIndices.some(index => entities.has(index)) || /logo|icon|tracking|avatar|navigation|advertisement|unrelated|^unknown$|^other$/iu.test(selected.role)) continue;
+    const image = images.get(selected.imageIndex);
+    if (!image) continue;
+    const lazy = image.candidates.some(resource => resource.origin === 'lazy' && resource.resolvedUrl);
+    for (const [index, resource] of image.candidates.entries()) {
+      if (lazy && resource.origin !== 'lazy') continue;
+      const url = resource.resolvedUrl ? safeUrl(resource.resolvedUrl, capture.origin.sourceUrl) : null;
+      if (!url || urls.has(url)) continue;
+      urls.add(url);
+      candidates.push({ url, placement: 'article',
+        provenance: { sourceUrl: capture.origin.sourceUrl, locator: `${image.locator}:candidate:${index}`, quote: resource.rawUrl },
+        ...(image.alt ? { alt: image.alt } : {}), ...(image.caption ? { caption: image.caption } : {}),
+        ...(image.width ? { width: image.width } : {}), ...(image.height ? { height: image.height } : {}) });
+    }
+  }
+  normalized.imageCandidates = candidates;
 }
 
 /** Only captured document destinations, one bounded hop; each child must establish its own identity. */

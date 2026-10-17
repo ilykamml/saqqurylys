@@ -11,6 +11,7 @@ import { findDirectPaymentOffer } from "../../../analysis-contracts/src/offer-fa
 import type { BrowserAdvertisement, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAdapter, SourceDate, SourceRecord } from "../types.js";
 import { advertisementCreativeImageIdentity } from "../advertising-image-identity.js";
 import { discoverGoogleAdvertisements, readGoogleCreative } from "../google-ads.js";
+import { createMetaAdsAdapter } from "../meta-ads.js";
 
 const advertisementSchema: z.ZodType<BrowserAdvertisement> = z.object({
   id: z.string().min(1).max(200), url: z.string().url(), text: z.string().max(200_000), creativeText: z.string().max(200_000).optional(),
@@ -217,21 +218,8 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           return failedDiscovery(sourceAccess("needs_configuration", "Нужен конкретный поиск, домен или рекламодатель, а не общая страница библиотеки."), coverage);
         }
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Недопустимый рекламный URL."), coverage); }
-      if (!meta && url.pathname === "/" && (context.http || context.browser?.withGoogleAdsHttp || !context.browser)) {
-        const request = { ...input, domain: url.searchParams.get("domain") ?? undefined };
-        if (context.browser?.withGoogleAdsHttp) {
-          if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
-          const mediaHttp = context.http ?? defaultHttpClient;
-          try {
-            return await context.browser.withGoogleAdsHttp({ signal: context.signal }, nativeHttp =>
-              discoverGoogleAdvertisements(request, { ...context, http: { request: (value, options) =>
-                (new URL(value).hostname === "adstransparency.google.com" ? nativeHttp : mediaHttp).request(value, options) } }));
-          } catch (error) {
-            return failedDiscovery(sourceAccess(context.signal?.aborted || error instanceof Error && /AbortError|TimeoutError/.test(error.name) ? "unavailable" : "error",
-              error instanceof Error ? error.message : "Нативная Google-сессия не выполнена."), coverage);
-          }
-        }
-        return discoverGoogleAdvertisements(request, context);
+      if (!meta && url.pathname === "/") {
+        return discoverGoogleAdvertisements({ ...input, domain: url.searchParams.get("domain") ?? undefined }, context);
       }
       if (!context.browser) return failedDiscovery(sourceAccess("needs_configuration", "Не настроен отдельный разрешенный браузер.", { action: `Установить отдельный Chromium и подключить createPlaywrightBrowserBridge; для диагностической команды задать CONNECTOR_BROWSER=true. ${accessInstructions}` }), coverage);
       if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
@@ -426,6 +414,16 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
           ...(!text ? ["Текст креатива недоступен; содержание изображения не выдумывается."] : [])] };
     },
   };
-  return adapter;
+  if (!meta) return adapter;
+  const ready = createMetaAdsAdapter();
+  return {
+    ...ready,
+    discover: (input, context) => context?.settings?.transport === "meta-library-api"
+      ? discoverMetaApi(input ?? {}, context) : ready.discover(input, context),
+    fetch: (record, context) => record.data?.transport === "meta-library-api"
+      ? adapter.fetch(record, context) : ready.fetch(record, context),
+    normalize: (fetched, context) => fetched.record.data?.transport === "meta-library-api"
+      ? adapter.normalize(fetched, context) : ready.normalize(fetched, context),
+  };
 }
 

@@ -18,7 +18,8 @@ function materialReadingMetadata(value: unknown) {
   if (!["reviewed", "partial", "unavailable"].includes(String(reading.status))) return null;
   const groups = Array.isArray(reading.groups) ? reading.groups.filter((group): group is { label: string; text: string } =>
     !!group && typeof group === "object" && typeof group.label === "string" && typeof group.text === "string" && !!group.text.trim()) : [];
-  return { status: String(reading.status), summary: typeof reading.summary === "string" ? reading.summary : null, groups };
+  const statements = Array.isArray(reading.statements) ? reading.statements.filter((text): text is string => typeof text === "string" && !!text.trim()) : [];
+  return { status: String(reading.status), summary: typeof reading.summary === "string" ? reading.summary : null, groups, statements };
 }
 
 function saleListingMetadata(value: unknown) {
@@ -160,6 +161,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     {documentPreview && version && <DocumentPreview key={version.id} preview={documentPreview} title={version.title || material.title} lang={lang} />}
     {advertisementImages.length > 0 && <section aria-label={lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}><h2>{lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}</h2>{advertisementImages.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${lang === "kz" ? "Жарнамалық креатив" : "Рекламный креатив"}: ${material.sourceName}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /><figcaption>{material.sourceName}</figcaption></figure>)}</section>}
     {reading && <section><p className="eyebrow">{lang === "kz" ? "Луна талдауы" : "Разбор Луной"} — {reading.status === "reviewed" ? (lang === "kz" ? "аяқталды" : "завершён") : reading.status === "partial" ? (lang === "kz" ? "ішінара" : "частичный") : (lang === "kz" ? "аяқталмады" : "не завершён")}</p>{reading.summary && <p style={{ whiteSpace: "pre-wrap" }}>{reading.summary}</p>}</section>}
+    {!!reading?.statements.length && <section><h2>{lang === "kz" ? "Дереккөздегі мәліметтер" : "Сведения из источника"}</h2><ul>{reading.statements.map((text, index) => <li key={index}>{text}</li>)}</ul></section>}
     {isStructured ? <div className="source-layout"><div>
       {publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
       {structuredCitationAnchors && Array.from(structuredCitationAnchors, anchor => <span id={anchor} key={anchor} />)}
@@ -170,7 +172,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
         href: `${materialHref}#fragment-${encodeURIComponent(fragment.id)}`,
       }))} /></section>}
       {imageFigures}
-      {structuredGroups.length ? structuredGroups.map((group, index) => <section key={`${group.title}-${index}`}><h2>{group.title}</h2>{group.notice && <p role="status">{group.notice}</p>}{group.rows.length > 0 && <Metadata rows={group.rows} />}</section>) : <p className="muted">{publicText ? (lang === "kz" ? "Бұл форматта танылған жария өрістер әзірге жоқ." : "Для этого формата пока нет распознанных публичных полей.") : textNotice}</p>}
+      {structuredGroups.length ? structuredGroups.map((group, index) => <section key={`${group.title}-${index}`}><h2>{group.title}</h2>{group.notice && <p role="status">{group.notice}</p>}{group.rows.length > 0 && <Metadata rows={group.rows} />}</section>) : !reading?.statements.length && <p className="muted">{publicText ? (lang === "kz" ? "Бұл форматта танылған жария өрістер әзірге жоқ." : "Для этого формата пока нет распознанных публичных полей.") : textNotice}</p>}
       {original && <p><a href={original} target="_blank" rel="noreferrer">{material.sourceName} ↗</a></p>}
     </div><aside className="source-aside"><Metadata rows={metadata} />{dateSources.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{lang === "kz" ? "Күн туралы дереккөз" : "Источник сведений о дате"} ↗</a></p>)}{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside></div> : isPublication ? <div className="source-layout">
       <div className="evidence">

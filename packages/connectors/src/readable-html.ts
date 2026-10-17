@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
+import { loadBuffer } from "cheerio";
 
 export interface ReadableHtml {
   version: string;
@@ -52,7 +53,9 @@ async function run(bytes: Uint8Array, url: string): Promise<ReadableHtml> {
     try { complete({ ...JSON.parse(Buffer.concat(chunks).toString("utf8")) as Omit<ReadableHtml, "warnings">, warnings: [] }); }
     catch { reject(new Error("HTML_EXTRACTION_FAILED: Trafilatura returned unreadable JSON")); }
   });
-  child.stdin.end(bytes);
+  // HTML5 tree construction keeps fragment content out of an unclosed implicit head.
+  // This changes only parser input; acquired bytes remain the immutable capture.
+  child.stdin.end(loadBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { encoding: { defaultEncoding: "utf-8" } }).html());
   try { return await promise; }
   catch (error) {
     // No hand-written scraper substitutes a successful result when the library is unavailable.

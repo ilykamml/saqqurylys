@@ -293,6 +293,8 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     }
     visible.metadata = { ...visible.metadata, materialReading: {
       status: review.status, summary: review.status === 'unavailable' ? null : review.material.summary, groups,
+      statements: review.status !== 'unavailable' && version.metadata.publicFactsPermitted === true
+        ? review.statements.map(statement => statement.text) : [],
     } };
   } catch {
     visible.metadata = { ...visible.metadata, materialReading: { status: 'unavailable', summary: null, groups: [] } };

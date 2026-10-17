@@ -123,8 +123,8 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     if(retained){
       fetched=retained;
       normalized=await adapter.normalize(fetched,context);
-      const retained = fetched.payload as { retainedCapture: { metadata: Record<string, unknown> } };
-      if (retained.retainedCapture.metadata.pageReview) normalized.metadata.pageReview = retained.retainedCapture.metadata.pageReview;
+      const retainedPayload = fetched.payload as { retainedCapture: { metadata: Record<string, unknown> } };
+      if (retainedPayload.retainedCapture.metadata.pageReview) normalized.metadata.pageReview = retainedPayload.retainedCapture.metadata.pageReview;
     }
   }
   let extraction:DocumentExtraction|undefined;let preprocessingIssue:string|null=null;
@@ -550,7 +550,7 @@ export async function startCollector():Promise<void>{
     shutdown.signal.throwIfAborted();
     await reconcileResearchRequests();
     shutdown.signal.throwIfAborted();
-    await scheduleDueJobs();
+    if(process.env.COLLECTOR_SCHEDULER_ENABLED!=='false')await scheduleDueJobs();
     shutdown.signal.throwIfAborted();
     await dispatchPendingJobs();
   };
