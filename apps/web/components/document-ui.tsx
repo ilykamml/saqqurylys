@@ -38,7 +38,7 @@ export function ProjectCover({ id, name, src, className = "", transition = true 
 
 export function SourceList({ materials, lang, versions, from, pendingMaterialIds }: { materials: Material[]; lang: Language; versions?: string[]; from?: string; pendingMaterialIds?: ReadonlySet<string> }) {
   const t = dictionary(lang);
-  const pendingLabel = lang === "kz" ? "Жобамен байланысы тексерілуде" : "Проверяется связь с ЖК";
+  const pendingLabel = lang === "kz" ? "Жобамен байланысы расталмаған" : "Связь с ЖК не подтверждена";
   if (!materials.length) return <p className="muted">{t.noEntries}</p>;
   const entries = materials.map(material => {
     const version = material.versions.find(item => versions?.includes(item.sourceVersionId)) ?? material.versions.find(item => item.id === material.currentVersionId);
@@ -49,7 +49,7 @@ export function SourceList({ materials, lang, versions, from, pendingMaterialIds
     if (!group.length) return null;
     return <section key={category} data-material-category={category}><h3>{materialCategoryTitle(category, lang)}</h3><div className="source-list">{group.map(({ material, version }) =>
       <Link className="source-row" key={material.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { ...(version && versions ? { version: version.id } : {}), ...(from ? { from } : {}) })}>
-        <Icon name={category === "document" ? "document" : category === "observation" ? "map" : "arrow"} size={22} /><div><strong>{version?.title ?? material.title}{pendingMaterialIds?.has(material.id) && <span className="muted" role="img" aria-label={pendingLabel} title={pendingLabel} style={{ display: "inline-flex", marginInlineStart: 8, verticalAlign: "middle" }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg></span>}</strong><small>{material.sourceName}{version?.publishedAt.value && <span> — {date(version.publishedAt.value, lang, version.publishedAt.timezone)}</span>}{!version?.publishedAt.value && version?.sourceCreatedAt.value && <span> — {date(version.sourceCreatedAt.value, lang, version.sourceCreatedAt.timezone)}</span>}</small></div><Icon name="arrow" size={18} />
+        <Icon name={category === "document" ? "document" : category === "observation" ? "map" : "arrow"} size={22} /><div><strong>{version?.title ?? material.title}{pendingMaterialIds?.has(material.id) && <span className="muted" role="img" aria-label={pendingLabel} title={pendingLabel} style={{ display: "inline-flex", marginInlineStart: 8, verticalAlign: "middle" }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 2-2.5 2-2.5 4M12 16h.01" /></svg></span>}</strong><small>{material.sourceName}{version?.publishedAt.value && <span> — {date(version.publishedAt.value, lang, version.publishedAt.timezone)}</span>}{!version?.publishedAt.value && version?.sourceCreatedAt.value && <span> — {date(version.sourceCreatedAt.value, lang, version.sourceCreatedAt.timezone)}</span>}</small></div><Icon name="arrow" size={18} />
       </Link>
     )}</div></section>;
   })}</div>;

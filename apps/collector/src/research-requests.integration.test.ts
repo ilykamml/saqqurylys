@@ -714,7 +714,7 @@ test('admin research without a preexisting project persists first native materia
           if(sample.identity==='unrelated'){
             assert.equal(rows.rowCount,1);assert.equal(rows.rows[0]!.project_id,null);
             assert.equal((await getPool().query('SELECT id FROM materials WHERE url=$1',[articleUrl])).rowCount,1, 'Unrelated originals are retained privately without a project association');
-            assert.equal(detail?.materialCount,0);assert.deepEqual(detail?.materials,[]);assert.equal(detail?.reportUrl,null);
+            assert.equal(detail?.materialCount,0);assert.deepEqual(detail?.materials,[]);
             assert.equal(sourceResult.status,'no_results');assert.equal(sourceResult.count,0);assert.equal(sourceResult.error,undefined);
             const sourceJob=(await readState({jobIds:[child.id]})).jobs.find(job=>job.id===child.id)!;
             assert.equal(sourceJob.status,'completed');
@@ -1275,42 +1275,12 @@ test('admin research without a preexisting project persists first native materia
       }
     });
 
-    await t.test('final coordinator surfaces superseded replacement failure, not a prior overlapping report', async () => {
-      const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: payload.data.basicData.name });
-      const nativeMaterial = (await getPool().query<{ id: string }>('SELECT material_id AS id FROM source_records WHERE source_id=$1 AND external_id=$2', ['homeportal-search', '872812'])).rows[0]!.id;
-      const addedMaterial = (await getPool().query<{ id: string }>("SELECT material_id AS id FROM source_records WHERE source_id='public-web-search' ORDER BY first_seen_at DESC LIMIT 1")).rows[0]!.id;
-      // Captured final analysis states: the original was superseded after an additional genuine ingestion.
-      await mutateState(state => {
-        const root = state.jobs.find(job => job.id === request.id)!;
-        root.payload.projectId = partial!.projectId;
-        state.projects.find(project => project.id === root.subject!.id)!.redirectedTo = partial!.projectId;
-        const project = state.projects.find(project => project.id === partial!.projectId)!;
-        const nativeVersion = state.materials.find(material => material.id === nativeMaterial)!.versions.at(-1)!;
-        const report = structuredClone(createDemoData().projects[0]!.report.report!);
-        report.id = randomUUID(); report.dataset = 'production'; report.authoredFixture = false; report.subject = { type: 'project', id: project.id }; report.body.subject = report.subject;
-        report.inputVersionIds = [nativeVersion.sourceVersionId]; report.body.source_versions = report.inputVersionIds;
-        report.publishedAt = '2025-01-01T00:00:00.000Z';
-        state.reportArchive.push(report); project.report = { status: 'ready', lastError: null, report, history: [{ id: report.id, version: report.version, publishedAt: report.publishedAt }] };
-        const aggregate = createJobInState(state, { kind: 'analysis', key: `captured-superseded-${request.id}`, subject: report.subject, payload: { critical: true, researchRequestId: request.id } });
-        const replacement = createJobInState(state, { kind: 'analysis', key: `captured-replacement-${request.id}`, subject: report.subject, payload: { critical: true, researchRequestId: request.id } });
-        aggregate.status = 'completed'; aggregate.result = { status: 'superseded', reportId: report.id }; aggregate.payload.supersededByJobId = replacement.id;
-        replacement.status = 'failed'; replacement.error = 'Captured provider failure after the newly collected source';
-        root.status = 'waiting'; root.result = { status: 'analysing', firstResultAt: root.createdAt, finishedAt: null, planned: true, expanded: true,
-          materialIds: [nativeMaterial, addedMaterial], aggregateJobId: aggregate.id } satisfies ResearchProgress;
-      }, { scope: { jobIds: [request.id], projectIds: [partial!.projectId!], materialIds: [nativeMaterial, addedMaterial] } });
-      await reconcileResearchRequest(request.id);
-      const detail = await readResearchRequest(request.id);
-      assert.equal(detail?.status, 'partial'); assert.ok(detail?.finishedAt);
-      assert.equal(detail?.reportUrl, null); assert.match(detail?.error ?? '', /provider failure/);
-      assert.equal(detail?.materialCount, 2);
-    });
 
-    await t.test('a new ordinary request automatically analyses the current stored extraction after an old failure before publishing its own aggregate', async st => {
+    await t.test('a new ordinary request independently analyses the current stored extraction after an old failure without a project aggregate', async st => {
       // Storage-dependent imports must follow the disposable database/storage initialization above.
       const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
       const { analysisRepository } = await import('../../../packages/db/src/analysis-repository.js');
       const { processAnalysisJob } = await import('../../analysis/src/pipeline.js');
-      const { getReport } = await import('../../../packages/db/src/service.js');
       const projectId = partial!.projectId!;
       const configured = createSources().find(source => source.id === 'official-page')!;
       configured.enabled = false; configured.discoveryEnabled = false;
@@ -1383,24 +1353,16 @@ test('admin research without a preexisting project persists first native materia
       assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND subject_id=ANY($1::text[])", [excluded])).rowCount, 0);
       const context = await analysisRepository.readAnalysisContext({ type: 'project', id: projectId });
       assert.equal(context.materials.some(material => excluded.includes(material.id)), false);
-      const pendingRoot = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [request.id])).rows[0]!.payload;
-      assert.equal(pendingRoot.result && typeof pendingRoot.result === 'object' && 'aggregateJobId' in pendingRoot.result, false, 'No final request aggregate precedes its current leaves');
+      assert.ok((await readResearchRequest(request.id))?.finishedAt, 'Collection completes without waiting for independently scheduled material reports');
       const leaves = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='analysis' AND subject_type='material' AND status='queued' AND payload->'payload'->>'researchRequestId'=$1", [request.id])).rows.map(row => row.payload);
       for (const leaf of leaves) {
         const result = await analyze(leaf);
         assert.ok(['published', 'already_published'].includes(result.status), JSON.stringify({ leafId: leaf.id, subject: leaf.subject, result }));
       }
       await reconcileResearchRequest(request.id);
-      // Process only automatically created aggregates; no test-side per-material or aggregate enqueue.
-      for (let pass = 0; pass < 4 && !(await readResearchRequest(request.id))!.finishedAt; pass++) {
-        const aggregates = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='analysis' AND subject_type='project' AND subject_id=$1 AND status='queued' AND payload->'payload'->>'researchRequestId'=$2", [projectId, request.id])).rows.map(row => row.payload);
-        for (const aggregate of aggregates) assert.ok(['published', 'already_published'].includes((await analyze(aggregate)).status));
-        await reconcileResearchRequest(request.id);
-      }
       const detail = (await readResearchRequest(request.id))!;
-      assert.ok(detail.finishedAt); assert.ok(detail.reportUrl); assert.equal(detail.error, undefined);
-      const report = await getReport(decodeURIComponent(detail.reportUrl!.split('/').at(-1)!));
-      assert.ok(report?.inputVersionIds.includes(current.sourceVersionId));
+      assert.ok(detail.finishedAt); assert.equal(detail.error, undefined);
+      assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND subject_type='project' AND payload->'payload'->>'researchRequestId'=$1", [request.id])).rowCount, 0);
       const after = await readState({ materialIds: [stored.id] });
       assert.deepEqual(after.materials.find(material => material.id === stored.id)!.versions, stored.versions);
       assert.equal(after.materials.find(material => material.id === stored.id)!.report.report?.version, 2, 'The current extraction publishes after, not over, the immutable first report');
@@ -1439,13 +1401,10 @@ test('admin research without a preexisting project persists first native materia
       const afterLast = await readState({ sourceIds: ['developer-page'] });
       assert.deepEqual(afterLast.sources.find(source => source.id === 'developer-page')!.config.discoveryCursors, {});
     });
-    await t.test('collection-only coordinator completes acquired materials without aggregate/report after runtime configuration changes', async () => {
-      const oldSetting = process.env.RESEARCH_ANALYSIS_ENABLED;
-      try {
-        process.env.RESEARCH_ANALYSIS_ENABLED = 'true';
+    await t.test('legacy research coordinator completes acquired materials without project reports', async () => {
         const materialId = partial!.materials[0]!.id;
         const root = await mutateState(state => {
-          const request = { name: savedProject.name, cityId: savedProject.cityId, city: savedProject.city, actorId: 'integration-admin', analysisRequested: false };
+          const request = { name: savedProject.name, cityId: savedProject.cityId, city: savedProject.city, actorId: 'integration-admin', analysisRequested: true };
           const root = createJobInState(state, { kind: 'discovery', key: 'collection-only-completion', subject: { type: 'project', id: savedProject.id },
             payload: { operation: 'research-request', projectId: savedProject.id, request } });
           root.result = { status: 'collecting', firstResultAt: root.createdAt, finishedAt: null, planned: true, expanded: true, materialIds: [materialId] } satisfies ResearchProgress;
@@ -1456,14 +1415,10 @@ test('admin research without a preexisting project persists first native materia
         }, { scope: { projectIds: [savedProject.id], materialIds: [materialId], sourceIds: ['homeportal-search'] } });
         await reconcileResearchRequest(root.id);
         const detail = await readResearchRequest(root.id);
-        assert.equal(detail?.analysisRequested, false);
         assert.equal(detail?.status, 'completed'); assert.ok(detail?.finishedAt);
-        assert.equal(detail?.reportUrl, null);
         const completed = (await readState({ jobIds: [root.id] })).jobs.find(job => job.id === root.id)!;
         assert.equal(completed.stage, 'collection_complete');
-        const progress = completed.result as ResearchProgress;
-        assert.equal(progress.aggregateJobId, undefined); assert.equal(progress.reportId, undefined);
-        assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND payload->'payload'->>'researchRequestId'=$1", [root.id])).rowCount, 0);
+        assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND subject_type='project' AND payload->'payload'->>'researchRequestId'=$1", [root.id])).rowCount, 0);
         for (const status of ['partial', 'unavailable'] as const) {
           const limited = await mutateState(state => {
             const material = state.materials.find(item => item.id === materialId)!;
@@ -1482,15 +1437,10 @@ test('admin research without a preexisting project persists first native materia
           const projected = await readResearchRequest(limited.id);
           assert.equal(projected?.status, 'partial', 'Raw capture/OCR readiness cannot claim complete semantic collection');
           assert.equal(projected?.materials.find(item => item.id === materialId)?.readingStatus, status);
-          assert.equal(projected?.reportUrl, null); assert.ok(projected?.finishedAt);
+          assert.ok(projected?.finishedAt);
           const current = (await readState({ jobIds: [limited.id] })).jobs.find(job => job.id === limited.id)!;
           assert.equal(current.stage, 'collection_complete');
-          assert.equal((current.result as ResearchProgress).aggregateJobId, undefined);
         }
-      } finally {
-        if (oldSetting === undefined) delete process.env.RESEARCH_ANALYSIS_ENABLED;
-        else process.env.RESEARCH_ANALYSIS_ENABLED = oldSetting;
-      }
     });
   } finally {
     await collectorClaim?.close(); await analysisClaim?.close(); await connection?.quit();

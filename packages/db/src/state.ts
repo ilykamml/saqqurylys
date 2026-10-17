@@ -112,7 +112,9 @@ async function persistPostgres(client: pg.PoolClient, state: StoreState, previou
   for (const r of changes(state.runs, previous.runs)) await client.query('INSERT INTO analysis_runs(id,job_id,idempotency_key,subject_type,subject_id,input_version_ids,rules_version,runner_version,model,status,stages,report_id,lease_until,error,started_at,finished_at,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT(id) DO UPDATE SET status=excluded.status,stages=excluded.stages,report_id=excluded.report_id,lease_until=excluded.lease_until,error=excluded.error,finished_at=excluded.finished_at,payload=excluded.payload', [r.id,r.jobId,r.idempotencyKey,r.subject.type,r.subject.id,r.inputVersionIds,r.rulesVersion,r.runnerVersion,r.model,r.status,JSON.stringify(r.stages),r.reportId,r.leaseUntil,JSON.stringify(r.error),r.startedAt,r.finishedAt,JSON.stringify(r)]);
   for (const r of immutable(state.reportArchive, previous.reportArchive)) {
     const run = state.runs.find(item => item.reportId === r.id);
-    const inputKey = run?.idempotencyKey || digest({ versions:[...r.inputVersionIds].sort(),rules:r.rulesVersion,runner:r.runnerVersion });
+    const inputKey = run?.idempotencyKey || (r.runnerVersion === 'deterministic-project-risk-1'
+      ? digest({ checkpoint:r.id,rules:r.rulesVersion,runner:r.runnerVersion })
+      : digest({ versions:[...r.inputVersionIds].sort(),rules:r.rulesVersion,runner:r.runnerVersion }));
     await client.query('INSERT INTO report_versions(id,dataset,subject_type,subject_id,version,run_id,input_version_ids,input_key,rules_version,runner_version,generated_at,published_at,observation_cutoff_at,authored_fixture,analysis_body,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING', [r.id,r.dataset,r.subject.type,r.subject.id,r.version,run?.id || null,r.inputVersionIds,inputKey,r.rulesVersion,r.runnerVersion,r.generatedAt,r.publishedAt,r.observationCutoffAt,r.authoredFixture,JSON.stringify(state.analysisBodies[r.id] || null),JSON.stringify(r)]);
   }
   for(const entity of [...state.projects,...state.companies,...state.materials]){

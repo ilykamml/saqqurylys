@@ -11,7 +11,7 @@ import { mutateState, type StoreState } from './state.js';
 import { storage } from './storage.js';
 import { getPool, transaction } from './client.js';
 import { recordOfferFactsInState } from './offer-facts.js';
-import { refreshProjectOverdueFacts } from './overdue-facts.js';
+import { refreshProjectRisk } from './analysis-repository.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { prepareSourcePublication, quotationPublicationSize } from './publication.js';
 import { applySourceIdentity, sourceIdentityChecksSchema } from './source-links.js';
@@ -304,7 +304,7 @@ function namedBinParticipationStillSupported(state: StoreState, project: Project
     sourceVersionId:version.sourceVersionId,rawHash:version.rawHash,significantHash:version.significantHash},participant.bin,refreshed,true);
 }
 
-function invalidateUnsupportedNamedLinks(state: StoreState, refreshed: { materialId: string; normalized: NormalizedSourceRecord }): void {
+function invalidateUnsupportedNamedLinks(state: StoreState, refreshed: { materialId: string; normalized: NormalizedSourceRecord }): string[] {
   const claims=new Map(state.jobs.flatMap(namedCompanyClaims).map(claim=>[claim.id,claim]));
   const affected=new Map<string,Subject>();
   for(const project of state.projects){
@@ -333,18 +333,20 @@ function invalidateUnsupportedNamedLinks(state: StoreState, refreshed: { materia
       }
       affected.set(`company:${company.id}`,{type:'company',id:company.id});
     }
-    project.updatedAt=new Date().toISOString();project.score=null;project.zone=null;project.risk=null;project.highlights=[];
+    project.updatedAt=new Date().toISOString();
     affected.set(`project:${project.id}`,{type:'project',id:project.id});
   }
-  if(!affected.size)return;
+  if(!affected.size)return [];
   const revision=createHash('sha256').update(JSON.stringify(state.projects.map(project=>({id:project.id,companyId:project.companyId,participants:project.participants})))).digest('hex');
   const config=getConfig();
   for(const subject of affected.values()){
-    const entity=subject.type==='project'?state.projects.find(project=>project.id===subject.id):state.companies.find(company=>company.id===subject.id);
+    if(subject.type==='project')continue;
+    const entity=state.companies.find(company=>company.id===subject.id);
     if(entity)entity.report.status='stale';
     createJobInState(state,{kind:'analysis',key:`named-company-links-${subject.type}-${subject.id}-${revision}`,subject,inputVersionIds:[],
       payload:{rulesVersion:config.analysisRulesVersion,analysisVersion:config.analysisVersion}});
   }
+  return [...affected.values()].flatMap(subject=>subject.type==='project'?[subject.id]:[]);
 }
 
 export async function ingestSourceRecord(input:IngestSourceInput):Promise<IngestSourceResult>{
@@ -357,11 +359,13 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
   const original=raw.length?await storage.put(raw,'private',input.document&&normalized.kind==='document'?{documentMaxBytes:raw.length}:undefined):null;
   const affectedProjectIds=new Set<string>();
   const result=await mutateState(async state=>{
+    for(const project of state.projects)affectedProjectIds.add(project.id);
     const source=state.sources.find(s=>s.id===normalized.sourceId);if(!source)throw new Error(`Источник ${normalized.sourceId} отсутствует. Выполните db:seed.`);
     const recordId=input.recordId||state.records.find(r=>r.sourceId===normalized.sourceId&&r.externalId===normalized.externalId)?.id||`record-${createHash('sha256').update(`${state.dataset}:${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,40)}`;
     let record=state.records.find(r=>r.id===recordId);
     const newRecord=!record;
     const project=identifyProject(state,input,recordId);
+    if(project)affectedProjectIds.add(project.id);
     let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
     const priorVersionId=material?.currentVersionId;
     const priorDocument=material?.versions.find(version=>version.id===priorVersionId);
@@ -416,6 +420,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       [normalized.rawHash,associated.success?[associated.data.nativeContactSupport,associated.data.originRawHash,associated.data.provenance,associated.data.selfIdentification.contact]:null])).digest('hex')}`:'';
     const publicExtractionVersion=materialReviewVersion(`${publication?.extractionVersion??normalized.parserVersion}${hasNamedObservation?`:named-observation-1:${normalized.normalizedHash}`:''}${websiteProofVersion}`,semanticReview);
     const previousMaterial=material&&material.rights!=='public'&&publication?material:null;
+    for(const link of previousMaterial?.links??[])if(link.confirmed&&link.subject.type==='project')affectedProjectIds.add(link.subject.id);
     if(previousMaterial)material=state.materials.find(item=>item.id===`material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0,32)}`);
     const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
     const publicCopy=publication&&!hasNativeAdvertisementQuotationPurpose({metadata:normalized.metadata})?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public',
@@ -568,7 +573,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     }
     recordOfferFactsInState(state,material);
     if(input.research)observeNamedCompanies(state,normalized,input.target,input.research,material.id,sourceVersionId);
-    invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized});
+    for(const projectId of invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized}))affectedProjectIds.add(projectId);
     if(semanticReview?.retryable&&original&&source.config.automatedCollection===true&&allowedAi)createJobInState(state,{
       kind:'extract',key:`material-semantic-${material.id}-${semanticReview.captureHash}-${semanticReview.contractVersion}-${semanticReview.instructionFingerprint}`,
       subject:{type:'material',id:material.id},sourceId:source.id,regionId:input.regionId??null,inputVersionIds:[sourceVersionId],
@@ -588,7 +593,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     companyIds:[...new Set([...(normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='company'?[normalized.identity.subject.id]:[]),
       ...Object.values(normalized.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='company'?[check.subject.id]:[])])],
     bins:normalized.participants.flatMap(participant=>participant.bin?[participant.bin]:[]),jobIds:input.research?[input.research.requestId,input.research.sourceJobId]:[],namedCompanyProofs:true}});
-  for(const projectId of affectedProjectIds)await refreshProjectOverdueFacts(projectId);
+  for(const projectId of affectedProjectIds)await refreshProjectRisk(projectId);
   return result;
 }
 
@@ -599,7 +604,8 @@ export async function resolveNamedResearchCompany(input: {
 }): Promise<{ companyId: string | null; claimIds: string[] }> {
   const refs = input.registration.lookup;
   if (!refs.length || refs.some(ref => ref.rawHash !== input.registration.rawHash)) return { companyId: null, claimIds: [] };
-  return mutateState(state => {
+  const affectedProjectIds=new Set<string>();
+  const result=await mutateState(state => {
     const root = state.jobs.find(job => job.id === input.requestId);
     const job = state.jobs.find(job => job.id === input.sourceJobId && job.payload.researchRequestId === input.requestId);
     if (!root || !job || root.cancelRequested || root.status === 'cancelled' || job.cancelRequested || job.status === 'cancelled') return { companyId: null, claimIds: [] };
@@ -634,6 +640,7 @@ export async function resolveNamedResearchCompany(input: {
     const claims = state.jobs.filter(job => job.payload.researchRequestId === input.requestId).flatMap(namedCompanyClaims)
       .filter(claim => requestedIds.has(claim.id) && (!claim.bin || claim.bin === selected.bin) && legalNameKey(claim.name) === legalNameKey(input.query) && currentNamedCompanyClaim(state, input.requestId, claim));
     if (!claims.length) return { companyId: null, claimIds: [] };
+    for(const project of state.projects)affectedProjectIds.add(project.id);
     const company = addCompanyForParticipant(state, selected.bin, selected.name);
     const entity = company.legalEntities.find(entity => entity.bin === selected.bin)!;
     const registryIdentity: NormalizedSourceRecord = { ...selected.record, identity: { status: 'matched', subject: { type: 'company', id: company.id },
@@ -675,13 +682,14 @@ export async function resolveNamedResearchCompany(input: {
       }
       if (!company.projectIds.includes(project.id)) company.projectIds.push(project.id);
       project.updatedAt = new Date().toISOString();
-      const analysis = enqueueAnalysisInState(state, { type: 'project', id: project.id }, [], { immediate: true });
-      analysis.payload.researchRequestId = input.requestId; analysis.payload.critical = true;
+      affectedProjectIds.add(project.id);
     }
     return { companyId: company.id, claimIds: claims.map(claim => claim.id) };
   }, { scope: { jobIds: [...new Set([input.requestId, input.sourceJobId, ...input.claims.map(claim => claim.sourceJobId)])],
     projectIds: [...new Set(input.claims.map(claim => claim.projectId))], materialIds: [...new Set([...input.materialIds, ...refs.map(ref => ref.materialId), ...input.claims.map(claim => claim.materialId)])],
     bins: [input.registration.bin] } });
+  for(const projectId of affectedProjectIds)await refreshProjectRisk(projectId);
+  return result;
 }
 
 export async function recordSourceAccess(sourceId:string,access:SourceAccess,options?:{recordId?:string;externalId?:string;url?:string}):Promise<void>{
@@ -812,11 +820,31 @@ async function saveNativeAdImageExtraction(state: StoreState,material: Material,
 
 export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
   const semanticReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
-  return mutateState(async state=>{
+  const affectedProjectIds=new Set<string>();
+  const result=await mutateState(async state=>{
     const material=state.materials.find(m=>m.id===input.materialId);if(!material)throw new Error('Материал извлечения не найден');
+    for(const project of state.projects)affectedProjectIds.add(project.id);
+    for(const link of material.links)if(link.subject.type==='project')affectedProjectIds.add(link.subject.id);
+    for(const check of [input.normalized?.identity,...Object.values(input.normalized?.identityChecks??{})])
+      if(check?.status==='matched'&&check.subject?.type==='project')affectedProjectIds.add(check.subject.id);
     if(input.nativeAdImage)return saveNativeAdImageExtraction(state,material,{...input,nativeAdImage:input.nativeAdImage});
     const previous=material.versions.filter(v=>v.sourceVersionId===input.sourceVersionId&&!v.metadata?.publicQuotation).at(-1);if(!previous)throw new Error('Исходная версия извлечения не найдена');
     if(input.normalized&&(input.normalized.rawHash!==previous.rawHash||input.normalized.sourceId!==material.sourceId))throw new Error('MATERIAL_EXTRACTION_CAPTURE_MISMATCH');
+    const current=material.versions.find(version=>version.id===material.currentVersionId);
+    if(semanticReview&&current?.sourceVersionId===input.sourceVersionId&&current.rawHash===semanticReview.rawHash&&current.metadata?.pageReview){
+      const attempted=await readArchivedMaterialReview(semanticReview);
+      const noReading=!attempted.review.coverage.blocks.some(block=>block.status==='processed')
+        &&(attempted.review.status==='unavailable'||attempted.review.coverage.blocks.some(block=>block.status==='unprocessed'));
+      if(noReading){
+        const retained=await readArchivedMaterialReview(current.metadata.pageReview);
+        if(retained.capture.origin.rawHash===current.rawHash&&retained.capture.captureHash===attempted.capture.captureHash
+          &&retained.review.status!=='unavailable'&&retained.review.coverage.blocks.some(block=>block.status==='processed')){
+          // The failed private archive remains the worker's attemptedReview/job error;
+          // it must not replace the readable version or its verified identity links.
+          return {materialVersionId:current.id,analysisJobId:null};
+        }
+      }
+    }
     const extraction=input.extraction;
     const projected=previous.metadata?.publicTextOnly===true;
     const source=state.sources.find(item=>item.id===material.sourceId);
@@ -855,7 +883,9 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     }
     if(material.currentVersionId===id)recordOfferFactsInState(state,material);
     const job=allowedAi&&material.currentVersionId===id&&fragments.some(fragment=>fragment.public)?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
-  },{scope:{materialIds:[input.materialId],
-    projectIds:Object.values(input.normalized?.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='project'?[check.subject.id]:[]),
-    companyIds:Object.values(input.normalized?.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='company'?[check.subject.id]:[])}});
+  },{scope:{materialIds:[input.materialId],expandSubjects:true,
+    subjects:[input.normalized?.identity,...Object.values(input.normalized?.identityChecks??{})]
+      .flatMap(check=>check?.status==='matched'&&check.subject?[check.subject]:[])}});
+  for(const projectId of affectedProjectIds)await refreshProjectRisk(projectId);
+  return result;
 }

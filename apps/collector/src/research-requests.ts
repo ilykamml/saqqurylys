@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { getConfig } from '../../../packages/config/src/index.js';
 import { documentByteLimit, getAdapter, normalizeText } from '../../../packages/connectors/src/index.js';
@@ -14,7 +13,8 @@ import { ingestSourceRecord, recordSourceAccess, resolveNamedResearchCompany, ty
 import { isHomeportalRegistryMaterial, recordHomeportalRegistryLookup } from '../../../packages/db/src/homeportal-registry.js';
 import { pendingNamedCompanies, type NamedCaptureReference, type NamedCompanyProgress } from '../../../packages/db/src/named-company-resolution.js';
 import { guardResearchPhase, sourceIdentityChecksSchema } from '../../../packages/db/src/source-links.js';
-import { ensureResearchMaterialAnalysesInState, isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchAnalysisLeaf, researchAnalysisSucceeded, researchDetail, researchProgress, researchReportOutcome } from '../../../packages/db/src/research-requests.js';
+import { ensureResearchMaterialAnalysesInState, isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchDetail, researchProgress } from '../../../packages/db/src/research-requests.js';
+import { refreshProjectRisk } from '../../../packages/db/src/analysis-repository.js';
 import { createConnectorContext, processCollectedMaterial, withTargetWebPresence } from './context.js';
 import { companyTarget, discoveryDefaults, projectTarget, storedDiscoveryDocumentSchema, type StoredDiscoveryDocument } from './targets.js';
 import { storage } from '../../../packages/db/src/storage.js';
@@ -181,6 +181,8 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
           }
         }
       }, { scope: { jobIds: [options.requestId], projectIds: [currentProject.id, canonicalId] } });
+      await refreshProjectRisk(currentProject.id);
+      await refreshProjectRisk(canonicalId);
     }
   }
   if (krisha) {
@@ -591,85 +593,35 @@ export async function reconcileResearchRequest(id: string): Promise<void> {
       for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.stage === 'waiting-native')) { child.status = 'queued'; child.stage = null; child.nextRunAt = new Date().toISOString(); }
       progress.expanded = true;
     }
-    if (snapshot.request.analysisRequested === false) {
-      if (activeSources) progress.status = 'collecting';
-      else {
-        const failed = !progress.materialIds.length;
-        const incompleteSemantics = progress.materialIds.some(id => {
-          const material = state.materials.find(item => item.id === id);
-          const version = material?.versions.find(item => item.id === material.currentVersionId);
-          if (version?.metadata?.materialReadingApplicable === false) return false;
-          const pointer = version?.metadata?.pageReview;
-          return !pointer || typeof pointer !== 'object' || Array.isArray(pointer)
-            || !('rawHash' in pointer) || pointer.rawHash !== version?.rawHash
-            || !('status' in pointer) || pointer.status !== 'reviewed'
-            || !('retryable' in pointer) || pointer.retryable !== false;
-        });
-        const limited = incompleteSemantics || sourceJobs.some(job => job.status !== 'completed') || researchDetail(current).materials.some(material => material.association === 'candidate');
-        progress.status = failed ? 'failed' : limited ? 'partial' : 'completed';
-        progress.finishedAt = new Date().toISOString();
-        root.status = failed ? 'failed' : 'completed';
-        root.stage = 'collection_complete';
-        root.error = failed ? 'Включенные источники не вернули ни одного сохраненного материала. Причины приведены для каждого источника.' : null;
-        delete progress.aggregateJobId;
-        delete progress.reportId;
-      }
-      root.result = progress; root.finishedAt = progress.finishedAt;
-      return;
-    }
-    const priorOutcome = researchReportOutcome(current);
-    const ensureCurrent = !progress.aggregateJobId || priorOutcome.status !== 'failed' || priorOutcome.error?.startsWith('dependency_missing:');
-    const materialAnalysis = ensureCurrent ? ensureResearchMaterialAnalysesInState(state, root) : [];
-    if (ensureCurrent) root.payload.researchMaterialSelectionFingerprint = createHash('sha256').update(JSON.stringify({
-      project: project && { id: project.id, name: project.name, city: project.city, identity: project.identityStatus, companyId: project.companyId,
-        partIds: project.parts.map(part => part.id).sort(), participants: project.participants.filter(participant => participant.confirmed).map(participant => participant.legalEntityId).sort() },
-      materials: materialAnalysis.map(job => [job.subject!.id, job.payload.researchMaterialInputFingerprint, job.id]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
-    })).digest('hex');
-    const activeAnalysis = materialAnalysis.some(job => ['queued', 'running'].includes(job.status));
-    const failedMaterial = materialAnalysis.find(job => !['queued', 'running'].includes(job.status) && !researchAnalysisSucceeded(job, state.jobs));
-    const activeAggregate = state.jobs.some(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === project?.id && job.payload.researchRequestId === id && ['queued', 'running'].includes(job.status));
+    ensureResearchMaterialAnalysesInState(state, root);
     if (activeSources) progress.status = 'collecting';
-    else if (activeAnalysis) progress.status = 'analysing';
-    else if (failedMaterial) {
-      progress.status = 'partial'; progress.finishedAt = new Date().toISOString(); root.status = 'completed';
-      root.error = failedMaterial.error || `Анализ текущего материала ${failedMaterial.subject!.id} не опубликован (${failedMaterial.status}).`;
-    }
-    else if (activeAggregate) progress.status = 'analysing';
-    else if (!progress.materialIds.length) { progress.status = 'failed'; root.error = 'Включенные источники не вернули ни одного сохраненного материала. Причины приведены для каждого источника.'; progress.finishedAt = new Date().toISOString(); root.status = 'failed'; }
     else {
-      const previousAggregate = progress.aggregateJobId ? researchAnalysisLeaf(state.jobs, progress.aggregateJobId) : undefined;
-      if (!progress.aggregateJobId || previousAggregate && researchAnalysisSucceeded(previousAggregate, state.jobs)
-        && previousAggregate.payload.researchMaterialSelectionFingerprint !== root.payload.researchMaterialSelectionFingerprint) {
-        const projectId = String(root.payload.projectId);
-        const aggregate = createJobInState(state, { kind: 'analysis', key: `research-report-${id}-${root.payload.researchMaterialSelectionFingerprint}-${previousAggregate?.id ?? 'initial'}`,
-          subject: { type: 'project', id: projectId }, inputVersionIds: [], dependencies: materialAnalysis.map(job => job.id), payload: { critical: true, researchRequestId: id,
-            researchMaterialSelectionFingerprint: root.payload.researchMaterialSelectionFingerprint, rulesVersion: getConfig().analysisRulesVersion, analysisVersion: getConfig().analysisVersion } });
-        progress.aggregateJobId = aggregate.id; progress.status = 'analysing';
-      } else {
-        const aggregate = researchAnalysisLeaf(state.jobs, progress.aggregateJobId);
-        if (aggregate?.status === 'waiting' && !aggregate.cancelRequested && aggregate.error?.startsWith('dependency_missing:')) {
-          aggregate.status = 'queued'; aggregate.stage = null; aggregate.error = null; aggregate.finishedAt = null;
-          aggregate.dependencies = materialAnalysis.map(job => job.id); aggregate.nextRunAt = new Date().toISOString();
-          progress.status = 'analysing';
-        } else {
-          const outcome = researchReportOutcome(current);
-          if (outcome.status === 'pending') progress.status = 'analysing';
-          else {
-            const detail = researchDetail(current);
-            const limited = outcome.status !== 'published' || sourceJobs.some(job => job.status !== 'completed') || detail.materials.some(material => material.association === 'candidate') || project?.identityStatus !== 'confirmed' || materialAnalysis.some(job => !researchAnalysisSucceeded(job, state.jobs));
-            progress.status = limited ? 'partial' : 'completed';
-            if (outcome.status === 'published') progress.reportId = outcome.reportId!;
-            root.error = outcome.error ?? null;
-            progress.finishedAt = new Date().toISOString(); root.status = 'completed';
-          }
-        }
-      }
+      const failed = !progress.materialIds.length;
+      const incompleteSemantics = progress.materialIds.some(id => {
+        const material = state.materials.find(item => item.id === id);
+        const version = material?.versions.find(item => item.id === material.currentVersionId);
+        if (version?.metadata?.materialReadingApplicable === false) return false;
+        const pointer = version?.metadata?.pageReview;
+        return !pointer || typeof pointer !== 'object' || Array.isArray(pointer)
+          || !('rawHash' in pointer) || pointer.rawHash !== version?.rawHash
+          || !('status' in pointer) || pointer.status !== 'reviewed'
+          || !('retryable' in pointer) || pointer.retryable !== false;
+      });
+      const detail = researchDetail(current);
+      const deferredFailure = current.jobs.some(job => ['extract', 'fetch'].includes(job.kind) && job.status !== 'completed');
+      const limited = incompleteSemantics || deferredFailure || detail.sources.some(source => !['completed', 'no_results'].includes(source.status))
+        || detail.materials.some(material => material.association === 'candidate');
+      progress.status = failed ? 'failed' : limited ? 'partial' : 'completed';
+      progress.finishedAt = new Date().toISOString();
+      root.status = failed ? 'failed' : 'completed';
+      root.stage = 'collection_complete';
+      root.error = failed ? 'Включенные источники не вернули ни одного сохраненного материала. Причины приведены для каждого источника.' : null;
     }
     root.result = progress; root.finishedAt = progress.finishedAt;
-  }, { scope: { jobIds: [id, ...snapshot.jobs.map(job => job.id), ...(snapshot.progress.aggregateJobId ? [snapshot.progress.aggregateJobId] : [])], materialIds: snapshot.state.materials.map(material => material.id), projectIds: snapshot.project ? [snapshot.project.id] : [], subjects: snapshot.project ? [{ type: 'project', id: snapshot.project.id }] : [], expandSubjects: true } });
+  }, { scope: { jobIds: [id, ...snapshot.jobs.map(job => job.id)], materialIds: snapshot.state.materials.map(material => material.id), projectIds: snapshot.project ? [snapshot.project.id] : [], subjects: snapshot.project ? [{ type: 'project', id: snapshot.project.id }] : [], expandSubjects: true } });
 }
 
-/** Resume coordinators after process restarts, including source failures and the later saved aggregate. */
+/** Resume collection coordinators after process restarts, including source failures. */
 export async function reconcileResearchRequests(): Promise<void> {
   if (getConfig().demoMode) return;
   const rows = await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE dataset='production' AND payload->'payload'->>'operation'='research-request' AND payload->'result'->>'finishedAt' IS NULL AND status IN ('waiting','running','queued','cancelled') ORDER BY created_at LIMIT 50");

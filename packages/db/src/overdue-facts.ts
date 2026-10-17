@@ -5,7 +5,7 @@ import { dateRange } from '../../analysis-contracts/src/validation.js';
 import type { AnalysisScope, EvidenceCitation, EvidenceFragment, SourceFact } from '../../analysis-contracts/src/types.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { mutateState, type StoredRiskFact, type StoreState } from './state.js';
-import { enqueueAnalysisInState } from './queue.js';
+import { refreshProjectRisk } from './analysis-repository.js';
 import { getPool } from './client.js';
 
 interface CalendarDependency {
@@ -174,13 +174,11 @@ export function calendarAssessmentDay(now = new Date()): string {
 /** Run only after ingestion commits, so cross-source decisions see the full project. */
 export async function refreshProjectOverdueFacts(projectId: string, now = new Date()): Promise<{ changed: boolean; inputFingerprint: string | null }> {
   const asOf = calendarAssessmentDay(now);
-  return mutateState(state => {
-    const result = refreshOverdueFactsInState(state, projectId, asOf);
-    if (result.changed) enqueueAnalysisInState(state, { type: 'project', id: projectId }, [], {
-      immediate: true, inputFingerprint: `r6-calendar:${result.inputFingerprint ?? 'no-support'}`,
-    });
-    return result;
+  const result = await mutateState(state => {
+    return refreshOverdueFactsInState(state, projectId, asOf);
   }, { scope: { subjects: [{ type: 'project', id: projectId }], expandSubjects: true } });
+  if (result.changed) await refreshProjectRisk(projectId);
+  return result;
 }
 
 /** Existing collector tick checks only selected Homeportal dates, not a daily AI run for every project. */

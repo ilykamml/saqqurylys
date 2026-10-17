@@ -9,12 +9,19 @@ type ProjectTabId = "overview" | "documents" | "construction" | "history" | "com
 type ProjectTab = { id: ProjectTabId; label: string; content: ReactNode };
 
 function hashTab(hash: string): ProjectTabId | undefined {
-  if (hash === "#report" || hash.startsWith("#finding-")) return "overview";
+  if (hash === "#report" || hash === "#object-details" || hash === "#summary" || hash === "#risk-factors" || hash === "#source-facts" || hash === "#bases" || hash === "#findings" || hash === "#terms" || hash === "#gaps" || hash.startsWith("#finding-") || hash.startsWith("#report-event-") || hash.startsWith("#report-deadline-") || hash.startsWith("#report-part-")) return "overview";
   if (hash === "#documents" || hash === "#sources") return "documents";
   if (hash === "#construction" || hash.startsWith("#project-deadline-")) return "construction";
   if (hash === "#history" || hash.startsWith("#event-")) return "history";
   if (hash === "#participants" || hash === "#company" || hash.startsWith("#part-")) return "company";
   if (hash === "#location" || hash === "#neighborhood") return "neighborhood";
+}
+
+function targetTab(hash: string): ProjectTabId | undefined {
+  let id: string;
+  try { id = decodeURIComponent(hash.slice(1)); } catch { return hashTab(hash); }
+  const panel = document.getElementById(id)?.closest(".project-tab-panel");
+  return panel ? panel.id.replace("project-panel-", "") as ProjectTabId : hashTab(hash);
 }
 
 function queryWithoutTab(url: URL): string {
@@ -44,6 +51,18 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, 
   const partHref = parts.find(part => part.current)?.href;
   const queryJoin = projectHref.includes("?") ? "&" : "?";
 
+  useEffect(() => {
+    const opened: HTMLDetailsElement[] = [];
+    const beforePrint = () => {
+      for (const detail of content.current?.querySelectorAll("details:not([open])") ?? []) {
+        if (detail instanceof HTMLDetailsElement) { detail.open = true; opened.push(detail); }
+      }
+    };
+    const afterPrint = () => { for (const detail of opened.splice(0)) detail.open = false; };
+    window.addEventListener("beforeprint", beforePrint);
+    window.addEventListener("afterprint", afterPrint);
+    return () => { window.removeEventListener("beforeprint", beforePrint); window.removeEventListener("afterprint", afterPrint); };
+  }, []);
   function reserveViewport() {
     const element = content.current;
     if (!element) return;
@@ -99,7 +118,7 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, 
   useEffect(() => {
     const sync = () => {
       const url = new URL(window.location.href);
-      const next = hashTab(url.hash) ?? tabs.find(tab => tab.id === url.searchParams.get("tab"))?.id ?? "overview";
+      const next = targetTab(url.hash) ?? tabs.find(tab => tab.id === url.searchParams.get("tab"))?.id ?? "overview";
       if (next !== previous.current) reserveViewport();
       setActive(next);
       setTargetHash(url.hash);
@@ -156,7 +175,7 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, 
     const url = new URL(anchor.href, window.location.href);
     const current = new URL(window.location.href);
     if (url.origin !== current.origin || url.pathname !== current.pathname || queryWithoutTab(url) !== queryWithoutTab(current)) return;
-    const tab = hashTab(url.hash) ?? tabs.find(item => item.id === url.searchParams.get("tab"))?.id;
+    const tab = targetTab(url.hash) ?? tabs.find(item => item.id === url.searchParams.get("tab"))?.id;
     if (!tab) return;
     event.preventDefault();
     select(tab, url.hash);
@@ -174,7 +193,7 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, 
       return <Link key={part.href} href={`${path}?${query}`} scroll={false} aria-current={part.current ? "page" : undefined}>{part.label}</Link>;
     })}</nav>}
     <div ref={content} className="project-tab-panels">
-      {tabs.map(tab => <div key={tab.id} id={`project-panel-${tab.id}`} className="project-tab-panel" role="tabpanel" aria-labelledby={`project-tab-${tab.id}`} tabIndex={0} hidden={active !== tab.id}>{active === tab.id ? tab.content : null}</div>)}
+      {tabs.map(tab => <div key={tab.id} id={`project-panel-${tab.id}`} className="project-tab-panel" role="tabpanel" aria-labelledby={`project-tab-${tab.id}`} tabIndex={0} hidden={active !== tab.id}>{tab.content}</div>)}
     </div>
   </div>;
 }

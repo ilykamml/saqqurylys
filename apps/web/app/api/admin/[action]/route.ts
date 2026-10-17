@@ -137,7 +137,9 @@ export async function POST(request: Request, context: { params: Promise<{ action
       case "refresh": {
         const kind = field("kind") || "analysis";
         if (!["discovery", "fetch", "extract", "analysis", "history", "nightly"].includes(kind)) throw new InputError("Неизвестный тип задачи");
-        await requestRefresh(actor, { kind: kind as JobKind, subject: field("subjectId") ? subject() : undefined, sourceId: field("sourceId") || undefined, regionId: field("regionId") || undefined, reason }); break;
+        const target = field("subjectId") ? subject() : undefined;
+        if (kind === "analysis" && (!target || target.type === "project")) throw new InputError("Анализ доступен только для материала или компании. Сведения ЖК обновляются по сохраненным источникам.");
+        await requestRefresh(actor, { kind: kind as JobKind, subject: target, sourceId: field("sourceId") || undefined, regionId: field("regionId") || undefined, reason }); break;
       }
       case "signal-review": {
         const decision = field("decision");

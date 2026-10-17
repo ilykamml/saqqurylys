@@ -141,7 +141,6 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
     // Every value survives; exact capture lineage, scope and group are inherited once per group.
     sourceFacts: [...sourceFactGroups.values()],
     materialReports: request.subject.type === 'material' ? [] : context.materialReports.map(wireReport),
-    projectReports: request.subject.type !== 'company' ? [] : (context.projectReports ?? []).map(wireReport),
     // Comparison retains every finding, but old quotations cannot become fresh evidence.
     previousReport: comparePrevious && context.previousReport ? {
       summary: context.previousReport.summary,

@@ -1,4 +1,4 @@
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { getCompany, getMaterial, getMaterialsForReport, getProject, getReport } from "@saq/db";
 import { Metadata } from "@saq/ui";
 import { ReportDocument } from "../../../components/stored-report";
@@ -11,6 +11,7 @@ export default async function ReportPage({ params, searchParams }: { params: Pro
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const lang = language(query.lang); const t = dictionary(lang);
   const report = await getReport(id); if (!report) notFound();
+  if (report.subject.type === "project") redirect(href(`/projects/${encodeURIComponent(report.subject.id)}`, lang, { report: report.id, ...(one(query.from) ? { from: one(query.from) } : {}) }));
   const [materials, subject] = await Promise.all([getMaterialsForReport(report.id), report.subject.type === "company" ? getCompany(report.subject.id) : report.subject.type === "material" ? getMaterial(report.subject.id) : getProject(report.subject.id)]);
   const subjectPath = report.subject.type === "company" ? "companies" : report.subject.type === "material" ? "materials" : "projects";
   const subjectName = subject && "name" in subject ? subject.name : subject && "title" in subject ? subject.title : t.report;

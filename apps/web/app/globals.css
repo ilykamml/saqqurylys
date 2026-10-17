@@ -648,6 +648,11 @@ code, pre { font-family: var(--mono-font); }
   .catalogue-grid[data-masonry-ready="true"] > .catalogue-card { position: static; width: 100% !important; margin-bottom: 30px; }
   a { color: #000; }.table-scroll { overflow: visible; }.comparison-table { min-width: 0; font-size: 8pt; }.summary-grid, .report-layout, .source-layout, .project-content-grid { display: block; }
   .report-aside, .selected-event { position: static; }.report-body h2 { font-size: 17pt; }h1 { font-size: 24pt; }.source-pages, .document-toolbar { display: none; }.source-reader { display: block; }.document-paper-scroll { max-height: none; overflow: visible; }
+  .project-tab-panel[hidden] { display: block !important; }
+  .project-tab-panels { min-height: 0 !important; }
+  .project-tab-panel { break-before: auto; margin-top: 24pt; transform: none !important; clip-path: none !important; }
+  .project-page .part-switch, .project-page .history-filters { display: none !important; }
+  .project-page [data-reveal] { opacity: 1 !important; transform: none !important; }
   .report-risk-factor > details::details-content { content-visibility: visible; }
   .report-risk-factor summary.report-risk-row::after { content: none; }
 }

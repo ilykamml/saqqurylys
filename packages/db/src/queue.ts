@@ -30,6 +30,7 @@ export function getQueue(kind: 'collector' | 'analysis' | 'images' | 'readings')
 }
 
 export function createJobInState(state: StoreState, input: { kind: JobKind; key: string; subject?: Subject | null; sourceId?: string | null; regionId?: string | null; inputVersionIds?: string[]; payload?: Record<string, unknown>; nextRunAt?: string; dependencies?: string[] }): DurableJob {
+  if (input.kind === 'analysis' && input.subject?.type === 'project') throw new Error('Project model analysis has been retired; use refreshProjectRisk');
   const existing = state.jobs.find(job => job.idempotencyKey === input.key);
   if (existing) return existing;
   const now = new Date().toISOString();
@@ -44,11 +45,11 @@ export function createJobInState(state: StoreState, input: { kind: JobKind; key:
 }
 
 export function enqueueAnalysisInState(state: StoreState, subject: Subject, inputVersionIds: string[], options?: { immediate?: boolean; dependencies?: string[]; rulesVersion?: string; inputFingerprint?: string; supersedesRunId?: string }): DurableJob {
+  if (subject.type === 'project') throw new Error('Project model analysis has been retired; use refreshProjectRisk');
   const config = getConfig();
   const versions = [...new Set(inputVersionIds)].sort();
   const extractions=state.materials.flatMap(m=>m.versions.filter(v=>versions.includes(v.sourceVersionId)).map(v=>[v.id,v.extractionVersion,v.id===m.currentVersionId]));
-  const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
-  const bindings=subject.type==='material'?state.materials.find(m=>m.id===subject.id)?.links:project?{identity:project.identityStatus,companyId:project.companyId,parts:project.parts.map(p=>({id:p.id,name:p.name,stage:p.stage})),participants:project.participants}:state.companies.find(c=>c.id===subject.id)?.relations;
+  const bindings=subject.type==='material'?state.materials.find(m=>m.id===subject.id)?.links:state.companies.find(c=>c.id===subject.id)?.relations;
   const key = createHash('sha256').update(canonicalJson({ subject: { type: subject.type, id: subject.id }, versions, extractions, bindings, ...(options?.inputFingerprint ? { inputFingerprint: options.inputFingerprint } : {}), ...(options?.supersedesRunId ? { supersedesRunId: options.supersedesRunId } : {}), risk:state.riskFacts.filter(f=>f.subject.type===subject.type&&f.subject.id===subject.id), laws:state.lawChunks.map(c=>[c.id,c.contentHash]), rulesVersion: options?.rulesVersion || config.analysisRulesVersion, analysisVersion: config.analysisVersion, model: process.env.ANALYSIS_MODEL || 'unconfigured' })).digest('hex');
   const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
   const schedule=material?state.sources.find(s=>s.id===material.sourceId)?.schedule:null;
@@ -121,12 +122,14 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
             WHEN j.payload#>'{payload,fast}'='true'::jsonb THEN 2 ELSE 5 END ELSE 1 END
         WHEN j.id=ANY($1::text[]) THEN 5 WHEN j.id=ANY($2::text[]) THEN 10 ELSE 100 END AS priority
     FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running') AND NOT j.cancel_requested
+      AND NOT (j.kind='analysis' AND j.payload#>>'{subject,type}'='project')
   ) SELECT payload,blocked,priority FROM pending
     ORDER BY CASE WHEN blocked THEN 100 ELSE priority END,next_run_at,id LIMIT 1000`,[[...nativeAdJobs],[...nativeGalleryJobs]]);
   let dispatched = 0;
   let waiting = 0;
   for (const row of pending.rows) {
     const job=row.payload;
+    if(job.kind==='analysis'&&job.subject?.type==='project')continue;
     if(row.blocked){waiting++;continue;}
     const queue = getQueue(job.kind === 'analysis' ? 'analysis' : job.payload.operation === 'image' ? 'images' : job.kind === 'extract' && job.payload.purpose === 'material_semantics' ? 'readings' : 'collector');
     const data = job.kind === 'analysis' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: job.payload.rulesVersion || getConfig().analysisRulesVersion, analysisVersion: job.payload.analysisVersion || getConfig().analysisVersion } : { jobId: job.id };

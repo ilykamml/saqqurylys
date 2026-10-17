@@ -1,4 +1,4 @@
-import { FACTOR_WEIGHTS, type Material, type ReportVersion, type RiskFactor } from "@saq/domain";
+import { FACTOR_WEIGHTS, type Material, type Project, type ReportVersion, type RiskFactor } from "@saq/domain";
 import { href, type Language } from "./i18n";
 import { documentReturnLocation } from "./catalogue-location";
 import { readStructuredFacts } from "../../../packages/analysis-contracts/src/structured-facts";
@@ -42,18 +42,18 @@ const confirmedReasons: Record<Language, Record<RiskFactor["code"], string>> = {
   },
 };
 
-export function reportRiskViews(report: ReportVersion, materials: Material[], lang: Language, from?: string) {
-  const risk = report.body.riskAssessment ?? report.body.projectSnapshot?.risk;
-  if (!risk && report.subject.type === "company") return [];
+export function reportRiskViews(report: ReportVersion | null, materials: Material[], lang: Language, from?: string, currentRisk?: Project["risk"]) {
+  const risk = report ? report.body.riskAssessment ?? report.body.projectSnapshot?.risk : currentRisk;
+  if (!risk && report?.subject.type === "company") return [];
   const factors = Object.entries(FACTOR_WEIGHTS).map(([code, weight]) => risk?.factors.find(factor => factor.code === code) ?? ({
     code: code as RiskFactor["code"], weight, state: "unknown" as const, explanation: "", evidenceIds: [] as string[],
   }));
-  const versions = new Set(report.inputVersionIds);
+  const versions = report ? new Set(report.inputVersionIds) : null;
   const sources = new Map<string, { id: string; materialId: string; version: number; fragmentNumber: number; title: string; publisher: string; href: string; constructionClaim?: string }>();
   for (const material of materials) {
     if (material.rights !== "public") continue;
     for (const version of material.versions) {
-      if (!versions.has(version.sourceVersionId)) continue;
+      if (versions && !versions.has(version.sourceVersionId)) continue;
       const constructionClaim = material.sourceId === "krisha-projects"
         ? readStructuredFacts({ sourceId: material.sourceId, ...version }).flatMap(group => group.rows)
           .find(row => row.key === "stateText" && ["Строящийся", "Приостановлен"].includes(row.value))?.value
@@ -67,7 +67,7 @@ export function reportRiskViews(report: ReportVersion, materials: Material[], la
           fragmentNumber: fragmentIndex + 1,
           title: version.title,
           publisher: material.sourceName,
-          href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, report: report.id, from: documentReturnLocation(from ?? "", `/materials/${encodeURIComponent(material.id)}`) ?? undefined })}#fragment-${encodeURIComponent(fragment.id)}`,
+          href: `${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, report: report?.id, from: documentReturnLocation(from ?? "", `/materials/${encodeURIComponent(material.id)}`) ?? undefined })}#fragment-${encodeURIComponent(fragment.id)}`,
           constructionClaim,
         });
       }

@@ -9,13 +9,12 @@ import type { Actor, Company, DurableJob, Material, Project, Source } from '../.
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import { isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
 import { getPool, transaction } from './client.js';
-import { mayAnalyzeMaterialVersion, relevantMaterials } from './analysis-repository.js';
+import { mayAnalyzeMaterialVersion, refreshProjectRisk, relevantMaterials } from './analysis-repository.js';
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
 import { mutateState, type StoreState } from './state.js';
 import { loadScopedState } from './scope.js';
 import { addCompanyForParticipant, type IngestSourceResult } from './ingest.js';
 import { sourceIdentityChecksSchema } from './source-links.js';
-import { projectReport, type ReportProjectionSource } from './report-projection.js';
 
 export type ResearchRequestStatus = 'queued' | 'collecting' | 'analysing' | 'completed' | 'partial' | 'failed' | 'cancelled';
 export interface ResearchSourceSummary { id: string; name: string; status: string; count: number; error?: string }
@@ -24,15 +23,15 @@ const materialReadingStatusSchema = z.object({ rawHash: z.string(), status: z.en
 export interface ResearchRequestSummary {
   id: string; name: string; cityId: string; city: string; status: ResearchRequestStatus;
   createdAt: string; firstResultAt: string | null; finishedAt: string | null;
-  projectId: string | null; projectUrl: string | null; reportUrl: string | null;
-  sources: ResearchSourceSummary[]; materialCount: number; analysisRequested: boolean; error?: string;
+  projectId: string | null; projectUrl: string | null;
+  sources: ResearchSourceSummary[]; materialCount: number; error?: string;
 }
 export interface ResearchRequestDetail extends ResearchRequestSummary { materials: ResearchMaterialSummary[] }
 export interface ResearchRequestInput { name: string; cityId?: string; website?: string; knownFacts?: string }
-export interface PersistedResearchInput extends ResearchRequestInput { cityId: string; city: string; actorId: string; analysisRequested?: boolean }
+export interface PersistedResearchInput extends ResearchRequestInput { cityId: string; city: string; actorId: string }
 export interface ResearchProgress {
   status: ResearchRequestStatus; firstResultAt: string | null; finishedAt: string | null;
-  planned: boolean; expanded: boolean; materialIds: string[]; aggregateJobId?: string; reportId?: string;
+  planned: boolean; expanded: boolean; materialIds: string[];
 }
 export interface ResearchSnapshot { root: DurableJob; request: PersistedResearchInput; progress: ResearchProgress; jobs: DurableJob[]; state: StoreState; project: Project | undefined }
 
@@ -48,9 +47,7 @@ export function isResearchRequest(job: DurableJob): boolean { return job.kind ==
 export function researchProgress(job: DurableJob): ResearchProgress {
   const result = job.result as Partial<ResearchProgress> | null;
   return { status: result?.status ?? 'queued', firstResultAt: result?.firstResultAt ?? null, finishedAt: result?.finishedAt ?? null,
-    planned: result?.planned === true, expanded: result?.expanded === true, materialIds: Array.isArray(result?.materialIds) ? result.materialIds.filter((id): id is string => typeof id === 'string') : [],
-    ...(typeof result?.aggregateJobId === 'string' ? { aggregateJobId: result.aggregateJobId } : {}),
-    ...(typeof result?.reportId === 'string' ? { reportId: result.reportId } : {}) };
+    planned: result?.planned === true, expanded: result?.expanded === true, materialIds: Array.isArray(result?.materialIds) ? result.materialIds.filter((id): id is string => typeof id === 'string') : [] };
 }
 
 /** User notes remain request context. They never become an address, participant, source URL or evidence. */
@@ -79,7 +76,7 @@ function createResearchRequestInState(state: StoreState, actor: { id: string; ro
     const existing = discovery?.projectId ? state.projects.find(project => project.id === discovery.projectId && project.cityId === city.id && !project.redirectedTo) : undefined;
     if (!existing) state.projects.push(project);
     const actualProjectId = existing?.id ?? projectId;
-    const request: PersistedResearchInput = { ...input, cityId: city.id, city: city.name, actorId: actor.id, analysisRequested: getConfig().researchAnalysisEnabled };
+    const request: PersistedResearchInput = { ...input, cityId: city.id, city: city.name, actorId: actor.id };
     const root = createJobInState(state, { kind: 'discovery', key: discovery?.key ?? `research-${randomUUID()}`, subject: { type: 'project', id: actualProjectId }, regionId: city.id,
       payload: { operation: 'research-request', projectId: actualProjectId, request, critical: true, sourceJobIds: [] } });
     root.payload.researchRequestId = root.id;
@@ -139,19 +136,6 @@ export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot
     const state = await loadScopedState(client, { jobIds: [id, ...jobs.map(job => job.id)], projectIds: projectId ? [projectId] : [], subjects: projectId ? [{ type: 'project', id: projectId }] : [], expandSubjects: true, materialIds });
     const project = state.projects.find(candidate => candidate.id === projectId);
     const lineageJobs = [...new Map([...jobs, ...state.jobs.filter(job => job.id !== id && job.payload.researchRequestId === id)].map(job => [job.id, job])).values()];
-    const reportJobs = state.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === projectId && job.payload.researchRequestId === id);
-    const finalJob = progress.aggregateJobId ? researchAnalysisLeaf(state.jobs, progress.aggregateJobId) : undefined;
-    if (finalJob && !reportJobs.some(job => job.id === finalJob.id)) reportJobs.push(finalJob);
-    const reportIds = [...new Set([...(progress.reportId ? [progress.reportId] : []), ...reportJobs.flatMap(job => {
-      const parsed = researchAnalysisResultSchema.safeParse(job.result);
-      const result = parsed.success ? parsed.data : undefined;
-      return job.status === 'completed' && ['published', 'already_published'].includes(result?.status ?? '') && result?.reportId ? [result.reportId] : [];
-    })])];
-    if (reportIds.length && projectId) {
-      const reports = await client.query<{ payload: StoreState['reportArchive'][number]; analysis_body: ReportProjectionSource | null }>("SELECT payload,analysis_body FROM report_versions WHERE subject_type='project' AND subject_id=$1 AND id=ANY($2::text[])", [projectId, reportIds]);
-      state.reportArchive = [...new Map([...state.reportArchive, ...reports.rows.map(row => projectReport(row.payload, row.analysis_body,
-        { homeportalPublicFacts: state.sources.find(source => source.id === 'homeportal-search')?.config.publicFacts === true }))].map(report => [report.id, report])).values()];
-    }
     return { root, request, progress, jobs: lineageJobs, state, project };
   });
 }
@@ -177,21 +161,6 @@ export function researchAnalysisSucceeded(job: DurableJob, jobs: DurableJob[]): 
   const parsed = researchAnalysisResultSchema.safeParse(leaf?.result);
   const result = parsed.success ? parsed.data : undefined;
   return leaf?.status === 'completed' && ['published', 'already_published'].includes(result?.status ?? '') && !!result?.reportId;
-}
-export interface ResearchReportOutcome { status: 'pending' | 'published' | 'failed'; reportId: string | null; error?: string }
-export function researchReportOutcome(snapshot: ResearchSnapshot): ResearchReportOutcome {
-  if (!snapshot.progress.aggregateJobId) return { status: 'pending', reportId: null };
-  const job = researchAnalysisLeaf(snapshot.state.jobs, snapshot.progress.aggregateJobId);
-  if (job && ['queued', 'running'].includes(job.status)) return { status: 'pending', reportId: null };
-  const parsed = researchAnalysisResultSchema.safeParse(job?.result);
-  const result = parsed.success ? parsed.data : undefined;
-  const reportId = result?.reportId;
-  const report = [snapshot.project?.report.report, ...snapshot.state.reportArchive].find(report => report && report.id === reportId && report.subject.type === 'project' && report.subject.id === snapshot.project?.id);
-  const selection = snapshot.root.payload.researchMaterialSelectionFingerprint;
-  if (job && researchAnalysisSucceeded(job, snapshot.state.jobs) && typeof selection === 'string'
-    && job.payload.researchMaterialSelectionFingerprint !== selection) return { status: 'pending', reportId: null };
-  if (job && researchAnalysisSucceeded(job, snapshot.state.jobs) && report) return { status: 'published', reportId: report.id };
-  return { status: 'failed', reportId: null, error: job?.error || result?.message || 'Материалы сохранены, но новая версия проектного отчета не опубликована. Состояние анализа доступно в журнале заданий.' };
 }
 
 function materialSupportsResearchProject(material: Material, project: Project | undefined, companies: Company[]): boolean {
@@ -245,25 +214,11 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
     const error = job.error || (result?.access?.status !== 'available' ? result?.access?.message : undefined);
     return { id: job.sourceId!, name: state.sources.find(source => source.id === job.sourceId)?.name ?? job.sourceId!, status, count, ...(error ? { error: publicText(error, hidden) } : {}) };
   });
-  const reports = [...state.reportArchive, ...(project?.report.report ? [project.report.report] : [])];
-  const final = researchReportOutcome(snapshot);
-  let reportId = progress.reportId ?? (final.status === 'published' ? final.reportId : null);
-  if (!reportId && !progress.finishedAt) {
-    const publishedIds = new Set(snapshot.jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'project' && job.subject.id === project?.id && job.payload.researchRequestId === root.id && job.status === 'completed').flatMap(job => {
-      if (typeof root.payload.researchMaterialSelectionFingerprint === 'string'
-        && job.payload.researchMaterialSelectionFingerprint !== root.payload.researchMaterialSelectionFingerprint) return [];
-      const parsed = researchAnalysisResultSchema.safeParse(job.result);
-      const result = parsed.success ? parsed.data : undefined;
-      return ['published', 'already_published'].includes(result?.status ?? '') && result?.reportId ? [result.reportId] : [];
-    }));
-    reportId = reports.filter(report => report.subject.type === 'project' && report.subject.id === project?.id && publishedIds.has(report.id)).sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))[0]?.id ?? null;
-  }
-  const report = reports.find(report => report.id === reportId && report.subject.type === 'project' && report.subject.id === project?.id);
   const status = root.cancelRequested || root.status === 'cancelled' ? 'cancelled' : root.status === 'failed' ? materials.length ? 'partial' : 'failed' : progress.status;
   return { id: root.id, name: request.name, cityId: request.cityId, city: request.city, status, createdAt: root.createdAt,
     firstResultAt: progress.firstResultAt, finishedAt: progress.finishedAt, projectId: project?.id ?? null,
     projectUrl: project ? `/projects/${encodeURIComponent(project.id)}` : null,
-    reportUrl: report ? `/reports/${encodeURIComponent(report.id)}` : null, sources, materialCount: materials.length, analysisRequested: request.analysisRequested !== false,
+    sources, materialCount: materials.length,
     ...(root.error ? { error: publicText(root.error, hidden) } : {}),
     materials: materials.map((material): ResearchMaterialSummary => {
       const version = material.versions.find(version => version.id === material.currentVersionId)!;
@@ -289,8 +244,6 @@ export async function listResearchRequests(): Promise<ResearchRequestSummary[]> 
 
 /** One current attempt per request/selection, shared while running; a new request may replace an old failure. */
 export function ensureResearchMaterialAnalysesInState(state: StoreState, root: DurableJob, materialIds?: string[]): DurableJob[] {
-  const request = root.payload.request as PersistedResearchInput | undefined;
-  if (request?.analysisRequested === false) return [];
   if (root.cancelRequested || root.status === 'cancelled' || researchProgress(root).finishedAt || typeof root.payload.projectId !== 'string') return [];
   const selectedIds = materialIds ? new Set(materialIds) : null;
   const analyses: DurableJob[] = [];
@@ -540,6 +493,7 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
           AND NOT EXISTS (SELECT 1 FROM source_records c WHERE c.project_id=canonical.id AND c.external_id=r.external_id
             AND (c.source_id=r.source_id OR c.source_id IN ('homeportal-search','homeportal-detail','homeportal-flagged') AND r.source_id IN ('homeportal-search','homeportal-detail','homeportal-flagged'))))
   `, [saved.projectId, saved.materialId]) : { rows: [] };
+  const projectIds = [...new Set([...(saved.projectId ? [saved.projectId, ...duplicates.rows.map(row => row.id)] : []), ...(snapshot?.project ? [snapshot.project.id] : [])])];
   await mutateState(state => {
     const root = state.jobs.find(job => job.id === requestId); const child = state.jobs.find(job => job.id === sourceJobId);
     const material = state.materials.find(material => material.id === saved.materialId);
@@ -596,6 +550,7 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
     if (nativeCapture) reconcileNativePhaseParticipants(state, root);
     ensureResearchMaterialAnalysesInState(state, root, [material.id]);
   }, { scope: { jobIds: [requestId, sourceJobId], materialIds: [...new Set([saved.materialId, ...nativeMaterials.map(material => material.id)])],
-    projectIds: [...new Set([...(saved.projectId ? [saved.projectId, ...duplicates.rows.map(row => row.id)] : []), ...(snapshot?.project ? [snapshot.project.id] : [])])],
+    projectIds,
     bins: nativeBins, expandSubjects: true } });
+  for (const projectId of projectIds) await refreshProjectRisk(projectId);
 }

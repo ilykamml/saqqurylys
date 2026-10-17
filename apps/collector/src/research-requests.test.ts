@@ -7,7 +7,7 @@ import { createDemoData } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import { createJobInState } from '../../../packages/db/src/queue.js';
 import { emptyState } from '../../../packages/db/src/state.js';
-import { ensureResearchMaterialAnalysesInState, researchDetail, researchReportOutcome, researchRequestSchema, type ResearchProgress, type PersistedResearchInput } from '../../../packages/db/src/research-requests.js';
+import { ensureResearchMaterialAnalysesInState, researchDetail, researchRequestSchema, type ResearchProgress, type PersistedResearchInput } from '../../../packages/db/src/research-requests.js';
 import { projectTarget } from './targets.js';
 import { prepareResearchNormalized } from './research-requests.js';
 import { guardResearchPhase } from '../../../packages/db/src/source-links.js';
@@ -134,58 +134,6 @@ test('a confirmed mentioned organization is a legal-company check target, never 
   assert.equal(target.companyId, undefined); assert.equal(project.companyId, null);
 });
 
-test('a superseded aggregate and failed replacement cannot advertise an overlapping old report; an exact cache success can', () => {
-  const data = createDemoData();
-  const state = emptyState('production');
-  const project = structuredClone(data.projects[0]!);
-  const report = project.report.report!;
-  const existing = structuredClone(data.materials[0]!);
-  const additional = structuredClone(data.materials[1]!);
-  additional.versions[0]!.sourceVersionId = 'new-collected-source-version';
-  report.inputVersionIds = [existing.versions[0]!.sourceVersionId];
-  state.projects.push(project); state.materials.push(existing, additional); state.reportArchive.push(report);
-  const request: PersistedResearchInput = { name: project.name, cityId: project.cityId, city: project.city, actorId: 'admin' };
-  const root = createJobInState(state, { kind: 'discovery', key: 'superseded-research', subject: { type: 'project', id: project.id }, payload: { operation: 'research-request', projectId: project.id, request } });
-  root.createdAt = '2026-10-15T08:00:00.000Z';
-  const aggregate = createJobInState(state, { kind: 'analysis', key: 'superseded-aggregate', subject: root.subject, payload: { researchRequestId: root.id } });
-  const replacement = createJobInState(state, { kind: 'analysis', key: 'failed-replacement', subject: root.subject, payload: { researchRequestId: root.id } });
-  aggregate.status = 'completed'; aggregate.result = { status: 'superseded', reportId: report.id }; aggregate.payload.supersededByJobId = replacement.id;
-  replacement.status = 'failed'; replacement.error = 'Provider failed while analysing the additional source';
-  const progress: ResearchProgress = { status: 'analysing', firstResultAt: root.createdAt, finishedAt: null, planned: true, expanded: true, materialIds: [existing.id, additional.id], aggregateJobId: aggregate.id };
-  root.result = progress;
-  const snapshot = { root, request, progress, jobs: [aggregate, replacement], state, project };
-  for (const timestamp of ['2025-01-01T00:00:00.000Z', '2026-10-15T08:01:00.000Z']) {
-    report.publishedAt = timestamp;
-    assert.deepEqual(researchReportOutcome(snapshot), { status: 'failed', reportId: null, error: replacement.error });
-    assert.equal(researchDetail(snapshot).reportUrl, null, 'neither one shared native version nor a later publication timestamp proves this request succeeded');
-  }
-  aggregate.status = 'cancelled'; aggregate.cancelRequested = true; aggregate.error = 'analysis_validation_or_processing_failed: Задание остановлено оператором';
-  replacement.status = 'queued';
-  assert.deepEqual(researchReportOutcome(snapshot), { status: 'pending', reportId: null }, 'Automatic cancellation supersession follows the replacement');
-  replacement.status = 'completed'; replacement.result = { status: 'published', reportId: report.id };
-  assert.deepEqual(researchReportOutcome(snapshot), { status: 'published', reportId: report.id });
-  root.payload.researchMaterialSelectionFingerprint = 'new-current-extraction-and-labels';
-  replacement.payload.researchMaterialSelectionFingerprint = 'previous-selection';
-  assert.deepEqual(researchReportOutcome(snapshot), { status: 'pending', reportId: null }, 'A previously published aggregate cannot settle a newly selected material attempt');
-  assert.equal(researchDetail(snapshot).reportUrl, null);
-  replacement.payload.researchMaterialSelectionFingerprint = root.payload.researchMaterialSelectionFingerprint;
-  assert.deepEqual(researchReportOutcome(snapshot), { status: 'published', reportId: report.id });
-  replacement.status = 'cancelled'; replacement.cancelRequested = true;
-  assert.equal(researchReportOutcome(snapshot).status, 'failed', 'A stopped replacement is not permission to resume another job');
-  delete root.payload.researchMaterialSelectionFingerprint;
-  aggregate.status = 'completed'; aggregate.cancelRequested = false; aggregate.error = null;
-  aggregate.result = { status: 'already_published', reportId: report.id };
-  progress.materialIds = [existing.id]; state.materials = [existing];
-  report.publishedAt = '2025-01-01T00:00:00.000Z';
-  assert.deepEqual(researchReportOutcome(snapshot), { status: 'published', reportId: report.id });
-  assert.equal(researchDetail(snapshot).reportUrl, `/reports/${report.id}`);
-  aggregate.result = { reportId: report.id };
-  assert.equal(researchReportOutcome(snapshot).status, 'failed', 'durable completed without an explicit successful pipeline result is not success');
-  aggregate.result = { status: 'published', reportId: report.id };
-  progress.reportId = report.id; progress.finishedAt = '2026-10-15T08:02:00.000Z'; progress.status = 'completed'; root.status = 'completed';
-  project.report.report = { ...structuredClone(report), id: 'later-independent-report' };
-  assert.equal(researchDetail(snapshot).reportUrl, `/reports/${report.id}`, 'a finished request retains its exact saved historical report');
-});
 
 test('research detail reports saved candidates and actual source failures without private text or credentials', () => {
   const original = process.env.SAQ_RESEARCH_TEST_SECRET;
@@ -335,30 +283,3 @@ test('automatic current attempts exclude denied/private captures and do not chan
   assert.equal(state.jobs.filter(job => job.kind === 'analysis').length, 0);
 });
 
-test('collection-only request freezes analysis opt-out independently of later configuration; legacy requests keep analysis route', () => {
-  const previous = process.env.RESEARCH_ANALYSIS_ENABLED;
-  try {
-    process.env.RESEARCH_ANALYSIS_ENABLED = 'true';
-    const data = createDemoData();
-    const state = emptyState('production');
-    const project = structuredClone(data.projects[0]!);
-    const material = structuredClone(data.materials[0]!);
-    const source = createSources().find(source => source.id === 'official-page')!;
-    source.config.aiUse = true;
-    material.sourceId = source.id; material.rights = 'public'; material.metadata = { aiUsePermitted: true };
-    material.links = [{ id: 'collection-only-link', subject: { type: 'project', id: project.id }, confirmed: true, partIds: [], legalEntityId: null, basis: 'Verified source', validFrom: null, validTo: null }];
-    const version = material.versions.find(version => version.id === material.currentVersionId)!;
-    version.extractionStatus = 'ready'; version.metadata = {};
-    version.fragments = [{ id: 'collection-only-fact', materialId: material.id, sourceVersionId: version.sourceVersionId, extractionVersion: version.extractionVersion, page: 1, locator: 'source:fact', text: 'Проверенный публичный факт источника.', public: true }];
-    state.sources.push(source); state.projects.push(project); state.materials.push(material);
-    const request: PersistedResearchInput = { name: project.name, cityId: project.cityId, city: project.city, actorId: 'admin', analysisRequested: false };
-    const root = createJobInState(state, { kind: 'discovery', key: 'frozen-collection-only', subject: { type: 'project', id: project.id }, payload: { operation: 'research-request', projectId: project.id, request } });
-    assert.deepEqual(ensureResearchMaterialAnalysesInState(state, root), []);
-    assert.equal(state.jobs.some(job => job.kind === 'analysis'), false);
-    const legacy = createJobInState(state, { kind: 'discovery', key: 'legacy-analysis-default', subject: root.subject, payload: { operation: 'research-request', projectId: project.id, request: { ...request, analysisRequested: undefined } } });
-    assert.equal(ensureResearchMaterialAnalysesInState(state, legacy).length, 1);
-  } finally {
-    if (previous === undefined) delete process.env.RESEARCH_ANALYSIS_ENABLED;
-    else process.env.RESEARCH_ANALYSIS_ENABLED = previous;
-  }
-});

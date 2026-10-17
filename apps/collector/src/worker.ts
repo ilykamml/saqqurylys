@@ -444,11 +444,22 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const pendingOcr=extraction.needsOcrPages.some(page=>!attempted.includes(page));
     const hasVisualReading=!!reviewed.review?.visual;
     const unreadable=!hasVisualReading&&!normalized.text.trim()&&extraction.needsOcrPages.length>0&&!pendingOcr;
-    const pending=(pointer.retryable===true&&!hasVisualReading)||pendingOcr;
-    await setJobState(job.id,{status:processed?.configurationIssue?'needs_configuration':unreadable?'needs_user_action':pending?'queued':'completed',
-      stage:pending?'material_semantics_pending':'material_semantics_complete',progress:pending?50:100,
-      error:processed?.configurationIssue??(unreadable?'OCR выполнен, но читаемый текст не получен; оригинал сохранён.':pending?reviewed.review?.reason??'Смысловой разбор остаётся неполным':null),
-      ...(pending?{nextRunAt:new Date(Date.now()+60_000).toISOString()}:{}),result:reviewed.saved});
+    // Inventory omissions are honest partial readings, not transport failures. Repeating
+    // the entire model call every minute does not constitute targeted continuation.
+    const review=reviewed.review;
+    // Unknown optional fields/resources are not unread captured text.
+    const retryReading=!review||review.status==='unavailable'||review.coverage.blocks.some(block=>block.status==='unprocessed');
+    // The running transition increments attempts after this job snapshot was read.
+    const retrySemantics=pointer.retryable===true&&!hasVisualReading&&retryReading&&job.attempts+1<job.maxAttempts;
+    const pending=pendingOcr||retrySemantics;
+    const incomplete=pointer.retryable===true||review?.status==='partial';
+    const exhausted=retryReading&&pointer.retryable===true&&!hasVisualReading&&!pending;
+    await setJobState(job.id,{status:processed?.configurationIssue?'needs_configuration':unreadable?'needs_user_action':exhausted?'failed':pending?'queued':'completed',
+      stage:pending?'material_semantics_pending':incomplete||unreadable?'material_semantics_partial':'material_semantics_complete',progress:pending?50:100,
+      error:processed?.configurationIssue??(unreadable?'OCR выполнен, но читаемый текст не получен; оригинал сохранён.':incomplete&&!pending
+        ?review?.reason??'Сохранён частичный разбор; непроверенные части остаются неразобранными.'
+        :pending?review?.reason??'Смысловой разбор остаётся неполным':null),
+      ...(pending?{nextRunAt:new Date(Date.now()+60_000).toISOString()}:{}),result:{...reviewed.saved,attemptedReview:normalized.metadata.pageReview}});
     return reviewed.saved;
   }
   if(job.kind==='fetch'||job.kind==='extract'){

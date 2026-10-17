@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, ViewTransition } from "react";
+import { useEffect, useMemo, useRef, useState, ViewTransition } from "react";
 import type { GalleryPage } from "../lib/gallery";
 import { date, type Language } from "../lib/i18n";
 import { Icon, ProjectCover } from "./document-ui";
@@ -9,8 +9,14 @@ import { moveIn } from "./motion";
 const categoryLabels: Record<string, string> = { photo: "Фотография", photograph: "Фотография", construction: "Ход строительства", rendering: "Визуализация", render: "Визуализация", exterior: "Внешний вид", interior: "Интерьер", plan: "План", floor_plan: "Планировка", master_plan: "Генплан", other: "Изображение" };
 
 export function ImageGallery({ projectId, name, initial, lang }: { projectId: string; name: string; initial: GalleryPage; lang: Language }) {
-  const [data, setData] = useState(initial);
-  const [index, setIndex] = useState(0);
+  const [more, setMore] = useState<{ projectId: string; page: number; items: GalleryPage["items"] } | null>(null);
+  const data = useMemo(() => {
+    if (!more || more.projectId !== projectId) return initial;
+    const items = new Map(initial.items.map(item => [item.id, item]));
+    for (const item of more.items) if (!items.has(item.id)) items.set(item.id, item);
+    return { ...initial, page: Math.max(initial.page, more.page), items: [...items.values()] };
+  }, [initial, more, projectId]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const stage = useRef<HTMLDivElement>(null);
@@ -20,6 +26,7 @@ export function ImageGallery({ projectId, name, initial, lang }: { projectId: st
   const animateSelection = useRef(false);
   const publicImages = data.items.filter(item => item.publication === "public" && item.imageUrl);
   const sourceImages = data.items.filter(item => item.publication !== "public" || !item.imageUrl);
+  const index = Math.max(0, publicImages.findIndex(item => item.id === selectedId));
   const selected = publicImages[index] ?? publicImages[0];
   const origin = selected?.origins[0];
   const canLoad = data.page * data.pageSize < data.total;
@@ -35,7 +42,7 @@ export function ImageGallery({ projectId, name, initial, lang }: { projectId: st
     if (nextIndex === index) return;
     direction.current = next < index ? "left" : "right";
     animateSelection.current = true;
-    setIndex(nextIndex);
+    setSelectedId(publicImages[nextIndex]!.id);
   }
   function imageLoaded(element: HTMLImageElement) {
     const isModalImage = element !== image.current;
@@ -59,7 +66,10 @@ export function ImageGallery({ projectId, name, initial, lang }: { projectId: st
       const response = await fetch(`/api/images/${encodeURIComponent(projectId)}?page=${data.page + 1}&pageSize=${data.pageSize}`, { cache: "no-store" });
       if (!response.ok) throw new Error(lang === "kz" ? "Суреттерді жүктеу мүмкін болмады" : "Не удалось загрузить изображения");
       const result = await response.json() as Omit<GalleryPage, "unavailable">;
-      setData(previous => ({ ...result, unavailable: false, items: [...previous.items, ...result.items].filter((item, position, all) => all.findIndex(other => other.id === item.id) === position) }));
+      setMore(previous => ({
+        projectId, page: result.page,
+        items: [...new Map([...(previous?.projectId === projectId ? previous.items : []), ...result.items].map(item => [item.id, item])).values()],
+      }));
     } catch (failure) { setError(failure instanceof Error ? failure.message : "Изображения недоступны"); }
     finally { setLoading(false); }
   }

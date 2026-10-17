@@ -17,6 +17,11 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
     const input = job.data;
     subjectSchema.parse(input.subject);
     if (typeof input.jobId !== "string" || !Array.isArray(input.sourceVersionIds) || !input.sourceVersionIds.every((value) => typeof value === "string") || typeof input.rulesVersion !== "string" || typeof input.analysisVersion !== "string") throw new Error("Invalid analysis job payload");
+    if (input.subject.type === "project") {
+      const durable = await getJob(input.jobId);
+      if (durable) await setJobState(input.jobId, { status: "cancelled", stage: "project_analysis_retired", error: "Project model analysis has been retired", result: { status: "cancelled", reason: "project_analysis_retired" } });
+      return { status: "cancelled", reason: "project_analysis_retired" };
+    }
     const cancellation = new AbortController();
     const dependency = new AbortController();
     const signal = AbortSignal.any([shutdown.signal, cancellation.signal, dependency.signal]);

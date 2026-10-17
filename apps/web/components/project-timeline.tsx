@@ -9,7 +9,7 @@ import type { ProjectTimelineSource } from "../lib/present";
 import { moveIn } from "./motion";
 
 export interface ProjectTimelineItem extends TimelineView { year: string; kind: string; partIds: string[]; links: ProjectTimelineSource[] }
-export function ProjectTimeline({ items, parts, lang, reportHref }: { items: ProjectTimelineItem[]; parts: { id: string; name: string }[]; lang: Language; reportHref?: string }) {
+export function ProjectTimeline({ items, parts, lang }: { items: ProjectTimelineItem[]; parts: { id: string; name: string }[]; lang: Language }) {
   const t = dictionary(lang);
   const [kind, setKind] = useState("");
   const [part, setPart] = useState("");
@@ -34,7 +34,6 @@ export function ProjectTimeline({ items, parts, lang, reportHref }: { items: Pro
   }, [items, kind, part, year]);
   return <>
     <div className="history-filters"><label><span className="visually-hidden">{lang === "kz" ? "Оқиға түрі" : "Тип события"}</span><select value={kind} onChange={event => setKind(event.target.value)}><option value="">{lang === "kz" ? "Барлық оқиғалар" : "Все события"}</option>{kinds.map(value => <option value={value} key={value}>{label(value === "official" ? "official_event" : value, lang)}</option>)}</select></label>{!!parts.length && <label><span className="visually-hidden">{t.blocks}</span><select value={part} onChange={event => setPart(event.target.value)}><option value="">{lang === "kz" ? "Барлық блоктар" : "Все блоки"}</option>{parts.map(value => <option value={value.id} key={value.id}>{value.name}</option>)}</select></label>}<label><span className="visually-hidden">{t.period}</span><select value={year} onChange={event => setYear(event.target.value)}><option value="">{lang === "kz" ? "Барлық кезең" : "Весь период"}</option>{years.map(value => <option value={value} key={value}>{value}</option>)}</select></label></div>
-    {reportHref && <p className="history-report"><Link href={reportHref}>{lang === "kz" ? "ЖК бойынша есеп" : "Отчёт по ЖК"} →</Link></p>}
     {visible.length ? <div className="history-layout" ref={track}>{[...new Set(visible.map(item => item.year))].sort((a, b) => b.localeCompare(a)).map(value => <section key={value}>
       <h2 className="history-year">{value}</h2>
       {visible.filter(item => item.year === value).map(item => {

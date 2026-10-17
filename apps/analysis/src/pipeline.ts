@@ -17,12 +17,6 @@ function assertDependencies(context: AnalysisContext): void {
     const ready = context.materialReports.some((report) => report.subject.type === "material" && report.subject.id === material.id && JSON.stringify([...report.source_versions].sort()) === JSON.stringify(versions) && report.findings.every((finding) => finding.evidence.every((citation) => !validateEvidenceCitation(citation, context.evidence))));
     if (!ready) throw new Error(`dependency_missing: material ${material.id} has no published analysis for the selected immutable versions`);
   }
-  if (context.subject.type === "company") {
-    for (const projectId of new Set(context.materials.flatMap((material) => material.projectIds))) {
-      const expectedVersions = context.sourceVersions.filter((version) => context.materials.some((material) => material.id === version.materialId && material.projectIds.includes(projectId))).map((version) => version.id);
-      if (!context.projectReports?.some((report) => report.subject.type === "project" && report.subject.id === projectId && expectedVersions.every((id) => report.source_versions.includes(id)))) throw new Error(`dependency_missing: project ${projectId} has no published project report for the current material versions`);
-    }
-  }
 }
 
 function assertRiskEvidence(context: AnalysisContext): void {
@@ -64,6 +58,7 @@ async function admitRiskQuotations(context: AnalysisContext, repository: Analysi
 
 /** The only side-effecting analysis entrypoint. UI and domain modules depend on contracts, never eve. */
 export async function processAnalysisJob(input: AnalysisRequest, dependencies: { repository: AnalysisRepository; runner: AnalysisRunner; model: string; limits: AnalysisLimits; signal?: AbortSignal }): Promise<PipelineResult> {
+  if (input.subject.type === "project") throw new Error("Project model analysis has been retired; use refreshProjectRisk");
   dependencies.signal?.throwIfAborted();
   const rulesVersion = input.rulesVersion;
   if (rulesVersion !== RULES_VERSION) throw new Error(`Unsupported scoring rules version: ${rulesVersion}`);

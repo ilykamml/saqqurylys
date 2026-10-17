@@ -13,7 +13,7 @@ import { getPool } from './client.js';
 import { readCatalog, readCompany, readJob, readMaterial, readProject, readReferenceRows, readReport } from './reads.js';
 import type { LegalChunk } from '../../analysis-contracts/src/types.js';
 import { recordOfferFactsInState } from './offer-facts.js';
-import { calendarAssessmentDay, refreshOverdueFactsInState } from './overdue-facts.js';
+import { refreshProjectRisk } from './analysis-repository.js';
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
 import type { DurableJob } from '../../domain/src/index.js';
 import { articleAttribution, publicMaterialTitle, publicNativeAdvertisementQuotation } from './publication.js';
@@ -24,6 +24,8 @@ import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose
 import { isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
 import { redactSensitiveText } from '../../analysis-contracts/src/validation.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
+import { isHomeportalRegistryMaterial } from './homeportal-registry.js';
+import { HOMEPORTAL_REGISTRY_URL } from '../../connectors/src/homeportal-registry.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -140,8 +142,9 @@ async function publicAdvertisementQuotations(material: Material): Promise<Map<st
   return result;
 }
 
-async function publicMaterial(material: Material): Promise<Material> {
+async function publicMaterial(material: Material, sources: StoreState['sources']): Promise<Material> {
   const result = structuredClone(material);
+  if(isHomeportalRegistryMaterial(material,sources.find(source=>source.id===material.sourceId)))result.url=HOMEPORTAL_REGISTRY_URL;
   const restrictions = await publicDocumentRestrictions(result);
   const nativeQuotations = await publicAdvertisementQuotations(result);
   const nativeImageQuotations = await readPublicNativeAdImageQuotations(result);
@@ -190,7 +193,7 @@ async function publicMaterial(material: Material): Promise<Material> {
 
 /** Source observations can contain private source assertions; job DTOs expose progress, not those assertions. */
 function publicJob(job: DurableJob): DurableJob {
-  const privateKeys: Record<string, true> = { namedCompanyClaims: true, namedParticipants: true, developerLinks: true, selfIdentification: true };
+  const privateKeys: Record<string, true> = { namedCompanyClaims: true, namedParticipants: true, developerLinks: true, selfIdentification: true, attemptedReview: true };
   const redact = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(redact);
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([key]) => !privateKeys[key]).map(([key, child]) => [key, redact(child)]));
@@ -292,13 +295,14 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   if (!material) return null;
   if (options?.versionId && !material.versions.some(v => v.id === options.versionId || v.sourceVersionId === options.versionId)) throw new DataError('Версия материала не найдена',404);
   if (options?.versionId) material.selectedVersionId = material.versions.find(v => v.id === options.versionId || v.sourceVersionId === options.versionId)!.id;
-  const result = await publicMaterial(material);
+  const sources=await readReferenceRows('sources');
+  const result = await publicMaterial(material,sources);
   if (!options?.includeReading) return result;
   const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
   const visible = result.versions.find(v => v.id === version?.id);
   if (!version?.metadata?.pageReview || !visible || version.metadata.materialReadingApplicable === false
     || /^(?:application|text)\/(?:[^;]+\+)?json(?:;|$)/iu.test(String(version.metadata.originContentType ?? ''))) return result;
-  const source = (await readReferenceRows('sources')).find(source => source.id === material.sourceId);
+  const source = sources.find(source => source.id === material.sourceId);
   // Publication flags govern redistribution, not an authenticated employee's saved reading.
   // Keep explicit source/capture AI revocation effective for the saved semantic review.
   const internalReading = !!options?.readingActor && !!source
@@ -355,8 +359,9 @@ export async function getMaterialsForReport(reportId: string): Promise<Material[
   const report=await readReport(reportId);if(!report)return [];
   const versions=[...new Set([...report.inputVersionIds,...report.body.source_versions])];
   const evidence=report.body.findings.flatMap(f=>f.evidenceIds);
-  if(!getConfig().demoMode){const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT DISTINCT m.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});return publicMaterial(row.payload);}));}
-  return Promise.all((await readState()).materials.filter(m=>m.versions.some(v=>versions.includes(v.sourceVersionId)||v.fragments.some(e=>evidence.includes(e.id)))).map(publicMaterial));
+  const sources=await readReferenceRows('sources');
+  if(!getConfig().demoMode){const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT DISTINCT m.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});return publicMaterial(row.payload,sources);}));}
+  return Promise.all((await readState()).materials.filter(m=>m.versions.some(v=>versions.includes(v.sourceVersionId)||v.fragments.some(e=>evidence.includes(e.id)))).map(material=>publicMaterial(material,sources)));
 }
 /** Server-only admission descriptor. Never serialize its storage key into a public DTO. */
 export async function getPublicMaterialFileMetadata(id: string, versionId?: string): Promise<{
@@ -423,17 +428,21 @@ export async function getAdminProjects(actor:Actor,filters:CatalogFilters={}):Pr
 
 export async function resolveIdentityCandidate(actor:Actor,input:{id:string;action:'confirm'|'dismiss';reason:string}){
   authorize(actor,true);
-  return mutateState(state=>{
+  const affectedProjectIds=new Set<string>();
+  const result=await mutateState(state=>{
     const candidate=state.identityQueue.find(c=>c.id===input.id);if(!candidate)throw new DataError('Находка не найдена',404);
     if(!['confirm','dismiss'].includes(input.action))throw new DataError('Неизвестное решение');
     const before=structuredClone(candidate);candidate.status='resolved';
     if(input.action==='confirm'&&candidate.projectId){
       const project=state.projects.find(p=>p.id===candidate.projectId);if(!project||!project.name||!project.address||project.address==='Адрес не установлен')throw new DataError('Для публикации нужны установленные название и адрес');
       project.identityStatus='confirmed';
+      affectedProjectIds.add(project.id);
       for(const material of state.materials)for(const link of material.links)if(link.subject.type==='project'&&link.subject.id===project.id&&(!candidate.materialId||material.id===candidate.materialId)){link.confirmed=true;link.basis=`${link.basis}. Проверил сотрудник: ${input.reason}`;recordOfferFactsInState(state,material);const version=material.versions.find(v=>v.id===material.currentVersionId);if(version)enqueueAnalysisInState(state,{type:'material',id:material.id},[version.sourceVersionId],{immediate:true});}
     }
     audit(state,actor,'resolve_identity',{type:'identity',id:candidate.id},input.reason,before,{...candidate,action:input.action});return candidate;
   },{scope:{identityIds:[input.id],projectIds:[]}});
+  for(const projectId of affectedProjectIds)await refreshProjectRisk(projectId);
+  return result;
 }
 
 export async function createProject(actor: Actor, input: CreateProjectInput): Promise<Project> {
@@ -443,7 +452,7 @@ export async function createProject(actor: Actor, input: CreateProjectInput): Pr
   if (!name || name.length > 300 || !address || address.length > 1000) throw new DataError('Укажите название и адрес допустимой длины');
   if (input.stage && !(input.stage in STAGE_LABELS)) throw new DataError('Неизвестная стадия проекта');
   const sourceUrls = [...new Set((input.sourceUrls || []).map(validatePublicUrl))];
-  return mutateState(state => {
+  const result=await mutateState(state => {
     const region = state.regions.find(r => r.id === input.regionId);
     const city = state.regions.find(r => r.id === input.cityId);
     if (!region || !city || city.kind !== 'city') throw new DataError('Выберите существующие регион и город');
@@ -461,6 +470,8 @@ export async function createProject(actor: Actor, input: CreateProjectInput): Pr
     audit(state,actor,'create_project',{type:'project',id},input.reason || 'Добавление проекта сотрудником',null,project);
     return project;
   },{scope:{companyIds:input.companyId?[input.companyId]:[],projectName:name}});
+  await refreshProjectRisk(result.id);
+  return (await readProject(result.id))!;
 }
 
 export async function addMaterial(actor: Actor, input: AddMaterialInput): Promise<Material> {
@@ -478,10 +489,14 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
   if (extraction?.status === 'unsupported') throw new DataError('Этот формат не поддерживается. Импортируйте PDF, HTML, текст или скан. Геометрию добавляйте отдельной операцией.');
   const original = bytes ? await storage.put(bytes,'private') : null;
   const publicCopy = bytes && input.rights === 'public' ? await storage.put(bytes,'public') : null;
-  return mutateState(state => {
+  const affectedProjectIds=new Set<string>();
+  const result=await mutateState(state => {
     const now = new Date().toISOString();
     const prior = input.materialId ? state.materials.find(m=>m.id===input.materialId) : undefined;
     if(input.materialId&&!prior)throw new DataError('Материал для новой версии не найден',404);
+    for(const project of state.projects)affectedProjectIds.add(project.id);
+    for(const link of prior?.links??[])if(link.subject.type==='project')affectedProjectIds.add(link.subject.id);
+    if(input.subject?.type==='project')affectedProjectIds.add(input.subject.id);
     const sourceId = prior?.sourceId || input.sourceId || 'document-import';
     const source = state.sources.find(s => s.id === sourceId);
     if (!source) throw new DataError('Источник не найден');
@@ -493,9 +508,9 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
     if(hasSensitiveKeys(metadata))throw new DataError('Не добавляйте секреты, ИИН и личные контакты в публичный контекст документа');
     const extractionVersion=`${extraction?.parserVersion||'pending-ocr-1'}-context-${createHash('sha256').update(JSON.stringify(metadata)).digest('hex').slice(0,16)}`;
     const duplicate = prior?.versions.find(v=>v.rawHash===hash&&v.extractionVersion===extractionVersion);
-    if(duplicate)return publicMaterial(prior!);
+    if(duplicate)return publicMaterial(prior!,state.sources);
     const sameInput = !input.materialId && state.materials.find(m=>m.sourceId===sourceId&&m.title===input.title.trim()&&m.versions.some(v=>v.rawHash===hash));
-    if(sameInput)return publicMaterial(sameInput);
+    if(sameInput)return publicMaterial(sameInput,state.sources);
     const id=prior?.id||randomUUID();
     const oldRecord=prior?state.records.find(r=>r.materialId===prior.id):undefined;
     const recordId=oldRecord?.id||`record-${id}`;
@@ -503,7 +518,7 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
     const significantHash=extraction?.status==='ready'?createHash('sha256').update(extraction.text.replace(/\s+/g,' ').trim()).digest('hex'):hash;
     const sameSource=state.sourceVersions.find(v=>v.sourceRecordId===recordId&&v.significantHash===significantHash);
     const sourceVersionId=sameSource?.id||`source-${id}-${createHash('sha256').update(significantHash).digest('hex').slice(0,24)}`;
-    if(sameSource&&prior?.versions.some(v=>v.sourceVersionId===sameSource.id&&v.extractionVersion===extractionVersion))return publicMaterial(prior);
+    if(sameSource&&prior?.versions.some(v=>v.sourceVersionId===sameSource.id&&v.extractionVersion===extractionVersion))return publicMaterial(prior,state.sources);
     const versionNumber=(prior?.versions.length||0)+1;
     const versionId=`material-${id}-${versionNumber}`;
     const links=prior?.links||[];
@@ -528,17 +543,23 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
     }else createJobInState(state,{kind:'fetch',key:`import-url-${id}-${randomUUID()}`,sourceId,subject:{type:'material',id},payload:{record:{externalId,url,kind:input.kind==='telegram'?'telegram_post':input.kind},materialId:id,recordId}});
     if(input.subject&&input.subject.type!=='material'){const entity=subjectEntity(state,input.subject) as Project|Company;if(!entity.materialIds.includes(id))entity.materialIds.push(id);if('updatedAt'in entity)entity.updatedAt=now;}
     audit(state,actor,prior?'add_material_version':'add_material',{type:'material',id},input.reason,prior?{previousVersion:prior.versions.at(-2)?.id||null}:null,{title:material.title,kind:material.kind,links:material.links,hash:original?.hash||null,versionId});
-    return publicMaterial(material);
-  },{scope:{materialIds:input.materialId?[input.materialId]:[],subjects:input.subject?[input.subject]:[],sourceIds:[input.sourceId||'document-import']}});
+    return publicMaterial(material,state.sources);
+  },{scope:{materialIds:input.materialId?[input.materialId]:[],subjects:input.subject?[input.subject]:[],expandSubjects:true,sourceIds:[input.sourceId||'document-import']}});
+  for(const projectId of affectedProjectIds)await refreshProjectRisk(projectId);
+  return result;
 }
 
 export async function linkMaterial(actor: Actor, input: LinkMaterialInput): Promise<Material> {
   authorize(actor);
   validateReason(input.reason);
   if (!input.basis.trim()) throw new DataError('Укажите основание связи');
-  return mutateState(state => {
+  const affectedProjectIds=new Set<string>();
+  const result=await mutateState(state => {
     const material = state.materials.find(m => m.id===input.materialId);
     if (!material) throw new DataError('Материал не найден',404);
+    for(const project of state.projects)affectedProjectIds.add(project.id);
+    for(const link of material.links)if(link.subject.type==='project')affectedProjectIds.add(link.subject.id);
+    if(input.subject.type==='project')affectedProjectIds.add(input.subject.id);
     const entity=subjectEntity(state,input.subject);
     if (input.subject.type==='project') for (const id of input.partIds || []) if (!(entity as Project).parts.some(p => p.id===id)) throw new DataError('Блок не относится к проекту');
     const before=structuredClone(material.links);
@@ -551,15 +572,17 @@ export async function linkMaterial(actor: Actor, input: LinkMaterialInput): Prom
     const current=material.versions.find(v=>v.id===material.currentVersionId);const versions=current?[current.sourceVersionId]:[];
     recordOfferFactsInState(state,material);
     enqueueAnalysisInState(state,{type:'material',id:material.id},versions,{immediate:true});
-    for (const subject of [...affected,input.subject]) { const target=subjectEntity(state,subject); target.report.status='queued'; if ('updateStatus' in target) target.updateStatus='queued'; }
+    for (const subject of [...affected,input.subject]) if(subject.type!=='project')subjectEntity(state,subject).report.status='queued';
     audit(state,actor,'link_material',{type:'material',id:material.id},input.reason,before,material.links);
-    return publicMaterial(material);
-  },{scope:{materialIds:[input.materialId],subjects:[input.subject]}});
+    return publicMaterial(material,state.sources);
+  },{scope:{materialIds:[input.materialId],subjects:[input.subject],expandSubjects:true}});
+  for(const projectId of affectedProjectIds)await refreshProjectRisk(projectId);
+  return result;
 }
 
 export async function updateRegion(actor: Actor, input: RegionUpdate) {
   authorize(actor,true);
-  return mutateState(state => {
+  const result=await mutateState(state => {
     const region=state.regions.find(r=>r.id===input.id);
     if (!region) throw new DataError('Регион не найден',404);
     const before=structuredClone(region);
@@ -572,20 +595,29 @@ export async function updateRegion(actor: Actor, input: RegionUpdate) {
     audit(state,actor,'update_region',{type:'region',id:region.id},input.reason,before,region);
     return region;
   },{scope:{regionIds:[input.id],pendingJobs:true}});
+  if(input.publicEnabled!==undefined){
+    const projects=getConfig().demoMode?{rows:(await readState()).projects.filter(project=>project.regionId===input.id||project.cityId===input.id)}:
+      await getPool().query<{id:string}>("SELECT id FROM projects WHERE dataset='production' AND (region_id=$1 OR city_id=$1)",[input.id]);
+    for(const project of projects.rows)await refreshProjectRisk(project.id);
+  }
+  return result;
 }
 export async function enableAllKazakhstan(actor: Actor, input: {reason:string} = {reason:'Включение мониторинга Казахстана'}) {
   authorize(actor,true);
-  return mutateState(state => {
+  const result=await mutateState(state => {
     const now=new Date().toISOString();
     const before=structuredClone(state.regions);
     for (const region of state.regions) {region.discoveryEnabled=true;region.publicEnabled=true;region.schedulesEnabled=true;if(region.kind!=='country')scheduleDiscovery(state,region.id,`enable-all-${now}`);}
     audit(state,actor,'enable_all_regions',{type:'region',id:'kz'},input.reason,before,state.regions);
     return state.regions;
   },{scope:{regionIds:['kz'],pendingJobs:true}});
+  const projects=getConfig().demoMode?{rows:(await readState()).projects}:await getPool().query<{id:string}>("SELECT id FROM projects WHERE dataset='production'");
+  for(const project of projects.rows)await refreshProjectRisk(project.id);
+  return result;
 }
 export async function updateSource(actor: Actor, input: SourceUpdate) {
   authorize(actor,true);
-  return mutateState(state => {
+  const result=await mutateState(state => {
     const source=state.sources.find(s=>s.id===input.id);
     if (!source) throw new DataError('Источник не найден',404);
     const before=structuredClone(source);
@@ -601,9 +633,22 @@ export async function updateSource(actor: Actor, input: SourceUpdate) {
     audit(state,actor,'update_source',{type:'source',id:source.id},input.reason,before,source);
     return source;
   },{scope:{sourceIds:[input.id],pendingJobs:true}});
+  if(input.enabled!==undefined||input.config||input.coverage){
+    const projects=getConfig().demoMode?{rows:(await readState()).projects}:await getPool().query<{id:string}>(`SELECT DISTINCT p.id FROM projects p
+      WHERE p.dataset='production' AND EXISTS(
+        SELECT 1 FROM materials m JOIN material_links l ON l.material_id=m.id
+        WHERE m.dataset='production' AND m.source_id=$1 AND l.confirmed AND
+          (l.subject_type='project' AND l.subject_id=p.id OR l.subject_type='company' AND
+            (l.subject_id=p.company_id OR EXISTS(SELECT 1 FROM participations r
+              JOIN brand_relations b ON b.legal_entity_id=r.legal_entity_id
+              WHERE r.project_id=p.id AND r.confirmed AND b.confirmed AND b.company_id=l.subject_id))))`,[input.id]);
+    for(const project of projects.rows)await refreshProjectRisk(project.id);
+  }
+  return result;
 }
 export async function requestRefresh(actor: Actor, input: RefreshInput) {
   authorize(actor);
+  if(input.subject?.type==='project'&&(!input.kind||input.kind==='analysis'))throw new DataError('Генерация отчёта проекта отключена: риск обновляется по текущим сведениям автоматически.');
   return mutateState(state => {
     validateReason(input.reason);
     if (input.sourceId && !state.sources.some(s=>s.id===input.sourceId)) throw new DataError('Источник не найден');
@@ -611,7 +656,6 @@ export async function requestRefresh(actor: Actor, input: RefreshInput) {
     let job;
     if (input.subject && (!input.kind || input.kind==='analysis')) {
       const entity=subjectEntity(state,input.subject);
-      if(input.subject.type==='project')refreshOverdueFactsInState(state,input.subject.id,calendarAssessmentDay());
       const materials=input.subject.type==='material' ? [entity as Material] : state.materials.filter(m=>m.links.some(l=>l.confirmed&&l.subject.type===input.subject!.type&&l.subject.id===input.subject!.id));
       const versions=materials.map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.sourceVersionId).filter((id):id is string=>!!id);
       job=enqueueAnalysisInState(state,input.subject,versions,{immediate:true});
@@ -629,6 +673,7 @@ export async function retryJob(actor: Actor, value: string | {id?:string;jobId?:
   return mutateState(state => {
     const job=state.jobs.find(j=>j.id===(input.id || input.jobId));
     if (!job) throw new DataError('Задание не найдено',404);
+    if(job.kind==='analysis'&&job.subject?.type==='project')throw new DataError('Устаревшее задание генерации отчёта проекта нельзя повторить.');
     if (job.status==='running') throw new DataError('Задание уже выполняется');
     const before=structuredClone(job);
     job.status='queued';job.error=null;job.finishedAt=null;job.cancelRequested=false;job.nextRunAt=new Date().toISOString();
@@ -670,7 +715,7 @@ export async function reviewSignal(actor: Actor, input: ReviewSignalInput): Prom
 
 export async function mergeProjects(actor: Actor, input: MergeProjectsInput): Promise<Project> {
   authorize(actor,true);
-  return mutateState(state=>{
+  const result=await mutateState(state=>{
     if(input.fromId===input.toId)throw new DataError('Нельзя объединить объект с самим собой');
     const from=state.projects.find(p=>p.id===input.fromId);const to=state.projects.find(p=>p.id===input.toId);
     if(!from||!to)throw new DataError('Проекты не найдены',404);
@@ -682,17 +727,17 @@ export async function mergeProjects(actor: Actor, input: MergeProjectsInput): Pr
     for(const material of state.materials)for(const link of material.links)if(link.subject.type==='project'&&link.subject.id===from.id)link.subject.id=to.id;
     for(const record of state.records)if(record.projectId===from.id)record.projectId=to.id;
     for(const candidate of state.identityQueue)if(candidate.projectId===from.id||candidate.candidateProjectId===from.id)candidate.status='resolved';
-    to.report.status='queued';to.updateStatus='queued';to.updatedAt=new Date().toISOString();
-    const versions=state.materials.filter(m=>to.materialIds.includes(m.id)).map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.sourceVersionId).filter((v):v is string=>!!v);
-    enqueueAnalysisInState(state,{type:'project',id:to.id},versions,{immediate:true});
+    to.updatedAt=new Date().toISOString();
     audit(state,actor,'merge_projects',{type:'project',id:to.id},input.reason,before,{fromId:from.id,toId:to.id});
     return to;
   },{scope:{projectIds:[input.fromId,input.toId]}});
+  for(const projectId of [input.fromId,input.toId])await refreshProjectRisk(projectId);
+  return (await readProject(result.id))!;
 }
 export async function splitProject(actor: Actor, input: SplitProjectInput): Promise<Project> {
   authorize(actor,true);
   if(!input.name.trim())throw new DataError('Укажите название выделенного проекта');
-  return mutateState(state=>{
+  const result=await mutateState(state=>{
     const original=state.projects.find(p=>p.id===input.projectId);
     if(!original)throw new DataError('Проект не найден',404);
     if(!input.partIds.length&&!input.materialIds.length)throw new DataError('Выберите блоки или материалы для выделения');
@@ -701,17 +746,16 @@ export async function splitProject(actor: Actor, input: SplitProjectInput): Prom
     const selected=new Set(input.partIds);const materials=new Set(input.materialIds);
     const project:Project={...structuredClone(original),id,name:input.name.trim(),formerNames:[],parts:original.parts.filter(p=>selected.has(p.id)),participants:original.participants.filter(p=>p.partIds.some(id=>selected.has(id))).map(p=>({...p,id:randomUUID(),projectId:id,partIds:p.partIds.filter(id=>selected.has(id))})),geometries:[],deadlines:original.deadlines.filter(d=>d.partIds.length>0&&d.partIds.every(id=>selected.has(id))),bases:original.bases.filter(b=>b.partIds.length>0&&b.partIds.every(id=>selected.has(id))),materialIds:[...materials],timeline:original.timeline.filter(e=>e.partIds.length>0&&e.partIds.every(id=>selected.has(id))),report:{status:'missing',lastError:null,report:null,history:[]},risk:null,score:null,zone:null,unknownCount:6,reportAt:null,updateStatus:'missing',point:null,createdAt:now,updatedAt:now,redirectedTo:null};
     delete project.namedCompanyPrimaryClaimId;
-    original.parts=original.parts.filter(p=>!selected.has(p.id));original.deadlines=original.deadlines.filter(d=>!project.deadlines.some(p=>p.id===d.id));original.bases=original.bases.filter(b=>!project.bases.some(p=>p.id===b.id));original.timeline=original.timeline.filter(e=>!project.timeline.some(p=>p.id===e.id));original.materialIds=original.materialIds.filter(id=>!materials.has(id));original.report.status='queued';original.updateStatus='queued';
+    original.parts=original.parts.filter(p=>!selected.has(p.id));original.deadlines=original.deadlines.filter(d=>!project.deadlines.some(p=>p.id===d.id));original.bases=original.bases.filter(b=>!project.bases.some(p=>p.id===b.id));original.timeline=original.timeline.filter(e=>!project.timeline.some(p=>p.id===e.id));original.materialIds=original.materialIds.filter(id=>!materials.has(id));
     for(const participation of original.participants)participation.partIds=participation.partIds.filter(id=>!selected.has(id));
     original.participants=original.participants.filter(p=>p.partIds.length>0);
     for(const material of state.materials)for(const link of material.links)if(link.subject.type==='project'&&link.subject.id===original.id&&materials.has(material.id)){link.subject.id=id;link.partIds=link.partIds.filter(id=>selected.has(id));}
     state.projects.push(project);
-    for(const subject of [{type:'project' as const,id:original.id},{type:'project' as const,id}]){
-      const entity=state.projects.find(p=>p.id===subject.id)!;const versions=state.materials.filter(m=>entity.materialIds.includes(m.id)).map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.sourceVersionId).filter((v):v is string=>!!v);enqueueAnalysisInState(state,subject,versions,{immediate:true});
-    }
     audit(state,actor,'split_project',{type:'project',id:original.id},input.reason,before,{original,newProjectId:id,partIds:input.partIds,materialIds:input.materialIds});
     return project;
   },{scope:{projectIds:[input.projectId]}});
+  for(const projectId of [input.projectId,result.id])await refreshProjectRisk(projectId);
+  return (await readProject(result.id))!;
 }
 export async function importGeometry(actor: Actor,input:ImportGeometryInput):Promise<Geometry[]>{
   authorize(actor);
@@ -725,7 +769,7 @@ export async function importGeometry(actor: Actor,input:ImportGeometryInput):Pro
     if(input.kind==='project_point'&&geometry.type!=='Point')throw new DataError('Точка проекта должна иметь тип Point');
     if(input.kind!=='project_point'&&!['Polygon','MultiPolygon'].includes(geometry.type))throw new DataError('Контур должен быть Polygon или MultiPolygon');
   }
-  return mutateState(state=>{
+  const result=await mutateState(state=>{
     const project=state.projects.find(p=>p.id===input.projectId);if(!project)throw new DataError('Проект не найден',404);
     if(!state.sources.some(s=>s.id===input.sourceId))throw new DataError('Источник не найден');
     const part=input.partId?project.parts.find(p=>p.id===input.partId):null;if(input.partId&&!part)throw new DataError('Блок не найден');
@@ -735,6 +779,8 @@ export async function importGeometry(actor: Actor,input:ImportGeometryInput):Pro
     audit(state,actor,'import_geometry',{type:'project',id:project.id},input.reason,null,imported);
     return imported;
   },{scope:{subjects:[{type:'project',id:input.projectId}]}});
+  await refreshProjectRisk(input.projectId);
+  return result;
 }
 
 export const listProjects=getCatalog;
@@ -750,14 +796,15 @@ export function getService() {
 export async function addProjectPart(actor:Actor,input:{projectId:string;name:string;stage?:Project['stage'];reason:string}):Promise<Project['parts'][number]>{
   authorize(actor);
   if(!input.name.trim()||input.name.length>300||input.stage&&!(input.stage in STAGE_LABELS))throw new DataError('Укажите допустимые название и стадию блока');
-  return mutateState(state=>{
+  const result=await mutateState(state=>{
     const project=state.projects.find(p=>p.id===input.projectId);if(!project)throw new DataError('Проект не найден',404);
     if(project.parts.some(p=>p.name.toLocaleLowerCase('ru')===input.name.trim().toLocaleLowerCase('ru')))throw new DataError('Блок с таким названием уже есть в проекте');
     const part:Project['parts'][number]={id:randomUUID(),name:input.name.trim(),stage:input.stage||'unknown',deadlines:[],bases:[],geometries:[]};project.parts.push(part);project.updatedAt=new Date().toISOString();
     for(const material of state.materials)recordOfferFactsInState(state,material);
-    enqueueAnalysisInState(state,{type:'project',id:project.id},state.materials.flatMap(m=>{const current=m.versions.find(v=>v.id===m.currentVersionId);return current?[current.sourceVersionId]:[];}),{immediate:true});
     audit(state,actor,'add_project_part',{type:'project',id:project.id},input.reason,null,part);return part;
   },{scope:{subjects:[{type:'project',id:input.projectId}],expandSubjects:true}});
+  await refreshProjectRisk(input.projectId);
+  return result;
 }
 
 export async function createRegion(actor:Actor,input:{id?:string;name:string;nameKk:string;parentId:string;kind?:'region'|'city';externalIds?:Record<string,string|number>;reason:string}){

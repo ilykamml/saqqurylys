@@ -1,5 +1,5 @@
 import Link from "next/link";
-import type { Material, ReportState, ReportVersion } from "@saq/domain";
+import type { Material, Project, ReportState, ReportVersion } from "@saq/domain";
 import { Badge, Metadata, Timeline, type FindingView } from "@saq/ui";
 import { date, dictionary, href, label, type Language } from "../lib/i18n";
 import { evidenceViews, externalUrl, preliminaryRegistryChecks, reportView, sourcedDate } from "../lib/present";
@@ -10,12 +10,16 @@ import { reportSourceFactViews, type ReportSourceFactView } from "../lib/report-
 import { reportRiskViews } from "../lib/report-risk";
 import { isStructuredMaterial, mapStructuredMaterialFields } from "../lib/structured-material";
 
-function RiskBreakdown({ report, materials, lang, from }: { report: ReportVersion; materials: Material[]; lang: Language; from?: string }) {
-  const factors = reportRiskViews(report, materials, lang, from);
-  const registryChecks = preliminaryRegistryChecks(report);
+export function ProjectRiskEvidence({ report, risk, materials, lang, from }: { report: ReportVersion | null; risk?: Project["risk"]; materials: Material[]; lang: Language; from?: string }) {
+  return <RiskBreakdown report={report} risk={risk} materials={materials} lang={lang} from={from} />;
+}
+
+function RiskBreakdown({ report, risk, materials, lang, from }: { report: ReportVersion | null; risk?: Project["risk"]; materials: Material[]; lang: Language; from?: string }) {
+  const factors = reportRiskViews(report, materials, lang, from, risk);
+  const registryChecks = report ? preliminaryRegistryChecks(report) : [];
   if (!factors.length) return null;
   return <section className="report-risk">
-    <h2>{report.subject.type === "material" ? (lang === "kz" ? "Материал бойынша баллдар" : "Баллы по материалу") : (lang === "kz" ? "Балл негіздемесі" : "Обоснование баллов")}</h2>
+    <h2>{report?.subject.type === "material" ? (lang === "kz" ? "Материал бойынша баллдар" : "Баллы по материалу") : (lang === "kz" ? "Балл негіздемесі" : "Обоснование баллов")}</h2>
     <div className="report-risk-list">{factors.map(factor => <article className="report-risk-factor" data-risk-code={factor.code} data-risk-state={factor.state} key={factor.code}>
       {factor.state === "unknown" ? <div className="report-risk-row">
         <strong className="report-risk-code">{factor.code}</strong>
@@ -52,7 +56,7 @@ function RiskBreakdown({ report, materials, lang, from }: { report: ReportVersio
           ...(check.cityId ? [{ label: lang === "kz" ? "Тексерудегі қала ID" : "ID города в проверке", value: check.cityId }] : []),
         ]} />
         {check.reason && <p>{check.reason}</p>}
-        <div className="actions">{sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">{lang === "kz" ? "Тексеру дереккөзі" : "Источник проверки"} ↗</a>}{check.provenance && <Link href={href(`/materials/${encodeURIComponent(check.provenance.materialId)}`, lang, { version: check.provenance.materialVersionId, report: report.id, from })}>{lang === "kz" ? "Сақталған дереккөз нұсқасы" : "Сохранённая версия источника"} →</Link>}</div>
+        <div className="actions">{sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">{lang === "kz" ? "Тексеру дереккөзі" : "Источник проверки"} ↗</a>}{check.provenance && <Link href={href(`/materials/${encodeURIComponent(check.provenance.materialId)}`, lang, { version: check.provenance.materialVersionId, report: report?.id, from })}>{lang === "kz" ? "Сақталған дереккөз нұсқасы" : "Сохранённая версия источника"} →</Link>}</div>
       </details>; })}
     </article>)}</div>
   </section>;
@@ -107,7 +111,7 @@ export async function StoredReport({ state, materials, lang, selected, partId, t
       <div className="summary-grid">{groups.filter(group => group.values.length > 0).map(group => <section className="panel" key={group.title}><h2>{group.title}</h2><ul>{group.values.map((text, index) => <li key={index}>{text}</li>)}</ul></section>)}</div>
       {(unknownGroups.length > 0 || (!partId && gaps.length > 0)) && <section><h2>{t.unknowns}</h2>{unknownGroups.map((group, index) => <div key={index}><ul>{group.texts.map((text, textIndex) => <li key={textIndex}>{text}</li>)}</ul>{group.findings.map(finding => <ReportFinding finding={finding} lang={lang} compact key={finding.id} />)}</div>)}{!partId && gaps.length > 0 && <ul>{gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul>}</section>}
       {partId && !findings.length && !unknownGroups.length && <p className="muted">{lang === "kz" ? "Бұл блок бойынша қорытынды жарияланбаған" : "Выводы по этому блоку ещё не опубликованы"}</p>}
-      <p><Link href={href(`/reports/${encodeURIComponent(report.id)}`, lang, { from })}>{t.openReport} →</Link></p>
+      {report.subject.type !== "project" && <p><Link href={href(`/reports/${encodeURIComponent(report.id)}`, lang, { from })}>{t.openReport} →</Link></p>}
       {(lang === "kz" && report.body.language !== "kk") || (lang === "ru" && report.body.language === "kk") ? <p className="muted">{lang === "kz" ? "Есеп орыс тілінде жарияланған" : "Отчёт опубликован на казахском языке"}</p> : null}
       {status !== "ready" && <p className="notice">{label(status, lang)} — {t.report} {date(report.publishedAt, lang)}</p>}
       <details className="map-geometry-details"><summary>{lang === "kz" ? "Есеп нұсқасы" : "Версия отчёта"} {report.version}</summary><Metadata rows={[{ label: t.prepared, value: date(report.generatedAt, lang) }, { label: t.published, value: date(report.publishedAt, lang) }, { label: t.cutoff, value: date(report.observationCutoffAt, lang) }, { label: t.reportLanguage, value: report.body.language === "kk" ? "Қазақша" : "Русский" }, { label: t.scope, value: report.body.scope.partIds.map(id => report.body.projectSnapshot?.parts.find(part => part.id === id)?.name ?? t.notEstablished).join(", ") || t.all }]} />{state.history.map(version => <p key={version.id}><Link href={href(`/reports/${encodeURIComponent(version.id)}`, lang, { from })}>{t.version} {version.version} — {date(version.publishedAt, lang)}</Link></p>)}</details>

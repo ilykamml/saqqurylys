@@ -3,7 +3,6 @@ import type { DiscoveryInput, FetchedDocument, SourceAccess } from './types.js';
 import type { HomeportalRegistryCheck } from '../../analysis-contracts/src/types.js';
 
 export const HOMEPORTAL_REGISTRY_URL = 'https://homeportal.kz/ru/projects';
-export const HOMEPORTAL_LOOKUP_URL = 'https://api.homeportal.kz/api/v1/getobjects';
 export type HomeportalLookup = Omit<HomeportalRegistryCheck, 'registry' | 'provenance'> & {
   access: SourceAccess;
   document?: FetchedDocument;

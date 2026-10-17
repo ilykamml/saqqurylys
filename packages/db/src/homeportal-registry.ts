@@ -4,12 +4,12 @@ import { z } from 'zod';
 import type { HomeportalRegistryCheck } from '../../analysis-contracts/src/types.js';
 import { homeportalRegistryCheckSchema } from '../../analysis-contracts/src/schema.js';
 import { contentHashes } from '../../connectors/src/hash.js';
-import { homeportalLookup, HOMEPORTAL_LOOKUP_URL, HOMEPORTAL_REGISTRY_URL, type HomeportalLookup } from '../../connectors/src/homeportal-registry.js';
+import { homeportalLookup, HOMEPORTAL_REGISTRY_URL, type HomeportalLookup } from '../../connectors/src/homeportal-registry.js';
 import { projectSearchName, sourceTargetFromRecord } from '../../connectors/src/entity-match.js';
 import type { DiscoveryInput, FetchedDocument, NormalizedSourceRecord, SourceTarget } from '../../connectors/src/types.js';
 import type { Material, MaterialVersion, Project, Source, SourceVersion } from '../../domain/src/index.js';
 import { ingestSourceRecord } from './ingest.js';
-import { enqueueAnalysisInState } from './queue.js';
+import { refreshProjectRisk } from './analysis-repository.js';
 import { mutateState } from './state.js';
 import { storage } from './storage.js';
 
@@ -45,7 +45,7 @@ export async function recordHomeportalRegistryLookup(sourceId: string, lookup: H
   const eventText = JSON.stringify(capture);
   const raw = document?.body ?? Buffer.from(eventText, 'utf8');
   const normalized: NormalizedSourceRecord = {
-    sourceId, externalId: `registry-lookup:${lookup.projectId}`, url: HOMEPORTAL_LOOKUP_URL,
+    sourceId, externalId: `registry-lookup:${lookup.projectId}`, url: HOMEPORTAL_REGISTRY_URL,
     title: 'Проверка выдачи Жилищного портала КЖК', kind: 'official_notice', fetchedAt: lookup.checkedAt ?? access.checkedAt,
     ...contentHashes(raw, capture), parserVersion: 'homeportal-registry-lookup-1', text: eventText, pages: [],
     extractionStatus: 'ready', dates: [], participants: [], geometries: [], provenance: [],
@@ -57,12 +57,9 @@ export async function recordHomeportalRegistryLookup(sourceId: string, lookup: H
     const material = state.materials.find(item => item.id === saved.materialId)!;
     for (const link of material.links.filter(link => link.subject.type === 'project' && link.subject.id === lookup.projectId)) {
       link.basis = 'Область поискового запроса сборщика; не подтверждение публикации или юридической регистрации объекта источником.';
-      link.confirmed = true;
     }
-    if (saved.changed || saved.extractionChanged) enqueueAnalysisInState(state, { type: 'project', id: lookup.projectId }, [], {
-      immediate: options.immediateAnalysis, inputFingerprint: normalized.significantHash,
-    });
   }, { scope: { projectIds: [lookup.projectId], materialIds: [saved.materialId] } });
+  await refreshProjectRisk(lookup.projectId);
 }
 
 
