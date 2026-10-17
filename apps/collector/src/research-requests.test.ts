@@ -171,7 +171,6 @@ test('research detail reports saved candidates and actual source failures withou
     assert.equal(detail.sources[0]?.status, 'failed');
     assert.equal(detail.sources[0]?.count, 1);
     assert.equal(detail.projectUrl, null);
-    assert.equal(detail.reportUrl, null);
     assert.equal(JSON.stringify(detail).includes(process.env.SAQ_RESEARCH_TEST_SECRET!), false);
     assert.equal(JSON.stringify(detail).includes('/home/service'), false);
     assert.equal(JSON.stringify(detail).includes('Непроверенное утверждение'), false);

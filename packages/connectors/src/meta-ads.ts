@@ -4,12 +4,13 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { adapterCapabilities, failedDiscovery, sourceAccess, sourceCoverage } from "./common.js";
 import { canonicalJson, contentHashes, sha256 } from "./hash.js";
-import { validatePublicUrl } from "./http.js";
+import { resolvePublicAddresses, validatePublicUrl } from "./http.js";
 import { extractStructuredFacts, parseSourceDate } from "./facts.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "./entity-match.js";
 import { publicFactualProjection } from "./adapters/page.js";
 import { advertisementCreativeImageIdentity } from "./advertising-image-identity.js";
 import type { ConnectorContext, DiscoveryInput, FetchedDocument, SourceAdapter, SourceImageCandidate, SourceRecord } from "./types.js";
+import { findDirectPaymentOffer } from "../../analysis-contracts/src/offer-factors.js";
 
 const transport = "meta-ready-collector";
 const coverage = sourceCoverage("Одна ограниченная страница публичной Meta Ads Library, country=KZ; продолжение использует курсор источника.", [
@@ -54,8 +55,13 @@ function read(record: SourceRecord, document: FetchedDocument): Ad {
   return ad;
 }
 
+class MetaCollectionError extends Error {
+  constructor(message: string, readonly httpStatus?: number) { super(message); }
+}
+
 async function collect(request: Record<string, unknown>, signal?: AbortSignal): Promise<{ version: string; raw: string; ads: unknown[]; after: string | null }> {
   signal?.throwIfAborted();
+  const addresses = await resolvePublicAddresses("www.facebook.com", signal ?? AbortSignal.timeout(60_000));
   const root = process.env.SAQ_ROOT_DIR || process.cwd();
   const { promise, resolve: complete, reject } = Promise.withResolvers<{ version: string; raw: string; ads: unknown[]; after: string | null }>();
   const child = spawn(process.env.META_ADS_PYTHON_EXECUTABLE || resolve(root, ".eve/html-venv/bin/python"), ["-I", resolve(root, "packages/connectors/meta_ads_collect.py")], { shell: false, stdio: ["pipe", "pipe", "pipe"] });
@@ -75,10 +81,17 @@ async function collect(request: Record<string, unknown>, signal?: AbortSignal): 
     clearTimeout(timer); signal?.removeEventListener("abort", abort);
     if (failure) { reject(failure); return; }
     if (code !== 0) { reject(new Error(`META_COLLECTION_FAILED: ${stderr}. Install meta-ads-collector==1.6.0 in .eve/html-venv or set META_ADS_PYTHON_EXECUTABLE.`)); return; }
-    try { complete(z.object({ version: z.string(), raw: z.string(), ads: z.array(z.unknown()).max(1000), after: z.string().nullable() }).parse(JSON.parse(Buffer.concat(chunks).toString("utf8")))); }
+    try {
+      const result = z.union([
+        z.object({ version: z.string(), raw: z.string(), ads: z.array(z.unknown()).max(1000), after: z.string().nullable() }),
+        z.object({ error: z.object({ message: z.string().max(4096), httpStatus: z.number().int().min(100).max(599).optional() }) }),
+      ]).parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      if ("error" in result) reject(new MetaCollectionError(result.error.message, result.error.httpStatus));
+      else complete(result);
+    }
     catch (error) { reject(error); }
   });
-  child.stdin.end(JSON.stringify(request));
+  child.stdin.end(JSON.stringify({ ...request, publicAddress: addresses[0]!.address }));
   if (signal?.aborted) abort();
   return promise;
 }
@@ -127,7 +140,11 @@ export function createMetaAdsAdapter(): SourceAdapter {
         // Collated native edges may contain more ads than first. Keep every returned ad, not an arbitrary first five.
         return { access: sourceAccess("available", records.length ? "Прочитана страница реальных объявлений Meta." : "Поиск вернул пустую страницу; отсутствие рекламы не установлено."), records, coverage,
           ...(result.after ? { nextCursor: Buffer.from(JSON.stringify({ version: transport, scope, after: result.after, sessionId, collationToken })).toString("base64url") } : {}) };
-      } catch (error) { return failedDiscovery(sourceAccess(context.signal?.aborted ? "unavailable" : "error", error instanceof Error ? error.message : "Meta collection failed"), coverage); }
+      } catch (error) {
+        const httpStatus = error instanceof MetaCollectionError ? error.httpStatus : undefined;
+        return failedDiscovery(sourceAccess(context.signal?.aborted ? "unavailable" : httpStatus === 403 ? "forbidden" : "error",
+          error instanceof Error ? error.message : "Meta collection failed", { ...(httpStatus === undefined ? {} : { httpStatus }) }), coverage);
+      }
     },
     async fetch(record, context) {
       if (!context?.permissions?.automatedCollection) return { access: sourceAccess("permission_required", "Рекламный сбор не разрешён."), record };
@@ -144,6 +161,7 @@ export function createMetaAdsAdapter(): SourceAdapter {
       const rawHash = sha256(fetched.document.body), locator = `json:meta-ad:${ad.id}`;
       const provenance = { sourceUrl, locator, quote: text };
       const facts = extractStructuredFacts({ text, sourceUrl: fetched.record.url });
+      const paymentOffer = findDirectPaymentOffer(text);
       const dates = [...facts.dates];
       for (const [kind, value] of [["first_shown_at", ad.delivery_start_time], ["last_shown_at", ad.delivery_stop_time]] as const) {
         const parsed = value ? parseSourceDate(value) : null;
@@ -165,7 +183,9 @@ export function createMetaAdsAdapter(): SourceAdapter {
       const target = sourceTargetFromRecord(fetched.record);
       const identityConfirmed = context.confirmedAdvertiserIds?.includes(ad.page.id) === true;
       const publicFacts = publicFactualProjection({ sourceUrl: fetched.record.url, text, dates, participants: facts.participants,
-        fields: { creativeId: ad.id, advertiserId: ad.page.id, country: "KZ", identityVerification: identityConfirmed ? "confirmed_account" : "candidate" } });
+        fields: { creativeId: ad.id, advertiserId: ad.page.id, country: "KZ", identityVerification: identityConfirmed ? "confirmed_account" : "candidate",
+          ...(paymentOffer ? { paymentOffer: { quote: paymentOffer.quote, provenance: { sourceUrl: fetched.record.url,
+            locator: `${locator}/text:offset:${paymentOffer.start}-${paymentOffer.end}`, quote: paymentOffer.quote } } } : {}) } });
       return { sourceId: "meta-ads", externalId: ad.id, url: fetched.record.url, title: fetched.record.title ?? `Meta Ads Library — объявление ${ad.id}`, kind: "advertisement",
         fetchedAt: fetched.document.fetchedAt, ...contentHashes(fetched.document.body, semantic), parserVersion: "meta-ready-1", text,
         pages: [{ number: 1, text, fragments: text ? [{ text, start: 0, end: text.length, locator }] : [] }], extractionStatus: text ? "ready" : "partial",

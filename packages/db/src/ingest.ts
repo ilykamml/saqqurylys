@@ -160,9 +160,9 @@ function identifyProject(state:StoreState,input:IngestSourceInput,recordId:strin
   return project;
 }
 
-function invalidateRemovedSourceLinks(state:StoreState,material:Material,previousLinks:Material['links'],contentHash:string):void {
+function invalidateRemovedSourceLinks(state:StoreState,material:Material,previousLinks:Material['links'],contentHash:string):string[] {
   const removed=previousLinks.filter(link=>link.confirmed&&!material.links.some(current=>current.confirmed&&current.subject.type===link.subject.type&&current.subject.id===link.subject.id));
-  if(!removed.length)return;
+  if(!removed.length)return [];
   const affected=new Map<string,Subject>();
   for(const link of removed){
     affected.set(`${link.subject.type}:${link.subject.id}`,link.subject);
@@ -177,13 +177,14 @@ function invalidateRemovedSourceLinks(state:StoreState,material:Material,previou
   const revision=createHash('sha256').update(JSON.stringify({materialId:material.id,contentHash,previousLinks,links:material.links})).digest('hex');
   const config=getConfig();
   for(const subject of affected.values()){
-    const entity=subject.type==='project'?state.projects.find(project=>project.id===subject.id):subject.type==='company'?state.companies.find(company=>company.id===subject.id):null;
+    if(subject.type!=='company')continue;
+    const entity=state.companies.find(company=>company.id===subject.id);
     if(!entity)continue;
     entity.report.status='stale';
-    if('updateStatus'in entity){entity.updateStatus='stale';entity.score=null;entity.zone=null;entity.risk=null;entity.highlights=[];}
     // Reselect remaining sources instead of pinning the withdrawn capture.
     createJobInState(state,{kind:'analysis',key:`source-identity-${subject.type}-${subject.id}-${revision}`,subject,inputVersionIds:[],payload:{rulesVersion:config.analysisRulesVersion,analysisVersion:config.analysisVersion}});
   }
+  return [...affected.values()].flatMap(subject=>subject.type==='project'?[subject.id]:[]);
 }
 const namedParticipantSchema = z.object({ name: z.string().min(1), bin: z.string().nullable(), role: z.string(),
   provenance: sourceIdentityChecksSchema.valueType.shape.evidence.element });
@@ -451,7 +452,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       material.metadata.identityContentHash=normalized.significantHash;
     }
     const changedLinks=[...refreshNamedPublisherIdentity(state,material,normalized),...applySourceIdentity(state,material,normalized,input.target)];
-    invalidateRemovedSourceLinks(state,material,previousLinks,normalized.significantHash);
+    for(const projectId of invalidateRemovedSourceLinks(state,material,previousLinks,normalized.significantHash))affectedProjectIds.add(projectId);
     if(project&&!normalized.identity&&!material.links.some(l=>l.subject.type==='project'&&l.subject.id===project.id))material.links.push({id:randomUUID(),subject:{type:'project',id:project.id},partIds:[],legalEntityId:null,basis:`Точный внешний ID ${source.id}:${normalized.externalId}`,confirmed:project.identityStatus==='confirmed',validFrom:null,validTo:null});
     const confirmedProjectLinks=normalized.identity?material.links.filter(link=>link.confirmed&&link.subject.type==='project'):null;
     const recordProjectId=confirmedProjectLinks?confirmedProjectLinks.length===1?confirmedProjectLinks[0]!.subject.id:null:project?.id??record?.projectId??null;
@@ -522,7 +523,9 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
         // Catalog claims remain source facts; only the native official project record changes its stage.
         if(['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;
       }
-      if(!project.materialIds.includes(material.id))project.materialIds.push(material.id);
+      if(material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id)){
+        if(!project.materialIds.includes(material.id))project.materialIds.push(material.id);
+      }else project.materialIds=project.materialIds.filter(id=>id!==material.id);
       const scopedParticipants=scopedNamedParticipants(normalized,project.id);
       // Generic and DOM parsers may report the same mentioned BIN with different locators.
       // Only the validated target-local assertion owns this newly supported path.
@@ -818,6 +821,13 @@ async function saveNativeAdImageExtraction(state: StoreState,material: Material,
   return {materialVersionId:id,analysisJobId:analysisJob?.id??null};
 }
 
+/** Current acquisition routing follows current confirmed bindings, never a historical capture's identity. */
+function synchronizeMaterialRecordProject(state: StoreState, material: Material): void {
+  const projectIds=[...new Set(material.links.filter(link=>link.confirmed&&link.subject.type==='project').map(link=>link.subject.id))];
+  const projectId=projectIds.length===1?projectIds[0]!:null;
+  for(const record of state.records)if(record.materialId===material.id)record.projectId=projectId;
+}
+
 export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
   const semanticReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
   const affectedProjectIds=new Set<string>();
@@ -856,7 +866,10 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
     const existing=material.versions.find(v=>v.sourceVersionId===input.sourceVersionId&&v.extractionVersion===extractionVersion);
     if(existing){
-      if(material.currentVersionId===existing.id&&input.normalized)applySourceIdentity(state,material,input.normalized,input.target);
+      if(material.currentVersionId===existing.id&&input.normalized){
+        applySourceIdentity(state,material,input.normalized,input.target);
+        synchronizeMaterialRecordProject(state,material);
+      }
       return {materialVersionId:existing.id,analysisJobId:null};
     }
     const number=material.versions.length+1;const id=`${material.id}-v${number}`;
@@ -877,6 +890,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     if(material.currentVersionId===previous.id)material.currentVersionId=id;
     if(material.currentVersionId===id&&input.normalized){
       applySourceIdentity(state,material,input.normalized,input.target);
+      synchronizeMaterialRecordProject(state,material);
       material.metadata.pageReview=semanticReview;
       material.metadata.materialReadingPending=input.normalized.metadata.materialReadingPending===true;
       material.metadata.materialInputStorageKey=input.normalized.metadata.materialInputStorageKey;

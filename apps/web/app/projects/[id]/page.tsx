@@ -52,6 +52,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   for (const material of scopedMaterials) {
     if (!material.links.some(link => link.confirmed && link.subject.type === "project" && link.subject.id === project.id)) pendingMaterialIds.add(material.id);
   }
+  const confirmedProjectMaterials = scopedMaterials.filter(material => material.links.some(link => link.confirmed && link.subject.type === "project" && link.subject.id === project.id && (!selectedPart || !link.partIds.length || link.partIds.includes(selectedPart.id))));
   const historyHref = `${projectHref}&tab=history`;
   const projectFindingIds = new Set(report?.body.findings.filter(finding => (finding.projectId ?? (finding.subject.type === "project" ? finding.subject.id : null)) === project.id).map(finding => finding.id));
   const timelineEvidence = [...(report ? (await reportView(report, materials, lang, partId || undefined, projectHref)).findings.filter(finding => projectFindingIds.has(finding.id)).flatMap(finding => finding.evidence) : []), ...evidence];
@@ -73,7 +74,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
     {selectedReport && <p className="notice">{lang === "kz" ? "Тарихи нұсқа төменде таңдалған. Нысан деректері мен жоғарғы бағалау ағымдағы бетке жатады." : "Ниже выбрана историческая версия. Сведения об объекте и оценка в шапке относятся к текущей странице."}</p>}
     <div className="project-hero"><ImageGallery projectId={project.id} name={project.name} initial={gallery} lang={lang} /><aside className="project-summary-card">
       {displayStage !== "unknown" && displayStage !== "commissioned" && <Badge>{label(displayStage, lang)}</Badge>}
-      <Badge>{displayStage === "commissioned" ? (lang === "kz" ? "Пайдалануға берілген" : "Сдан") : (lang === "kz" ? "Пайдалануға берілмеген" : "Не сдан")}</Badge>
+      <Badge>{displayStage === "unknown" ? (lang === "kz" ? "Пайдалануға беру мәртебесі анықталмаған" : "Статус ввода не установлен") : displayStage === "commissioned" ? (lang === "kz" ? "Пайдалануға берілген" : "Сдан") : (lang === "kz" ? "Пайдалануға берілмеген" : "Не сдан")}</Badge>
       {risk ? <Score value={risk.score} zone={risk.zone} unknownCount={risk.unknownCount} lang={lang} /> : <p>{lang === "kz" ? "Тәуекел бағаланбаған" : "Риск не оценён"}</p>}
       <p className="muted">{savedRisk && report ? <>{lang === "kz" ? "Бағалау деректерінің шекті күні" : "Срез источников оценки"}: {date(report.observationCutoffAt, lang)}, {t.version.toLocaleLowerCase("ru")} {report.version}</> : risk ? <>{lang === "kz" ? "Сақталған бағалау" : "Сохранённая оценка"}: {date(risk.calculatedAt, lang)}</> : (lang === "kz" ? "Материалдар мен нысан деректері төменде қолжетімді." : "Материалы и сведения об объекте доступны ниже.")}</p>
       {report?.runnerVersion === "deterministic-project-risk-1" && <p className="muted">{lang === "kz" ? "Ережелер бойынша есептелген бағалау жаңартылды" : "Оценка по правилам обновлена"}: {date(report.generatedAt, lang)}</p>}
@@ -82,9 +83,9 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
     <ProjectContentTabs initialTab={one(query.tab)} parts={parts} scopeLabel={t.scope} lang={lang} projectHref={projectHref} tabs={[
       { id: "overview", label: lang === "kz" ? "Шолу" : "Обзор", content: <>
         <section id="object-details" className="panel"><h2>{lang === "kz" ? "Жоба туралы не белгілі" : "Что известно о проекте"}</h2>
-          <Metadata rows={[{ label: t.stage, value: label(selectedPart?.stage ?? project.stage, lang) }, ...(project.parts.length ? [{ label: t.blocks, value: selectedPart?.name ?? project.parts.map(part => part.name).join(", ") }] : []), { label: t.company, value: project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName}</Link> : project.companyName || t.notEstablished }, { label: t.availability, value: label(project.dataAvailability, lang) }]} />
+          <Metadata rows={[{ label: t.stage, value: label(selectedPart?.stage ?? project.stage, lang) }, ...(project.parts.length ? [{ label: t.blocks, value: selectedPart?.name ?? project.parts.map(part => part.name).join(", ") }] : []), { label: t.company, value: project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName}</Link> : project.companyName || t.notEstablished }, { label: lang === "kz" ? "Алынған материалдар" : "Полученные материалы", value: `${scopedMaterials.length}. ${lang === "kz" ? "Материалдар жинағының толықтығы анықталмаған" : "Полнота сбора материалов не установлена"}` }]} />
           {project.description && <p className="muted">{project.description}</p>}{project.formerNames.length > 0 && <p className="muted">{t.aliases}: {project.formerNames.join(", ")}</p>}
-          {scopedMaterials.flatMap(material => {
+          {confirmedProjectMaterials.flatMap(material => {
             const version = material.versions.find(version => version.id === material.currentVersionId);
             if (material.rights !== "public" || !version || !isStructuredMaterial(material, version)) return [];
             const groups = mapStructuredMaterialFields(material, version, lang);

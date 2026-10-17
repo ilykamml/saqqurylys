@@ -9,7 +9,7 @@ import { ANALYSIS_VERSION, RULES_VERSION } from '../../analysis-contracts/src/ty
 import type { AnalysisRequest, AnalysisRunner } from '../../analysis-contracts/src/types.js';
 import { requireDatabaseUrl } from '../../config/src/index.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
-import type { Project } from '../../domain/src/index.js';
+import type { DurableJob, Project } from '../../domain/src/index.js';
 import { createRegions } from '../../domain/src/demo.js';
 import { createSources } from '../../domain/src/sources.js';
 import { recordedResult, recoveryLimits } from './test-support/recovery-fixture.js';
@@ -44,11 +44,11 @@ test('public aggregate analysis excludes private captures without changing sourc
     const { getPool, closeDatabase: close } = await import('./client.js');
     const { mutateState } = await import('./state.js');
     const { ingestSourceRecord } = await import('./ingest.js');
-    const { analysisRepository } = await import('./analysis-repository.js');
+    const { analysisRepository, refreshProjectRisk } = await import('./analysis-repository.js');
     const { createProject, getProject, getCompany, getMaterial, getPublicMaterialFile, getReport, getSignals, getSignal, getAuditEntries, reviewSignal, DataError } = await import('./service.js');
     const { LocalStorage, storage } = await import('./storage.js');
     const { processAnalysisJob } = await import('../../../apps/analysis/src/pipeline.js');
-    const { createJobInState, enqueueAnalysisInState } = await import('./queue.js');
+    const { createJobInState } = await import('./queue.js');
     closeDatabase = close;
     await migrate();
     assert.ok(storage instanceof LocalStorage);
@@ -63,6 +63,12 @@ test('public aggregate analysis excludes private captures without changing sourc
     const project = await createProject(actor, { name: 'Искусственный тестовый объект', address: 'Искусственный адрес', regionId: 'vko', cityId: 'oskemen', companyId: 'public-scope-company', reason: 'Изолированная проверка публичных отчетов и решений сотрудника' });
     const projectSubject = { type: 'project' as const, id: project.id };
     const companySubject = { type: 'company' as const, id: 'public-scope-company' };
+    const checkpoint = async (projectId: string) => {
+      const report = (await getProject(projectId))?.report.report;
+      assert.ok(report, 'Current project evidence must be published automatically');
+      assert.equal(report.runnerVersion, 'deterministic-project-risk-1');
+      return report;
+    };
     let invocations = 0;
     let reviewedVersionId = '';
     const runner: AnalysisRunner = {
@@ -105,15 +111,12 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.deepEqual(requested.materials, context.materials);
       assert.deepEqual(requested.sourceVersions, context.sourceVersions);
       assert.deepEqual(requested.evidence, context.evidence);
-      const projectResult = await processAnalysisJob({ ...materialRequest, jobId: randomUUID(), subject: projectSubject, sourceVersionIds: [] }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
-      assert.equal(projectResult.status, 'published', JSON.stringify(projectResult));
-      if (projectResult.status !== 'published') throw new Error('Expected project publication');
-      const published = await getReport(projectResult.reportId);
+      const published = await getReport((await checkpoint(project.id)).id);
       assert.ok(published);
       assert.deepEqual(published.inputVersionIds, [derivative.sourceVersionId]);
       const companyContext = await analysisRepository.readAnalysisContext(companySubject);
       assert.deepEqual(companyContext.materials.map(material => material.id), [derivative.materialId]);
-      assert.deepEqual(companyContext.projectReports!.map(report => report.subject.id), [project.id]);
+      assert.deepEqual(companyContext.projectReports ?? [], []);
       const companyResult = await processAnalysisJob({ ...materialRequest, jobId: randomUUID(), subject: companySubject, sourceVersionIds: [] }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(companyResult.status, 'published', JSON.stringify(companyResult));
       assert.deepEqual((await getPool().query('SELECT payload FROM materials WHERE id=$1', [original.materialId])).rows, privateRowsBefore.rows);
@@ -123,12 +126,11 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.equal(await getPublicMaterialFile(original.materialId, privateApiBefore.currentVersionId), null);
     });
 
-    await t.test('repeating a published analysis leaves the current public report ready without another model call', async () => {
+    await t.test('repeating a project risk refresh leaves the current checkpoint ready without a model call', async () => {
       const before = (await getProject(project.id))!;
       const callsBefore = invocations;
-      const job = await mutateState(state => enqueueAnalysisInState(state, projectSubject, [derivative.sourceVersionId], { immediate: true }), { scope: { subjects: [projectSubject], expandSubjects: true } });
-      const result = await processAnalysisJob({ jobId: job.id, subject: projectSubject, sourceVersionIds: [derivative.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
-      assert.equal(result.status, 'already_published');
+      const result = await refreshProjectRisk(project.id);
+      assert.deepEqual(result, { changed: false, checkpointId: before.report.report!.id });
       const after = (await getProject(project.id))!;
       assert.equal(after.report.status, 'ready');
       assert.equal(after.updateStatus, 'ready');
@@ -175,8 +177,7 @@ test('public aggregate analysis excludes private captures without changing sourc
       const baseRequest: AnalysisRequest = { jobId: first.analysisJobId!, subject: { type: 'material', id: first.materialId }, sourceVersionIds: [first.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION };
       const materialResult = await processAnalysisJob(baseRequest, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(materialResult.status, 'published', JSON.stringify(materialResult));
-      const projectResult = await processAnalysisJob({ ...baseRequest, jobId: randomUUID(), subject: projectSubject, sourceVersionIds: [] }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
-      assert.equal(projectResult.status, 'published', JSON.stringify(projectResult));
+      await checkpoint(project.id);
       await subtest.test('a new signal version rejects a decision on the previous version without erasing history', async () => {
         const signal = (await getSignals()).find(item => item.projectId === project.id)!;
         assert.notEqual(signal.currentVersionId, reviewedVersionId);
@@ -193,7 +194,7 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.deepEqual(context.sourceVersions.map(version => version.id), [derivative.sourceVersionId]);
       assert.deepEqual(context.evidence.map(fragment => fragment.text), [publicDocument.text]);
       assert.deepEqual(context.materialReports.map(report => report.subject.id), [derivative.materialId]);
-      assert.equal(context.previousReport, null);
+      assert.deepEqual(context.previousReport?.source_versions, [derivative.sourceVersionId]);
       assert.equal(JSON.stringify(context).includes(closedDocument.text), false);
       assert.equal(JSON.stringify(context).includes(changingPublic.text), false);
       const requestedClosed = await analysisRepository.readAnalysisContext(projectSubject, [closed.sourceVersionId]);
@@ -205,7 +206,7 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.deepEqual(requestedPublic.evidence.map(fragment => fragment.text), [changingPublic.text]);
       const companyContext = await analysisRepository.readAnalysisContext(companySubject);
       assert.deepEqual(companyContext.materials.map(material => material.id), [derivative.materialId]);
-      assert.deepEqual(companyContext.projectReports, []);
+      assert.deepEqual(companyContext.projectReports ?? [], []);
       assert.equal(companyContext.previousReport?.source_versions.includes(closed.sourceVersionId) ?? false, false);
       const publicMaterial = await getMaterial(closed.materialId);
       assert.equal(publicMaterial!.rights, 'public');
@@ -213,8 +214,7 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.equal(closedVersion.text, '');
       assert.deepEqual(closedVersion.fragments, []);
       assert.equal(await getPublicMaterialFile(closed.materialId, closedVersion.id), null);
-      const latest = await processAnalysisJob({ ...baseRequest, jobId: randomUUID(), subject: projectSubject, sourceVersionIds: [] }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
-      assert.ok(['published', 'already_published'].includes(latest.status), JSON.stringify(latest));
+      assert.deepEqual(await refreshProjectRisk(project.id), { changed: false, checkpointId: (await checkpoint(project.id)).id });
       assert.deepEqual((await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE id=ANY($1::text[]) ORDER BY id', [historyBefore.rows.map(row => row.id)])).rows, historyBefore.rows);
     });
 
@@ -230,10 +230,10 @@ test('public aggregate analysis excludes private captures without changing sourc
       article.title = `Общая статья о проектах, включая ${project.name}`;
       const saved = await ingestSourceRecord({ normalized: article, projectId: selected.id });
       const subject = { type: 'material' as const, id: saved.materialId };
-      const descriptor = ({ id, name, city }: Project) => ({ id, name, city });
+      const descriptor = ({ id, name, city }: Pick<Project, 'id' | 'name' | 'city'>) => ({ id, name, city });
       const single = await analysisRepository.readAnalysisContext(subject);
       assert.equal(single.scope.projectId, selected.id);
-      assert.deepEqual(single.projects, [descriptor(selected)]);
+      assert.deepEqual(single.projects.map(descriptor), [descriptor(selected)]);
       await mutateState(state => {
         state.projects.find(candidate => candidate.id === draft.id)!.identityStatus = 'needs_review';
         state.projects.find(candidate => candidate.id === redirected.id)!.redirectedTo = second.id;
@@ -244,9 +244,9 @@ test('public aggregate analysis excludes private captures without changing sourc
       }, { scope: { materialIds: [saved.materialId], projectIds: [draft.id, redirected.id] } });
       const multiple = await analysisRepository.readAnalysisContext(subject);
       assert.equal(multiple.scope.projectId, null);
-      assert.deepEqual(multiple.projects, [selected, second].map(descriptor).sort((a, b) => a.id.localeCompare(b.id)));
+      assert.deepEqual(multiple.projects.map(descriptor), [selected, second].map(descriptor).sort((a, b) => a.id.localeCompare(b.id)));
       const selectedContext = await analysisRepository.readAnalysisContext({ type: 'project', id: selected.id });
-      assert.deepEqual(selectedContext.projects, [descriptor(selected)]);
+      assert.deepEqual(selectedContext.projects.map(descriptor), [descriptor(selected)]);
       assert.equal(selectedContext.sourceVersions[0]!.scope.projectId, null);
       assert.deepEqual((await analysisRepository.readAnalysisContext({ type: 'project', id: draft.id })).projects, []);
       assert.deepEqual((await analysisRepository.readAnalysisContext({ type: 'project', id: redirected.id })).projects, []);
@@ -300,31 +300,38 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.equal((await getMaterial(saved.materialId))!.report.history.length, 4);
     });
 
-    await t.test('an aggregate schedules missing material analysis now and resumes after its publication', async () => {
-      const pendingProject = await createProject(actor, { name: 'Искусственный объект очереди', address: 'Тестовая улица, 72', regionId: 'vko', cityId: 'oskemen', reason: 'Проверка автоматических зависимостей' });
+    await t.test('company analysis schedules missing material publication while project risk is already available', async () => {
+      const pendingCompanyId = 'pending-publication-company';
+      await mutateState(state => {
+        state.companies.push({ id: pendingCompanyId, name: 'Тестовая компания очереди', formerNames: [], description: '',
+          legalEntities: [], relations: [], projectIds: [], projects: [], timeline: [], materialIds: [], metrics: [],
+          report: { status: 'missing', lastError: null, report: null, history: [] }, synthetic: false, dataset: 'production' });
+      }, { scope: { companyIds: [pendingCompanyId] } });
+      const pendingProject = await createProject(actor, { name: 'Искусственный объект очереди', address: 'Тестовая улица, 72', regionId: 'vko', cityId: 'oskemen', companyId: pendingCompanyId, reason: 'Проверка автоматических зависимостей' });
       const captured = await ingestSourceRecord({ normalized: document('official-page', 'pending-dependency', 'Подтверждённые сведения для автоматической сводки.'), projectId: pendingProject.id, immediateAnalysis: false });
       assert.ok(captured.analysisJobId);
       const parent = await mutateState(state => {
         state.jobs.find(job => job.id === captured.analysisJobId)!.nextRunAt = '2099-01-01T00:00:00.000Z';
-        return createJobInState(state, { kind: 'analysis', key: `pending-project-${pendingProject.id}`, subject: { type: 'project', id: pendingProject.id } });
-      }, { scope: { subjects: [{ type: 'project', id: pendingProject.id }], expandSubjects: true } });
+        return createJobInState(state, { kind: 'analysis', key: `pending-company-${pendingCompanyId}`, subject: { type: 'company', id: pendingCompanyId } });
+      }, { scope: { subjects: [{ type: 'company', id: pendingCompanyId }], expandSubjects: true } });
+      await checkpoint(pendingProject.id);
       const before = invocations;
       const waiting = await processAnalysisJob({ jobId: parent.id, subject: parent.subject!, sourceVersionIds: [], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(waiting.status, 'failed');
       if (waiting.status !== 'failed') throw new Error('Expected dependency wait');
       assert.equal(waiting.code, 'dependency_missing');
       assert.equal(invocations, before, 'The aggregate must not invoke a model before its material is ready');
-      const prerequisite = (await getPool().query<{ payload: import('../../domain/src/index.js').DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [captured.analysisJobId])).rows[0]!.payload;
+      const prerequisite = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [captured.analysisJobId])).rows[0]!.payload;
       assert.equal(prerequisite.status, 'queued');
       assert.ok(Date.parse(prerequisite.nextRunAt) <= Date.now(), 'An explicitly needed dependency must not wait for the next nightly window');
       const materialResult = await processAnalysisJob({ jobId: prerequisite.id, subject: prerequisite.subject!, sourceVersionIds: prerequisite.inputVersionIds, rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(materialResult.status, 'published');
-      const resumed = (await getPool().query<{ payload: import('../../domain/src/index.js').DurableJob }>("SELECT payload FROM jobs WHERE subject_type='project' AND subject_id=$1 AND status='queued'", [pendingProject.id])).rows[0]!.payload;
+      const resumed = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE subject_type='company' AND subject_id=$1 AND status='queued' ORDER BY created_at DESC LIMIT 1", [pendingCompanyId])).rows[0]!.payload;
       const result = await processAnalysisJob({ jobId: resumed.id, subject: resumed.subject!, sourceVersionIds: [], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(result.status, 'published', JSON.stringify(result));
     });
 
-    await t.test('restoring published extractions reactivates cached material and project reports without new model calls', async () => {
+    await t.test('restoring an extraction reuses material analysis but publishes fresh immutable project checkpoints without model calls', async () => {
       const selectedProject = await createProject(actor, { name: 'Тестовый выбор извлечения', address: 'Тестовая улица, 51', regionId: 'vko', cityId: 'oskemen', reason: 'Проверка выбора текущего извлечения одного оригинала' });
       const firstDocument = document('official-page', 'selected-extraction', 'Первый программный разбор одного искусственного оригинала.');
       const revisedDocument = document('official-page', 'selected-extraction', 'Пересмотренный программный разбор того же искусственного оригинала.');
@@ -338,23 +345,15 @@ test('public aggregate analysis excludes private captures without changing sourc
       const firstResult = await processAnalysisJob({ jobId: first.analysisJobId!, subject, sourceVersionIds: [first.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(firstResult.status, 'published', JSON.stringify(firstResult));
       if (firstResult.status !== 'published') throw new Error('Expected first material publication');
-      const collectProject = async (triggerReportId: string) => {
-        const job = (await getPool().query<{ id: string; status: string }>("SELECT id,status FROM jobs WHERE subject_type='project' AND subject_id=$1 AND payload->'payload'->>'triggerReportId'=$2", [selectedProject.id, triggerReportId])).rows[0]!;
-        assert.ok(job);
-        assert.equal(job.status, 'queued', 'A restored material must make its dependent project runnable');
-        return processAnalysisJob({ jobId: job.id, subject: { type: 'project', id: selectedProject.id }, sourceVersionIds: [], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
-      };
-      const firstProject = await collectProject(firstResult.reportId);
-      assert.equal(firstProject.status, 'published', JSON.stringify(firstProject));
-      if (firstProject.status !== 'published') throw new Error('Expected first project publication');
+      const firstProject = await checkpoint(selectedProject.id);
       const initialRisk = (await getProject(selectedProject.id))!.risk;
       const revised = await ingestSourceRecord({ normalized: revisedDocument, document: capturedOriginal, projectId: selectedProject.id, immediateAnalysis: true });
       assert.equal(revised.sourceVersionId, first.sourceVersionId);
       const revisedResult = await processAnalysisJob({ jobId: revised.analysisJobId!, subject, sourceVersionIds: [revised.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(revisedResult.status, 'published', JSON.stringify(revisedResult));
       if (revisedResult.status !== 'published') throw new Error('Expected revised material publication');
-      const revisedProject = await collectProject(revisedResult.reportId);
-      assert.equal(revisedProject.status, 'published', JSON.stringify(revisedProject));
+      const revisedProject = await checkpoint(selectedProject.id);
+      assert.notEqual(revisedProject.id, firstProject.id);
       const beforeRestoration = invocations;
       const archiveBefore = (await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE subject_id=ANY($1::text[]) ORDER BY id', [[first.materialId, selectedProject.id]])).rows;
       const versionsBefore = (await getMaterial(first.materialId))!.versions;
@@ -377,12 +376,12 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.equal(after.report.report?.id, firstResult.reportId);
       assert.equal(after.report.history.length, 2);
       assert.deepEqual(after.versions, versionsBefore);
-      const projectResult = await collectProject(firstResult.reportId);
-      assert.equal(projectResult.status, 'already_published', JSON.stringify(projectResult));
-      assert.equal((await getProject(selectedProject.id))!.report.report?.id, firstProject.reportId);
-      assert.deepEqual((await getProject(selectedProject.id))!.risk, initialRisk);
+      const restoredProject = await checkpoint(selectedProject.id);
+      assert.notEqual(restoredProject.id, firstProject.id, 'A restored extraction is a new current checkpoint, not historical republication');
+      assert.notEqual(restoredProject.id, revisedProject.id);
+      assert.deepEqual(restoredProject.body.riskAssessment?.factors, initialRisk?.factors);
       const signal = (await getSignals()).find(signal => signal.projectId === selectedProject.id)!;
-      assert.equal(signal.versions.find(version => version.id === signal.currentVersionId)!.reportVersionId, firstProject.reportId);
+      assert.equal(signal.versions.find(version => version.id === signal.currentVersionId)!.reportVersionId, restoredProject.id);
       assert.equal(invocations, beforeRestoration);
       const repeated = await ingestSourceRecord({ normalized: revisedDocument, document: capturedOriginal, projectId: selectedProject.id, immediateAnalysis: true });
       assert.ok(repeated.analysisJobId);
@@ -390,15 +389,15 @@ test('public aggregate analysis excludes private captures without changing sourc
       const repeatedResult = await processAnalysisJob({ jobId: repeated.analysisJobId, subject, sourceVersionIds: [repeated.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(repeatedResult.status, 'already_published', JSON.stringify(repeatedResult));
       assert.equal((await getMaterial(first.materialId))!.report.report?.id, revisedResult.reportId);
-      assert.equal((await collectProject(revisedResult.reportId)).status, 'already_published');
+      assert.notEqual((await checkpoint(selectedProject.id)).id, restoredProject.id);
       assert.equal(invocations, beforeRestoration);
-      assert.deepEqual((await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE subject_id=ANY($1::text[]) ORDER BY id', [[first.materialId, selectedProject.id]])).rows, archiveBefore);
+      assert.deepEqual((await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE id=ANY($1::text[]) ORDER BY id', [archiveBefore.map(row => row.id)])).rows, archiveBefore);
       const earlier=await ingestSourceRecord({normalized:firstDocument,document:capturedOriginal,projectId:selectedProject.id,immediateAnalysis:true});
       const earlierResult=await processAnalysisJob({jobId:earlier.analysisJobId!,subject,sourceVersionIds:[earlier.sourceVersionId],rulesVersion:RULES_VERSION,analysisVersion:ANALYSIS_VERSION},{repository:analysisRepository,runner,model:'gpt-6-luna',limits:recoveryLimits});
       assert.equal(earlierResult.status,'already_published',JSON.stringify(earlierResult));
-      assert.equal((await collectProject(firstResult.reportId)).status,'already_published');
+      assert.notEqual((await checkpoint(selectedProject.id)).id, restoredProject.id);
       assert.equal((await getMaterial(first.materialId))!.report.report?.version,1);
-      assert.equal((await getProject(selectedProject.id))!.report.report?.version,1);
+      assert.ok((await checkpoint(selectedProject.id)).version > revisedProject.version);
       const thirdDocument = document('official-page', 'selected-extraction', new TextDecoder().decode(originalBytes));
       thirdDocument.rawHash=firstDocument.rawHash;thirdDocument.significantHash=firstDocument.significantHash;thirdDocument.parserVersion='public-scope-regression-3';
       const third = await ingestSourceRecord({ normalized: thirdDocument, document: capturedOriginal, projectId: selectedProject.id, immediateAnalysis: true });
@@ -406,8 +405,7 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.equal(thirdResult.status, 'published', JSON.stringify(thirdResult));
       if(thirdResult.status!=='published')throw new Error('Expected third material publication');
       assert.equal((await getMaterial(first.materialId))!.report.report?.version, 3);
-      assert.equal((await collectProject(thirdResult.reportId)).status, 'published');
-      assert.equal((await getProject(selectedProject.id))!.report.report?.version, 3);
+      assert.ok((await checkpoint(selectedProject.id)).version > restoredProject.version);
     });
 
     await t.test('shared-source membership changes invalidate company cache and supersede in-flight publication without changing project labels or scope', async () => {
@@ -428,8 +426,8 @@ test('public aggregate analysis excludes private captures without changing sourc
       }, { scope: { materialIds: [saved.materialId] } });
       const subject = { type: 'company' as const, id: ownerId };
       const request: AnalysisRequest = { jobId: randomUUID(), subject, sourceVersionIds: [], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION };
-      // Exercise the real dependency pipeline; no material/project reports are inserted by the fixture.
-      for (const dependency of [{ type: 'material' as const, id: saved.materialId }, ...named.map(project => ({ type: 'project' as const, id: project.id }))]) {
+      // Company dependencies are material publications, never project model reports.
+      for (const dependency of [{ type: 'material' as const, id: saved.materialId }]) {
         const result = await processAnalysisJob({ ...request, jobId: randomUUID(), subject: dependency }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
         assert.equal(result.status, 'published', JSON.stringify(result));
       }
@@ -456,7 +454,7 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.equal(repeat.status, 'already_published', JSON.stringify(repeat));
       assert.equal(companyCalls, 1);
       const before = await analysisRepository.readAnalysisContext(subject);
-      assert.deepEqual(before.projects, named.map(({ id, name, city }) => ({ id, name, city })).sort((left, right) => left.id.localeCompare(right.id)));
+      assert.deepEqual(before.projects.map(({ id, name, city }) => ({ id, name, city })), named.map(({ id, name, city }) => ({ id, name, city })).sort((left, right) => left.id.localeCompare(right.id)));
       assert.equal(before.scope.projectId, null);
       assert.equal(before.sourceVersions[0]!.scope.projectId, null);
       assert.equal(before.sourceVersions[0]!.identityStatus, 'verified');
@@ -535,7 +533,7 @@ test('public aggregate analysis excludes private captures without changing sourc
       assert.deepEqual(direct.projects, []);
       const context = await analysisRepository.readAnalysisContext({ type: 'project', id: related.id });
       assert.deepEqual(context.evidence.map(fragment => fragment.text), [corporate.text]);
-      assert.deepEqual(context.projects, [{ id: related.id, name: related.name, city: related.city }]);
+      assert.deepEqual(context.projects.map(({ id, name, city }) => ({ id, name, city })), [{ id: related.id, name: related.name, city: related.city }]);
       assert.deepEqual(context.sourceVersions[0]!.scope, { projectId: null, partIds: [], companyBins: [entities[0]!.bin] });
       assert.ok(context.sourceVersions[0]!.subjects.some(subject => subject.type === 'project' && subject.id === related.id));
       const otherContext = await analysisRepository.readAnalysisContext({ type: 'project', id: other.id });
@@ -561,12 +559,12 @@ test('public aggregate analysis excludes private captures without changing sourc
         const result = await processAnalysisJob({ jobId: randomUUID(), subject: { type: 'material', id: item.materialId }, sourceVersionIds: [item.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
         assert.equal(result.status, 'published', JSON.stringify(result));
       }
-      const projectResult = await processAnalysisJob({ jobId: randomUUID(), subject: { type: 'project', id: related.id }, sourceVersionIds: [], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
-      assert.equal(projectResult.status, 'published', JSON.stringify(projectResult));
+      await checkpoint(related.id);
       const companyContext = await analysisRepository.readAnalysisContext({ type: 'company', id: ownerId });
-      assert.deepEqual(companyContext.projects, [related, other].map(({ id, name, city }) => ({ id, name, city })).sort((a, b) => a.id.localeCompare(b.id)));
+      assert.deepEqual(companyContext.projects.map(({ id, name, city }) => ({ id, name, city })), [related, other].map(({ id, name, city }) => ({ id, name, city })).sort((a, b) => a.id.localeCompare(b.id)));
       assert.ok(companyContext.sourceVersions.some(version => version.id === counterpartSaved.sourceVersionId));
-      assert.ok(companyContext.projectReports!.some(report => report.subject.id === related.id));
+      assert.deepEqual(companyContext.projectReports ?? [], []);
+      assert.ok(companyContext.materialReports.some(report => report.subject.id === counterpartSaved.materialId));
       assert.deepEqual((await analysisRepository.readAnalysisContext({ type: 'project', id: other.id })).sourceVersions, []);
       const outside = await createProject(actor, { name: 'Посторонний проект соучастника', address: 'Тестовая улица, 99', regionId: 'vko', cityId: 'oskemen', companyId: counterpartyId, reason: 'Проверка границ связанных проектов' });
       const scopedDocument = document('official-page', 'counterparty-outside-scope', 'Искусственная запись соучастника о постороннем проекте.');
@@ -595,17 +593,19 @@ test('public aggregate analysis excludes private captures without changing sourc
       const saved = await ingestSourceRecord({ normalized, target, immediateAnalysis: true });
       const request: AnalysisRequest = { jobId: saved.analysisJobId!, subject: { type: 'material', id: saved.materialId }, sourceVersionIds: [saved.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION };
       assert.equal((await processAnalysisJob(request, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits })).status, 'published');
-      assert.equal((await processAnalysisJob({ ...request, jobId: randomUUID(), subject: { type: 'project', id: withdrawn.id }, sourceVersionIds: [] }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits })).status, 'published');
+      await checkpoint(withdrawn.id);
       const history = await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE subject_id=$1 ORDER BY id', [withdrawn.id]);
       normalized.identity = { ...normalized.identity, status: 'ambiguous', subject: null, reasons: ['Принадлежность отозвана'] };
       await ingestSourceRecord({ normalized, target });
       const record = await getPool().query('SELECT project_id FROM source_records WHERE material_id=$1', [saved.materialId]);
       assert.equal(record.rows[0]!.project_id, null);
       const current = (await getPool().query('SELECT payload FROM projects WHERE id=$1', [withdrawn.id])).rows[0]!.payload;
-      assert.notEqual(current.report.status, 'ready');
-      assert.notEqual(current.updateStatus, 'ready');
+      assert.equal(current.report.status, 'ready');
+      assert.equal(current.updateStatus, 'ready');
+      assert.deepEqual(current.report.report.inputVersionIds, []);
+      assert.equal(current.unknownCount, 6);
       assert.deepEqual((await analysisRepository.readAnalysisContext({ type: 'project', id: withdrawn.id })).sourceVersions, []);
-      assert.deepEqual((await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE subject_id=$1 ORDER BY id', [withdrawn.id])).rows, history.rows);
+      assert.deepEqual((await getPool().query('SELECT id,payload,analysis_body FROM report_versions WHERE id=ANY($1::text[]) ORDER BY id', [history.rows.map(row => row.id)])).rows, history.rows);
     });
 
     await t.test('superseded public material remains readable but cannot enter a new project or company report', async () => {
@@ -644,6 +644,21 @@ test('public aggregate analysis excludes private captures without changing sourc
     });
 
     await t.test('publishing dependent analysis cancels only obsolete analysis, never the waiting research root or capture work', async () => {
+      const ownerId = 'protected-dependency-company';
+      await mutateState(state => {
+        state.companies.push({ id: ownerId, name: 'Тестовая компания продолжения сбора', formerNames: [], description: '',
+          legalEntities: [], relations: [], projectIds: [], projects: [], timeline: [], materialIds: [], metrics: [],
+          report: { status: 'missing', lastError: null, report: null, history: [] }, synthetic: false, dataset: 'production' });
+      }, { scope: { companyIds: [ownerId] } });
+      const protectedProject = await createProject(actor, { name: 'Объект продолжения сбора', address: 'Тестовая улица, 88',
+        regionId: 'vko', cityId: 'oskemen', companyId: ownerId, reason: 'Изолированная проверка отмены устаревшего анализа' });
+      const protectedSubject = { type: 'project' as const, id: protectedProject.id };
+      const ownerSubject = { type: 'company' as const, id: ownerId };
+      const dependentMaterial = await ingestSourceRecord({ normalized: document('official-page', 'protected-dependent-material',
+        'Искусственная публикация для проверки продолжения сбора.'), projectId: protectedProject.id, immediateAnalysis: true });
+      assert.equal((await processAnalysisJob({ jobId: dependentMaterial.analysisJobId!, subject: { type: 'material', id: dependentMaterial.materialId },
+        sourceVersionIds: [dependentMaterial.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION },
+        { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits })).status, 'published');
       const waiting = await mutateState(state => {
         const specifications = [
           { kind: 'discovery' as const, operation: 'research', key: 'protected-research-root' },
@@ -652,12 +667,12 @@ test('public aggregate analysis excludes private captures without changing sourc
           { kind: 'analysis' as const, operation: 'analysis', key: 'obsolete-dependent-analysis' },
         ];
         return specifications.map(specification => {
-          const job = createJobInState(state, { kind: specification.kind, key: specification.key, subject: projectSubject, payload: { operation: specification.operation } });
+          const job = createJobInState(state, { kind: specification.kind, key: specification.key, subject: specification.kind === 'analysis' ? ownerSubject : protectedSubject, payload: { operation: specification.operation } });
           job.status = 'waiting';
           return { id: job.id, kind: job.kind, operation: specification.operation };
         });
-      }, { scope: { subjects: [projectSubject] } });
-      await analysisRepository.enqueueDependentAnalysis({ type: 'material', id: derivative.materialId }, [derivative.sourceVersionId], RULES_VERSION);
+      }, { scope: { subjects: [protectedSubject, ownerSubject] } });
+      await analysisRepository.enqueueDependentAnalysis({ type: 'material', id: dependentMaterial.materialId }, [dependentMaterial.sourceVersionId], RULES_VERSION);
       const rows = await getPool().query<{ payload: { id: string; status: string; cancelRequested: boolean; error: string | null; payload: { operation: string } } }>('SELECT payload FROM jobs WHERE id=ANY($1::text[])', [waiting.map(job => job.id)]);
       for (const expected of waiting) {
         const actual = rows.rows.find(row => row.payload.id === expected.id)!.payload;
@@ -666,23 +681,23 @@ test('public aggregate analysis excludes private captures without changing sourc
         assert.equal(actual.cancelRequested, expected.kind === 'analysis');
         if (expected.kind !== 'analysis') assert.equal(actual.error, null);
       }
-      const triggerReportId=(await getMaterial(derivative.materialId))!.report.report!.id;
-      const dependent=(await getPool().query<{id:string}>("SELECT id FROM jobs WHERE subject_type='project' AND subject_id=$1 AND payload->'payload'->>'triggerReportId'=$2 AND status='queued'",[project.id,triggerReportId])).rows[0]!;
+      const triggerReportId=(await getMaterial(dependentMaterial.materialId))!.report.report!.id;
+      const dependent=(await getPool().query<{id:string}>("SELECT id FROM jobs WHERE subject_type='company' AND subject_id=$1 AND payload->'payload'->>'triggerReportId'=$2 AND status='queued'",[ownerId,triggerReportId])).rows[0]!;
       assert.ok(dependent);
       await mutateState(state=>{state.jobs.find(job=>job.id===dependent.id)!.status='waiting';},{scope:{jobIds:[dependent.id]}});
-      const newer=await ingestSourceRecord({normalized:document('official-page','new-dependent-trigger','Новый искусственный источник для проверки продолжения сбора.'),projectId:project.id,immediateAnalysis:true});
+      const newer=await ingestSourceRecord({normalized:document('official-page','new-dependent-trigger','Новый искусственный источник для проверки продолжения сбора.'),projectId:protectedProject.id,immediateAnalysis:true});
       const published=await processAnalysisJob({jobId:newer.analysisJobId!,subject:{type:'material',id:newer.materialId},sourceVersionIds:[newer.sourceVersionId],rulesVersion:RULES_VERSION,analysisVersion:ANALYSIS_VERSION},{repository:analysisRepository,runner,model:'gpt-6-luna',limits:recoveryLimits});
       assert.equal(published.status,'published',JSON.stringify(published));
       assert.equal((await getPool().query<{status:string}>('SELECT status FROM jobs WHERE id=$1',[dependent.id])).rows[0]!.status,'cancelled');
-      await analysisRepository.enqueueDependentAnalysis({type:'material',id:derivative.materialId},[derivative.sourceVersionId],RULES_VERSION);
-      const runnable=async()=> (await getPool().query<{id:string}>("SELECT id FROM jobs WHERE subject_type='project' AND subject_id=$1 AND payload->'payload'->>'triggerReportId'=$2 AND status='queued'",[project.id,triggerReportId])).rows.map(row=>row.id);
+      await analysisRepository.enqueueDependentAnalysis({type:'material',id:dependentMaterial.materialId},[dependentMaterial.sourceVersionId],RULES_VERSION);
+      const runnable=async()=> (await getPool().query<{id:string}>("SELECT id FROM jobs WHERE subject_type='company' AND subject_id=$1 AND payload->'payload'->>'triggerReportId'=$2 AND status='queued'",[ownerId,triggerReportId])).rows.map(row=>row.id);
       const replacement=await runnable();
       assert.equal(replacement.length,1,'A restored trigger needs exactly one runnable dependent');
       assert.notEqual(replacement[0],dependent.id);
-      await analysisRepository.enqueueDependentAnalysis({type:'material',id:derivative.materialId},[derivative.sourceVersionId],RULES_VERSION);
+      await analysisRepository.enqueueDependentAnalysis({type:'material',id:dependentMaterial.materialId},[dependentMaterial.sourceVersionId],RULES_VERSION);
       assert.deepEqual(await runnable(),replacement);
       await mutateState(state=>{const job=state.jobs.find(job=>job.id===replacement[0])!;job.status='cancelled';job.cancelRequested=true;job.error='Отменено пользователем';},{scope:{jobIds:replacement}});
-      await analysisRepository.enqueueDependentAnalysis({type:'material',id:derivative.materialId},[derivative.sourceVersionId],RULES_VERSION);
+      await analysisRepository.enqueueDependentAnalysis({type:'material',id:dependentMaterial.materialId},[dependentMaterial.sourceVersionId],RULES_VERSION);
       assert.deepEqual(await runnable(),[],'An operator cancellation must not be revived');
     });
 

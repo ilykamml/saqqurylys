@@ -4,7 +4,7 @@ import test from 'node:test';
 import type { AnalysisRunner, EvidenceCitation, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import type { SourceVersion } from '../../domain/src/index.js';
 import { mockPublicHttp } from '../../connectors/src/test-support/http.js';
-import { withRiskE2e, type RiskE2eFixture, type RiskE2ePublication } from './test-support/risk-e2e-fixture.js';
+import { recordMaterialReading, recordMetaCollection, withRiskE2e, type RiskE2eFixture, type RiskE2eCheckpoint } from './test-support/risk-e2e-fixture.js';
 
 const runner: AnalysisRunner = {
   id: 'synthetic-source-transport', version: 'advertisement-source-transport-1',
@@ -58,10 +58,10 @@ async function discoverProject(f: RiskE2eFixture, card: AdvertisingCase): Promis
   return project.id;
 }
 
-async function assertLineage(f: RiskE2eFixture, publication: RiskE2ePublication, citations: EvidenceCitation[]): Promise<SourceVersion[]> {
+async function assertLineage(f: RiskE2eFixture, publication: RiskE2eCheckpoint, citations: EvidenceCitation[]): Promise<SourceVersion[]> {
   const sources: SourceVersion[] = [];
   for (const citation of citations) {
-    const fragment = publication.prepared.context.evidence.find(fragment => fragment.id === citation.evidenceId);
+    const fragment = publication.context.evidence.find(fragment => fragment.id === citation.evidenceId);
     assert.ok(fragment);
     assert.equal(fragment.sourceVersionId, citation.sourceVersionId);
     assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
@@ -85,15 +85,14 @@ async function assertLineage(f: RiskE2eFixture, publication: RiskE2ePublication,
   return sources;
 }
 
-async function assertAdvertising(f: RiskE2eFixture, projectId: string, score: number): Promise<{ publication: RiskE2ePublication; fact: VerifiedRiskFact | undefined }> {
-  const publication = await f.publishProject(projectId, runner);
+async function assertAdvertising(f: RiskE2eFixture, projectId: string, score: number): Promise<{ publication: RiskE2eCheckpoint; fact: VerifiedRiskFact | undefined }> {
+  const publication = await f.publishProject(projectId);
   const assessment = publication.report.body.riskAssessment!;
   assert.equal(assessment.score, score);
   assert.equal(assessment.factors.find(factor => factor.code === 'R3')!.state, score ? 'confirmed' : 'unknown');
   assert.equal(assessment.factors.find(factor => factor.code === 'R3')!.weight, 10);
   assert.equal((await f.getProject(projectId))!.score, score);
-  assert.equal(publication.prepared.context.materialReports.length, publication.prepared.context.materials.length);
-  const fact = publication.prepared.context.riskFacts.find(fact => fact.factor === 'R3');
+  const fact = publication.context.riskFacts.find(fact => fact.factor === 'R3');
   if (score) {
     assert.ok(fact);
     assert.match(fact.explanation, /заявление рекламного источника/);
@@ -138,19 +137,19 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       stateText: card.stateText, photos: [], layouts: [],
     } })}</script></body></html>`, { headers: { 'content-type': 'text/html' } }).persist();
   }
-  agent.get('https://www.facebook.com').intercept({ path: /^\/ads\/library\/\?/ }).reply(options => {
-    const query = new URL(String(options.path), 'https://www.facebook.com').searchParams.get('q');
-    advertisingQueries.push(query ?? '');
-    const card = cards.find(card => card.name.replace(/^ЖК\s+/u, '') === query);
+  recordMetaCollection(t, request => {
+    advertisingQueries.push(request.query);
+    const card = cards.find(card => card.name.replace(/^ЖК\s+/u, '') === request.query);
     assert.ok(card);
-    if (card.gate) return { statusCode: 403, data: '<!doctype html><body><button>Kazakhstan</button><p>Access denied</p></body>', responseOptions: { headers: { 'content-type': 'text/html; charset=utf-8' } } };
-    const ad = (id: number, creative: string) => `<article><div>ID Библиотеки: <span>${id}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/229900">ТОО «Рекламная Витрина»</a><p>Sponsored</p><p>${creative}</p></article>`;
-    const own = ad(card.id + 1_000_000, `${card.name} в Оскемене. ${card.creative ?? 'Выберите квартиру и планировку.'}`);
-    const decoys = ad(card.id + 2_000_000, 'ЖК Другая Река в Алматы. Внесите 500 000 тенге за бронь.') +
-      ad(card.id + 3_000_000, `${card.name} в Алматы. Выберите квартиру.`);
-    const content = card.wrong ? decoys : card.id % 2 ? decoys + own : own + decoys;
-    return { statusCode: 200, data: `<!doctype html><html><body><button>Kazakhstan</button>${content}${card.duplicate ? ad(card.id + 4_000_000, `${card.name} в Оскемене. ${card.creative}`) : ''}</body></html>`, responseOptions: { headers: { 'content-type': 'text/html; charset=utf-8' } } };
-  }).persist();
+    if (card.gate) return { ads: [], error: 'Meta collector HTTP 403; redirects/authentication are not followed', httpStatus: 403 };
+    const own = { id: card.id + 1_000_000, text: `${card.name} в Оскемене. ${card.creative ?? 'Выберите квартиру и планировку.'}` };
+    const decoys = [
+      { id: card.id + 2_000_000, text: 'ЖК Другая Река в Алматы. Внесите 500 000 тенге за бронь.' },
+      { id: card.id + 3_000_000, text: `${card.name} в Алматы. Выберите квартиру.` },
+    ];
+    return { ads: [...(card.wrong ? decoys : card.id % 2 ? [...decoys, own] : [own, ...decoys]),
+      ...(card.duplicate ? [{ id: card.id + 4_000_000, text: `${card.name} в Оскемене. ${card.creative}` }] : [])] };
+  });
   const news = cards.find(card => card.news)!;
   let newsIndexFetched = false;
   let articleFetched = false;
@@ -187,6 +186,7 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
     JSON.stringify({ success: true, data: [] }), { headers: { 'content-type': 'application/json' } }).persist();
 
   await withRiskE2e('advertising', ['krisha-projects', 'meta-ads', 'gdelt-news', 'homeportal-search'], async f => {
+    await recordMaterialReading(t, cards.map(card => ({ kind: 'project', name: card.name.replace(/^ЖК\s+/u, '') })));
     await f.mutateState(state => {
       state.sources.find(source => source.id === 'meta-ads')!.config.browser = {
         ocr: false, ...(process.env.CONNECTOR_BROWSER_EXECUTABLE ? { executablePath: process.env.CONNECTOR_BROWSER_EXECUTABLE } : {}),
@@ -207,7 +207,7 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       const projectId = await discoverProject(f, card);
       const acquired = await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5, immediateAnalysis: true });
       assert.equal(acquired.access.status, 'available');
-      assert.equal(acquired.materials.length, 1);
+      assert.equal(acquired.discovered, 3, 'The native page retains the exact matching ad and both identity decoys');
       const { publication, fact } = await assertAdvertising(f, projectId, 10);
       assert.equal(publication.report.body.riskAssessment!.factors.find(factor => factor.code === 'R2')!.state, 'unknown');
       const sources = await assertLineage(f, publication, fact!.evidence);
@@ -215,7 +215,10 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       const stageClaim = fact!.details!.stageClaim;
       assert.ok(stageClaim && typeof stageClaim === 'object' && 'sourceVersionId' in stageClaim);
       assert.equal(stageClaim.sourceVersionId, sources.find(source => source.sourceId === 'krisha-projects')!.id);
-      const meta = publication.prepared.context.materials.find(material => acquired.materials.includes(material.id))!;
+      const metaCapture = publication.context.sourceVersions.find(source => source.sourceUrl
+        && new URL(source.sourceUrl).searchParams.get('id') === String(card.id + 1_000_000));
+      assert.ok(metaCapture, 'The exact matching native ad remains selected');
+      const meta = publication.context.materials.find(material => material.id === metaCapture.materialId)!;
       const leaf = await f.publish({ type: 'material', id: meta.id }, runner, meta.sourceVersionIds);
       assert.equal(leaf.report.body.riskAssessment!.factors.find(factor => factor.code === 'R3')!.state, 'unknown', 'A Meta leaf cannot inherit an uncited sibling stage');
       const frozen = sources.map(source => ({ id: source.id, hash: source.rawHash, key: source.storageKey! }));
@@ -223,7 +226,7 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       const changed = await f.collectOnce({ sourceId: 'krisha-projects', projectId, immediateAnalysis: true });
       assert.equal(changed.changed, 1);
       const current = await assertAdvertising(f, projectId, 0);
-      assert.ok(!current.publication.prepared.context.sourceVersions.some(version => version.id === sources.find(source => source.sourceId === 'krisha-projects')!.id));
+      assert.ok(!current.publication.context.sourceVersions.some(version => version.id === sources.find(source => source.sourceId === 'krisha-projects')!.id));
       const selectedOld = await f.analysisRepository.readAnalysisContext({ type: 'project', id: projectId }, publication.report.inputVersionIds);
       assert.ok(selectedOld.riskFacts.some(fact => fact.factor === 'R3'), 'Explicit historical selection uses its own captures, not an arbitrary latest native card');
       assert.equal((await f.getReport(publication.report.id))!.body.riskAssessment!.score, 10, 'The published old report remains immutable');
@@ -241,48 +244,54 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
     });
     await t.test('already commissioned advertising does not qualify', async () => {
       const projectId = await discoverProject(f, cards[3]!);
-      assert.equal((await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5 })).materials.length, 1);
+      assert.equal((await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5 })).discovered, 3);
       await assertAdvertising(f, projectId, 0);
     });
     await t.test('discovered publisher news is not advertising even when it reports construction', async () => {
       const projectId = await discoverProject(f, news);
       const acquired = await f.collectOnce({ sourceId: 'gdelt-news', projectId, limit: 4, immediateAnalysis: true });
       assert.equal(acquired.access.status, 'available');
-      assert.equal(acquired.materials.length, 1);
+      assert.equal(acquired.discovered, 2);
       assert.ok(newsIndexFetched && articleFetched);
+      const extractions = await f.getPool().query<{ id: string }>(
+        "SELECT id FROM jobs WHERE kind='extract' AND status='queued' AND subject_type='material' AND subject_id=ANY($1::text[]) AND payload#>>'{payload,purpose}'='material_semantics'", [acquired.materials]);
+      for (const extraction of extractions.rows) await f.runCollectionJob(extraction.id);
       const { publication } = await assertAdvertising(f, projectId, 0);
-      const material = await f.getMaterial(acquired.materials[0]!);
+      const newsCapture = publication.context.sourceVersions.find(source => source.sourceUrl === 'https://news.example.org/construction-report');
+      assert.ok(newsCapture, 'The exact fetched publication, not its search listing or city decoy, is selected');
+      const material = await f.getMaterial(newsCapture.materialId);
       assert.equal(material!.kind, 'news');
-      assert.ok(publication.prepared.context.materials.some(material => material.kind === 'news'));
-      assert.ok(publication.prepared.context.readingContexts.some(reading => reading.text.includes('стадии строительства')));
+      assert.ok(publication.context.materials.some(material => material.kind === 'news'));
+      assert.ok(publication.context.readingContexts.some(reading => reading.text.includes('стадии строительства')));
     });
     await t.test('wrong project and same-name wrong city candidates never bind or become R3', async () => {
       const projectId = await discoverProject(f, cards[5]!);
       const acquired = await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5 });
       assert.equal(acquired.discovered, 2);
-      assert.equal(acquired.materials.length, 0);
-      const state = await f.readState({ projectIds: [projectId] });
-      assert.ok(!state.materials.some(material => material.sourceId === 'meta-ads'));
+      const state = await f.readState({ materialIds: acquired.materials, projectIds: [projectId] });
+      const ads = state.materials.filter(material => material.sourceId === 'meta-ads');
+      assert.deepEqual(ads.map(material => new URL(material.url!).searchParams.get('id')).sort(), [2_000_000, 3_000_000].map(offset => String(cards[5]!.id + offset)).sort());
+      assert.ok(ads.every(material => !material.links.some(link => link.confirmed && link.subject.id === projectId)));
       await assertAdvertising(f, projectId, 0);
     });
     await t.test('distinct duplicate ads and recapture do not stack ten points', async () => {
       const projectId = await discoverProject(f, cards[6]!);
       const acquired = await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5, immediateAnalysis: true });
-      assert.equal(acquired.materials.length, 2);
+      assert.equal(acquired.discovered, 4);
       const repeated = await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5, immediateAnalysis: true });
       assert.equal(repeated.changed, 0);
-      assert.equal(repeated.unchanged, 2);
+      assert.equal(repeated.unchanged, 4);
       const { publication } = await assertAdvertising(f, projectId, 10);
-      assert.equal(publication.prepared.context.riskFacts.filter(fact => fact.factor === 'R3').length, 1);
+      assert.equal(publication.context.riskFacts.filter(fact => fact.factor === 'R3').length, 1);
       assert.equal(publication.report.body.riskAssessment!.factors.find(factor => factor.code === 'R2')!.state, 'unknown');
     });
     await t.test('paid advertising keeps historical R2 after an ordinary no-payment recapture, without changing R3', async () => {
       const card = cards[7]!;
       const projectId = await discoverProject(f, card);
       const acquired = await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5, immediateAnalysis: true });
-      assert.equal(acquired.materials.length, 1);
+      assert.equal(acquired.discovered, 3);
       const { publication, fact } = await assertAdvertising(f, projectId, 35);
-      const payment = publication.prepared.context.riskFacts.find(fact => fact.factor === 'R2')!;
+      const payment = publication.context.riskFacts.find(fact => fact.factor === 'R2')!;
       assert.ok(payment);
       assert.equal(publication.report.body.riskAssessment!.factors.find(factor => factor.code === 'R2')!.weight, 25);
       assert.notEqual(payment.explanation, fact!.explanation);
@@ -297,9 +306,9 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       assert.equal(changed.changed, 1);
       assert.deepEqual(changed.materials, acquired.materials, 'The same discovered advertisement receives a second capture');
       const current = await assertAdvertising(f, projectId, 10);
-      assert.ok(!current.publication.prepared.context.riskFacts.some(fact => fact.factor === 'R2'));
+      assert.ok(!current.publication.context.riskFacts.some(fact => fact.factor === 'R2'));
       assert.equal(current.publication.report.body.riskAssessment!.factors.find(factor => factor.code === 'R2')!.state, 'unknown');
-      assert.ok(!current.publication.prepared.context.sourceVersions.some(source => paymentSources.some(previous => previous.id === source.id)));
+      assert.ok(!current.publication.context.sourceVersions.some(source => paymentSources.some(previous => previous.id === source.id)));
       const selectedOld = await f.analysisRepository.readAnalysisContext({ type: 'project', id: projectId }, publication.report.inputVersionIds);
       assert.deepEqual(selectedOld.riskFacts.find(fact => fact.factor === 'R2'), payment,
         'Selecting the original capture restores its payment evidence independently of the current ingestion cache');
@@ -320,7 +329,7 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       assert.equal(completion.materials.length, 1);
       assert.equal(officialSearch, true, 'Official ID/card URL must come from the real name/city search response');
       const { publication } = await assertAdvertising(f, projectId, 0);
-      assert.ok(publication.prepared.context.sourceFacts!.some(fact => fact.key === 'commissioning_act_date' && fact.value === '2020-01-02'));
+      assert.ok(publication.context.sourceFacts!.some(fact => fact.key === 'commissioning_act_date' && fact.value === '2020-01-02'));
       assert.equal((await f.getProject(projectId))!.stage, 'commissioned', 'The selected official native capture may update the current project stage');
       const selectedOld = await f.analysisRepository.readAnalysisContext({ type: 'project', id: projectId }, before.publication.report.inputVersionIds);
       assert.ok(selectedOld.riskFacts.some(fact => fact.factor === 'R3'),
@@ -335,6 +344,7 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       const projectId = await discoverProject(f, cards[9]!);
       const acquired = await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5 });
       assert.equal(acquired.access.status, 'forbidden');
+      assert.equal(acquired.access.httpStatus, 403);
       assert.equal(acquired.materials.length, 0);
       await assertAdvertising(f, projectId, 0);
     });

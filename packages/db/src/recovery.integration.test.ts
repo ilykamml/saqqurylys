@@ -122,7 +122,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
     assert.match(port, /^\d+$/);
     process.env.REDIS_URL = `redis://127.0.0.1:${port}/0`;
     // Queue admission imports image storage too; all storage consumers must follow STORAGE_DIR.
-    const [{ processAnalysisJob }, { scheduleDueJobs }, { ingestSourceRecord, saveMaterialExtraction }, { cancelJob, retryJob, createProject, getProject }, { LocalStorage, storage }, { analysisRepository }, { COLLECTOR_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, getQueue, setJobState }] = await Promise.all([
+    const [{ processAnalysisJob }, { scheduleDueJobs }, { ingestSourceRecord, saveMaterialExtraction }, { cancelJob, retryJob, createProject, getProject, getCompany }, { LocalStorage, storage }, { analysisRepository }, { COLLECTOR_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, getQueue, setJobState }] = await Promise.all([
       import('../../../apps/analysis/src/pipeline.js'),
       import('../../../apps/collector/src/worker.js'),
       import('./ingest.js'),
@@ -324,7 +324,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
       } finally { await worker.close(); }
     });
 
-    await t.test('automatic aggregates wait for current immutable publications', async t => {
+    await t.test('company aggregates wait for current immutable material publications, never project prose', async t => {
       await mutateState(state => { state.regions.push(...createRegions()); }, { forceDatabase: true });
       const adminActor: Actor = { id: 'aggregate-readiness-admin', role: 'admin' };
       async function pair(label: string) {
@@ -350,13 +350,13 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
           Object.assign(state.jobs.find(job => job.id === left.request.jobId)!.payload,
             { critical: true, researchRequestId: `aggregate-research-${label}` });
         }, { scope: { jobIds: [left.request.jobId] } });
-        const aggregateJobs = async (type: 'project' | 'company' = 'project') => {
+        const aggregateJobs = async (type: 'project' | 'company' = 'company') => {
           const id = type === 'project' ? project.id : companyId;
           const rows = await getPool().query<{ payload: DurableJob }>(
             "SELECT payload FROM jobs WHERE subject_type=$1 AND subject_id=$2 AND kind='analysis' ORDER BY created_at,id", [type, id]);
           return rows.rows.map(row => row.payload);
         };
-        const active = async (type: 'project' | 'company' = 'project') => (await aggregateJobs(type))
+        const active = async (type: 'project' | 'company' = 'company') => (await aggregateJobs(type))
           .filter(job => !job.cancelRequested && ['queued', 'running', 'waiting'].includes(job.status));
         const requestFor = (job: DurableJob): AnalysisRequest => ({
           jobId: job.id, subject: job.subject!, sourceVersionIds: job.inputVersionIds, rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION,
@@ -375,7 +375,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         });
         return { project, companyId, left, right, capture, aggregateJobs, active, requestFor, noAggregateFailure };
       }
-      for (const order of ['left-first', 'right-first'] as const) await t.test(`two leaves publish ${order}, and the last event releases both aggregate levels`, async () => {
+      for (const order of ['left-first', 'right-first'] as const) await t.test(`two leaves publish ${order}, and the last event releases company analysis`, async () => {
         const fixture = await pair(order);
         const runner = replayRunner();
         const first = order === 'left-first' ? fixture.left : fixture.right;
@@ -397,10 +397,6 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         assert.equal(ready[0]!.payload.researchRequestId, `aggregate-research-${order}`);
         assert.equal((await readJob(waiting[0]!.id))!.payload.supersededByJobId, ready[0]!.id);
         assert.equal((await processRequest(fixture.requestFor(ready[0]!), runner)).status, 'published');
-        const company = await fixture.active('company');
-        assert.equal(company.length, 1);
-        assert.equal(company[0]!.status, 'queued');
-        assert.equal((await processRequest(fixture.requestFor(company[0]!), runner)).status, 'published');
         await analysisRepository.enqueueDependentAnalysis(last.request.subject, last.request.sourceVersionIds, RULES_VERSION);
         assert.equal((await fixture.active()).length, 0, 'a repeated publication event must not reopen completed work');
         await fixture.noAggregateFailure();
@@ -412,7 +408,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         assert.equal((await processRequest(fixture.right.request, runner)).status, 'published');
         const originalRequest = fixture.requestFor((await fixture.active())[0]!);
         assert.equal((await processRequest(originalRequest, runner)).status, 'published');
-        const original = await getProject(fixture.project.id);
+        const original = await getCompany(fixture.companyId);
         assert.ok(original?.report.report?.body.summary);
         assert.ok(original.report.report.body.findings.length);
         const previous = structuredClone(original.report.report);
@@ -434,12 +430,12 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
           return result;
         };
         assert.equal((await processRequest(request, replacement)).status, 'failed');
-        const failed = await getProject(fixture.project.id);
+        const failed = await getCompany(fixture.companyId);
         assert.equal(failed?.report.status, 'failed');
         assert.match(failed?.report.lastError ?? '', /report omits available cited source facts/);
         assert.deepEqual(failed?.report.report, previous);
         assert.deepEqual(failed?.report.history, previousHistory);
-        assert.equal((await getPool().query("SELECT id FROM report_versions WHERE subject_type='project' AND subject_id=$1", [fixture.project.id])).rowCount, 1);
+        assert.equal((await getPool().query("SELECT id FROM report_versions WHERE subject_type='company' AND subject_id=$1", [fixture.companyId])).rowCount, 1);
         const rejected = await runFor(request.jobId);
         assert.equal(rejected.stages.narrative, null);
         assert.equal(rejected.stages.invocation, null);
@@ -448,15 +444,12 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         await retryJob(adminActor, request.jobId, 'Повтор содержательного разбора после отклонённого пустого результата');
         assert.equal((await processRequest(request, replacement)).status, 'published');
         assert.equal(replacement.invocations, 2);
-        const regenerated = await getProject(fixture.project.id);
+        const regenerated = await getCompany(fixture.companyId);
         assert.equal(regenerated?.report.status, 'ready');
         assert.notEqual(regenerated?.report.report?.id, previous.id);
         assert.ok(regenerated?.report.report?.body.summary);
         assert.ok(regenerated.report.report.body.findings.length);
         assert.deepEqual([...regenerated.report.report.inputVersionIds].sort(), [...request.sourceVersionIds].sort());
-        assert.equal(regenerated.score, 0);
-        assert.equal(regenerated.unknownCount, 6);
-        assert.equal(regenerated.dataAvailability, 'partial');
         assert.deepEqual((await getPool().query('SELECT payload,analysis_body FROM report_versions WHERE id=$1', [previous.id])).rows[0], immutable);
       });
       await t.test('a version changed while waiting replaces the snapshot and keeps the last update', async () => {
@@ -475,7 +468,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         const ready = (await fixture.active())[0]!;
         assert.equal(ready.status, 'queued');
         assert.equal((await processRequest(fixture.requestFor(ready), runner)).status, 'published');
-        const report = (await readState({ projectIds: [fixture.project.id] })).projects[0]!.report.report!;
+        const report = (await getCompany(fixture.companyId))!.report.report!;
         assert.deepEqual(report.inputVersionIds, [changed.sourceVersionId, fixture.right.sourceVersionId].sort());
         await fixture.noAggregateFailure();
       });
@@ -518,8 +511,8 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
           assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
           assert.equal((await fixture.active())[0]!.status, 'waiting');
           const manual = await mutateState(state => createJobInState(state, { kind: 'analysis', key: 'aggregate-manual-with-missing-leaf',
-            subject: { type: 'project', id: fixture.project.id }, inputVersionIds: [fixture.left.sourceVersionId, fixture.right.sourceVersionId] }),
-          { scope: { projectIds: [fixture.project.id] } });
+            subject: { type: 'company', id: fixture.companyId }, inputVersionIds: [fixture.left.sourceVersionId, fixture.right.sourceVersionId] }),
+          { scope: { companyIds: [fixture.companyId], expandSubjects: true } });
           const result = await processRequest(fixture.requestFor(manual), runner);
           assert.equal(result.status, 'failed');
           assert.ok('code' in result && result.code === 'dependency_missing');
@@ -553,19 +546,14 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         assert.ok(saved.analysisJobId);
         assert.equal((await processRequest(fixture.left.request, runner)).status, 'published');
         assert.equal((await processRequest(fixture.right.request, runner)).status, 'published');
-        assert.equal((await processRequest(fixture.requestFor((await fixture.active())[0]!), runner)).status, 'published');
-        const waiting = (await fixture.active('company'))[0]!;
+        const waiting = (await fixture.active())[0]!;
         assert.equal(waiting.status, 'waiting');
-        const otherJobs = (await readState({ projectIds: [other.id] })).jobs.filter(job => job.subject?.type === 'project'
-          && job.subject.id === other.id && !job.cancelRequested);
-        assert.equal(otherJobs.length, 1);
-        assert.ok(waiting.dependencies.includes(otherJobs[0]!.id));
-        assert.ok(!otherJobs[0]!.dependencies.includes(waiting.id));
+        assert.ok(waiting.dependencies.includes(saved.analysisJobId));
+        assert.equal((await fixture.aggregateJobs('project')).length, 0);
+        const otherJobs = (await readState({ projectIds: [other.id] })).jobs.filter(job => job.kind === 'analysis' && job.subject?.type === 'project');
+        assert.deepEqual(otherJobs, [], 'Company readiness must not resurrect project model jobs');
         assert.equal((await processRequest({ jobId: saved.analysisJobId, subject: { type: 'material', id: saved.materialId },
           sourceVersionIds: [saved.sourceVersionId], rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION }, runner)).status, 'published');
-        const readyProject = (await readState({ projectIds: [other.id] })).jobs.find(job => job.subject?.type === 'project'
-          && job.subject.id === other.id && job.status === 'queued' && !job.cancelRequested)!;
-        assert.equal((await processRequest(fixture.requestFor(readyProject), runner)).status, 'published');
         const readyCompany = (await fixture.active('company'))[0]!;
         assert.equal(readyCompany.status, 'queued');
         assert.equal((await processRequest(fixture.requestFor(readyCompany), runner)).status, 'published');

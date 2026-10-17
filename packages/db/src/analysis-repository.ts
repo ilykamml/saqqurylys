@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { canonicalJson } from '../../connectors/src/hash.js';
 import { MAX_ARTICLE_QUOTATION_CHARACTERS } from '../../analysis-contracts/src/types.js';
-import type { AnalysisContext, AnalysisJobClaim, AnalysisReport, AnalysisRepository, ArticleQuotationSelection, EvidenceCitation, EvidenceFragment, HomeportalRegistryCheck, LegalChunk, SourceReadingContext, SourceVersionInput, Subject, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+import type { AnalysisContext, AnalysisJobClaim, AnalysisReport, AnalysisRepository, ArticleQuotationSelection, EvidenceCitation, EvidenceFragment, HomeportalRegistryCheck, LegalChunk, SourceReadingContext, SourceVersionInput, Subject } from '../../analysis-contracts/src/types.js';
 import { articleQuotationSpan, validateEvidenceCitation, validateReport } from '../../analysis-contracts/src/validation.js';
 import { REPORT_SCHEMA_VERSION, RULES_VERSION } from '../../analysis-contracts/src/types.js';
 import { scoreRisk } from '../../analysis-contracts/src/scoring.js';
+import { reportSchema } from '../../analysis-contracts/src/schema.js';
 import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
 import { deriveVerifiedLegalBasisFactors } from '../../analysis-contracts/src/legal-basis-factors.js';
 import type { Company, DurableJob, Material, MaterialVersion, Project, ReportBody, ReportVersion, RiskAssessment } from '../../domain/src/index.js';
@@ -167,7 +169,10 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
       && row.fact.details?.verificationMethod === 'verified_calendar_overdue_v1' ? row.fact.details.asOf : null;
     return typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(day) ? [new Date(`${day}T00:00:00+05:00`).toISOString()] : [];
   });
-  const registryChecks=subject.type==='project'?await snapshotHomeportalRegistryChecks({projects:involved,materials:linkedMaterials,selected,
+  // Query receipts establish machine registry coverage, not confirmed source identity or legal evidence.
+  const registryMaterials=subject.type==='project'?state.materials.filter(material=>!material.metadata.supersededByMaterialId
+    &&(linkedMaterials.includes(material)||isHomeportalRegistryMaterial(material,state.sources.find(source=>source.id===material.sourceId)))):[];
+  const registryChecks=subject.type==='project'?await snapshotHomeportalRegistryChecks({projects:involved,materials:registryMaterials,selected,
     sourceVersions:state.sourceVersions,sources:state.sources,selection:registrySelection}):[];
   const cutoff=[...sourceVersions.map(v=>v.fetchedAt),...calendarChecks,...registryChecks.flatMap(check=>check.checkedAt?[check.checkedAt]:[])].sort().at(-1)||new Date().toISOString();
   const sourceFacts=selected.flatMap(({m,v})=>{
@@ -211,7 +216,7 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
 }
 
 function fingerprint(context:AnalysisContext):string {
-  return createHash('sha256').update(JSON.stringify({
+  return createHash('sha256').update(canonicalJson({
     scope:context.scope,
     projects:context.projects.map(p=>[p.id,p.name,p.city,[...(p.formerNames??[])].sort(),[...(p.parts??[])].sort((a,b)=>a.id.localeCompare(b.id))]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),
     versions:context.sourceVersions.map(v=>[v.id,v.contentHash,v.identityStatus,v.scope,[...new Set(v.subjects.map(subject=>`${subject.type}:${subject.id}`))].sort()]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),
@@ -348,13 +353,13 @@ async function admitArticleQuotations(state: StoreState, context: AnalysisContex
 const PROJECT_RISK_CHECKPOINT_VERSION = 'deterministic-project-risk-1';
 
 /** Re-read the expanded current scope under its normal row locks; never score a caller's partial mutation state. */
-export async function refreshProjectRisk(projectId: string): Promise<{ changed: boolean; checkpointId: string | null }> {
+export async function refreshProjectRisk(projectId: string, options?: { assessmentAt?: Date }): Promise<{ changed: boolean; checkpointId: string | null }> {
   const subject: Subject = {type:'project',id:projectId};
   return mutateState(async state=>{
     const project=state.projects.find(project=>project.id===projectId);
     if(!project)throw new Error('Проект не найден');
     if(project.redirectedTo)return {changed:false,checkpointId:null};
-    refreshOverdueFactsInState(state,projectId,calendarAssessmentDay());
+    refreshOverdueFactsInState(state,projectId,calendarAssessmentDay(options?.assessmentAt));
     let context=await contextFromState(state,subject);
     const groups=new Map<string,ArticleQuotationSelection[]>();
     for(const selection of context.riskQuotationSelections??[]){
@@ -387,7 +392,7 @@ export async function refreshProjectRisk(projectId: string): Promise<{ changed: 
       if(error)throw new Error(`Source fact ${fact.key}: ${error}`);
     }
     const riskResult=scoreRisk(context.riskFacts,RULES_VERSION);
-    const checkpointFingerprint=createHash('sha256').update(JSON.stringify({
+    const checkpointFingerprint=createHash('sha256').update(canonicalJson({
       version:PROJECT_RISK_CHECKPOINT_VERSION,rules:RULES_VERSION,context:fingerprint(context),facts:context.riskFacts,evidence:context.evidence,
       identity:project.identityStatus,address:project.address,companyId:project.companyId,parts:project.parts,participants:project.participants,
       bindings:relevantMaterials(state,subject).map(material=>({id:material.id,currentVersionId:material.currentVersionId,
@@ -399,22 +404,27 @@ export async function refreshProjectRisk(projectId: string): Promise<{ changed: 
       return {changed:false,checkpointId:current.id};
     const now=new Date().toISOString();
     const version=Math.max(0,...state.reportArchive.filter(report=>report.subject.type==='project'&&report.subject.id===projectId).map(report=>report.version))+1;
-    const gaps=['Правиловая оценка по текущим допустимым снимкам; полнота сбора источников не установлена.',
-      ...context.sourceVersions.filter(source=>source.extractionStatus!=='ready').map(source=>`Неполное извлечение: ${source.id}`)];
+    const gaps=['Оценка по текущим доступным источникам; полнота сбора источников не установлена.',
+      ...(context.sourceVersions.some(source=>source.extractionStatus!=='ready')?['Часть источников извлечена не полностью; оценка ограничена доступными доказательствами.']:[])];
     const body:AnalysisReport={
       schema_version:REPORT_SCHEMA_VERSION,subject,scope:context.scope,language:'ru',available_languages:['ru'],
       source_versions:context.sourceVersions.map(source=>source.id),source_facts:structuredClone(context.sourceFacts??[]),
       registry_checks:structuredClone(context.registryChecks??[]),generated_at:now,observation_cutoff_at:context.observationCutoffAt,
       rules_version:RULES_VERSION,analysis_version:analysisVersion,runner_version:PROJECT_RISK_CHECKPOINT_VERSION,authored_fixture:false,
-      summary:[{text:'Детерминированный срез доказательств и факторов R1–R6. Модельный отчёт не создавался.',finding_ids:[]}],
-      findings:context.riskFacts.map(fact=>({id:`${projectId}-${version}-${fact.factor}`,type:fact.state==='unknown'?'uncertainty':'source_fact',
-        subject,scope:fact.scope,event_at:null,title:`${fact.factor}: ${fact.state}`,explanation:fact.explanation,
-        evidence:structuredClone(fact.evidence),legal:[],legal_conclusion:false,extraction_confidence:null})),
+      summary:[{text:'Текущая оценка факторов R1–R6 по сохранённым источникам. Недостающие сведения остаются неизвестными; полнота сбора источников не установлена.',
+        finding_ids:riskResult.factors.map(factor=>`${projectId}-${version}-${factor.id}`)}],
+      findings:riskResult.factors.map(factor=>({id:`${projectId}-${version}-${factor.id}`,type:factor.state==='unknown'||!factor.evidence.length?'uncertainty':'source_fact',
+        subject,scope:context.riskFacts.find(fact=>fact.factor===factor.id)?.scope??{...context.scope,projectId:project.identityStatus==='confirmed'?projectId:null},
+        event_at:null,title:`${factor.id}: ${factor.state==='confirmed'?'подтверждено':factor.state==='not_confirmed'?'не подтверждено':'недостаточно данных'}`,
+        explanation:factor.explanation,evidence:structuredClone(factor.evidence),legal:[],legal_conclusion:false,extraction_confidence:null})),
       timeline:[],strengths:[],concerns:[],contradictions:[],changes_since_previous:[],
-      unknowns:riskResult.factors.filter(factor=>factor.state==='unknown').map(factor=>({text:`${factor.id}: ${factor.explanation}`,finding_ids:[]})),
+      unknowns:riskResult.factors.filter(factor=>factor.state==='unknown').map(factor=>({text:`${factor.id}: ${factor.explanation}`,
+        finding_ids:[`${projectId}-${version}-${factor.id}`]})),
       coverage:{checked_source_version_ids:context.sourceVersions.map(source=>source.id),earliest_event_at:null,gaps,
         extraction_complete:context.sourceVersions.length>0&&context.sourceVersions.every(source=>source.extractionStatus==='ready'),legal_corpus_complete:false},
     };
+    // A rule-derived checkpoint retains the report storage shape, without invoking narrative-generation requirements.
+    reportSchema.parse(body);
     const risk:RiskAssessment={id:randomUUID(),rulesVersion:RULES_VERSION,score:riskResult.score,zone:riskResult.zone,
       factors:riskResult.factors.map(factor=>({code:factor.id,weight:factor.weight,state:factor.state==='not_confirmed'?'refuted':factor.state,
         explanation:factor.explanation,evidenceIds:factor.evidence.map(citation=>citation.evidenceId)})),
@@ -428,8 +438,10 @@ export async function refreshProjectRisk(projectId: string): Promise<{ changed: 
     project.reportAt=now;project.updatedAt=now;project.updateStatus='ready';project.dataAvailability='partial';
     project.highlights=body.unknowns.map(statement=>statement.text).slice(0,3);
     const signal=state.signals.find(signal=>signal.projectId===projectId);
+    const selectedEvidenceIds=new Set(context.evidence.map(fragment=>fragment.id));
     const signalVersion={id:randomUUID(),version:signal?signal.versions.length+1:1,risk,reportVersionId:report.id,
-      evidence:structuredClone(context.evidence),createdAt:now};
+      evidence:structuredClone(state.materials.flatMap(material=>material.versions.flatMap(version=>version.fragments))
+        .filter(fragment=>fragment.public&&selectedEvidenceIds.has(fragment.id))),createdAt:now};
     if(signal){signal.versions.push(signalVersion);signal.currentVersionId=signalVersion.id;signal.status='new';}
     else state.signals.push({id:randomUUID(),projectId,projectName:project.name,partIds:context.scope.partIds,status:'new',
       currentVersionId:signalVersion.id,versions:[signalVersion],decisions:[],synthetic:false});

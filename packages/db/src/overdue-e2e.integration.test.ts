@@ -3,10 +3,9 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import type { MockAgent } from 'undici';
 import type { DurableJob, Material, MaterialVersion, Project, SourceVersion } from '../../domain/src/index.js';
-import type { AnalysisRunner, EvidenceCitation, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+import type { EvidenceCitation, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import { overdueDeadlineEnd } from '../../analysis-contracts/src/overdue-factors.js';
 import { mockPublicHttp } from '../../connectors/src/test-support/http.js';
-import { recordedResult } from './test-support/recovery-fixture.js';
 import { withRiskE2e } from './test-support/risk-e2e-fixture.js';
 import type { RiskE2eFixture } from './test-support/risk-e2e-fixture.js';
 
@@ -14,10 +13,6 @@ const API = 'https://api.homeportal.kz';
 const CITY = 'oskemen';
 const CITY_ID = 73;
 const ADMIN = { id: 'overdue-e2e-admin', role: 'admin' as const };
-const runner: AnalysisRunner = {
-  id: 'recorded-overdue-transport', version: '1',
-  async run(_request, prepared) { return recordedResult(prepared, 'overdue-neutral-narrative'); },
-};
 
 interface NativeCard {
   id: number;
@@ -130,7 +125,7 @@ async function discoverProject(f: RiskE2eFixture, name: string): Promise<Discove
 }
 
 async function assertPublished(f: RiskE2eFixture, projectId: string, expectedScore: number) {
-  const published = await f.publishProject(projectId, runner);
+  const published = await f.publishProject(projectId);
   const project = await f.getProject(projectId);
   assert.ok(project?.risk);
   assert.equal(project.risk.score, expectedScore);
@@ -144,9 +139,7 @@ async function assertPublished(f: RiskE2eFixture, projectId: string, expectedSco
   assert.equal(report.body.riskAssessment.factors.filter(factor => factor.code === 'R6' && factor.state === 'confirmed').length, factors.length);
   assert.equal(project.report.report?.id, report.id);
   assert.deepEqual(report.body.sourceFacts, published.body.source_facts);
-  assert.ok(published.prepared.context.riskFacts.every(fact => fact.factor !== 'R6' || fact.verifiedBy === 'deterministic'));
-  assert.ok(!published.body.findings.some(finding => /R6|просроч|останов/u.test(`${finding.title} ${finding.explanation}`)),
-    'The recorded model narrative never supplies or echoes the expected calendar risk');
+  assert.ok(published.context.riskFacts.every(fact => fact.factor !== 'R6' || fact.verifiedBy === 'deterministic'));
   return { ...published, project };
 }
 
@@ -205,7 +198,6 @@ async function assertCalendarLineage(f: RiskE2eFixture, discovered: DiscoveredPr
 }
 
 async function assertNoCalendarRisk(f: RiskE2eFixture, projectId: string): Promise<void> {
-  await f.requestRefresh(ADMIN, { subject: { type: 'project', id: projectId }, reason: 'Повторная автоматическая оценка обнаруженных исходных сведений' });
   const state = await f.readState({ subjects: [{ type: 'project', id: projectId }], expandSubjects: true });
   assert.deepEqual(state.riskFacts.filter(row => row.subject.type === 'project' && row.subject.id === projectId && row.fact.factor === 'R6'), []);
   await assertPublished(f, projectId, 0);
@@ -239,14 +231,11 @@ test('R6 name+city research discovers native calendar evidence and persists the 
       );
       assert.equal(decoyRows.rows.length, 1, 'The near-name other-city candidate was fetched, not removed by the transport fixture');
       assert.ok(!decoyRows.rows[0]!.payload.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === discovered.project.id));
-      // Ingest runs before research's first identity confirmation. The ordinary user refresh is
-      // the existing automatic bridge; no VerifiedRiskFact or source/date is supplied to it.
-      await f.requestRefresh(ADMIN, { subject: { type: 'project', id: discovered.project.id }, reason: 'Оценить автоматически найденные сведения' });
       const fact = await assertCalendarLineage(f, discovered, card, external.bodies.get(card.id)!, {
         planned: `${elapsedYear}-12-31`, deadline: `${elapsedYear}-12-31`,
       });
       const published = await assertPublished(f, discovered.project.id, 5);
-      assert.deepEqual(published.prepared.context.riskFacts.filter(item => item.factor === 'R6'), [fact]);
+      assert.deepEqual(published.context.riskFacts.filter(item => item.factor === 'R6'), [fact]);
       assert.deepEqual(published.report.body.riskAssessment!.factors.find(factor => factor.code === 'R6')!.evidenceIds, fact.evidence.map(citation => citation.evidenceId));
       const planned = published.report.body.sourceFacts!.find(sourceFact => sourceFact.key === 'planned_completion');
       assert.ok(planned);
@@ -301,7 +290,7 @@ test('R6 name+city research discovers native calendar evidence and persists the 
         planned: `${quarterYear}-Q2`, deadline: `${quarterYear}-06-30`, asOf: `${quarterYear}-07-01`, days: 1,
       });
       const published = await assertPublished(f, discovered.project.id, 5);
-      assert.deepEqual(published.prepared.context.riskFacts.filter(item => item.factor === 'R6'), [fact]);
+      assert.deepEqual(published.context.riskFacts.filter(item => item.factor === 'R6'), [fact]);
       assert.equal(published.body.observation_cutoff_at, discovered.capture.fetchedAt, 'The report retains the real immutable capture cutoff, not a global fake clock');
       await refreshDueOverdueProjects(new Date(`${quarterYear}-07-03T07:00:00Z`));
       state = await f.readState({ subjects: [{ type: 'project', id: discovered.project.id }], expandSubjects: true });
@@ -380,7 +369,6 @@ test('R6 name+city research discovers native calendar evidence and persists the 
       ];
       const external = nativeResponses(agent, name, cards, false, true);
       const discovered = await discoverProject(f, name);
-      await f.requestRefresh(ADMIN, { subject: { type: 'project', id: discovered.project.id }, reason: 'Первичная автоматическая календарная оценка' });
       await assertCalendarLineage(f, discovered, cards[0]!, external.bodies.get(cards[0]!.id)!, {
         planned: `${elapsedYear}-12-31`, deadline: `${elapsedYear}-12-31`,
       });

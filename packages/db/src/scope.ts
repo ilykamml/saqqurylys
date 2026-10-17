@@ -128,6 +128,15 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
     const rows=await client.query<{id:string}>("SELECT DISTINCT material_id AS id FROM material_links WHERE confirmed AND ((subject_type='project' AND subject_id=ANY($1::text[])) OR (subject_type='company' AND subject_id=ANY($2::text[])) OR (subject_type='company' AND (legal_entity_id=ANY($3::text[]) OR legal_entity_id IS NULL AND subject_id=ANY($4::text[]))))",[materialProjectIds,rootCompanyIds,projectLegalIds,whollyParticipatingCompanyIds]);
     for(const row of rows.rows)materialIds.add(row.id);
   }
+  if(rootProjectIds.length){
+    // Registry query receipts are scoped observations, not confirmed evidence.
+    const receipts=await client.query<{id:string}>(`SELECT DISTINCT m.id FROM material_links l
+      JOIN materials m ON m.id=l.material_id
+      WHERE m.dataset='production' AND m.source_id='homeportal-search'
+        AND l.subject_type='project' AND l.subject_id=ANY($1::text[])
+        AND jsonb_typeof(m.payload->'metadata'->'homeportalRegistryLookup')='object'`,[rootProjectIds]);
+    for(const row of receipts.rows)materialIds.add(row.id);
+  }
   const linkedProjectIds=[...new Set([...(scope.projectIds?.length?[...projectIds]:[]),...(scope.identityIds?.length?state.identityQueue.flatMap(candidate=>candidate.projectId?[candidate.projectId]:[]):[])])];
   if(linkedProjectIds.length){const linked=await client.query<{id:string}>("SELECT DISTINCT material_id AS id FROM material_links WHERE subject_type='project' AND subject_id=ANY($1::text[])",[linkedProjectIds]);for(const row of linked.rows)materialIds.add(row.id);}
   if(materialIds.size){state.materials=(await client.query<{payload:Material}>(`SELECT payload FROM materials WHERE dataset='production' AND id=ANY($1::text[]) ORDER BY id${write?' FOR UPDATE':''}`,[[...materialIds]])).rows.map(r=>r.payload);}

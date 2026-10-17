@@ -78,15 +78,17 @@ export async function snapshotHomeportalRegistryChecks(input: {
     if (!source || source.adapterId !== 'homeportal-search' || source.config.publicFacts !== true) { checks.push(unknown); continue; }
     const candidates: HomeportalRegistryCheck[] = [];
     for (const material of input.materials) {
-      if (!material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id)) continue;
+      const registryReceipt=isHomeportalRegistryMaterial(material,source);
+      // A typed lookup receipt binds the collector's query, not a source-published project identity.
+      if (!material.links.some(link => (link.confirmed||registryReceipt) && link.subject.type === 'project' && link.subject.id === project.id)) continue;
       if (pinned?.provenance && material.id !== pinned.provenance.materialId) continue;
       const version = pinned?.provenance ? material.versions.find(version => version.id === pinned.provenance!.materialVersionId)
-        : isHomeportalRegistryMaterial(material, source) ? material.versions.find(version => version.id === material.currentVersionId)
+        : registryReceipt ? material.versions.find(version => version.id === material.currentVersionId)
           : input.selected.find(selected => selected.m.id === material.id)?.v;
       if (!version) continue;
       const original = input.sourceVersions.find(original => original.id === version.sourceVersionId && original.rawHash === version.rawHash);
       if (!original || !original.storageKey || original.status !== 'available') continue;
-      if (isHomeportalRegistryMaterial(material, source)) {
+      if (registryReceipt) {
         const capture = captureSchema.parse(version.metadata?.homeportalRegistryLookup);
         const target = sourceTargetFromRecord({ externalId: original.externalId, url: original.url, data: { target: capture.input.target } });
         if (!target) throw new Error('В сохранённой проверке Homeportal отсутствует допустимая область запроса.');

@@ -2,14 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import type { MockAgent } from 'undici';
-import { ANALYSIS_VERSION, RULES_VERSION } from '../../analysis-contracts/src/types.js';
-import type { AnalysisContext, AnalysisRunner, PreparedAnalysis, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+import type { AnalysisContext, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import { mockPublicHttp } from '../../connectors/src/test-support/http.js';
 import type { HttpRequestOptions, HttpResult } from '../../connectors/src/types.js';
 import type { DurableJob, Material, MaterialVersion, Project, SourceVersion } from '../../domain/src/index.js';
-import { recordedResult, recoveryLimits } from './test-support/recovery-fixture.js';
-import { withRiskE2e } from './test-support/risk-e2e-fixture.js';
-import type { RiskE2eFixture, RiskE2ePublication } from './test-support/risk-e2e-fixture.js';
+import { recordMaterialReading, withRiskE2e } from './test-support/risk-e2e-fixture.js';
+import type { RiskE2eFixture, RiskE2eCheckpoint } from './test-support/risk-e2e-fixture.js';
 
 const capturedAt = '2026-10-16T09:00:00.000Z';
 const publisher = 'https://appeal-reporter.example.com';
@@ -303,6 +301,7 @@ async function discover(f: RiskE2eFixture, name: string, sourceId: 'google-news'
     assert.equal(jobs.rows.length, 1);
     await f.runCollectionJob(jobs.rows[0]!.payload.id);
   }
+  await f.finishCollection(accepted.id);
   const state = await f.readState({ subjects: [{ type: 'project', id: pending.projectId }], expandSubjects: true });
   const project = state.projects.find(project => project.id === pending.projectId);
   assert.ok(project);
@@ -311,63 +310,12 @@ async function discover(f: RiskE2eFixture, name: string, sourceId: 'google-news'
   assert.equal(materials.filter(material => material.sourceId === 'homeportal-search').length, 1,
     'The matching native body must confirm identity, not either listing decoy.');
   assert.ok(materials.every(material => material.versions.some(version => version.significantHash === material.metadata.identityContentHash)));
-  assert.equal(state.riskFacts.some(row => row.fact.factor === 'R4'), false, 'No verified appeal is seeded or supplied by the collector');
   return { requestId: accepted.id, project, materials, captures: state.sourceVersions };
 }
 
-function neutralRunner(before?: (prepared: PreparedAnalysis) => Promise<void>): AnalysisRunner {
-  return {
-    id: 'recorded-collective-appeal-transport', version: '1',
-    async run(_request, prepared) {
-      await before?.(prepared);
-      return recordedResult(prepared, 'neutral-collective-appeal-narrative');
-    },
-  };
-}
-
-async function nextAnalysisJob(f: RiskE2eFixture, requestId: string): Promise<DurableJob> {
-  const job = (await f.getPool().query<{ payload: DurableJob }>(`
-    SELECT j.payload FROM jobs j WHERE j.dataset='production' AND j.kind='analysis' AND j.status='queued'
-      AND j.payload->'payload'->>'researchRequestId'=$1 AND NOT j.cancel_requested
-      AND NOT EXISTS (SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id
-        WHERE dependency.status IS DISTINCT FROM 'completed')
-    ORDER BY (j.subject_type='material') DESC,j.created_at,j.id LIMIT 1`, [requestId])).rows[0]?.payload;
-  assert.ok(job?.subject, 'The real coordinator supplies dependency-ready analysis, not a test-created job');
-  return job;
-}
-
-async function materialPrerequisites(f: RiskE2eFixture, discovered: DiscoveredResearch, runner: AnalysisRunner): Promise<DurableJob> {
-  while (true) {
-    await f.reconcileResearchRequest(discovered.requestId);
-    const job = await nextAnalysisJob(f, discovered.requestId);
-    assert.ok(job.subject);
-    if (job.subject.type === 'project') {
-      assert.equal(job.subject.id, discovered.project.id);
-      return job;
-    }
-    assert.equal(job.subject.type, 'material');
-    await f.publish(job.subject, runner, job.inputVersionIds, job.id);
-  }
-}
-
-async function publishResearch(f: RiskE2eFixture, discovered: DiscoveredResearch, runner: AnalysisRunner, score: number): Promise<RiskE2ePublication> {
-  let job = await materialPrerequisites(f, discovered, runner);
-  let published: RiskE2ePublication | undefined;
-  while (true) {
-    assert.ok(job.subject);
-    const result = await f.publish(job.subject, runner, job.inputVersionIds, job.id);
-    if (job.subject.type === 'project') published = result;
-    await f.reconcileResearchRequest(discovered.requestId);
-    const snapshot = await f.research.loadResearchSnapshot(discovered.requestId);
-    assert.ok(snapshot);
-    if (snapshot.progress.finishedAt) {
-      assert.ok(published);
-      assert.equal(snapshot.progress.reportId, published.report.id);
-      break;
-    }
-    job = await nextAnalysisJob(f, discovered.requestId);
-  }
-  assert.ok(published);
+async function publishResearch(f: RiskE2eFixture, discovered: DiscoveredResearch, score: number): Promise<RiskE2eCheckpoint> {
+  await f.finishCollection(discovered.requestId);
+  const published = await f.publishProject(discovered.project.id);
   const readback = await f.getProject(discovered.project.id);
   const report = await f.getReport(published.report.id);
   assert.ok(readback?.risk && report?.body.riskAssessment);
@@ -377,22 +325,19 @@ async function publishResearch(f: RiskE2eFixture, discovered: DiscoveredResearch
   assert.equal(readback.report.report?.id, report.id);
   assert.deepEqual(readback.risk.factors, report.body.riskAssessment.factors);
   assert.equal(report.authoredFixture, false);
-  assert.ok(!published.body.findings.some(finding => /R[1-6]|риск|коллективн/u.test(`${finding.title} ${finding.explanation}`)),
-    'The model transport describes only a saved source fragment; it does not supply the expected risk code or conclusion');
   const detail = await f.readResearchRequest(discovered.requestId);
-  assert.ok(detail?.reportUrl?.includes(report.id), 'The ordinary research service points at the actually published aggregate');
-  const atomic = (await f.getPool().query<{ status: string; job_status: string; score: number; report_id: string; signal_report_id: string }>(
-    `SELECT a.status,j.status AS job_status,k.score,p.report_id,v.report_version_id AS signal_report_id
-     FROM analysis_runs a JOIN jobs j ON j.id=a.job_id JOIN report_versions r ON r.id=a.report_id
-     JOIN risk_assessments k ON k.report_id=r.id JOIN published_reports p ON p.report_id=r.id
-     JOIN signal_versions v ON v.report_version_id=r.id WHERE a.id=$1`, [published.runId],
+  assert.ok(detail?.finishedAt, 'Collection completes independently of material report publication');
+  const atomic = (await f.getPool().query<{ score: number; report_id: string; signal_report_id: string }>(
+    `SELECT k.score,r.id AS report_id,v.report_version_id AS signal_report_id
+     FROM report_versions r JOIN risk_assessments k ON k.report_id=r.id
+     JOIN signal_versions v ON v.report_version_id=r.id WHERE r.id=$1`, [report.id],
   )).rows;
-  assert.equal(atomic.length, 1);
-  assert.deepEqual(atomic[0], { status: 'published', job_status: 'completed', score, report_id: report.id, signal_report_id: report.id });
+  assert.deepEqual(atomic, [{ score, report_id: report.id, signal_report_id: report.id }]);
   return published;
 }
 
-function assertSavedAppeal(fact: VerifiedRiskFact, prepared: PreparedAnalysis, material: Material, original: MaterialVersion, quote: string) {
+
+function assertSavedAppeal(fact: VerifiedRiskFact, context: AnalysisContext, material: Material, original: MaterialVersion, quote: string) {
   assert.equal(fact.factor, 'R4');
   assert.equal(fact.verifiedBy, 'deterministic');
   assert.equal(fact.criterion, 'verified_collective_appeal');
@@ -407,7 +352,7 @@ function assertSavedAppeal(fact: VerifiedRiskFact, prepared: PreparedAnalysis, m
     assert.equal(fragment.sourceVersionId, original.sourceVersionId);
     assert.equal(fragment.extractionVersion, version.extractionVersion);
     assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
-    assert.ok(prepared.context.evidence.some(selected => selected.id === fragment.id));
+    assert.ok(context.evidence.some(selected => selected.id === fragment.id));
   }
   assert.match(quote, /(?:коллективн|совместн)/u);
   assert.match(quote, /(?:денег|денежных средств|денежные средства)/u);
@@ -415,6 +360,8 @@ function assertSavedAppeal(fact: VerifiedRiskFact, prepared: PreparedAnalysis, m
 
 test('R4 discovered collective fundraising appeals cross the real public quotation and atomic report path', { skip: !integration, timeout: 600_000 }, async t => {
   await withRiskE2e('appeal', ['homeportal-search', 'google-news', 'gov-publications'], async f => {
+    await recordMaterialReading(t, ['Совместный Исток', 'Официальный Голос', 'Архивный Берег', 'Закрытая Публикация', 'Сетевая Граница',
+      ...negativeCases.map(scenario => scenario.articleName ?? scenario.name)].map(name => ({ kind: 'project', name })));
     await t.test('an own-correspondent original admits an exact late appeal before scoring, without inventing signatories', async sub => {
       const name = 'Совместный Исток';
       const quote = `Дольщики ЖК «${name}» направили коллективное обращение о возврате денежных средств покупателей за квартиры.`;
@@ -439,25 +386,7 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
       assert.ok(reading?.quotationPolicy);
       assert.ok(reading.text.includes(quote));
       assert.equal(reading.quotationPolicy.maxCharacters, 600);
-      assert.equal(r4(before), undefined, 'A privately readable appeal is not yet verified public risk evidence');
-      assert.ok(!before.evidence.some(fragment => fragment.text.includes(quote)));
-      assert.ok(before.riskQuotationSelections?.some(selection => selection.quote === quote));
-      let admittedBeforeModel = false;
-      const runner = neutralRunner(async prepared => {
-        if (admittedBeforeModel || !prepared.context.materials.some(selected => selected.id === material.id)) return;
-        const fact = r4(prepared.context);
-        assert.ok(fact, 'The pipeline must first admit a real public quote, then prepare narrative/scoring');
-        const saved = await f.readState({ materialIds: [material.id] });
-        const savedMaterial = saved.materials.find(saved => saved.id === material.id);
-        assert.ok(savedMaterial?.versions.some(version => version.fragments.some(fragment => fragment.origin === 'article_quotation' && fragment.public && fragment.text === quote)));
-        const project = await f.getProject(discovered.project.id);
-        assert.ok(project);
-        assert.equal(project.score, null, 'Quotation admission precedes any atomic project risk publication');
-        assert.equal(project.report.report, null);
-        admittedBeforeModel = true;
-      });
-      const published = await publishResearch(f, discovered, runner, 15);
-      assert.ok(admittedBeforeModel);
+      const published = await publishResearch(f, discovered, 15);
       const state = await f.readState({ materialIds: [material.id] });
       const saved = state.materials.find(saved => saved.id === material.id);
       assert.ok(saved);
@@ -477,9 +406,9 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
       assert.equal(binding.sourceVersionId, original.sourceVersionId);
       assert.equal(binding.contentHash, reading.contentHash);
       assert.equal(binding.extractionVersion, reading.extractionVersion);
-      const fact = r4(published.prepared.context);
+      const fact = r4(published.context);
       assert.ok(fact);
-      assertSavedAppeal(fact, published.prepared, saved, original, quote);
+      assertSavedAppeal(fact, published.context, saved, original, quote);
       assert.equal(fact.details?.originKind, 'firsthand_publication');
       assert.equal(fact.details?.minimumParticipantCount, 2);
       assert.equal(fact.details?.participantCountBasis, 'explicit_collective_appeal');
@@ -523,10 +452,10 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
       assert.ok(Buffer.from(raw).toString('utf8').includes(quote));
       assert.equal(createHash('sha256').update(raw).digest('hex'), original.rawHash);
       const captureRow = (await f.getPool().query('SELECT * FROM source_versions WHERE id=$1', [capture.id])).rows;
-      const published = await publishResearch(f, discovered, neutralRunner(), 15);
-      const fact = r4(published.prepared.context);
+      const published = await publishResearch(f, discovered, 15);
+      const fact = r4(published.context);
       assert.ok(fact);
-      assertSavedAppeal(fact, published.prepared, material, original, quote);
+      assertSavedAppeal(fact, published.context, material, original, quote);
       assert.equal(fact.details?.originKind, 'authority_record');
       assert.equal(fact.details?.participantCount, 14);
       assert.equal(fact.details?.participantCountBasis, 'explicit_appeal_signatories');
@@ -557,12 +486,12 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
       assert.ok(nativeCapture?.storageKey);
       assert.equal(Buffer.from(await f.storage.get(nativeCapture.storageKey)).toString('utf8'),
         native.originals.get(`https://api.homeportal.kz/api/v1/objects-detail/${nativeCapture.externalId}`));
-      const published = await publishResearch(f, discovered, neutralRunner(), 15);
+      const published = await publishResearch(f, discovered, 15);
       const project = await f.getProject(discovered.project.id);
       assert.ok(project);
       assert.equal(project?.stage, 'commissioned');
       assert.equal(project.risk?.factors.find(factor => factor.code === 'R4')?.state, 'confirmed');
-      assert.ok(r4(published.prepared.context)?.evidence.some(citation => citation.quote === quote));
+      assert.ok(r4(published.context)?.evidence.some(citation => citation.quote === quote));
       assert.equal(published.report.body.projectSnapshot?.stage, 'commissioned');
     });
 
@@ -596,8 +525,8 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
         assert.equal(reading, undefined);
         assert.ok(!context.sourceVersions.some(version => version.materialId === material.id));
       }
-      const published = await publishResearch(f, discovered, neutralRunner(), 0);
-      assert.equal(r4(published.prepared.context), undefined);
+      const published = await publishResearch(f, discovered, 0);
+      assert.equal(r4(published.context), undefined);
       const project = await f.getProject(discovered.project.id);
       assert.notEqual(project?.risk?.factors.find(factor => factor.code === 'R4')?.state, 'confirmed');
       if (material) {
@@ -623,9 +552,9 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
       } });
       const discovered = await discover(f, name, 'google-news');
       assert.ok(deniedFetch, 'The publisher denial, not just an empty listing, is actually exercised');
-      const published = await publishResearch(f, discovered, neutralRunner(), 0);
-      assert.equal(r4(published.prepared.context), undefined);
-      assert.ok(!published.prepared.context.readingContexts.some(reading => reading.sourceUrl === page.url));
+      const published = await publishResearch(f, discovered, 0);
+      assert.equal(r4(published.context), undefined);
+      assert.ok(!published.context.readingContexts.some(reading => reading.sourceUrl === page.url));
     });
 
     await t.test('private DNS is still refused by the real SafeHttp client before publisher capture', async sub => {
@@ -637,47 +566,12 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
       const { agent, lookups } = mockPublicHttp(sub, { 'private-relay.example.com': '10.0.0.7' });
       wireTransport(agent, native, transport);
       const discovered = await discover(f, name, 'google-news');
-      const published = await publishResearch(f, discovered, neutralRunner(), 0);
-      assert.equal(r4(published.prepared.context), undefined);
+      const published = await publishResearch(f, discovered, 0);
+      assert.equal(r4(published.context), undefined);
       assert.ok(lookups.includes('private-relay.example.com'));
       assert.ok(!transport.requests.some(request => request.url === page.url), 'No HTTP dispatch occurs after unsafe DNS resolution');
     });
 
-    await t.test('a model transport failure after lawful admission publishes no partial project score, report or signal', async sub => {
-      const name = 'Атомарная Граница';
-      const quote = `Дольщики ЖК «${name}» направили коллективное обращение о возврате денег за квартиры.`;
-      const page = article(name, 'atomic-failure', quote);
-      const native = nativeTransport(name);
-      const transport = newsTransport(name, page, 2);
-      const { agent } = mockPublicHttp(sub);
-      wireTransport(agent, native, transport);
-      const discovered = await discover(f, name, 'google-news');
-      const aggregate = await materialPrerequisites(f, discovered, neutralRunner());
-      const before = await f.getProject(discovered.project.id);
-      assert.equal(before?.score, null);
-      const failing: AnalysisRunner = {
-        id: 'recorded-interrupted-model-transport', version: '1',
-        async run(_request, prepared) {
-          assert.ok(r4(prepared.context)?.evidence.some(citation => citation.quote === quote));
-          return { status: 'failed', code: 'synthetic_model_transport_failure', message: 'Recorded external model transport interruption' };
-        },
-      };
-      const result = await f.processAnalysisJob({ jobId: aggregate.id, subject: { type: 'project', id: discovered.project.id },
-        sourceVersionIds: aggregate.inputVersionIds, rulesVersion: RULES_VERSION, analysisVersion: ANALYSIS_VERSION },
-      { repository: f.analysisRepository, runner: failing, model: 'gpt-6-luna', limits: recoveryLimits });
-      assert.equal(result.status, 'failed');
-      const project = await f.getProject(discovered.project.id);
-      assert.equal(project?.risk, null);
-      assert.equal(project?.score, null);
-      assert.equal(project?.report.report, null);
-      const counts = (await f.getPool().query<{ reports: string; risks: string; publications: string; signals: string }>(
-        `SELECT (SELECT count(*) FROM report_versions WHERE subject_type='project' AND subject_id=$1) AS reports,
-          (SELECT count(*) FROM risk_assessments WHERE project_id=$1) AS risks,
-          (SELECT count(*) FROM published_reports WHERE subject_type='project' AND subject_id=$1) AS publications,
-          (SELECT count(*) FROM signals WHERE project_id=$1) AS signals`, [discovered.project.id],
-      )).rows[0];
-      assert.deepEqual(counts, { reports: '0', risks: '0', publications: '0', signals: '0' });
-    });
     await t.test('native city disambiguation never confirms unresolved same-name catalogue candidates', { timeout: 120_000 }, async t => {
       await f.mutateState(state => {
         for (const source of state.sources) source.discoveryEnabled = source.id === 'homeportal-search';
@@ -704,7 +598,7 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
         assert.equal(project.address, '');
         assert.deepEqual(project.sourceUrls, []);
         assert.deepEqual(project.materialIds, []);
-        assert.equal(project.risk, null);
+        assert.notEqual(project.risk?.factors.find(factor => factor.code === 'R4')?.state, 'confirmed');
         const candidates = (await f.getPool().query<{ payload: Material }>(
           "SELECT payload FROM materials WHERE source_id='homeportal-search' AND payload->'metadata'->>'researchRequestId'=$1", [accepted.id],
         )).rows.map(row => row.payload);

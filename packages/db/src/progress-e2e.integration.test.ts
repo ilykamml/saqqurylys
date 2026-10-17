@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import type { AnalysisReport, AnalysisRunner, RiskAssessment } from '../../analysis-contracts/src/types.js';
+import type { AnalysisReport } from '../../analysis-contracts/src/types.js';
 import type { ProgressMeasurementCandidate } from '../../connectors/src/progress-facts.js';
 import type { HttpRequestOptions, HttpResult } from '../../connectors/src/types.js';
 import type { DurableJob, Material, MaterialVersion, Project, ReportVersion } from '../../domain/src/index.js';
-import type { StoredAnalysisRun } from './state.js';
-import { recordedResult } from './test-support/recovery-fixture.js';
-import { withRiskE2e, type RiskE2ePublication } from './test-support/risk-e2e-fixture.js';
+import { recordMaterialReading, withRiskE2e } from './test-support/risk-e2e-fixture.js';
 
 const fetchedAt = '2026-10-15T12:00:00.000Z';
 const address = 'ул. Синтетическая, 17';
@@ -57,7 +55,6 @@ test('name and city discover synthetic original progress documents and publish c
     // Explicit DOM anchors and literal measurements need no optional page-review model. No local key file or paid service is contacted.
     process.env.ANALYSIS_API_KEY = '';
     process.env.ANALYSIS_API_KEY_FILE = 'synthetic-progress-no-client-key';
-    process.env.SAQ_ROOT_DIR = process.env.STORAGE_DIR;
     process.env.ANALYSIS_SERVICE_TOKEN = '';
     const scenarios: Scenario[] = [
       { id: 'two-qualified-sources', form: 'two_sources', positive: true },
@@ -67,15 +64,8 @@ test('name and city discover synthetic original progress documents and publish c
       { id: 'budget-not-physical', form: 'two_sources', claim: 'budget', positive: false },
       { id: 'plan-not-achieved', form: 'two_sources', claim: 'plan', positive: false },
     ];
-    let invocations = 0;
-    const runner: AnalysisRunner = { id: 'recorded-synthetic-progress', version: 'recorded-synthetic-progress-1', async run(_request, prepared, options) {
-      invocations++;
-      const fragment = prepared.context.evidence[0]!;
-      // Bound only the recorded transport's exact quotation. The real prepared context/factors and pipeline allowlist stay untouched.
-      const response = recordedResult({ ...prepared, context: { ...prepared.context, evidence: [{ ...fragment, text: fragment.text.slice(0, 64) }] } }, `synthetic-progress-${invocations}`);
-      await options.onSession?.(response.sessionId);
-      return response;
-    } };
+    await recordMaterialReading(t, scenarios.map(scenario => ({ kind: 'project', name: `Синтетический прогресс ${scenario.id}` })),
+      Object.fromEntries(scenarios.map(scenario => [`https://synthetic-developer.example.org/${scenario.id}/project`, 'developer'])));
     for (const [index, scenario] of scenarios.entries()) await t.test(`synthetic ${scenario.positive ? 'positive' : 'negative'}: ${scenario.id}`, async () => {
       const name = `Синтетический прогресс ${scenario.id}`;
       const website = documents(scenario, name);
@@ -144,6 +134,7 @@ test('name and city discover synthetic original progress documents and publish c
           }
           assert.ok(completed, `Real ${sourceId} discovery did not finish its bounded synthetic cursor`);
         }
+        await f.finishCollection(accepted.id);
         const research = (await f.readResearchRequest(accepted.id))!;
         const project = (await f.getPool().query<{ payload: Project }>('SELECT payload FROM projects WHERE id=$1', [research.projectId])).rows[0]!.payload;
         assert.equal(project.identityStatus, 'confirmed');
@@ -158,39 +149,12 @@ test('name and city discover synthetic original progress documents and publish c
         assert.ok(website.decoys.every(url => requests.some(request => request.url === url)));
         assert.equal(requests.some(request => request.url.includes('/objects-detail/989999')), false);
 
-        const beforePublication = invocations;
-        const publications: RiskE2ePublication[] = [];
-        let finalReportId: string | undefined;
-        // Material publication can enqueue dependent project analyses before the final aggregate.
-        // Drain real dependency-ready research jobs, not an invented one-material/one-project schedule.
-        for (let pass = 0; pass < 32; pass++) {
-          await f.reconcileResearchRequest(accepted.id);
-          const root = (await f.getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [accepted.id])).rows[0]!.payload;
-          const progress = f.research.researchProgress(root);
-          if (progress.finishedAt) { finalReportId = progress.reportId; break; }
-          const queued = (await f.getPool().query<{ payload: DurableJob }>(
-            "SELECT payload FROM jobs WHERE kind='analysis' AND status='queued' AND payload->'payload'->>'researchRequestId'=$1 ORDER BY CASE WHEN subject_type='material' THEN 0 ELSE 1 END,created_at,id", [accepted.id],
-          )).rows.map(row => row.payload).filter(job => !job.cancelRequested && !job.payload.supersededByJobId);
-          const dependencies = (await f.getPool().query<{ id: string; status: string }>(
-            'SELECT id,status FROM jobs WHERE id=ANY($1::text[])', [queued.flatMap(job => job.dependencies)],
-          )).rows;
-          const completed = new Set(dependencies.filter(job => job.status === 'completed').map(job => job.id));
-          const next = queued.find(job => job.dependencies.every(id => completed.has(id)));
-          assert.ok(next?.subject, 'Research must have a real dependency-ready analysis until its report is finished');
-          publications.push(await f.publish(next.subject, runner, next.inputVersionIds, next.id));
-        }
-        assert.ok(finalReportId, 'The ordinary research coordinator must finish with its published aggregate');
-        const publication = publications.find(publication => publication.report.id === finalReportId);
-        assert.ok(publication);
-        const { report, body, runId, prepared } = publication;
+        const publication = await f.publishProject(project.id);
+        const { report, body, context } = publication;
         const finishedResearch = (await f.readResearchRequest(accepted.id))!;
         assert.ok(['completed', 'partial'].includes(finishedResearch.status));
         assert.ok(finishedResearch.finishedAt);
-        assert.equal(finishedResearch.reportUrl, `/reports/${encodeURIComponent(report.id)}`);
         assert.equal(finishedResearch.projectUrl, `/projects/${encodeURIComponent(project.id)}`);
-        const context = prepared.context;
-        assert.ok(invocations - beforePublication >= context.materials.length + 1);
-        assert.equal(context.materialReports.length, context.materials.length);
         assert.deepEqual([...context.scope.companyBins].sort(), [...participantBins].sort());
         assert.deepEqual(context.scope.partIds, []);
         assert.ok(context.sourceVersions.every(source => source.identityStatus === 'verified'));
@@ -223,8 +187,18 @@ test('name and city discover synthetic original progress documents and publish c
           assert.equal(reading.materialVersionId, version.id);
           assert.equal(reading.sourceVersionId, version.sourceVersionId);
           assert.ok(website.pages.get(url)!.statements.every(statement => reading.text.includes(statement)));
+          const { capture } = await f.readArchivedMaterialReview(version.metadata!.pageReview);
+          assert.equal(capture.origin.rawHash, version.rawHash);
+          assert.equal(capture.origin.sourceUrl, url);
           for (const measurement of measurements) for (const proofs of Object.values(measurement.provenance)) {
-            assert.deepEqual(proofs, [{ sourceUrl: url, page: 1, locator: 'html:id:measurement', quote: website.pages.get(url)!.statements[0] }]);
+            assert.equal(proofs.length, 1);
+            const proof = proofs[0]!;
+            assert.equal(proof.sourceUrl, url);
+            assert.equal(proof.page, 1);
+            assert.equal(proof.quote, website.pages.get(url)!.statements[0]);
+            assert.ok(capture.blocks.some(block => (block.locator === proof.locator || block.locator.endsWith(`/${proof.locator}`))
+              && (block.page ?? 1) === proof.page && capture.text.slice(block.start, block.end) === proof.quote),
+            'Measurement provenance must resolve the exact stored source capture block, regardless of extractor locator format');
           }
           progressCaptures.push({ material, version, measurements });
         }
@@ -243,21 +217,14 @@ test('name and city discover synthetic original progress documents and publish c
         if (scenario.observedPart) assert.deepEqual(actualMeasurements.map(measurement => measurement.partLabel), ['блок А', 'блок Б']);
 
         const stored = (await f.getPool().query<{ payload: ReportVersion; analysis_body: AnalysisReport }>('SELECT payload,analysis_body FROM report_versions WHERE id=$1', [report.id])).rows[0]!;
-        const run = (await f.getPool().query<{ payload: StoredAnalysisRun }>('SELECT payload FROM analysis_runs WHERE id=$1', [runId])).rows[0]!.payload;
-        assert.equal(run.status, 'published');
-        assert.equal(run.reportId, report.id);
-        assert.deepEqual(run.stages.prepared, prepared);
-        const validated = run.stages.validated as { body: AnalysisReport; risk: RiskAssessment };
-        assert.deepEqual(validated.body, stored.analysis_body);
         assert.deepEqual(body, stored.analysis_body);
         assert.deepEqual(await f.getReport(report.id), stored.payload);
-        assert.deepEqual(report.inputVersionIds, selectedIds);
-        assert.deepEqual(body.source_versions, selectedIds);
+        assert.deepEqual(new Set(report.inputVersionIds), new Set(selectedIds));
+        assert.deepEqual(new Set(body.source_versions), new Set(selectedIds));
         assert.deepEqual(report.body.sourceFacts, context.sourceFacts);
         assert.deepEqual(body.source_facts, context.sourceFacts);
         const risk = report.body.riskAssessment!;
         const publicFactor = risk.factors.find(factor => factor.code === 'R5')!;
-        const scoredFactor = validated.risk.factors.find(factor => factor.id === 'R5')!;
         const derived = context.riskFacts.filter(fact => fact.factor === 'R5');
         assert.equal(derived.length, scenario.positive ? 1 : 0, scenario.id);
         assert.equal(risk.score, scenario.positive ? 10 : 0, scenario.id);
@@ -326,20 +293,16 @@ test('name and city discover synthetic original progress documents and publish c
           }));
           assert.deepEqual([...new Set(fact.evidence.map(citation => citation.sourceVersionId))].sort(), measurementSourceIds);
           assert.deepEqual(fact.details!.progressMeasurements, expectedLineage);
-          assert.deepEqual(scoredFactor.evidence, fact.evidence);
-          assert.equal(scoredFactor.weight, 10);
           assert.equal(publicFactor.weight, 10);
           assert.equal(publicFactor.state, 'confirmed');
           assert.deepEqual(publicFactor.evidenceIds, fact.evidence.map(citation => citation.evidenceId));
           assert.equal(publicFactor.explanation, fact.explanation);
-          assert.equal(scoredFactor.explanation, fact.explanation);
           assert.ok(publicFactor.explanation.includes('80%') && publicFactor.explanation.includes('40%'));
           assert.equal(new Set(expectedLineage.map(measurement => measurement.sourceVersionId)).size, scenario.form === 'inspection' ? 1 : 2);
         } else {
           assert.equal(publicFactor.state, 'unknown', scenario.id);
           assert.deepEqual(publicFactor.evidenceIds, []);
-          assert.deepEqual(scoredFactor.evidence, []);
-          assert.ok(validated.risk.unknownFactors.includes('R5'));
+          assert.equal(risk.unknownCount, 6);
         }
       } finally {
         transport.mock.restore();

@@ -116,6 +116,17 @@ async function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T
   finally { signal.removeEventListener("abort", abort); }
 }
 
+/** Admit every resolved address before a transport pins its connection to one. */
+export async function resolvePublicAddresses(host: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const addresses = isIP(host) ? [{ address: host, family: isIP(host) }] : await abortable(lookup(host, { all: true, verbatim: true }), signal);
+  signal.throwIfAborted();
+  if (!addresses.length || addresses.some((item) => !isPublicAddress(item.address))) {
+    throw new SourceHttpError("unsafe_dns", "Source DNS resolves to a non-public address");
+  }
+  return addresses;
+}
+
 export class SafeHttpClient implements HttpClient {
   private readonly hosts = new Map<string, HostQueue>();
 
@@ -198,11 +209,7 @@ export class SafeHttpClient implements HttpClient {
         const release = await this.acquire(host, limits.minIntervalMs, signal);
         let agent: Agent | undefined;
         try {
-          const addresses = isIP(host) ? [{ address: host, family: isIP(host) }] : await abortable(lookup(host, { all: true, verbatim: true }), signal);
-          signal.throwIfAborted();
-          if (!addresses.length || addresses.some((item) => !isPublicAddress(item.address))) {
-            throw new SourceHttpError("unsafe_dns", "Source DNS resolves to a non-public address");
-          }
+          const addresses = await resolvePublicAddresses(host, signal);
           const pinned = addresses[0]!;
           const sourceTls = !options.browser && redirects === 0 ? kazreestrTlsOptions(url, method) : undefined;
           agent = new Agent({ maxHeaderSize: 32 * 1024, connect: { ...sourceTls, timeout: Math.min(limits.timeoutMs, 15_000), lookup: (_name, lookupOptions, callback) => {

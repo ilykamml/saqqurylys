@@ -8,12 +8,59 @@ its model projection; collected_at is not source content. Native cursor, session
 and collation identifiers are passed through between bounded page invocations.
 """
 import base64
+import ipaddress
 import json
+import os
 import sys
 from importlib.metadata import version
+from urllib.parse import urlsplit
+
+from curl_cffi.const import CurlOpt
+from curl_cffi.requests import Session
+import meta_ads_collector.client as sdk_client
 
 from meta_ads_collector.client import MetaAdsClient
 from meta_ads_collector.models import Ad
+
+upstream_failure = None
+
+
+class PinnedSession(Session):
+    """Keep the SDK transport, pinned to the host admitted by Node SafeHTTP."""
+
+    def __init__(self, *args, **kwargs):
+        if any(os.environ.get(key) for key in (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+        )):
+            raise RuntimeError("Configured proxy routing cannot preserve Meta upstream DNS pinning")
+        address = ipaddress.ip_address(request["publicAddress"])
+        if not address.is_global:
+            raise RuntimeError("Meta upstream address is not public")
+        pinned = f"[{address}]" if address.version == 6 else str(address)
+        kwargs["trust_env"] = False
+        kwargs["curl_options"] = {CurlOpt.RESOLVE: [f"www.facebook.com:443:{pinned}"], CurlOpt.PROXY: ""}
+        super().__init__(*args, **kwargs)
+
+    def request(self, method, url, **kwargs):
+        global upstream_failure
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.hostname != "www.facebook.com"
+                or parsed.port not in {None, 443} or parsed.username or parsed.password):
+            raise RuntimeError("Unexpected Meta collector host")
+        if self.proxies or kwargs.get("proxy") or kwargs.get("proxies"):
+            raise RuntimeError("Configured proxy routing cannot preserve Meta upstream DNS pinning")
+        kwargs["allow_redirects"] = False
+        kwargs["max_redirects"] = 0
+        response = super().request(method, url, **kwargs)
+        if response.status_code != 200:
+            upstream_failure = {"httpStatus": response.status_code,
+                                "message": f"Meta collector HTTP {response.status_code}; redirects/authentication are not followed"}
+            raise RuntimeError(upstream_failure["message"])
+        return response
+
+
+# The SDK recreates this session on refresh, so every session retains the pin.
+sdk_client.CffiSession = PinnedSession
 
 
 class CapturingClient(MetaAdsClient):
@@ -24,8 +71,9 @@ class CapturingClient(MetaAdsClient):
 
 
 request = json.load(sys.stdin)
-client = CapturingClient(timeout=20, max_retries=1)
+client = None
 try:
+    client = CapturingClient(timeout=20, max_retries=1)
     result, cursor = client.search_ads(
         query=request["query"], country="KZ", first=request["limit"],
         page_ids=request.get("pageIds"), cursor=request.get("after"),
@@ -51,5 +99,8 @@ try:
         ads.append(ad)
     json.dump({"version": version("meta-ads-collector"), "raw": base64.b64encode(client.captured).decode(),
                "ads": ads, "after": cursor}, sys.stdout, ensure_ascii=False)
+except Exception as error:
+    json.dump({"error": upstream_failure or {"message": str(error)[:4096]}}, sys.stdout, ensure_ascii=False)
 finally:
-    client.close()
+    if client is not None:
+        client.close()

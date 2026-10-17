@@ -1,29 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import type { AnalysisRunner, EvidenceCitation } from '../../analysis-contracts/src/types.js';
+import type { EvidenceCitation } from '../../analysis-contracts/src/types.js';
 import type { SourceVersion } from '../../domain/src/index.js';
 import { mockPublicHttp } from '../../connectors/src/test-support/http.js';
-import { withRiskE2e, type RiskE2eFixture, type RiskE2ePublication } from './test-support/risk-e2e-fixture.js';
+import { recordMetaCollection, withRiskE2e, type RiskE2eFixture, type RiskE2eCheckpoint } from './test-support/risk-e2e-fixture.js';
 
-const runner: AnalysisRunner = {
-  id: 'synthetic-source-transport', version: 'payment-source-transport-1',
-  async run(_request, prepared) {
-    const fragment = prepared.context.evidence[0];
-    const quote = fragment?.text.slice(0, 240);
-    const findings = fragment && quote ? [{ id: 'observed-source', type: 'source_fact' as const,
-      subject: prepared.context.subject, scope: prepared.context.scope, event_at: null,
-      title: 'Получен материал источника', explanation: 'Содержание проверяется по сохранённому фрагменту.',
-      evidence: [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: 0, end: quote.length }],
-      legal: [], legal_conclusion: false, extraction_confidence: 'high' as const }] : [];
-    return { status: 'succeeded', model: 'gpt-6-luna', sessionId: 'synthetic-payment',
-      usage: { inputTokens: 1, outputTokens: 1, costUsd: 0, durationMs: 1, toolCalls: 0 },
-      narrative: { summary: findings.length ? [{ text: 'Сохранён материал внешнего источника.', finding_ids: ['observed-source'] }] : [],
-        findings, timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
-        coverage: { checked_source_version_ids: prepared.context.sourceVersions.map(source => source.id), earliest_event_at: null,
-          gaps: [], extraction_complete: true, legal_corpus_complete: false } } };
-  },
-};
 
 type PaymentCase = { label: string; name: string; id: number; offer: string; payment: boolean; identity?: 'other_project' | 'other_city' | 'advertiser_only' };
 const cases: PaymentCase[] = [
@@ -67,8 +49,8 @@ async function discoverProject(f: RiskE2eFixture, entry: PaymentCase): Promise<s
   return project.id;
 }
 
-async function assertCitationLineage(f: RiskE2eFixture, publication: RiskE2ePublication, citation: EvidenceCitation): Promise<void> {
-  const context = publication.prepared.context;
+async function assertCitationLineage(f: RiskE2eFixture, publication: RiskE2eCheckpoint, citation: EvidenceCitation): Promise<void> {
+  const context = publication.context;
   const fragment = context.evidence.find(fragment => fragment.id === citation.evidenceId);
   assert.ok(fragment);
   assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
@@ -129,19 +111,18 @@ test('R2: name/city advertising discovery, literal nonzero payments and rejected
       stateText: 'Статус не указан', photos: [], layouts: [],
     } })}</script></body></html>`, { headers: { 'content-type': 'text/html' } }).persist();
   }
-  agent.get('https://www.facebook.com').intercept({ path: /^\/ads\/library\/\?/ }).reply(200, options => {
-    const query = new URL(String(options.path), 'https://www.facebook.com').searchParams.get('q');
-    advertisingQueries.push(query ?? '');
-    const entry = cases.find(entry => entry.name.replace(/^ЖК\s+/u, '') === query);
-    assert.ok(entry, `The advertising adapter must search the stored project name, got ${query}`);
+  recordMetaCollection(t, request => {
+    advertisingQueries.push(request.query);
+    const entry = cases.find(entry => entry.name.replace(/^ЖК\s+/u, '') === request.query);
+    assert.ok(entry, `The advertising adapter must search the stored project name, got ${request.query}`);
     const project = entry.identity === 'other_project' ? 'ЖК Совсем Другой' : entry.name;
     const city = entry.identity === 'other_city' ? 'Алматы' : 'Оскемене';
     const advertiser = entry.identity === 'advertiser_only' ? `ТОО «${entry.name.replace(/^ЖК\s+/u, '')}»` : 'ТОО «Каталог Жилья»';
     const creative = entry.identity === 'advertiser_only' ? `Магазин бытовой техники в Оскемене. ${entry.offer}` : `${project} в ${city}. ${entry.offer}`;
-    const selected = `<article><div>ID Библиотеки: <span>${entry.id + 1_000_000}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/119900">${advertiser}</a><p>Sponsored</p><p>${creative}</p></article>`;
-    const decoy = `<article><div>ID Библиотеки: <span>${entry.id + 2_000_000}</span></div><p>Показ начат 16 сен 2026 г.</p><a href="/119901">ТОО «Чужой Рекламодатель»</a><p>Sponsored</p><p>ЖК Дальний Берег в Алматы. Внесите 500 000 тенге за бронь.</p></article>`;
-    return `<!doctype html><html><body><button>Kazakhstan</button>${entry.id % 2 ? decoy + selected : selected + decoy}</body></html>`;
-  }, { headers: { 'content-type': 'text/html; charset=utf-8' } }).persist();
+    const selected = { id: entry.id + 1_000_000, pageId: '119900', pageName: advertiser, text: creative };
+    const decoy = { id: entry.id + 2_000_000, pageId: '119901', pageName: 'ТОО «Чужой Рекламодатель»', text: 'ЖК Дальний Берег в Алматы. Внесите 500 000 тенге за бронь.' };
+    return { ads: entry.id % 2 ? [decoy, selected] : [selected, decoy] };
+  });
 
   await withRiskE2e('payment', ['krisha-projects', 'meta-ads'], async f => {
     await f.mutateState(state => {
@@ -150,40 +131,42 @@ test('R2: name/city advertising discovery, literal nonzero payments and rejected
     }, { scope: { sourceIds: ['meta-ads'] } });
     for (const entry of cases) await t.test(entry.label, async () => {
       const projectId = await discoverProject(f, entry);
+      const requestsBefore = advertisingQueries.length;
       const collected = await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 4, immediateAnalysis: true });
       assert.equal(collected.access.status, 'available');
+      assert.equal(advertisingQueries.length, requestsBefore + 1, 'Each selected case executes exactly one bounded native acquisition');
       assert.equal(collected.discovered, 2, 'Real advertising extraction sees both the candidate and the differently ordered decoy');
-      const state = await f.readState({ projectIds: [projectId] });
+      const state = await f.readState({ materialIds: collected.materials, projectIds: [projectId] });
       const ads = state.materials.filter(material => material.sourceId === 'meta-ads' && material.links.some(link => link.confirmed && link.subject.id === projectId));
       assert.equal(ads.length, entry.identity ? 0 : 1, 'Unrelated project/city/advertiser candidates cannot acquire a confirmed project link');
-      assert.equal(collected.materials.length, entry.identity ? 0 : 1);
-      const publication = await f.publishProject(projectId, runner);
+      assert.deepEqual(state.materials.filter(material => material.sourceId === 'meta-ads').map(material => new URL(material.url!).searchParams.get('id')).sort(),
+        [1_000_000, 2_000_000].map(offset => String(entry.id + offset)).sort(), 'Both native IDs survive acquisition without granting decoys a confirmed binding');
+      const publication = await f.publishProject(projectId);
       const assessment = publication.report.body.riskAssessment!;
       assert.equal(assessment.score, entry.payment ? 25 : 0, entry.label);
       assert.equal(assessment.factors.find(factor => factor.code === 'R2')!.state, entry.payment ? 'confirmed' : 'unknown');
       assert.equal(assessment.factors.find(factor => factor.code === 'R3')!.state, 'unknown', 'Payment is not evidence of construction-stage advertising');
       assert.equal((await f.getProject(projectId))!.score, assessment.score);
-      const payment = publication.prepared.context.riskFacts.find(fact => fact.factor === 'R2');
+      const payment = publication.context.riskFacts.find(fact => fact.factor === 'R2');
       if (entry.payment) {
         assert.ok(payment);
         assert.equal(assessment.factors.find(factor => factor.code === 'R2')!.weight, 25);
         assert.equal(payment.details?.verificationMethod, 'literal_first_party_payment_offer_v1');
         const version = ads[0]!.versions.find(version => version.id === ads[0]!.currentVersionId)!;
-        const offer = JSON.parse(version.text).paymentOffer.quote as string;
-        assert.ok(entry.offer.includes(offer), 'The real advertising normalizer extracts its own literal payment clause');
+        const offer = payment.evidence.find(citation => entry.offer.includes(citation.quote))?.quote;
+        assert.ok(offer, 'The deterministic factor cites the literal payment clause from the captured creative');
         if (entry.label.startsWith('current offer after')) assert.equal(offer, 'Сейчас внесите первоначальный взнос 15%.');
         assert.ok(payment.evidence.some(citation => citation.quote.includes(offer)));
         for (const citation of payment.evidence) await assertCitationLineage(f, publication, citation);
-        const original = Buffer.from(await f.storage.get(version.storageKey!)).toString();
-        assert.ok(original.includes(entry.offer), 'Raw source capture, not a fixture-injected paymentOffer, contains the payment');
+        const original = JSON.parse(Buffer.from(await f.storage.get(version.storageKey!)).toString());
+        const rows = original.data.ad_library_main.search_results_connection.edges.flatMap((edge: { node: { collated_results: { ad_archive_id: string; snapshot: { body: { text: string } } }[] } }) => edge.node.collated_results);
+        assert.ok(rows.some((row: { ad_archive_id: string; snapshot: { body: { text: string } } }) =>
+          row.ad_archive_id === String(entry.id + 1_000_000) && row.snapshot.body.text.includes(entry.offer)), 'The exact native ad capture contains the payment, not a fixture-injected paymentOffer');
       } else {
         assert.equal(payment, undefined);
-        for (const ad of ads) assert.equal(JSON.parse(ad.versions.find(version => version.id === ad.currentVersionId)!.text).paymentOffer, undefined);
       }
-      assert.equal(publication.prepared.context.materialReports.length, publication.prepared.context.materials.length, 'The real material prerequisites were published before the project report');
       assert.equal(modelCalls, 0, 'Exact native/publication identities must not require paid model discovery');
     });
-    assert.equal(advertisingQueries.length, cases.length);
     assert.ok(nativeRequests.some(path => path.startsWith('/complex/ajaxGetComplexesList?')));
     assert.ok(nativeRequests.some(path => path.startsWith('/complex/search?')));
     assert.ok(lookups.includes('krisha.kz'));

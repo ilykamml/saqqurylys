@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import type { AnalysisRunner, EvidenceCitation, Finding, RiskAssessment } from '../../analysis-contracts/src/types.js';
+import type { AnalysisRunner, EvidenceCitation, Finding } from '../../analysis-contracts/src/types.js';
 import { mockPublicHttp } from '../../connectors/src/test-support/http.js';
 import type { DurableJob, MaterialVersion, Project, SourceVersion } from '../../domain/src/index.js';
 import { recordedResult } from './test-support/recovery-fixture.js';
-import { withRiskE2e } from './test-support/risk-e2e-fixture.js';
-import type { RiskE2eFixture, RiskE2ePublication } from './test-support/risk-e2e-fixture.js';
+import { recordMaterialReading, withRiskE2e } from './test-support/risk-e2e-fixture.js';
+import type { RiskE2eFixture, RiskE2eCheckpoint } from './test-support/risk-e2e-fixture.js';
 
 interface Publication { id: number; title: string; body?: string; created_date: string; projects: string }
 interface Scenario {
@@ -62,35 +62,16 @@ const runner: AnalysisRunner = {
   },
 };
 
-/** Drain only the real research request's dependency-ready analysis jobs through the real pipeline.
- * There is no invented binding, manually seeded material/factor or alternate assessment API here.
- */
-async function publishResearch(f: RiskE2eFixture, requestId: string): Promise<RiskE2ePublication> {
-  let publication: RiskE2ePublication | undefined;
-  while (true) {
-    await f.reconcileResearchRequest(requestId);
-    const snapshot = await f.research.loadResearchSnapshot(requestId);
-    assert.ok(snapshot?.project);
-    if (snapshot.progress.finishedAt) {
-      assert.ok(publication, 'The intake must end with a persisted project publication');
-      assert.equal(snapshot.progress.reportId, publication.report.id);
-      const detail = await f.readResearchRequest(requestId);
-      assert.ok(detail?.reportUrl?.includes(publication.report.id), 'The ordinary research result must expose this exact immutable report');
-      return publication;
-    }
-    const job = (await f.getPool().query<{ payload: DurableJob }>(`
-      SELECT j.payload FROM jobs j WHERE j.dataset='production' AND j.kind='analysis' AND j.status='queued'
-        AND j.payload->'payload'->>'researchRequestId'=$1 AND NOT j.cancel_requested
-        AND NOT EXISTS (SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id
-          WHERE dependency.status IS DISTINCT FROM 'completed')
-      ORDER BY (j.subject_type='material') DESC,j.created_at,j.id LIMIT 1`, [requestId])).rows[0]?.payload;
-    assert.ok(job?.subject, 'The real coordinator must provide dependency-ready work, not a test-created aggregate');
-    const result = await f.publish(job.subject, runner, job.inputVersionIds, job.id);
-    if (job.subject.type === 'project') publication = result;
-  }
+/** Refresh the real current evidence checkpoint after ordinary source collection. */
+async function publishResearch(f: RiskE2eFixture, requestId: string): Promise<RiskE2eCheckpoint> {
+  await f.finishCollection(requestId);
+  const snapshot = await f.research.loadResearchSnapshot(requestId);
+  assert.ok(snapshot?.project);
+  assert.ok(snapshot.progress.finishedAt, 'Collection must finish without waiting for material or project reports');
+  return f.publishProject(snapshot.project.id);
 }
 
-async function assertPublishedRisk(f: RiskE2eFixture, publication: RiskE2ePublication, projectId: string, state: 'confirmed' | 'unknown', score: number) {
+async function assertPublishedRisk(f: RiskE2eFixture, publication: RiskE2eCheckpoint, projectId: string, state: 'confirmed' | 'unknown', score: number) {
   const risk = publication.report.body.riskAssessment;
   assert.ok(risk);
   assert.equal(risk.score, score);
@@ -108,26 +89,19 @@ async function assertPublishedRisk(f: RiskE2eFixture, publication: RiskE2ePublic
   assert.equal(project.report.report?.id, publication.report.id);
   assert.equal(project.report.status, 'ready');
   assert.deepEqual((await f.getReport(publication.report.id))?.body.riskAssessment, risk);
-  assert.deepEqual(publication.report.inputVersionIds, [...publication.prepared.context.sourceVersions.map(version => version.id)].sort());
+  assert.deepEqual(new Set(publication.report.inputVersionIds), new Set(publication.context.sourceVersions.map(version => version.id)));
   assert.deepEqual(publication.body.source_versions, publication.report.inputVersionIds);
-  assert.equal(publication.body.observation_cutoff_at, publication.prepared.context.observationCutoffAt);
-  const stored = (await f.getPool().query<{ risk: RiskAssessment }>(
-    "SELECT stages->'validated'->'risk' AS risk FROM analysis_runs WHERE id=$1", [publication.runId],
-  )).rows[0]?.risk;
-  assert.ok(stored);
-  assert.equal(stored.score, risk.score);
-  assert.equal(stored.factors.find(factor => factor.id === 'R1')?.state, state);
-  assert.deepEqual(stored.factors.find(factor => factor.id === 'R1')?.evidence,
-    publication.prepared.context.riskFacts.find(fact => fact.factor === 'R1')?.evidence ?? []);
+  assert.equal(publication.body.observation_cutoff_at, publication.context.observationCutoffAt);
+  assert.deepEqual(factor.evidenceIds, publication.context.riskFacts.find(fact => fact.factor === 'R1')?.evidence.map(citation => citation.evidenceId) ?? []);
   if (state === 'unknown') {
     assert.deepEqual(factor.evidenceIds, [], 'No previous denial may survive as confirmed evidence after an incomplete or contradictory check');
-    assert.equal(publication.prepared.context.riskFacts.some(fact => fact.factor === 'R1'), false);
+    assert.equal(publication.context.riskFacts.some(fact => fact.factor === 'R1'), false);
     assert.match(factor.explanation, /недостаточно/iu);
   }
   return factor;
 }
 
-async function assertCitation(f: RiskE2eFixture, publication: RiskE2ePublication, citation: EvidenceCitation, projectId: string, sourceId: string, expectedUrl: string) {
+async function assertCitation(f: RiskE2eFixture, publication: Pick<RiskE2eCheckpoint, 'report' | 'context'>, citation: EvidenceCitation, projectId: string, sourceId: string, expectedUrl: string) {
   const row = (await f.getPool().query<{
     material_id: string; material_version_id: string; extraction_version: string; text_content: string;
     public: boolean; source_id: string; project_id: string; normalized_url: string; current_version_id: string;
@@ -143,7 +117,7 @@ async function assertCitation(f: RiskE2eFixture, publication: RiskE2ePublication
   assert.equal(row.public, true);
   assert.equal(row.current_version_id, row.material_version_id);
   assert.equal(row.text_content.slice(citation.start, citation.end), citation.quote);
-  assert.equal(publication.prepared.context.evidence.find(fragment => fragment.id === citation.evidenceId)?.extractionVersion, row.extraction_version);
+  assert.equal(publication.context.evidence.find(fragment => fragment.id === citation.evidenceId)?.extractionVersion, row.extraction_version);
   const material = await f.getMaterial(row.material_id);
   assert.ok(material);
   assert.equal(material.url, expectedUrl);
@@ -164,9 +138,10 @@ test('name and city discover dated official legal-route evidence before publishi
   await withRiskE2e('legal_basis', ['homeportal-search', 'gov-publications'], async f => {
     process.env.ANALYSIS_API_KEY = '';
     process.env.ANALYSIS_API_KEY_FILE = 'synthetic-legal-basis-no-client-key';
-    process.env.SAQ_ROOT_DIR = process.env.STORAGE_DIR;
     process.env.ANALYSIS_SERVICE_TOKEN = '';
     const { agent, lookups } = mockPublicHttp(t);
+    const sourceSubjects: { kind: 'project'; name: string }[] = [];
+    await recordMaterialReading(t, sourceSubjects);
     // This is source fixture time, not a replacement of Date or the PostgreSQL lease clock.
     // The explicit short validity interval covers a midnight crossing during collection.
     const now = new Date();
@@ -226,6 +201,7 @@ test('name and city discover dated official legal-route evidence before publishi
     const deniedAll = (scenario: Scenario, dated = period) => `${dated} ЖК «${scenario.name}», г. Усть-Каменогорск, ${scenario.address}, не имеет гарантии АО «КЖК» и разрешения МИО на привлечение денег дольщиков.`;
     const discover = async (input: Scenario) => {
       active = input;
+      sourceSubjects.push({ kind: 'project', name: input.name });
       const accepted = await f.createResearchRequest(actor, { name: input.name, cityId: 'oskemen' });
       const before = await f.research.loadResearchSnapshot(accepted.id);
       assert.ok(before?.project);
@@ -278,7 +254,7 @@ test('name and city discover dated official legal-route evidence before publishi
       const found = await discover(input);
       const published = await publishResearch(f, found.requestId);
       const publicFactor = await assertPublishedRisk(f, published, found.projectId, 'confirmed', 35);
-      const fact = published.prepared.context.riskFacts.find(fact => fact.factor === 'R1');
+      const fact = published.context.riskFacts.find(fact => fact.factor === 'R1');
       assert.ok(fact);
       assert.equal(fact.criterion, 'all_applicable_legal_routes_absent');
       assert.equal(fact.verifiedBy, 'deterministic');
@@ -287,7 +263,9 @@ test('name and city discover dated official legal-route evidence before publishi
       assert.deepEqual(fact.details?.absentRoutes, routes);
       assert.equal(fact.details?.alternativeBasisChecked, true);
       assert.equal(fact.details?.assessmentAt, localDay(new Date(published.report.observationCutoffAt)));
-      assert.deepEqual(fact.details?.checkedSourceVersionIds, published.report.inputVersionIds);
+      const checkedSourceVersionIds = fact.details?.checkedSourceVersionIds;
+      assert.ok(Array.isArray(checkedSourceVersionIds));
+      assert.deepEqual(new Set(checkedSourceVersionIds), new Set(published.report.inputVersionIds));
       assert.deepEqual(fact.details?.presentAlternativeBases, []);
       const expectedQuotes = form.label === 'Гранит' ? lines.slice(0, 1).concat(lines[2]!) : lines;
       assert.deepEqual(fact.evidence.map(citation => citation.quote), expectedQuotes);
@@ -332,7 +310,7 @@ test('name and city discover dated official legal-route evidence before publishi
       const found = await discover(input);
       const published = await publishResearch(f, found.requestId);
       await assertPublishedRisk(f, published, found.projectId, 'unknown', 0);
-      assert.equal(published.prepared.context.sourceVersions.some(version => version.sourceUrl === officialUrl(input.publications[0]?.id ?? 0)), lines.length > 0);
+      assert.equal(published.context.sourceVersions.some(version => version.sourceUrl === officialUrl(input.publications[0]?.id ?? 0)), lines.length > 0);
       assert.ok(published.report.body.unknowns.length, 'Zero points must not be represented as an established absence of risk');
     });
 
@@ -346,7 +324,7 @@ test('name and city discover dated official legal-route evidence before publishi
       assert.ok(articleFetches.includes(notice.id), 'The actual discovered original candidate must be fetched before its denial is recorded');
       const published = await publishResearch(f, found.requestId);
       await assertPublishedRisk(f, published, found.projectId, 'unknown', 0);
-      assert.deepEqual(published.prepared.context.sourceVersions.map(version => version.sourceUrl), [nativeUrl(input.nativeId)]);
+      assert.deepEqual(published.context.sourceVersions.map(version => version.sourceUrl), [nativeUrl(input.nativeId)]);
       const detail = await f.readResearchRequest(found.requestId);
       assert.equal(detail?.sources.find(source => source.id === 'gov-publications')?.status, 'needs_user_action');
       assert.equal((await f.getPool().query("SELECT id FROM source_records WHERE source_id='gov-publications' AND external_id=$1", [String(notice.id)])).rowCount, 0);
@@ -360,18 +338,13 @@ test('name and city discover dated official legal-route evidence before publishi
       const found = await discover(input);
       const published = await publishResearch(f, found.requestId);
       await assertPublishedRisk(f, published, found.projectId, 'unknown', 0);
-      const version = published.prepared.context.sourceVersions.find(version => version.sourceUrl === officialUrl(notice.id));
+      const version = published.context.sourceVersions.find(version => version.sourceUrl === officialUrl(notice.id));
       assert.ok(version);
       assert.equal(version.publishedAt, '2023-08-18');
       assert.ok(localDay(new Date(version.fetchedAt)) > '2023-08-18');
-      assert.equal(published.report.observationCutoffAt, [...published.prepared.context.sourceVersions.map(version => version.fetchedAt)].sort().at(-1));
-      const finding = published.body.findings.find(finding => finding.evidence.some(citation => citation.quote === historical));
-      assert.ok(finding);
-      assert.equal(finding.event_at, null, 'A publication date alone must not manufacture a typed legal event or reuse fetchedAt');
-      await assertCitation(f, published, finding.evidence[0]!, found.projectId, 'gov-publications', officialUrl(notice.id));
+      assert.equal(published.report.observationCutoffAt, [...published.context.sourceVersions.map(version => version.fetchedAt)].sort().at(-1));
       const material = await f.getMaterial(version.materialId);
       assert.equal(material?.versions.find(capture => capture.sourceVersionId === version.id)?.publishedAt.value, '2023-08-18');
-      assert.ok(published.report.body.findings.some(finding => finding.evidenceCitations?.some(citation => citation.quote.includes('18.08.2023'))));
       assert.equal(published.report.body.riskAssessment?.factors.find(factor => factor.code === 'R1')?.state, 'unknown');
       // The ordinary service has no historical-report assessment mode. This test deliberately
       // proves the real current cutoff boundary; it does not fake a positive assessment in 2023.
@@ -385,6 +358,14 @@ test('name and city discover dated official legal-route evidence before publishi
       const first = await publishResearch(f, found.requestId);
       await assertPublishedRisk(f, first, found.projectId, 'confirmed', 35);
       const archived = structuredClone(await f.getReport(first.report.id));
+      const denialCitation = first.context.riskFacts.find(fact => fact.factor === 'R1')?.evidence.find(citation => citation.quote === denial);
+      assert.ok(denialCitation);
+      const denialSource = first.context.sourceVersions.find(source => source.id === denialCitation.sourceVersionId);
+      assert.ok(denialSource);
+      const denialMaterial = await f.getMaterial(denialSource.materialId);
+      assert.ok(denialMaterial);
+      const archivedDenialVersion = structuredClone(denialMaterial.versions.find(version => version.id === denialMaterial.currentVersionId));
+      assert.ok(archivedDenialVersion);
       // The number and issue date enter only as raw institutional card fields, never as a VerifiedRiskFact.
       input.permit = { number: 'KZ25PDD00009991', issuedAt: printedDay(from) };
       const refreshed = await f.collectOnce({ sourceId: 'homeportal-search', projectId: found.projectId, regionId: 'oskemen' });
@@ -402,13 +383,33 @@ test('name and city discover dated official legal-route evidence before publishi
       assert.equal(leaf.report.body.riskAssessment?.factors.find(factor => factor.code === 'R1')?.state, 'refuted');
       assert.equal(leaf.report.body.riskAssessment?.score, 0);
       assert.ok(permitFactor.evidence.some(citation => citation.quote === `basicData.warranty_number: ${input.permit!.number}`));
-      for (const citation of permitFactor.evidence) await assertCitation(f, leaf, citation, found.projectId, 'homeportal-search', nativeUrl(input.nativeId));
-      const current = await f.publishProject(found.projectId, runner);
+      for (const citation of permitFactor.evidence) await assertCitation(f, { report: leaf.report, context: leaf.prepared.context }, citation, found.projectId, 'homeportal-search', nativeUrl(input.nativeId));
+      const current = await f.publishProject(found.projectId);
       await assertPublishedRisk(f, current, found.projectId, 'unknown', 0);
       assert.notEqual(current.report.id, first.report.id);
       assert.ok(current.report.inputVersionIds.includes(permit.id));
-      assert.ok(current.report.body.findings.some(finding => finding.evidenceCitations?.some(citation => citation.quote === denial)), 'A contradictory official statement remains attributed historical evidence, not silently discarded');
-      assert.ok(current.report.body.findings.some(finding => finding.evidenceCitations?.some(citation => citation.quote.includes(input.permit!.number))), 'The contrary lawful basis must remain visible to the reader');
+      assert.ok(current.report.inputVersionIds.includes(denialCitation.sourceVersionId),
+        'The contradictory official original remains admitted to the current checkpoint, not silently discarded');
+      const retainedDenial = current.context.evidence.find(fragment => fragment.id === denialCitation.evidenceId
+        && fragment.sourceVersionId === denialCitation.sourceVersionId);
+      assert.ok(retainedDenial);
+      assert.equal(retainedDenial.text.slice(denialCitation.start, denialCitation.end), denial);
+      assert.deepEqual(current.report.body.sourceFacts, current.context.sourceFacts);
+      const permitSourceFact = current.report.body.sourceFacts?.find(fact => fact.sourceVersionId === permit.id
+        && fact.key === 'basicData.warranty_number' && fact.value === input.permit!.number);
+      assert.ok(permitSourceFact, 'The contrary lawful basis remains visible as an attributed deterministic source fact');
+      for (const citation of permitSourceFact.evidence) {
+        const fragment = current.context.evidence.find(fragment => fragment.id === citation.evidenceId && fragment.sourceVersionId === permit.id);
+        assert.ok(fragment);
+        assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
+      }
+      const admittedMaterials = await f.getMaterialsForReport(current.report.id);
+      const admittedDenial = admittedMaterials.find(material => material.id === denialMaterial.id);
+      assert.ok(admittedDenial);
+      assert.equal(admittedDenial.sourceId, 'gov-publications');
+      assert.equal(admittedDenial.url, officialUrl(notice.id));
+      assert.deepEqual(admittedDenial.versions.find(version => version.id === archivedDenialVersion.id), archivedDenialVersion,
+        'Counterevidence must preserve the original attributed material extraction unchanged');
       assert.deepEqual(await f.getReport(first.report.id), archived, 'New counterevidence must not rewrite the previously published assessment');
       const project = (await f.getPool().query<{ payload: Project }>('SELECT payload FROM projects WHERE id=$1', [found.projectId])).rows[0]!.payload;
       assert.equal(project.report.report?.id, current.report.id);

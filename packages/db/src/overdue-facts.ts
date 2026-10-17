@@ -177,7 +177,7 @@ export async function refreshProjectOverdueFacts(projectId: string, now = new Da
   const result = await mutateState(state => {
     return refreshOverdueFactsInState(state, projectId, asOf);
   }, { scope: { subjects: [{ type: 'project', id: projectId }], expandSubjects: true } });
-  if (result.changed) await refreshProjectRisk(projectId);
+  if (result.changed) await refreshProjectRisk(projectId, { assessmentAt: now });
   return result;
 }
 

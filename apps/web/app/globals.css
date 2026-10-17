@@ -653,6 +653,8 @@ code, pre { font-family: var(--mono-font); }
   .project-tab-panel { break-before: auto; margin-top: 24pt; transform: none !important; clip-path: none !important; }
   .project-page .part-switch, .project-page .history-filters { display: none !important; }
   .project-page [data-reveal] { opacity: 1 !important; transform: none !important; }
+  .source-row [role="img"][title]::after { content: " (" attr(title) ")"; font-size: 9pt; font-weight: 400; }
+  .source-row [role="img"][title] svg { display: none; }
   .report-risk-factor > details::details-content { content-visibility: visible; }
   .report-risk-factor summary.report-risk-row::after { content: none; }
 }

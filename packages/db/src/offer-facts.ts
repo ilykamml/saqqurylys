@@ -63,8 +63,9 @@ function nativeHomeportalCommissioned(selected: AdmittedOfferSource, facts: read
   const completion = metadata?.completionCard;
   const objectId = selected.source.sourceUrl?.match(/^https:\/\/homeportal\.kz\/ru\/projects\/(\d{1,10})$/u)?.[1];
   if (!['homeportal-search', 'homeportal-detail'].includes(selected.material.sourceId) || !objectId ||
-    !/^homeportal-json-4(?::|$)/u.test(selected.version.extractionVersion) || metadata?.sourceFlagged !== false ||
-    !record(reported) || reported.parser !== 'homeportal-json-4' || reported.flagged !== false || reported.stage !== 'commissioned' ||
+    !record(reported) || (reported.parser !== 'homeportal-json-4' && reported.parser !== 'homeportal-json-6') ||
+    (selected.version.extractionVersion !== reported.parser && !selected.version.extractionVersion.startsWith(`${reported.parser}:`)) ||
+    metadata?.sourceFlagged !== false || reported.flagged !== false || reported.stage !== 'commissioned' ||
     !record(completion) || completion.scope !== 'object_card' || !record(completion.actualCompletion)) return false;
   const actual = completion.actualCompletion;
   const number = typeof reported.actNumber === 'string' || typeof reported.actNumber === 'number' && Number.isFinite(reported.actNumber)

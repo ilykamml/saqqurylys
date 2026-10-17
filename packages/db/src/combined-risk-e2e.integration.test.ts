@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import type { AnalysisRunner, EvidenceCitation, Finding, RiskFactorId, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+import type { AnalysisRunner, RiskFactorId, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import { mockPublicHttp } from '../../connectors/src/test-support/http.js';
 import type { DurableJob, Material, SourceVersion } from '../../domain/src/index.js';
-import { withRiskE2e, type RiskE2eFixture, type RiskE2ePublication } from './test-support/risk-e2e-fixture.js';
+import { recordMaterialReading, recordMetaCollection, withRiskE2e, type RiskE2eFixture, type RiskE2eCheckpoint } from './test-support/risk-e2e-fixture.js';
 
 const actor = { id: 'combined-risk-e2e-admin', role: 'admin' as const };
 const sourceIds = ['krisha-projects', 'homeportal-search', 'public-web-search', 'gov-publications', 'meta-ads'] as const;
@@ -16,67 +16,36 @@ const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).
 const nativeUrl = (id: number) => `https://homeportal.kz/ru/projects/${id}`;
 const officialUrl = (id: number) => `https://www.gov.kz/memleket/entities/vko-gask/press/news/details/${id}?lang=ru`;
 
-/** Recorded narrative transport only. It quotes acquired public fields/passages, never reads
- * riskFacts, chooses a factor, supplies a score or changes the prepared production context.
- * Grouping quotations by fragment keeps the ordinary narrative's evidence bounds intact.
- */
-const neutralRunner: AnalysisRunner = {
-  id: 'recorded-combined-source-passages', version: '1',
-  async run(_request, prepared, options) {
+/** Recorded material narrative transport; project checkpoints never invoke this runner. */
+const materialRunner: AnalysisRunner = {
+  id: 'recorded-combined-material', version: '1',
+  async run(request, prepared) {
+    assert.equal(request.subject.type, 'material');
     const context = prepared.context;
-    const findings: Finding[] = [];
-    for (const fragment of context.evidence) {
-      const version = context.sourceVersions.find(version => version.id === fragment.sourceVersionId)!;
-      const citations = new Map<string, EvidenceCitation>();
-      const add = (quote: string, start = fragment.text.indexOf(quote)) => {
-        if (!quote.trim() || quote.length > 600 || start < 0) return;
-        assert.equal(fragment.text.slice(start, start + quote.length), quote);
-        citations.set(`${start}:${start + quote.length}`, { evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start, end: start + quote.length });
-      };
-      for (const fact of context.sourceFacts ?? []) for (const citation of fact.evidence) {
-        if (citation.evidenceId === fragment.id) add(citation.quote, citation.start);
-      }
-      if (fragment.text.trimStart().startsWith('{')) {
-        add(fragment.text.slice(0, 500), 0);
-        // These are literal publisher passages in the acquired factual projection, not
-        // reconstructed JSON objects or narrative conclusions about those passages.
-        for (const match of fragment.text.matchAll(/"quote":("(?:[^"\\]|\\.)*")/gu)) add(match[1]!, match.index! + '"quote":'.length);
-      } else {
-        for (const match of fragment.text.matchAll(/[^\n]+/gu)) {
-          const line = match[0].trim();
-          const start = match.index! + match[0].indexOf(line);
-          add(line, start);
-          for (const sentence of line.matchAll(/[^.!?]+[.!?]/gu)) {
-            const quote = sentence[0].trim();
-            add(quote, start + sentence.index! + sentence[0].indexOf(quote));
-          }
-        }
-      }
-      const entries = [...citations.values()];
-      for (let offset = 0; offset < entries.length; offset += 40) findings.push({
-        id: `source-passage-${findings.length}`, type: 'source_fact', subject: context.subject,
-        scope: { ...version.scope, partIds: context.scope.partIds.filter(id => version.scope.partIds.includes(id)),
-          companyBins: context.scope.companyBins.filter(bin => version.scope.companyBins.includes(bin)) },
-        event_at: null, title: 'Сведения сохраненного источника',
-        explanation: 'Точные фрагменты выбранной версии; утверждения разных источников сохраняют собственную атрибуцию.',
-        evidence: entries.slice(offset, offset + 40), legal: [], legal_conclusion: false, extraction_confidence: 'high',
-      });
-    }
-    assert.ok(findings.length && findings.length <= 40);
-    const sessionId = `combined-passages-${context.subject.type}-${context.subject.id}`;
-    await options.onSession?.(sessionId);
-    return { status: 'succeeded', sessionId, model: 'gpt-6-luna',
+    const fragment = context.evidence[0];
+    assert.ok(fragment);
+    const version = context.sourceVersions.find(version => version.id === fragment.sourceVersionId);
+    assert.ok(version);
+    const quote = fragment.text.slice(0, 240);
+    return { status: 'succeeded', sessionId: `combined-material-${context.subject.id}`, model: 'gpt-6-luna',
       usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0, toolCalls: 0 },
-      narrative: { findings,
-        summary: [{ text: 'Сохранены атрибутированные сведения обнаруженных документов.', finding_ids: findings.map(finding => finding.id) }],
+      narrative: {
+        summary: [{ text: 'Сохранен фрагмент материала источника.', finding_ids: ['material-source'] }],
+        findings: [{ id: 'material-source', type: 'source_fact', subject: context.subject,
+          scope: { ...context.scope, projectId: version.scope.projectId,
+            partIds: context.scope.partIds.filter(id => version.scope.partIds.includes(id)),
+            companyBins: context.scope.companyBins.filter(bin => version.scope.companyBins.includes(bin)) },
+          event_at: null, title: 'Фрагмент источника', explanation: 'Точная цитата сохраненного материала.',
+          evidence: [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: 0, end: quote.length }],
+          legal: [], legal_conclusion: false, extraction_confidence: 'high' }],
         timeline: [], strengths: [], concerns: [], contradictions: [], changes_since_previous: [],
-        unknowns: [{ text: 'Синтетические документы не устанавливают положение реального жилого комплекса.', finding_ids: findings.map(finding => finding.id) }],
+        unknowns: [{ text: 'Синтетический источник не устанавливает положение реального объекта.', finding_ids: ['material-source'] }],
         coverage: { checked_source_version_ids: context.sourceVersions.map(version => version.id), earliest_event_at: null,
-          gaps: ['Изолированные записанные ответы источников; не проверка действующих публичных сайтов.'],
-          extraction_complete: context.sourceVersions.every(version => version.extractionStatus === 'ready'), legal_corpus_complete: false } },
-    };
+          gaps: ['Изолированный записанный ответ материала.'], extraction_complete: true, legal_corpus_complete: false },
+      } };
   },
 };
+
 
 async function discover(f: RiskE2eFixture, name: string): Promise<{ requestId: string; projectId: string }> {
   // The complete intake is name+city: no URL, native ID, address, participant, scope,
@@ -112,6 +81,7 @@ async function discover(f: RiskE2eFixture, name: string): Promise<{ requestId: s
     }
     assert.ok(completed, `Real ${sourceId} discovery did not finish`);
   }
+  await f.finishCollection(accepted.id);
   const detail = await f.readResearchRequest(accepted.id);
   assert.ok(detail?.projectId);
   const project = await f.getProject(detail.projectId);
@@ -121,42 +91,24 @@ async function discover(f: RiskE2eFixture, name: string): Promise<{ requestId: s
   return { requestId: accepted.id, projectId: detail.projectId };
 }
 
-async function publishResearch(f: RiskE2eFixture, requestId: string): Promise<RiskE2ePublication> {
-  const publications: RiskE2ePublication[] = [];
-  for (let pass = 0; pass < 64; pass++) {
-    await f.reconcileResearchRequest(requestId);
-    const snapshot = await f.research.loadResearchSnapshot(requestId);
-    assert.ok(snapshot);
-    if (snapshot.progress.finishedAt) {
-      const publication = publications.find(publication => publication.report.id === snapshot.progress.reportId);
-      assert.ok(publication, 'The coordinator must finish with the actual persisted project publication');
-      const detail = await f.readResearchRequest(requestId);
-      assert.ok(detail?.finishedAt);
-      assert.ok(detail.status === 'completed' || detail.status === 'partial');
-      assert.equal(detail.reportUrl, `/reports/${encodeURIComponent(publication.report.id)}`);
-      assert.equal(detail.projectUrl, `/projects/${encodeURIComponent(publication.report.subject.id)}`);
-      return publication;
-    }
-    const job = (await f.getPool().query<{ payload: DurableJob }>(`
-      SELECT j.payload FROM jobs j WHERE j.dataset='production' AND j.kind='analysis' AND j.status='queued'
-        AND j.payload->'payload'->>'researchRequestId'=$1 AND NOT j.cancel_requested
-        AND j.payload->'payload'->>'supersededByJobId' IS NULL
-        AND NOT EXISTS (SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id
-          WHERE dependency.status IS DISTINCT FROM 'completed')
-      ORDER BY (j.subject_type='material') DESC,j.created_at,j.id LIMIT 1`, [requestId])).rows[0]?.payload;
-    assert.ok(job?.subject, 'Only real dependency-ready coordinator jobs may be published');
-    publications.push(await f.publish(job.subject, neutralRunner, job.inputVersionIds, job.id));
-  }
-  assert.fail('The bounded synthetic research did not reach its final aggregate');
+async function publishResearch(f: RiskE2eFixture, requestId: string): Promise<RiskE2eCheckpoint> {
+  await f.finishCollection(requestId);
+  const snapshot = await f.research.loadResearchSnapshot(requestId);
+  assert.ok(snapshot?.project);
+  const detail = await f.readResearchRequest(requestId);
+  assert.ok(detail?.finishedAt);
+  assert.ok(detail.status === 'completed' || detail.status === 'partial');
+  assert.equal(detail.projectUrl, `/projects/${encodeURIComponent(snapshot.project.id)}`);
+  return f.publishProject(snapshot.project.id);
 }
 
-async function assertAssessment(f: RiskE2eFixture, publication: RiskE2ePublication, confirmed: RiskFactorId[], score: number, zone: 'green' | 'yellow' | 'red') {
+async function assertAssessment(f: RiskE2eFixture, publication: RiskE2eCheckpoint, confirmed: RiskFactorId[], score: number, zone: 'green' | 'yellow' | 'red') {
   const report = await f.getReport(publication.report.id);
   const project = await f.getProject(publication.report.subject.id);
   assert.ok(report?.body.riskAssessment && project?.risk);
   const risk = report.body.riskAssessment;
   assert.equal(risk.score, score, `Published factor breakdown: ${JSON.stringify({
-    factors: risk.factors, sourceUrls: publication.prepared.context.sourceVersions.map(source => source.sourceUrl),
+    factors: risk.factors, sourceUrls: publication.context.sourceVersions.map(source => source.sourceUrl),
   })}`);
   assert.equal(risk.zone, zone);
   assert.equal(risk.unknownCount, codes.length - confirmed.length);
@@ -170,28 +122,24 @@ async function assertAssessment(f: RiskE2eFixture, publication: RiskE2ePublicati
   assert.equal(project.report.report?.id, report.id);
   assert.deepEqual(project.risk.factors, risk.factors);
   assert.equal(project.risk.unknownCount, risk.unknownCount);
-  assert.deepEqual(report.body.sourceFacts, publication.prepared.context.sourceFacts);
-  assert.deepEqual(report.inputVersionIds, publication.prepared.context.sourceVersions.map(version => version.id).sort());
+  assert.deepEqual(report.body.sourceFacts, publication.context.sourceFacts);
+  assert.deepEqual(report.inputVersionIds, publication.context.sourceVersions.map(version => version.id).sort());
   assert.deepEqual(report.body.source_versions, report.inputVersionIds);
   assert.equal(report.authoredFixture, false);
-  assert.equal(publication.prepared.context.materialReports.length, publication.prepared.context.materials.length,
-    'The real publication must include every selected current material prerequisite');
-  assert.ok(publication.prepared.context.sourceVersions.every(version => version.identityStatus === 'verified'));
-  assert.ok(publication.body.findings.every(finding => !/R[1-6]|балл|риск/iu.test(`${finding.title} ${finding.explanation}`)),
-    'The recorded narrative never provides a factor code, score or risk conclusion');
-  const atomic = (await f.getPool().query<{ status: string; job_status: string; score: number; report_id: string }>(`
-    SELECT a.status,j.status AS job_status,k.score,p.report_id FROM analysis_runs a
-      JOIN jobs j ON j.id=a.job_id JOIN risk_assessments k ON k.report_id=a.report_id
-      JOIN published_reports p ON p.report_id=a.report_id WHERE a.id=$1`, [publication.runId])).rows;
-  assert.deepEqual(atomic, [{ status: 'published', job_status: 'completed', score, report_id: report.id }]);
+  assert.ok(publication.context.sourceVersions.every(version => version.identityStatus === 'verified'));
+  const atomic = (await f.getPool().query<{ score: number; report_id: string; signal_report_id: string }>(`
+    SELECT k.score,r.id AS report_id,v.report_version_id AS signal_report_id FROM report_versions r
+      JOIN risk_assessments k ON k.report_id=r.id
+      JOIN signal_versions v ON v.report_version_id=r.id WHERE r.id=$1`, [report.id])).rows;
+  assert.deepEqual(atomic, [{ score, report_id: report.id, signal_report_id: report.id }]);
   return risk;
 }
 
 /** Resolve scored evidence through consumer-visible report/material/file services as well as
  * the exact immutable private capture. Neither private report serialization nor key order is an oracle.
  */
-async function assertLineage(f: RiskE2eFixture, publication: RiskE2ePublication, fact: VerifiedRiskFact, expectedUrls: string[]) {
-  const context = publication.prepared.context;
+async function assertLineage(f: RiskE2eFixture, publication: RiskE2eCheckpoint, fact: VerifiedRiskFact, expectedUrls: string[]) {
+  const context = publication.context;
   assert.equal(fact.verifiedBy, 'deterministic');
   assert.equal(fact.state, 'confirmed');
   assert.deepEqual(fact.scope, { projectId: publication.report.subject.id, partIds: [], companyBins: [] });
@@ -249,7 +197,6 @@ test('combined autonomous discovery publishes all six independent risks, rejects
   await withRiskE2e('combined', sourceIds, async f => {
     process.env.ANALYSIS_API_KEY = '';
     process.env.ANALYSIS_API_KEY_FILE = 'synthetic-combined-no-client-key';
-    process.env.SAQ_ROOT_DIR = process.env.STORAGE_DIR;
     process.env.ANALYSIS_SERVICE_TOKEN = '';
     await f.mutateState(state => {
       state.sources.find(source => source.id === 'meta-ads')!.config.browser = {
@@ -283,6 +230,8 @@ test('combined autonomous discovery publishes all six independent risks, rejects
     const catalogUrl = (slug: string) => `https://combined-catalog.example.org/${slug}/project`;
     const ownUrl = (slug: string) => `https://combined-developer.example.org/${slug}/project`;
     const inspectionUrl = (slug: string) => `https://www.gov.kz/synthetic-combined/${slug}/inspection`;
+    await recordMaterialReading(t, entries.map(entry => ({ kind: 'project', name: entry.name })),
+      Object.fromEntries(entries.map(entry => [ownUrl(entry.slug), 'developer'])));
     const legalId = selected.id + 10_000;
     const appealId = selected.id + 20_000;
     const denial = `${period} ЖК «${selected.name}», г. Усть-Каменогорск, ${selected.address}, не имеет гарантии АО «КЖК» и разрешения МИО на привлечение денег дольщиков.`;
@@ -389,17 +338,20 @@ test('combined autonomous discovery publishes all six independent risks, rejects
       requests.push(url); return body;
     }, { headers: { 'content-type': 'text/html; charset=utf-8' } }).persist();
     const offer = 'Первоначальный взнос: 20%.';
-    const adDay = `${Number(today.slice(8))} ${['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'][Number(today.slice(5, 7)) - 1]} ${year} г.`;
-    agent.get('https://www.facebook.com').intercept({ path: /^\/ads\/library\/\?/ }).reply(200, options => {
-      const query = new URL(options.path, 'https://www.facebook.com').searchParams.get('q');
-      const entry = entries.find(entry => query === entry.name);
+    recordMetaCollection(t, request => {
+      const entry = entries.find(entry => request.query === entry.name);
       assert.ok(entry);
-      requests.push(`https://www.facebook.com${options.path}`);
-      const ad = (id: number, text: string) => `<article><div>ID Библиотеки: <span>${id}</span></div><p>Показ начат ${adDay}</p><a href="/339900">ТОО «Синтетическая Витрина»</a><p>${text}</p></article>`;
-      const own = ad(entry.id + 1_000_000, `ЖК ${entry.name} в Оскемене. ${entry.positive ? offer : 'Выберите квартиру и запишитесь на просмотр.'}`);
-      const duplicate = entry.positive ? ad(entry.id + 2_000_000, `ЖК ${entry.name} в Оскемене. ${offer}`) : '';
-      return `<!doctype html><html><body><button>Kazakhstan</button>${ad(entry.id + 3_000_000, `ЖК ${entry.name} в Алматы. Внесите 500 000 тенге за бронь.`)}${own}${ad(entry.id + 4_000_000, 'ЖК Чужой Синтетический Квартал в Оскемене. Внесите 500 000 тенге за бронь.')}${duplicate}</body></html>`;
-    }, { headers: { 'content-type': 'text/html; charset=utf-8' } }).persist();
+      requests.push(`https://www.facebook.com/ads/library/?q=${encodeURIComponent(request.query)}`);
+      const ad = (offset: number, text: string) => ({ id: entry.id + offset, text, pageId: '339900',
+        pageName: 'ТОО «Синтетическая Витрина»', firstShownAt: `${today}T00:00:00.000Z` });
+      const own = ad(1_000_000, `ЖК ${entry.name} в Оскемене. ${entry.positive ? offer : 'Выберите квартиру и запишитесь на просмотр.'}`);
+      const duplicate = entry.positive ? [ad(2_000_000, `ЖК ${entry.name} в Оскемене. ${offer}`)] : [];
+      const decoys = [ad(3_000_000, `ЖК ${entry.name} в Алматы. Внесите 500 000 тенге за бронь.`),
+        ad(4_000_000, 'ЖК Чужой Синтетический Квартал в Оскемене. Внесите 500 000 тенге за бронь.')];
+      if (!request.after) return { ads: decoys, after: 'recorded-next-native-page' };
+      assert.equal(request.after, 'recorded-next-native-page');
+      return { ads: [own, ...duplicate] };
+    });
 
     const discovered = await discover(f, selected.name);
     const acquiredAppeal = (await f.getPool().query<{ payload: Material }>(
@@ -413,10 +365,10 @@ test('combined autonomous discovery publishes all six independent risks, rejects
     assert.equal(acquiredAppeal.rights, 'public', 'The actual informational-notice text grant must admit the appeal');
     assert.ok(appealVersion.fragments.some(fragment => fragment.public && fragment.text.includes(appeal)));
     const first = await publishResearch(f, discovered.requestId);
-    assert.ok(first.prepared.context.sourceVersions.some(version => version.id === appealVersion.sourceVersionId),
+    assert.ok(first.context.sourceVersions.some(version => version.id === appealVersion.sourceVersionId),
       'The coordinator must select the acquired appeal, not derive R4 from another document');
     await assertAssessment(f, first, codes, 100, 'red');
-    const facts = first.prepared.context.riskFacts;
+    const facts = first.context.riskFacts;
     assert.deepEqual(facts.map(fact => fact.factor).sort(), codes);
     const fact = (code: RiskFactorId) => { const result = facts.find(fact => fact.factor === code); assert.ok(result); return result; };
     const expectedAdIds = [1_000_000, 2_000_000].map(offset => String(selected.id + offset));
@@ -425,14 +377,14 @@ test('combined autonomous discovery publishes all six independent risks, rejects
       return url.protocol === 'https:' && url.hostname === 'www.facebook.com' && url.pathname === '/ads/library/'
         ? url.searchParams.get('id') : null;
     };
-    const paymentUrl = first.prepared.context.sourceVersions.find(version => version.id === fact('R2').evidence[0]!.sourceVersionId)!.sourceUrl!;
-    const advertisingUrls = [...new Set(fact('R3').evidence.map(citation => first.prepared.context.sourceVersions.find(version => version.id === citation.sourceVersionId)!.sourceUrl!))];
+    const paymentUrl = first.context.sourceVersions.find(version => version.id === fact('R2').evidence[0]!.sourceVersionId)!.sourceUrl!;
+    const advertisingUrls = [...new Set(fact('R3').evidence.map(citation => first.context.sourceVersions.find(version => version.id === citation.sourceVersionId)!.sourceUrl!))];
     const krishaUrl = `https://krisha.kz/complex/show/ust-kamenogorsk/${selected.slug}/`;
     const advertisingAdUrls = advertisingUrls.filter(url => url !== krishaUrl);
     assert.ok(expectedAdIds.includes(facebookAdId(paymentUrl) ?? ''), 'R2 must cite an independently acquired matching advertisement, not a city/project decoy');
     assert.equal(advertisingAdUrls.length, 1);
     assert.ok(expectedAdIds.includes(facebookAdId(advertisingAdUrls[0]!) ?? ''), 'R3 must cite a matching advertisement');
-    assert.deepEqual(new Set(first.prepared.context.sourceVersions.flatMap(version => {
+    assert.deepEqual(new Set(first.context.sourceVersions.flatMap(version => {
       const id = version.sourceUrl ? facebookAdId(version.sourceUrl) : null;
       return id && expectedAdIds.includes(id) ? [id] : [];
     })), new Set(expectedAdIds), 'Both genuine acquired advertisements must remain selected without duplicating their risk weight');
@@ -466,7 +418,7 @@ test('combined autonomous discovery publishes all six independent risks, rejects
     assert.equal(fact('R6').details?.actualCommissioningDate, null);
     assert.equal(fact('R6').details?.deadlineDisagreement, false);
     assert.ok(Number(fact('R6').details?.delayDays) > 0);
-    const native = first.prepared.context.sourceVersions.find(version => version.sourceUrl === nativeUrl(selected.id))!;
+    const native = first.context.sourceVersions.find(version => version.sourceUrl === nativeUrl(selected.id))!;
     const originalNative = (await f.getPool().query<{ payload: SourceVersion }>('SELECT payload FROM source_versions WHERE id=$1', [native.id])).rows[0]!.payload;
     assert.ok(originalNative.storageKey);
     const rawNative = Buffer.from(await f.storage.get(originalNative.storageKey)).toString('utf8');
@@ -490,8 +442,8 @@ test('combined autonomous discovery publishes all six independent risks, rejects
       'The developer page is absent from search results and must be acquired after following its real catalogue anchor');
     assert.equal(Buffer.from(await f.storage.get((await f.getPool().query<{ payload: SourceVersion }>('SELECT payload FROM source_versions WHERE id=$1', [ownVersion.sourceVersionId])).rows[0]!.payload.storageKey!)).toString('utf8'), pages.get(ownUrl(selected.slug)));
 
-    const assertDecoysExcluded = async (publication: RiskE2ePublication, entry: typeof selected) => {
-      const current = publication.prepared.context;
+    const assertDecoysExcluded = async (publication: RiskE2eCheckpoint, entry: typeof selected) => {
+      const current = publication.context;
       const forbidden = [nativeUrl(entry.id + 1), nativeUrl(entry.id + 2), ...decoyUrls,
         ...entries.flatMap(other => [officialUrl(other.id + 30_000), officialUrl(other.id + 40_000),
           `https://www.facebook.com/ads/library/?id=${other.id + 3_000_000}`, `https://www.facebook.com/ads/library/?id=${other.id + 4_000_000}`])];
@@ -506,7 +458,7 @@ test('combined autonomous discovery publishes all six independent risks, rejects
       assert.ok(decoyUrls.filter(url => url.includes(`/${entry.slug}/`)).every(url => requests.includes(url)), 'Search decoys must be fetched, not removed by the recording');
       assert.equal(current.sourceFacts?.some(item => item.key === 'progress.readyPercent' && ['100', '0'].includes(item.value)), false);
       assert.ok(current.sourceVersions.filter(version => version.sourceUrl?.startsWith('https://www.facebook.com/')).every(version => {
-        const material = publication.prepared.context.materials.find(material => material.id === version.materialId);
+        const material = publication.context.materials.find(material => material.id === version.materialId);
         return material?.projectIds.length === 1 && material.projectIds[0] === publication.report.subject.id;
       }));
     };
@@ -526,10 +478,9 @@ test('combined autonomous discovery publishes all six independent risks, rejects
     assert.equal(collected.changed, 1);
     const materialJob = await f.requestRefresh(actor, { subject: { type: 'material', id: native.materialId }, reason: 'Опубликовать обновленный документ найденного источника' });
     assert.ok(materialJob.subject);
-    await f.publish(materialJob.subject, neutralRunner, materialJob.inputVersionIds, materialJob.id);
-    const projectJob = await f.requestRefresh(actor, { subject: { type: 'project', id: discovered.projectId }, reason: 'Переоценить найденные сведения после обновления источника' });
-    assert.ok(projectJob.subject);
-    const second = await f.publish(projectJob.subject, neutralRunner, projectJob.inputVersionIds, projectJob.id);
+    const materialPublication = await f.publish(materialJob.subject, materialRunner, materialJob.inputVersionIds, materialJob.id);
+    assert.ok(materialPublication.prepared.context.sourceVersions.some(version => version.sourceUrl === nativeUrl(selected.id) && version.id !== native.id));
+    const second = await f.publishProject(discovered.projectId);
     const currentRisk = await assertAssessment(f, second, ['R2', 'R4', 'R5'], 50, 'yellow');
     assert.notEqual(second.report.id, first.report.id);
     for (const code of ['R1', 'R3', 'R6']) {
@@ -537,7 +488,7 @@ test('combined autonomous discovery publishes all six independent risks, rejects
       assert.equal(withdrawn.state, 'unknown', 'Contradiction/commissioning withdraws confirmation; it does not prove general safety');
       assert.deepEqual(withdrawn.evidenceIds, []);
     }
-    const newNative = second.prepared.context.sourceVersions.find(version => version.sourceUrl === nativeUrl(selected.id))!;
+    const newNative = second.context.sourceVersions.find(version => version.sourceUrl === nativeUrl(selected.id))!;
     assert.notEqual(newNative.id, native.id);
     assert.ok(!second.report.inputVersionIds.includes(native.id));
     assert.equal(newNative.issuedAt, from);
@@ -568,7 +519,7 @@ test('combined autonomous discovery publishes all six independent risks, rejects
     assert.ok(currentProject.deadlines.every(deadline => deadline.supersedesId === null && deadline.partIds.length === 0));
     assert.ok(second.report.body.timeline.every(event => !/перенес|продл[её]н|новый срок/iu.test(`${event.title} ${event.description}`)));
     for (const code of ['R2', 'R4', 'R5'] as const) {
-      const surviving = second.prepared.context.riskFacts.filter(fact => fact.factor === code);
+      const surviving = second.context.riskFacts.filter(fact => fact.factor === code);
       assert.equal(surviving.length, 1, 'Duplicate ads and repeated captures must never stack a factor');
       assert.deepEqual(surviving[0]!.evidence, fact(code).evidence, 'Unchanged independent evidence keeps its original version and exact quotations');
       const expected = code === 'R2' ? [paymentUrl]
@@ -582,7 +533,6 @@ test('combined autonomous discovery publishes all six independent risks, rejects
     assert.deepEqual(await f.getReport(first.report.id), immutableFirst, 'Later counterevidence must not rewrite the first 100-point report');
     assert.equal(hash(await f.storage.get(originalNative.storageKey)), originalNative.rawHash);
     assert.deepEqual(await f.service.getPublicMaterialFile(native.materialId, nativeVersion.id), firstPublicFile);
-    assert.equal((await f.readResearchRequest(discovered.requestId))!.reportUrl, `/reports/${encodeURIComponent(first.report.id)}`);
     assert.ok(currentProject.report.history.some(report => report.id === first.report.id));
     await assertDecoysExcluded(second, selected);
 
@@ -595,7 +545,7 @@ test('combined autonomous discovery publishes all six independent risks, rejects
     const neutralReport = await publishResearch(f, neutralResearch.requestId);
     const neutralRisk = await assertAssessment(f, neutralReport, [], 0, 'green');
     assert.ok(neutralRisk.factors.every(factor => factor.state === 'unknown' && factor.evidenceIds.length === 0));
-    assert.deepEqual(neutralReport.prepared.context.riskFacts, []);
+    assert.deepEqual(neutralReport.context.riskFacts, []);
     await assertDecoysExcluded(neutralReport, neutral);
     const firstIds = new Set(first.report.inputVersionIds);
     assert.ok(neutralReport.report.inputVersionIds.every(id => !firstIds.has(id)));
@@ -608,6 +558,6 @@ test('combined autonomous discovery publishes all six independent risks, rejects
 });
 
 // Serial opt-in: SAQ_COMBINED_RISK_E2E_INTEGRATION=1 npx tsx --test --test-concurrency=1 packages/db/src/combined-risk-e2e.integration.test.ts
-// Requires administrative DATABASE_URL, Docker and the existing Chromium connector runtime.
+// Requires administrative DATABASE_URL, Docker and the pinned HTML extraction runtime; Meta's external native bridge is recorded.
 // Synthetic acquisition proves these supported derivations together, not live-source coverage,
 // complete legal-corpus coverage, documented standstill detection or automatic part-scope mapping.

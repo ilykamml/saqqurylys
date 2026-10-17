@@ -67,7 +67,7 @@ test('admin research without a preexisting project persists first native materia
       'Viva Park 731', 'Соседний Берег 732', 'Корпоративный Парк 739',
     ].map(name => ({ kind: 'project' as const, name }));
     let semanticCalls = 0;
-    t.mock.method(materialParser, 'run', async input => { semanticCalls++; return capturedSubjectReview(input, sourceSubjects, { 'https://builder.example/about': 'developer' }); });
+    t.mock.method(materialParser, 'run', async (input: Parameters<typeof materialParser.run>[0]) => { semanticCalls++; return capturedSubjectReview(input, sourceSubjects, { 'https://builder.example/about': 'developer' }); });
     closeDatabase = closeDb; closeQueues = closeQueueConnections;
     await migrate();
     connection = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: null });

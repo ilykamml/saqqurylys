@@ -59,7 +59,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       'Коллектор Тестовый Берег', 'Коллектор Следующий Квартал', 'Коллектор Речной Квартал',
       'Коллектор Сосновый Квартал', 'Коллектор Лесной Квартал', 'CEDAR CREST',
     ].map(name => ({ kind: 'project' as const, name }));
-    t.mock.method(materialParser, 'run', async input => capturedSubjectReview(input, sourceSubjects));
+    t.mock.method(materialParser, 'run', async (input: Parameters<typeof materialParser.run>[0]) => capturedSubjectReview(input, sourceSubjects));
     const { analysisRepository } = await import('../../../packages/db/src/analysis-repository.js');
     const { createProject, getMaterial, getProject, getPublicMaterialFile } = await import('../../../packages/db/src/service.js');
     closeDatabase = closeDb; closeQueues = closeQueueConnections;
@@ -505,7 +505,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.deepEqual((await getPool().query('SELECT payload FROM source_versions WHERE id=$1', [saved.sourceVersionId])).rows, oldSource);
       assert.deepEqual(await storage.get(before.sourceVersions.find(item => item.id === saved.sourceVersionId)!.storageKey!), original);
       assert.equal(Buffer.from(original).toString('utf8'), html);
-      assert.ok((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND subject_type='project' AND subject_id=$1", [hotelProject.id])).rowCount);
+      assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='analysis' AND subject_type='project' AND subject_id=$1", [hotelProject.id])).rowCount, 0, 'Material identity changes update live project risk without enqueueing a project model report');
       const rechecked = await collectOnce({ sourceId: 'google-news', target: otherTarget, limit: 1, immediateAnalysis: false });
       assert.deepEqual(rechecked.materials, [saved.materialId], 'The other project must re-establish its genuine residential evidence from current source text');
       assert.ok((await getProject(otherProject.id))!.materialIds.includes(saved.materialId));
