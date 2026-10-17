@@ -1,6 +1,6 @@
 import { DEFAULT_HTTP_LIMITS, defaultHttpClient, responseFilename } from "./http.js";
 import { canonicalUrl, contentHashes, normalizeText } from "./hash.js";
-import { decodeText, extractDocument, extractHtml } from "./extraction.js";
+import { decodeText, extractDocument, extractReadableHtml } from "./extraction.js";
 import { extractStructuredFacts } from "./facts.js";
 import { extractHtmlSourceDates } from "./source-dates.js";
 import { extractHtmlImageCandidates } from "./image-candidates.js";
@@ -39,7 +39,7 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
   const document = fetched.document;
   const headerFilename = responseFilename(document.headers["content-disposition"]);
   const htmlSource = document.contentType.includes("html") ? decodeText(document.body) : undefined;
-  const html = htmlSource !== undefined ? extractHtml(htmlSource, document.url) : undefined;
+  const html = htmlSource !== undefined ? await extractReadableHtml(document.body, document.url) : undefined;
   const socialProfiles = html ? extractSocialProfiles(html.links, document.url) : [];
   const socialFacts = socialProfiles.length ? { socialProfiles } : {};
   const extraction = html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: headerFilename ?? document.filename,

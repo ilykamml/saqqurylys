@@ -142,7 +142,7 @@ systemd-run --quiet --wait --collect --unit=saq-demo-build --uid=saq-demo --gid=
   NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=768 CIRCLE_NODE_TOTAL=2 \
   APP_ORIGIN="$APP_ORIGIN" ADMIN_ORIGIN="$ADMIN_ORIGIN" STORAGE_DIR="$STORAGE_DIR" \
   INTERNAL_DB_PATH="$INTERNAL_DB_PATH" \
-  /bin/bash -ec 'npm ci --include=dev --no-audit --no-fund && npm run build -- --experimental-next-config-strip-types'
+  /bin/bash -ec 'python3 -m venv .eve/html-venv && .eve/html-venv/bin/python -m pip install --no-cache-dir -r packages/connectors/requirements.txt && .eve/html-venv/bin/python -m pip check && npm ci --include=dev --no-audit --no-fund && npm run build -- --experimental-next-config-strip-types'
 check_candidate "$release"
 switched=true
 link_release "$release" current

@@ -14,7 +14,7 @@ import { publicFactualProjection } from "./page.js";
 import { searchDuckDuckGoLite } from "./duckduckgo-lite.js";
 import { searchGoogleWeb } from "./google-search.js";
 import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, isDedicatedProjectPage } from "./project-page-facts.js";
-import { capturedDocument, isDocumentFileLink, namesProject, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
+import { capturedDocument, isDocumentFileLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
 const VERSION = "public-web-11";
@@ -789,9 +789,9 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     // Identity and target-scoped facts describe this query, not a change to the fetched source.
     // Website and publisher witnesses, plus files without readable extraction,
     // require an exact immutable original; empty text cannot identify binary revisions.
-    // Fetch time and query scope never become source-change evidence.
+    // Fetch time, query scope and model-selected links never become source-change evidence.
     publisherIdentificationOnly || websitePresence || fetched.record.data?.websiteLinkOrigin === true || capturedDocument(document) && !normalized.text.trim() ? { rawHash: normalized.rawHash } :
-      { text: normalized.text, title: normalized.title, dates: allDates, participants: allParticipants, authors, links,
+      { text: normalized.text, title: normalized.title, dates: allDates, participants: allParticipants, authors, links: pageLinks(document),
         ...(normalized.metadata.socialProfiles ? { socialProfiles: normalized.metadata.socialProfiles } : {}) }));
   normalized.warnings.push(...coverage.limitations);
   return normalized;

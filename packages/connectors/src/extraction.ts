@@ -3,6 +3,7 @@ import { load } from "cheerio";
 import { normalizeText } from "./hash.js";
 import { documentByteLimit, isPdfDocument } from "./documents.js";
 import type { DocumentExtraction, ExtractDocumentInput, ExtractedPage, TextFragment } from "./types.js";
+import { readableHtml } from "./readable-html.js";
 
 export const EXTRACTION_VERSION = "deterministic-document-1";
 
@@ -26,6 +27,48 @@ export interface HtmlExtraction extends DocumentExtraction {
   metadata: Record<string, string>;
 }
 
+/** Library main-content extraction; networking remains with the checked transport. */
+export async function extractReadableHtml(bytes: Uint8Array, sourceUrl: string, maxCharacters = 4_000_000): Promise<HtmlExtraction> {
+  const result = await readableHtml(bytes, sourceUrl);
+  const fragments: TextFragment[] = [];
+  const parts: string[] = [];
+  let length = 0;
+  let limited = false;
+  for (const block of result.blocks) {
+    const start = length + (parts.length ? 2 : 0);
+    if (start + block.text.length > maxCharacters) { limited = true; break; }
+    if (parts.length) parts.push("\n\n");
+    parts.push(block.text);
+    length = start + block.text.length;
+    fragments.push({ text: block.text, start, end: length, locator: `trafilatura:${block.locator}` });
+  }
+  const text = parts.join("");
+  return { status: limited || !text || result.warnings.length ? "partial" : "ready", text,
+    pages: [{ number: 1, text, fragments }], needsOcrPages: [], language: detectLanguage(text),
+    parserVersion: `trafilatura-${result.version}/readable-html-1`, title: result.metadata.title ?? "",
+    metadata: result.metadata, links: extractHtmlLinks(decodeText(bytes), sourceUrl),
+    warnings: [...result.warnings, ...(limited ? ["HTML main text character limit reached"] : []),
+      ...(!text ? ["Trafilatura did not extract readable main content; original bytes and reference inventory remain available."] : [])] };
+}
+
+/** Observed destinations, independent of which content the article extractor retains. */
+export function extractHtmlLinks(html: string, sourceUrl: string): HtmlExtraction["links"] {
+  const $ = load(html);
+  const links: HtmlExtraction["links"] = [];
+  $("a[href]").each((index, node) => {
+    try {
+      const url = new URL($(node).attr("href")!, sourceUrl);
+      if (url.protocol === "https:" || url.protocol === "http:") {
+        const label = $(node).clone();
+        label.find("script, style, noscript, template, svg, [hidden], [aria-hidden='true']").remove();
+        links.push({ url: url.toString(), text: normalizeText(label.text() || $(node).attr("title") || ""), locator: `html:a:${index}` });
+      }
+    } catch { /* An invalid reference does not invalidate other observations. */ }
+  });
+  return links;
+}
+
+/** Synchronous native/discovery fragment helper, not the ordinary acquired HTML main-text path. */
 export function extractHtml(html: string, sourceUrl = "https://source.invalid/", maxCharacters = 4_000_000): HtmlExtraction {
   const $ = load(html);
   const title = normalizeText($("meta[property='og:title']").attr("content") ?? $("title").first().text() ?? "");
@@ -35,17 +78,7 @@ export function extractHtml(html: string, sourceUrl = "https://source.invalid/",
     const content = $(node).attr("content");
     if (key && content && /^(?:article:|og:|date|author|description|language)/i.test(key)) metadata[key] = content;
   });
-  const links: HtmlExtraction["links"] = [];
-  $("a[href]").each((index, node) => {
-    try {
-      const url = new URL($(node).attr("href")!, sourceUrl);
-      if ((url.protocol === "https:" || url.protocol === "http:") && links.length < 1_000) {
-        const label = $(node).clone();
-        label.find("script, style, noscript, template, svg, [hidden], [aria-hidden='true']").remove();
-        links.push({ url: url.toString(), text: normalizeText(label.text() || $(node).attr("title") || ""), locator: `html:a:${index}` });
-      }
-    } catch { /* An invalid link does not invalidate the readable document. */ }
-  });
+  const links = extractHtmlLinks(html, sourceUrl);
   $("script, style, noscript, template, svg, nav, header, footer, aside, form, [hidden], [aria-hidden='true'], .cookie-banner, .cookie-consent, .view-count, [data-counter], .share-buttons, .social-share").remove();
   let root = $("article, main, [itemprop='articleBody'], .page-content, .article-content").first();
   if (!root.length) root = $("body");
@@ -128,7 +161,7 @@ export async function extractDocument(input: ExtractDocumentInput): Promise<Docu
       text, pages, needsOcrPages, language: detectLanguage(text), parserVersion: EXTRACTION_VERSION, warnings: result.warnings ?? [] };
   }
   const text = decodeText(input.bytes);
-  if (mediaType === "text/html" || mediaType === "application/xhtml+xml") return extractHtml(text, input.sourceUrl, maxTextCharacters);
+  if (mediaType === "text/html" || mediaType === "application/xhtml+xml") return extractReadableHtml(input.bytes, input.sourceUrl ?? "https://source.invalid/", maxTextCharacters);
   if (mediaType === "text/plain" || mediaType === "text/markdown" || mediaType === "text/csv") {
     const truncated = text.length > maxTextCharacters;
     const value = normalizeText(text.slice(0, maxTextCharacters));

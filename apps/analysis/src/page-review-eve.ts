@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Client, type ClientSession } from 'eve/client';
 import { checkAnalysisReadiness, getAnalysisConfiguration } from './config.js';
-import { buildPageReviewBatches, canReusePageReview, mergePageReviewBatches, pageReviewCacheKey, pageReviewFailureReason, pageReviewPrompt, PAGE_REVIEW_INSTRUCTION_FINGERPRINT, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, pageReviewSchema, unavailablePageReview, validateMaterialCapture, validateModelPageReview, validateStoredPageReview, type PageReviewInput, type PageReviewResult, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+import { buildPageReviewBatches, canReusePageReview, mergePageReviewBatches, pageReviewCacheKey, pageReviewFailureReason, pageReviewPrompt, PAGE_REVIEW_INSTRUCTION_FINGERPRINT, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, pageReviewModelSchema, unavailablePageReview, validateMaterialCapture, validateModelPageReview, validateStoredPageReview, type PageReviewInput, type PageReviewResult, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
 import { storeSnapshot } from './snapshot.js';
 
 /** One ordinary capture is one tool-free parse; batches share one configured budget/deadline. */
@@ -63,7 +63,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
       let result: unknown;
       failedStreamUpperBound = { inputTokens: config.limits.maxInputTokens, outputTokens: config.limits.maxOutputTokens, costUsd: config.limits.maxCostUsd };
       phase = 'model_stream';
-      const stream = await session.send(prompt, { outputSchema: pageReviewSchema, signal });
+      const stream = await session.send(prompt, { outputSchema: pageReviewModelSchema, signal });
       for await (const event of stream) {
         if (event.type === 'step.started') {
           if (event.data.modelId !== `saq-codex-proxy/${PAGE_REVIEW_MODEL}`) throw new Error('PAGE_REVIEW_MODEL_MISMATCH');

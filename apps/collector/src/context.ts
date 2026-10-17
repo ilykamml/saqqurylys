@@ -101,7 +101,7 @@ export async function processCollectedMaterial<T>(input: {
     normalized.warnings.push('MATERIAL_ORIGINAL_UNAVAILABLE: сохранено только наблюдение адаптера, не полный захват оригинала.');
     return { saved: await input.persist(normalized), attachments: [] };
   }
-  const capture = buildMaterialCapture({ document, normalized, extraction: input.extraction });
+  const capture = await buildMaterialCapture({ document, normalized, extraction: input.extraction });
   if (capture.origin.rawHash !== normalized.rawHash) throw new Error('MATERIAL_CAPTURE_RAW_HASH_MISMATCH');
   // Retention precedes the paid model call, including for unlinked/unreadable material.
   if (document?.body.length) await storage.put(document.body, 'private', document.contentType.includes('pdf') ? { documentMaxBytes: document.body.length } : undefined);

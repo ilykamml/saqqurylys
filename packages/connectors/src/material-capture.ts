@@ -7,8 +7,9 @@ import { sha256 } from "./hash.js";
 import { validatePublicUrl } from "./http.js";
 import type { MaterialCapture } from "./page-review.js";
 import type { DocumentExtraction, ExtractedPage, FetchedDocument, NormalizedSourceRecord } from "./types.js";
+import { readableHtml } from "./readable-html.js";
 
-export const MATERIAL_CAPTURE_VERSION = "material-capture-1";
+export const MATERIAL_CAPTURE_VERSION = "material-capture-2";
 
 export interface BuildMaterialCaptureInput {
   document: FetchedDocument;
@@ -19,8 +20,6 @@ export interface BuildMaterialCaptureInput {
 type BlockKind = MaterialCapture["blocks"][number]["kind"];
 type ImageCandidate = MaterialCapture["images"][number]["candidates"][number];
 const HIDDEN = "script,style,noscript,template,svg,[hidden],[aria-hidden='true'],.cookie-banner,.cookie-consent";
-const BOUNDARY = /^(?:address|article|aside|blockquote|br|caption|dd|details|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|legend|li|main|ol|p|pre|section|summary|ul)$/u;
-const GROUP = "main,article,section,aside,header,footer,figure,fieldset,details,[itemprop='articleBody'],[id]";
 const DOCUMENT_TYPE = /^(?:application\/(?:pdf|(?:vnd\.[^;]+)|msword|rtf|zip|octet-stream)|text\/(?:csv|rtf))$/iu;
 const DOCUMENT_EXTENSION = /\.(?:pdf|docx?|odt|rtf|xlsx?|ods|csv|pptx?|odp|zip|7z)(?:$|[?#])/iu;
 const IMAGE_KEY = /(?:^|[_\W])(?:images?|photos?|pictures?|thumbnails?|posters?|avatars?|logos?|covers?|mainPhoto\w*|layoutsPhotos|premisesLayoutsPhotos)(?:$|[_\W])/iu;
@@ -157,14 +156,24 @@ class CaptureBuilder {
   }
 }
 
-function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, prefix = "html", structuredGroup: string | null = null): void {
+async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, prefix = "html", structuredGroup: string | null = null,
+  bytes: Uint8Array = Buffer.from(html)): Promise<void> {
+  const extracted = await readableHtml(bytes, sourceUrl);
+  for (const block of extracted.blocks) {
+    const kind: BlockKind = block.tag === "head" ? "heading" : block.tag === "table" ? "table"
+      : block.tag === "list" ? "list" : "paragraph";
+    builder.block(block.text, `${prefix}/trafilatura:${block.locator}`, kind, structuredGroup ?? "main:trafilatura");
+  }
+  for (const [key, value] of Object.entries(extracted.metadata)) builder.meta(`trafilatura:${key}`, String(value), "trafilatura:metadata");
+  for (const warning of extracted.warnings) builder.limit(warning);
+  if (!extracted.blocks.length) builder.limit("Trafilatura did not extract main content; original HTML and observed references are retained.");
+  builder.meta("capture:main_text_extractor", `trafilatura-${extracted.version}/readable-html-1`, "trafilatura:version");
+  builder.meta("capture:selection_policy", "Library-selected main content; full-page reference observations have no inferred article-block bindings.", "trafilatura:policy");
   const $ = load(html, { scriptingEnabled: false });
-  const nodes: AnyNode[] = [];
   const locations = new Map<AnyNode, string>();
   const pendingNodes = $.root().contents().toArray().reverse();
   while (pendingNodes.length) {
     const node = pendingNodes.pop()!;
-    nodes.push(node);
     if (element(node)) {
       const parent = node.parent;
       const siblings = parent && "children" in parent ? parent.children : [];
@@ -193,105 +202,6 @@ function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, p
     }
   });
 
-  const nodeBlocks = new Map<AnyNode, Set<number>>();
-  const associate = (node: AnyNode, index: number) => {
-    let indices = nodeBlocks.get(node);
-    if (!indices) { indices = new Set(); nodeBlocks.set(node, indices); }
-    indices.add(index);
-  };
-  let pending = "";
-  let owner: AnyNode | undefined;
-  let contributors: AnyNode[] = [];
-  const group = (node: AnyNode): string => {
-    const current = $(node);
-    const ancillary = current.closest("aside,header,footer,nav,[role='navigation'],[role='complementary'],.related,.related-news,.recommendations,.portfolio,.complex-card").first().get(0);
-    const root = current.closest(GROUP).first().get(0);
-    return structuredGroup ?? `${ancillary ? "ancillary" : current.closest("main,article,[itemprop='articleBody']").length ? "main" : "body"}:${locator(ancillary ?? root ?? node)}`;
-  };
-  const flush = () => {
-    if (owner) {
-      const name = element(owner) ? owner.name : "";
-      const kind: BlockKind = /^h[1-6]$/u.test(name) ? "heading" : /^(?:li|dt|dd)$/u.test(name) ? "list"
-        : /^(?:figcaption|caption)$/u.test(name) ? "caption" : "paragraph";
-      const index = builder.block(readable(pending), locator(owner), kind, group(owner));
-      if (index !== null) {
-        associate(owner, index);
-        for (const contributor of contributors) if (contributor.type === "text") associate(contributor, index);
-      }
-    }
-    pending = "";
-    owner = undefined;
-    contributors = [];
-  };
-  const table = (root: AnyNode) => {
-    const values: string[] = [];
-    const descendants: AnyNode[] = [];
-    const stack = [root];
-    while (stack.length) {
-      const node = stack.pop()!;
-      descendants.push(node);
-      if (node.type === "text") { values.push(node.data); continue; }
-      if (!element(node) || $(node).is(HIDDEN)) continue;
-      if (/^(?:tr|caption)$/u.test(node.name)) values.push("\n");
-      if (/^(?:td|th)$/u.test(node.name)) values.push("\t");
-      if (node.name === "br") values.push("\n");
-      for (let index = node.children.length - 1; index >= 0; index -= 1) stack.push(node.children[index]!);
-    }
-    const value = values.join("").split("\n").map(row => row.split("\t").map(readable).filter(Boolean).join("\t")).filter(Boolean).join("\n");
-    const index = builder.block(value, locator(root), "table", group(root));
-    if (index !== null) for (const node of descendants) associate(node, index);
-  };
-  const frames: { node: AnyNode; exit: boolean }[] = $("body").contents().toArray().reverse().map(node => ({ node, exit: false }));
-  while (frames.length) {
-    const { node, exit } = frames.pop()!;
-    if (node.type === "text") {
-      if (!owner) {
-        owner = node.parent ?? node;
-        while (owner.parent && element(owner) && !BOUNDARY.test(owner.name) && !/^(?:body|html)$/u.test(owner.name)) owner = owner.parent;
-      }
-      pending += node.data;
-      contributors.push(node);
-      continue;
-    }
-    if (!element(node) || $(node).is(HIDDEN)) continue;
-    const boundary = BOUNDARY.test(node.name);
-    if (exit) { if (boundary) flush(); continue; }
-    if (boundary || node.name === "table") flush();
-    if (node.name === "table") { table(node); continue; }
-    frames.push({ node, exit: true });
-    for (let index = node.children.length - 1; index >= 0; index -= 1) frames.push({ node: node.children[index]!, exit: false });
-  }
-  flush();
-  // Keep direct text ownership separate from descendant aggregation. A reference with
-  // its own readable descendants has exact evidence; an empty reference may borrow
-  // context only from a local semantic unit, never from a document-wide wrapper.
-  const subtreeBlocks = new Map<AnyNode, Set<number>>(
-    [...nodeBlocks].map(([node, indices]) => [node, new Set(indices)]),
-  );
-  for (let index = nodes.length - 1; index >= 0; index -= 1) {
-    const node = nodes[index]!;
-    const indices = subtreeBlocks.get(node);
-    if (indices && node.parent) {
-      let parentIndices = subtreeBlocks.get(node.parent);
-      if (!parentIndices) { parentIndices = new Set(); subtreeBlocks.set(node.parent, parentIndices); }
-      for (const blockIndex of indices) parentIndices.add(blockIndex);
-    }
-  }
-  const blocksFor = (node: AnyNode): number[] => {
-    const own = subtreeBlocks.get(node);
-    if (own?.size) return [...own].sort((a, b) => a - b);
-    let current = node.parent;
-    while (current && element(current)) {
-      if ($(current).is(HIDDEN)) break;
-      if (/^(?:p|h[1-6]|li|dt|dd|figure|figcaption|caption|td|th|table|address|blockquote)$/u.test(current.name)) {
-        return [...(subtreeBlocks.get(current) ?? [])].sort((a, b) => a - b);
-      }
-      if (!/^(?:a|span|b|i|strong|em|small|picture|label|abbr|cite|code|mark|s|sub|sup|u)$/u.test(current.name)) break;
-      current = current.parent;
-    }
-    return [];
-  };
-
   $("a[href],area[href],link[href],iframe[src],object[data],embed[src],audio[src],video[src],source[src]").each((_index, node) => {
     const current = $(node);
     const attribute = current.attr("href") !== undefined ? "href" : current.attr("data") !== undefined ? "data" : "src";
@@ -300,7 +210,7 @@ function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, p
     label.find(HIDDEN).remove();
     const text = readable(label.text() || current.attr("title") || current.attr("aria-label") || current.attr("download") || "");
     const at = `${locator(node)}@${attribute}`;
-    const index = builder.link(raw, text, at, base, blocksFor(node));
+    const index = builder.link(raw, text, at, base);
     const type = current.attr("type") ?? null;
     if (DOCUMENT_EXTENSION.test(raw) || type && DOCUMENT_TYPE.test(type.split(";")[0]!.trim()) || current.attr("download") !== undefined) {
       builder.attachment(index, at, type, text || null);
@@ -333,12 +243,11 @@ function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, p
     }
     builder.image(locator(node), candidates, base, { alt: current.attr("alt") ?? null,
       caption: readable(current.closest("figure").find("figcaption").first().text()) || null,
-      width: dimension(current.attr("width")), height: dimension(current.attr("height")), blockIndices: blocksFor(node) });
+      width: dimension(current.attr("width")), height: dimension(current.attr("height")) });
   });
   $("[style],style").each((_index, node) => {
     const current = $(node);
-    builder.image(`${locator(node)}${current.is("style") ? "/css" : "@style"}`, cssImages(current.is("style") ? current.text() : current.attr("style")!).map(rawUrl => ({ rawUrl, origin: "css" as const })), base,
-      { blockIndices: blocksFor(node) });
+    builder.image(`${locator(node)}${current.is("style") ? "/css" : "@style"}`, cssImages(current.is("style") ? current.text() : current.attr("style")!).map(rawUrl => ({ rawUrl, origin: "css" as const })), base);
   });
   let metadataImage: MaterialCapture["images"][number] | undefined;
   $("meta").each((_index, node) => {
@@ -354,10 +263,10 @@ function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, p
       else metadataImage.height = dimension(raw);
     }
   });
-  $("script[type='application/ld+json'],script[type='application/json']").each((_index, node) => {
-    try { structuredCapture(builder, JSON.parse($(node).text()), `${locator(node)}/json`, base); }
+  for (const node of $("script[type='application/ld+json'],script[type='application/json']").toArray()) {
+    try { await structuredCapture(builder, JSON.parse($(node).text()), `${locator(node)}/json`, base, false); }
     catch { builder.limit(`Unreadable structured JSON at ${locator(node)}; original script remains in the private capture.`, true); }
-  });
+  }
 
   // Reuse the native source parser, not a target-bound normalized projection or executable JavaScript.
   if ($( ".offer__content").length && $("script").toArray().some(node => /(?:^|[;\r\n])\s*window\.data\s*=/u.test($(node).text()))) {
@@ -391,7 +300,7 @@ function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, p
           const substantive = role === "content" && value !== null && (!Array.isArray(value) || value.length > 0);
           // Keep all reference observations, including secondary material, without a second
           // readable dump of native grouped rows or unknown publisher implementation state.
-          structuredCapture(builder, value, at, base, substantive, nativeBlocks);
+          await structuredCapture(builder, value, at, base, substantive, nativeBlocks);
           if (role !== "content" && role !== "grouped") {
             builder.meta(`capture:excluded_native_field:${role ?? "unknown"}`, key, at);
             if (!role) builder.limit(`Native field ${at} is unclassified; original JSON and reference inventory are retained, but it is not treated as readable project prose.`);
@@ -405,8 +314,8 @@ function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, p
 }
 
 /** JSON becomes typed readable source fields, never a serialized object masquerading as article prose. */
-function structuredCapture(builder: CaptureBuilder, value: unknown, locator: string, base: string, includeText = true,
-  nativeBlocks?: ReadonlyMap<string, number>): void {
+async function structuredCapture(builder: CaptureBuilder, value: unknown, locator: string, base: string, includeText = true,
+  nativeBlocks?: ReadonlyMap<string, number>): Promise<void> {
   const rootKey = nativeBlocks ? locator.slice(locator.lastIndexOf(".") + 1) : "value";
   const stack: { value: unknown; path: string; key: string; parent: Record<string, unknown> | null; imageOwner: Record<string, unknown> | null; imageContext: boolean }[] = [
     { value, path: locator, key: rootKey, parent: null, imageOwner: null, imageContext: nativeBlocks !== undefined && IMAGE_KEY.test(rootKey) },
@@ -442,11 +351,11 @@ function structuredCapture(builder: CaptureBuilder, value: unknown, locator: str
     let blockIndex: number | null = nativeBlock ?? null;
     if (includeText && !represented) {
       if (typeof item.value === "string" && /<\/?(?:html|body|main|article|section|div|p|h[1-6]|ul|ol|table|picture|img|a)(?:\s|>)/iu.test(scalar)) {
-        htmlCapture(builder, scalar, base, `${item.path}/html`, `structured:${item.path}`);
+        await htmlCapture(builder, scalar, base, `${item.path}/html`, `structured:${item.path}`);
       } else if (typeof item.value === "string" && /^[\[{]/u.test(scalar.trim()) && /[\]}]$/u.test(scalar.trim())) {
         let nested: unknown;
         try { nested = JSON.parse(scalar); } catch { /* Ordinary source text can contain braces. */ }
-        if (nested !== undefined) structuredCapture(builder, nested, `${item.path}/json`, base);
+        if (nested !== undefined) await structuredCapture(builder, nested, `${item.path}/json`, base);
         else blockIndex = builder.block(`${item.key} (${type}): ${scalar}`, item.path, "structured_field", nativeBlocks ? parentPath : item.path.slice(0, item.path.lastIndexOf("/")));
       } else blockIndex = builder.block(`${item.key} (${type}): ${scalar}`, item.path, "structured_field", nativeBlocks ? parentPath : item.path.slice(0, item.path.lastIndexOf("/")));
     }
@@ -541,7 +450,7 @@ function indexOrigin(document: FetchedDocument, value?: unknown): boolean {
  * Document pages retain exact UTF-16 fragment offsets; missing OCR pages and unavailable
  * embedded inventories are explicit. No text/link-count truncation is applied here.
  */
-export function buildMaterialCapture(input: BuildMaterialCaptureInput): MaterialCapture {
+export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Promise<MaterialCapture> {
   const { document, extraction } = input;
   const builder = new CaptureBuilder();
   const mediaType = document.contentType.split(";")[0]!.trim().toLowerCase();
@@ -561,13 +470,13 @@ export function buildMaterialCapture(input: BuildMaterialCaptureInput): Material
     const text = decodeText(document.body);
     if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
       textOrigin = indexOrigin(document) ? "index_only" : document.headers["x-saq-capture-origin"] === "browser_dom" ? "browser_dom" : "publisher_body";
-      htmlCapture(builder, text, document.url);
+      await htmlCapture(builder, text, document.url, "html", null, document.body);
     } else if (mediaType === "application/json" || mediaType.endsWith("+json") || /^\)\]\}'/u.test(text)) {
       textOrigin = "api";
       try {
         const value: unknown = JSON.parse(text.replace(/^\)\]\}'[^\n]*(?:\n|$)/u, ""));
         textOrigin = indexOrigin(document, value) ? "index_only" : "api";
-        structuredCapture(builder, value, "json:", document.url);
+        await structuredCapture(builder, value, "json:", document.url);
       } catch { builder.limit("Source JSON could not be decoded; original bytes remain private and no raw code dump is substituted for readable source fields.", true); }
     } else if (mediaType.startsWith("text/")) {
       builder.block(text, "text:0", "paragraph", "document");

@@ -27,42 +27,41 @@ function assertOffsets(capture: MaterialCapture): void {
   for (const item of [...capture.links, ...capture.images]) for (const index of item.blockIndices) assert.ok(capture.blocks[index]);
 }
 
-test("raw HTML captures every DOM root, purchase section, ancillary group and table without normalized duplication", () => {
+test("library-selected HTML main content keeps independent complete reference inventories", async () => {
   const html = `<header><p>Publisher</p></header><main id="same"><h1>First project</h1><p>Own description</p></main>
     <article id="same"><h2>Second project</h2><p>Independent body</p></article>
     <section id="purchase"><h2>Purchase terms</h2><p>Mortgage at 7% and installment plan.</p>
     <table><caption>Payment schedule</caption><tr><th>Stage</th><th>Amount</th></tr><tr><td>Deposit</td><td><a href="/payment.pdf">20%</a></td></tr></table></section>
     <aside><h2>Other projects</h2><p>Related material, not the first project</p></aside><nav><a href="/catalog">Full catalog</a></nav>`;
-  const capture = buildMaterialCapture({ document: document(html), normalized: normalized("unrelated") });
-  for (const text of ["First project", "Second project", "Purchase terms", "Mortgage at 7%", "Payment schedule", "Other projects", "Full catalog"]) assert.ok(capture.text.includes(text), text);
+  const capture = await buildMaterialCapture({ document: document(html), normalized: normalized("unrelated") });
+  assert.ok(capture.text.includes("Own description"));
   assert.ok(!capture.text.includes("Target-only projection"));
-  assert.ok(capture.blocks.some(block => block.group?.startsWith("main:")));
-  assert.ok(capture.blocks.some(block => block.group?.startsWith("ancillary:")));
-  const table = capture.blocks.find(block => block.kind === "table")!;
-  assert.match(capture.text.slice(table.start, table.end), /Stage\tAmount\nDeposit\t20%/);
-  assert.deepEqual(capture.links.find(link => link.rawUrl === "/payment.pdf")?.blockIndices, [table.index]);
+  assert.ok(!capture.text.includes("Full catalog"));
+  assert.ok(capture.blocks.every(block => block.locator.startsWith("html/trafilatura:")));
+  assert.ok(capture.blocks.every(block => block.group === "main:trafilatura"));
+  assert.deepEqual(capture.links.find(link => link.rawUrl === "/payment.pdf")?.blockIndices, []);
+  assert.ok(capture.links.some(link => link.rawUrl === "/catalog"));
   assert.equal(capture.attachments.length, 1);
   assert.equal(capture.completeness.text, "complete");
   assertOffsets(capture);
 });
 
-test("HTML has no former 48000-character or 300-link cap and keeps duplicate URL locations", () => {
+test("HTML keeps long main content and every duplicate URL observation without invented block binding", async () => {
   const long = "Readable source material. ".repeat(2500);
   const links = Array.from({ length: 325 }, (_, index) => `<p><a href="/same">Location ${index}</a></p>`).join("");
-  const capture = buildMaterialCapture({ document: document(`<main><p>${long}</p>${links}<p>Final source statement</p><a href="/last.pdf">Last document</a></main>`) });
+  const capture = await buildMaterialCapture({ document: document(`<main><p>${long}</p>${links}<p>Final source statement</p><a href="/last.pdf">Last document</a></main>`) });
   assert.ok(capture.text.length > 48000);
-  assert.ok(capture.text.endsWith("Last document"));
   assert.equal(capture.links.length, 326);
   assert.equal(new Set(capture.links.map(link => link.locator)).size, 326);
   assert.equal(capture.links[324]?.text, "Location 324");
-  assert.notDeepEqual(capture.links[0]?.blockIndices, capture.links[324]?.blockIndices);
+  assert.ok(capture.links.every(link => link.blockIndices.length === 0));
   assert.equal(capture.links.at(-1)?.rawUrl, "/last.pdf");
   assert.equal(capture.completeness.links, "complete");
   assertOffsets(capture);
 });
 
-test("DOM image inventory retains picture variants, lazy sources, CSS and metadata", () => {
-  const capture = buildMaterialCapture({ document: document(`<head><meta property="og:image" content="/social.webp"><meta property="og:image:alt" content="Social view"><style>.hero { background-image: url('/hero.avif'); }</style></head>
+test("DOM image inventory retains picture variants, lazy sources, CSS and metadata", async () => {
+  const capture = await buildMaterialCapture({ document: document(`<head><meta property="og:image" content="/social.webp"><meta property="og:image:alt" content="Social view"><style>.hero { background-image: url('/hero.avif'); }</style></head>
     <main><figure><picture><source srcset="/small.avif 1x, /large.avif 2x"><img src="/fallback.jpg" data-src="/lazy.webp" data-srcset="/lazy2.webp 2x" alt="Facade" width="800" height="600"></picture><figcaption>Building facade</figcaption></figure>
     <p style="background: url('/inline.png')">Map</p><source data-lazy-srcset="/standalone.webp 1x"></main>`) });
   const candidates = capture.images.flatMap(image => image.candidates);
@@ -70,17 +69,17 @@ test("DOM image inventory retains picture variants, lazy sources, CSS and metada
   const facade = capture.images.find(image => image.alt === "Facade")!;
   assert.equal(facade.caption, "Building facade");
   assert.equal(facade.width, 800);
-  assert.ok(facade.blockIndices.length);
+  assert.deepEqual(facade.blockIndices, []);
   assert.equal(capture.images.find(image => image.candidates.some(candidate => candidate.rawUrl === "/social.webp"))?.alt, "Social view");
   assertOffsets(capture);
 });
 
-test("JSON exposes typed readable fields and nested image formats without interpreting descriptions as URLs", () => {
+test("JSON exposes typed readable fields and nested image formats without interpreting descriptions as URLs", async () => {
   const body = { title: "Publisher project", active: true, units: 12, nothing: null,
     images: [{ alt: "Front elevation", caption: "Artist impression", description: "Not a URL", width: 800,
       formats: { thumbnail: { url: "/thumb.webp", width: 200 }, original: { src: "/original.avif" } } }],
     download: "/brochure.pdf", details: { unknownField: "Observed publisher value" } };
-  const capture = buildMaterialCapture({ document: document(JSON.stringify(body), "application/json") });
+  const capture = await buildMaterialCapture({ document: document(JSON.stringify(body), "application/json") });
   assert.match(capture.text, /active \(boolean\): true/);
   assert.match(capture.text, /units \(number\): 12/);
   assert.match(capture.text, /nothing \(null\): null/);
@@ -93,8 +92,8 @@ test("JSON exposes typed readable fields and nested image formats without interp
   assertOffsets(capture);
 });
 
-test("unsafe references remain observations, never fetch permissions", () => {
-  const capture = buildMaterialCapture({ document: document(`<main><p>References <a href="http://127.0.0.1/private.pdf">Private</a><a href="javascript:alert(1)">Script</a><a href="https://public.example.com/file.pdf">Public</a></p>
+test("unsafe references remain observations, never fetch permissions", async () => {
+  const capture = await buildMaterialCapture({ document: document(`<main><p>References <a href="http://127.0.0.1/private.pdf">Private</a><a href="javascript:alert(1)">Script</a><a href="https://public.example.com/file.pdf">Public</a></p>
     <img src="http://169.254.169.254/private.png" alt="Unfetchable image"></main>`) });
   assert.equal(capture.links[0]?.rawUrl, "http://127.0.0.1/private.pdf");
   assert.equal(capture.links[0]?.fetchAllowed, false);
@@ -104,11 +103,11 @@ test("unsafe references remain observations, never fetch permissions", () => {
   assert.equal(capture.images[0]?.candidates[0]?.resolvedUrl, null);
 });
 
-test("native Krisha image variants retain exact row locators, evidence and separate groups", () => {
+test("native Krisha image variants retain exact row locators, evidence and separate groups", async () => {
   const complex = { layouts: [{ id: 1, rooms: 2, square: 60, price: 30000000, mainPhoto2x: "/layout@2x.jpg", mainPhotoSmall: "/layout-small.jpg" },
     { id: 2, rooms: 3, square: 90, mainPhotoLarge: "/second.jpg" }],
     photos: [{ src: "/gallery.jpg", alt: "Gallery facade" }], constructionProgress: [{ date: "2026-09", description: "Foundation completed" }], unknownPublisherField: "Additional content" };
-  const capture = buildMaterialCapture({ document: document(`<div class="offer__content"><section><h1>Native complex</h1></section></div>
+  const capture = await buildMaterialCapture({ document: document(`<div class="offer__content"><section><h1>Native complex</h1></section></div>
     <script>window.data = ${JSON.stringify({ complex })};</script>`) });
   for (const [url, row] of [["/layout@2x.jpg", 0], ["/layout-small.jpg", 0], ["/second.jpg", 1]] as const) {
     const image = capture.images.find(image => image.candidates.some(candidate => candidate.rawUrl === url))!;
@@ -129,12 +128,12 @@ test("native Krisha image variants retain exact row locators, evidence and separ
   assertOffsets(capture);
 });
 
-test("PDF extraction keeps exact fragments, uncovered page text and honest missing OCR pages", () => {
+test("PDF extraction keeps exact fragments, uncovered page text and honest missing OCR pages", async () => {
   const extraction: DocumentExtraction = { status: "partial", text: "not a parallel text source", pages: [
     { number: 1, text: "Lead 😀 quote tail", fragments: [{ start: 5, end: 13, text: "😀 quote", locator: "pdf:page:1:fragment:0" }] },
     { number: 2, text: "", fragments: [] }, { number: 4, text: "Last page", fragments: [] }],
     needsOcrPages: [2], language: "unknown", parserVersion: "pdf-test-1", warnings: ["PDF has 5 pages; only the first 4 were extracted"] };
-  const capture = buildMaterialCapture({ document: document("%PDF-1.7\nprivate original", "application/pdf"), extraction });
+  const capture = await buildMaterialCapture({ document: document("%PDF-1.7\nprivate original", "application/pdf"), extraction });
   assert.deepEqual(capture.completeness.missingPages, [2, 3, 5]);
   assert.equal(capture.completeness.text, "partial");
   const quote = capture.blocks.find(block => block.locator === "pdf:page:1:fragment:0")!;
@@ -146,55 +145,55 @@ test("PDF extraction keeps exact fragments, uncovered page text and honest missi
   assertOffsets(capture);
 });
 
-test("normalized document pages retain their own fragments and OCR status without fabricating text from unknown bytes", () => {
+test("normalized document pages retain their own fragments and OCR status without fabricating text from unknown bytes", async () => {
   const record = normalized("target");
   record.pages = [{ number: 1, text: "OCR readable page", fragments: [] }, { number: 3, text: "Third page", fragments: [] }];
   record.extractionStatus = "needs_ocr";
   record.parserVersion = "ocr-existing";
   record.metadata.needsOcrPages = [2];
-  const capture = buildMaterialCapture({ document: document("%PDF-1.7\nraw", "application/pdf"), normalized: record });
+  const capture = await buildMaterialCapture({ document: document("%PDF-1.7\nraw", "application/pdf"), normalized: record });
   assert.equal(capture.origin.textOrigin, "ocr");
   assert.deepEqual(capture.completeness.missingPages, [2]);
   assert.match(capture.text, /OCR readable page/);
-  const unavailable = buildMaterialCapture({ document: document("unknown bytes", "application/octet-stream"), normalized: normalized("projection") });
+  const unavailable = await buildMaterialCapture({ document: document("unknown bytes", "application/octet-stream"), normalized: normalized("projection") });
   assert.equal(unavailable.completeness.text, "unavailable");
   assert.equal(unavailable.text, "");
 });
 
-test("independent targets receive identical authoritative capture identity and raw changes alter it", () => {
+test("independent targets receive identical authoritative capture identity and raw changes alter it", async () => {
   const raw = document("<main><p>Authoritative publisher body</p><a href='/file.pdf'>Document</a></main>");
-  const first = buildMaterialCapture({ document: raw, normalized: normalized("first-target") });
-  const second = buildMaterialCapture({ document: { ...raw, fetchedAt: "different observation time" }, normalized: normalized("second-target") });
+  const first = await buildMaterialCapture({ document: raw, normalized: normalized("first-target") });
+  const second = await buildMaterialCapture({ document: { ...raw, fetchedAt: "different observation time" }, normalized: normalized("second-target") });
   assert.deepEqual(first, second);
-  assert.deepEqual(first, buildMaterialCapture({ document: raw }));
-  assert.notEqual(first.captureHash, buildMaterialCapture({ document: { ...raw, body: Buffer.from(`${Buffer.from(raw.body).toString()}<!-- changed original -->`) } }).captureHash);
+  assert.deepEqual(first, await buildMaterialCapture({ document: raw }));
+  assert.notEqual(first.captureHash, (await buildMaterialCapture({ document: { ...raw, body: Buffer.from(`${Buffer.from(raw.body).toString()}<!-- changed original -->`) } })).captureHash);
 });
 
-test("malformed JSON and absent PDF extraction cannot claim complete readable material", () => {
-  const json = buildMaterialCapture({ document: document('{"broken":', "application/json") });
+test("malformed JSON and absent PDF extraction cannot claim complete readable material", async () => {
+  const json = await buildMaterialCapture({ document: document('{"broken":', "application/json") });
   assert.equal(json.completeness.text, "unavailable");
   assert.equal(json.completeness.links, "partial");
   assert.equal(json.text, "");
-  const pdf = buildMaterialCapture({ document: document("%PDF-1.7\nraw", "application/pdf") });
+  const pdf = await buildMaterialCapture({ document: document("%PDF-1.7\nraw", "application/pdf") });
   assert.equal(pdf.completeness.text, "unavailable");
   assert.ok(pdf.completeness.limitations.some(reason => reason.includes("unsupported")));
 });
 
-test("inconsistent document fragments remain partial and cannot corrupt readable page offsets", () => {
+test("inconsistent document fragments remain partial and cannot corrupt readable page offsets", async () => {
   const extraction: DocumentExtraction = { status: "ready", text: "ignored aggregate", pages: [
     { number: 1, text: "Actual source text", fragments: [{ start: 0, end: 6, text: "Forged", locator: "untrusted:fragment" }] }],
     needsOcrPages: [], language: "unknown", parserVersion: "pdf-test", warnings: [] };
-  const capture = buildMaterialCapture({ document: document("%PDF-1.7\nraw", "application/pdf"), extraction });
+  const capture = await buildMaterialCapture({ document: document("%PDF-1.7\nraw", "application/pdf"), extraction });
   assert.equal(capture.text, "Actual source text");
   assert.equal(capture.completeness.text, "partial");
   assert.ok(!capture.blocks.some(block => block.locator === "untrusted:fragment"));
   assertOffsets(capture);
-  const html = buildMaterialCapture({ document: document("<main><p>Full original HTML</p></main>"), extraction });
+  const html = await buildMaterialCapture({ document: document("<main><p>Full original HTML</p></main>"), extraction });
   assert.equal(html.text, "Full original HTML");
   assert.equal(html.origin.textOrigin, "publisher_body");
 });
 
-test("page-review consumer sees native own material without secondary interface dumps or duplicated gallery fields", () => {
+test("page-review consumer sees native own material without secondary interface dumps or duplicated gallery fields", async () => {
   // Shape reduced from the preserved native capture: secondary sell cards are not own
   // complex prose, while layouts/photos already have readable cardReading blocks.
   const complex = { name: "Native residential complex", stateText: "Under construction",
@@ -205,7 +204,7 @@ test("page-review consumer sees native own material without secondary interface 
     leadFormVisibility: true, rating: { vote: "UI_VOTE", isEnabled: true },
     workTime: { from: "09:30", to: "18:30", isNowWorks: true }, map: { lat: 49.95, lon: 82.61 },
     infrastructure: [{ name: "Nearby school", distance: "300 m" }], constructionProgress: [{ date: "2026-09", description: "Foundation completed" }] };
-  const capture = validateMaterialCapture(buildMaterialCapture({ document: document(`<div class="offer__content"><section><h1>Own material</h1><p>Purchase terms remain readable.</p></section></div><script>window.data = ${JSON.stringify({ complex })};</script>`) }));
+  const capture = validateMaterialCapture(await buildMaterialCapture({ document: document(`<div class="offer__content"><section><h1>Own material</h1><p>Purchase terms remain readable.</p></section></div><script>window.data = ${JSON.stringify({ complex })};</script>`) }));
   const scope = fullPageReviewScope(capture);
   const consumerText = scope.blockIndices.map(index => {
     const block = capture.blocks[index]!;
@@ -221,14 +220,14 @@ test("page-review consumer sees native own material without secondary interface 
   assert.ok(capture.links.some(link => link.rawUrl === "/secondary-advert"));
   assert.equal(capture.completeness.text, "complete");
   // An unknown generic API is not subjected to the known native publisher's exclusions.
-  const generic = validateMaterialCapture(buildMaterialCapture({ document: document(JSON.stringify(complex), "application/json") }));
+  const generic = validateMaterialCapture(await buildMaterialCapture({ document: document(JSON.stringify(complex), "application/json") }));
   assert.ok(generic.text.includes("UI_OWNER_LABEL"));
   assert.ok(generic.text.includes("leadFormVisibility (boolean): true"));
 });
 
-test("inventory borrows only local semantic context, never whole-page wrappers", () => {
+test("full-page inventory never borrows article claims for nearby or excluded references", async () => {
   const paragraphs = Array.from({ length: 324 }, (_, index) => `<p>Independent article paragraph ${index}.</p>`).join("");
-  const capture = validateMaterialCapture(buildMaterialCapture({ document: document(`<body><img src="/pixel.gif">Loose body introduction.
+  const capture = validateMaterialCapture(await buildMaterialCapture({ document: document(`<body><img src="/pixel.gif">Loose body introduction.
     <noscript><iframe src="/measurement-frame"></iframe></noscript>
     <header><div class="site-wrapper"><a href="/banner"><img src="/banner.jpg"></a>
       <div class="header-content"><p>Header announcement</p><p>Another header announcement</p></div></div></header>
@@ -236,19 +235,12 @@ test("inventory borrows only local semantic context, never whole-page wrappers",
     <figure><a href="/photo-page"><picture><img src="/local-photo.jpg"></picture></a><figcaption>Local photo caption</figcaption></figure>
     <p>Local paragraph context <a href="/local-empty"></a><img src="/inline.jpg"></p>
     <p><a href="/own-text">Own linked text</a></p></body>`) }));
-  assert.ok(capture.blocks.length > 324);
   const image = (url: string) => capture.images.find(item => item.candidates.some(candidate => candidate.rawUrl === url))!;
   const link = (url: string) => capture.links.find(item => item.rawUrl === url)!;
   for (const url of ["/pixel.gif", "/banner.jpg", "/isolated.jpg"]) assert.deepEqual(image(url).blockIndices, [], url);
   for (const url of ["/measurement-frame", "/banner"]) assert.deepEqual(link(url).blockIndices, [], url);
-  const caption = capture.blocks.find(block => capture.text.slice(block.start, block.end) === "Local photo caption")!;
-  assert.deepEqual(image("/local-photo.jpg").blockIndices, [caption.index]);
-  assert.deepEqual(link("/photo-page").blockIndices, [caption.index]);
-  const paragraph = capture.blocks.find(block => capture.text.slice(block.start, block.end) === "Local paragraph context")!;
-  assert.deepEqual(image("/inline.jpg").blockIndices, [paragraph.index]);
-  assert.deepEqual(link("/local-empty").blockIndices, [paragraph.index]);
-  const ownText = capture.blocks.find(block => capture.text.slice(block.start, block.end) === "Own linked text")!;
-  assert.deepEqual(link("/own-text").blockIndices, [ownText.index]);
+  for (const url of ["/local-photo.jpg", "/inline.jpg"]) assert.deepEqual(image(url).blockIndices, [], url);
+  for (const url of ["/photo-page", "/local-empty", "/own-text"]) assert.deepEqual(link(url).blockIndices, [], url);
   assert.equal(capture.images.length, 5);
   assert.equal(capture.links.length, 5);
 });

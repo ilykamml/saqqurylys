@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { z } from 'zod';
-import { buildPageReviewBatches, mergePageReviewBatches, pageReviewPrompt, pageReviewSchema, PAGE_REVIEW_INSTRUCTIONS, PAGE_REVIEW_MODEL, validatePageReview, type PageReviewInput, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+import { buildPageReviewBatches, mergePageReviewBatches, pageReviewPrompt, pageReviewModelSchema, PAGE_REVIEW_INSTRUCTIONS, PAGE_REVIEW_MODEL, validatePageReview, type PageReviewInput, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
 import { assertProviderReservationFits, prepareProviderRequest } from './request-tokens.js';
 import { assertProviderRequestReady } from './provider-errors.js';
 
@@ -51,7 +51,7 @@ test('indivisible source above character target is preserved and admitted by rea
   const prompt = pageReviewPrompt(input, scopes[0]!, 0, 1);
   assert.ok(prompt.length > 24_000);
   assert.ok(prompt.includes(input.capture.text));
-  const body = { model: PAGE_REVIEW_MODEL, max_tokens: 40_000, messages: [{ role: 'system', content: PAGE_REVIEW_INSTRUCTIONS }, { role: 'user', content: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'material', strict: true, schema: z.toJSONSchema(pageReviewSchema) } } };
+  const body = { model: PAGE_REVIEW_MODEL, max_tokens: 40_000, messages: [{ role: 'system', content: PAGE_REVIEW_INSTRUCTIONS }, { role: 'user', content: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'material', strict: true, schema: z.toJSONSchema(pageReviewModelSchema) } } };
   const reservation = prepareProviderRequest(body);
   const reservedCost = (reservation.inputTokenReservation + body.max_tokens * 2) / 1_000_000;
   const used = { inputTokens: 7_000, costUsd: 0.25 };

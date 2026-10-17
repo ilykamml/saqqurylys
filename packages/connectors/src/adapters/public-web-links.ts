@@ -213,7 +213,7 @@ export async function reviewedPageLinks(input: { document: FetchedDocument; targ
   const candidates = pageLinks(document);
   if (!document.contentType.includes("html") || !context?.extractMaterial || context.permissions?.automatedCollection !== true ||
     context.permissions.aiUse !== true) return { links: candidates };
-  const capture = buildMaterialCapture({ document });
+  const capture = await buildMaterialCapture({ document });
   let result: PageReviewResult | undefined;
   if (input.previous) {
     try {

@@ -9,7 +9,7 @@ import { emptyState } from './state.js';
 import { applySourceIdentity, materialEvidence, resolveMaterialIdentities } from './source-links.js';
 import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../../apps/analysis/src/page-review-contracts.js';
 
-function fixture() {
+async function fixture() {
   const demo = createDemoData();
   const first = { ...structuredClone(demo.projects[0]!), id: 'local-first', name: 'Лунный Берег', formerNames: [], city: 'Оскемен', address: 'ул. Абая, 10', materialIds: [] as string[], redirectedTo: null };
   const second = { ...structuredClone(first), id: 'local-second', name: 'Лесной Квартал', address: 'ул. Лесная, 25' };
@@ -18,7 +18,7 @@ function fixture() {
   const body = Buffer.from(`<main><p>ЖК «${first.name}» в Оскемене, ${first.address}. Работы продолжаются.</p><p>ЖК «${second.name}» в Оскемене, ${second.address}. Отдельный объект.</p><p>${company.name}, БИН 240140001234, заключила корпоративный договор, без связи с ЖК.</p></main><nav>Алматы — другие проекты</nav>`);
   const url = 'https://example.org/offline-material';
   const document = { body, url, requestedUrl: url, contentType: 'text/html', fetchedAt: '2026-10-17T00:00:00Z', status: 200, headers: {} };
-  const capture = buildMaterialCapture({ document });
+  const capture = await buildMaterialCapture({ document });
   const normalized: NormalizedSourceRecord = { sourceId: 'public-web-search', externalId: url, url, title: 'Разные субъекты', kind: 'news', fetchedAt: document.fetchedAt,
     ...contentHashes(body, { text: capture.text }), parserVersion: 'offline', text: capture.text, pages: [], extractionStatus: 'ready', dates: [], participants: [], geometries: [], provenance: [], warnings: [], metadata: {} };
   const review: PageReviewResult = { ...unavailablePageReview({ capture }, 'fixture'), status: 'reviewed', reason: null, modelObserved: PAGE_REVIEW_MODEL,
@@ -33,8 +33,8 @@ function fixture() {
   return { demo, first, second, company, capture, normalized, review, evidence };
 }
 
-test('one immutable target-free review resolves independent existing subjects without transferring corporate claims', () => {
-  const f = fixture();
+test('one immutable target-free review resolves independent existing subjects without transferring corporate claims', async () => {
+  const f = await fixture();
   const before = structuredClone(f.review);
   for (const target of [f.first, f.second]) {
     const result = resolveMaterialIdentities({ ...f, projects: [f.first, f.second], companies: [f.company], target: { projectId: target.id } });
@@ -48,8 +48,8 @@ test('one immutable target-free review resolves independent existing subjects wi
   assert.deepEqual(f.normalized.dates, [], 'Semantic statements do not create deadlines');
 });
 
-test('a reviewed literal namesake without the existing subject location stays ambiguous, never confirmed or silently discarded', () => {
-  const f = fixture();
+test('a reviewed literal namesake without the existing subject location stays ambiguous, never confirmed or silently discarded', async () => {
+  const f = await fixture();
   f.first.city = 'Алматы'; f.first.address = 'ул. Другая, 99';
   const resolved = resolveMaterialIdentities({ ...f, projects: [f.first], companies: [], target: { projectId: f.first.id } });
   assert.equal(resolved.identity.status, 'ambiguous');
@@ -57,8 +57,8 @@ test('a reviewed literal namesake without the existing subject location stays am
   assert.equal(Object.values(resolved.checks).some(check => check.status === 'matched'), false);
 });
 
-test('changed capture revokes obsolete automatic subjects while preserving manual links and immutable old checks', () => {
-  const f = fixture();
+test('changed capture revokes obsolete automatic subjects while preserving manual links and immutable old checks', async () => {
+  const f = await fixture();
   const state = emptyState('production');
   state.projects.push(f.first, f.second); state.companies.push(f.company);
   const material = structuredClone(f.demo.materials[0]!);
@@ -77,8 +77,8 @@ test('changed capture revokes obsolete automatic subjects while preserving manua
   assert.deepEqual(first.checks, historical);
 });
 
-test('unprocessed, excluded, wrong UTF-16 slices and unverified native cards cannot supply public association', () => {
-  const f = fixture();
+test('unprocessed, excluded, wrong UTF-16 slices and unverified native cards cannot supply public association', async () => {
+  const f = await fixture();
   const proof = f.evidence(f.first.name)[0]!;
   assert.equal(materialEvidence(f.capture, { ...proof, quote: `${proof.quote}!` }), undefined);
   const astral: MaterialCapture = { ...f.capture, text: '🏠ЖК', blocks: [{ ...f.capture.blocks[0]!, index: 0, start: 0, end: 4 }] };
@@ -100,8 +100,8 @@ test('unprocessed, excluded, wrong UTF-16 slices and unverified native cards can
   assert.equal(result.identity.status, 'ambiguous', 'Reviewed native candidates without a selected ID remain visible candidates until the full catalogue cursor is processed');
 });
 
-test('an existing exact institutional BIN check survives unavailable semantics but cannot transfer to a project or changed returned name', () => {
-  const f = fixture();
+test('an existing exact institutional BIN check survives unavailable semantics but cannot transfer to a project or changed returned name', async () => {
+  const f = await fixture();
   f.normalized.sourceId = 'gov4c-legal';
   f.normalized.metadata.identityBasis = 'exact_official_bin_lookup';
   const proof = { sourceUrl: f.capture.origin.sourceUrl, locator: 'gov4c-legal:field:name', quote: f.company.name };
