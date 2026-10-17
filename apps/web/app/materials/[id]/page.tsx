@@ -109,7 +109,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const isPublication = !isDocument && !isStructured;
   const publicFragments = publicText ? version?.fragments.filter(fragment => fragment.public) ?? [] : [];
   const advertisementQuotations = isNativeAdvertisement && version ? publicFragments.filter(fragment =>
-    fragment.locator.startsWith("public-native-ad-quotation:text:") && fragment.attribution
+    (fragment.locator.startsWith("public-native-ad-quotation:text:") || fragment.locator.startsWith("public-native-ad-image-quotation:")) && fragment.attribution
     && fragment.sourceVersionId === version.sourceVersionId && fragment.extractionVersion === version.extractionVersion) : [];
   const structuredCitationAnchors = publicText && isStructured && version && contextReport ? new Set<string>() : null;
   if (structuredCitationAnchors && version && contextReport) for (const finding of contextReport.body.findings) {
