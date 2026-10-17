@@ -2,9 +2,11 @@ import { NextResponse } from "next/server";
 import { compareProjects, DataError, getCatalog, getCompany, getMaterial, getProject, getRegions, getReport } from "@saq/db";
 import type { RiskFactor } from "@saq/domain";
 import { projectGallery } from "../../../../lib/gallery";
+import { readRequestSession } from "../../../../lib/auth";
 
 export const dynamic = "force-dynamic";
 export async function GET(request: Request, context: { params: Promise<{ resource: string }> }) {
+  if (!await readRequestSession(request)) return NextResponse.json({ error: "unauthorized" }, { status: 401, headers: { "Cache-Control": "private, no-store" } });
   const { resource } = await context.params;
   const query = new URL(request.url).searchParams;
   const id = query.get("id") ?? "";
@@ -31,11 +33,11 @@ export async function GET(request: Request, context: { params: Promise<{ resourc
       case "regions": result = (await getRegions()).filter(region => region.publicEnabled); break;
       case "compare": {
         const ids = [...new Set(query.getAll("ids").flatMap(value => value.split(",")).filter(Boolean))];
-        if (ids.length < 2 || ids.length > 4) return NextResponse.json({ error: "Choose 2 to 4 projects" }, { status: 400 });
+        if (ids.length < 2 || ids.length > 4) return NextResponse.json({ error: "Choose 2 to 4 projects" }, { status: 400, headers: { "Cache-Control": "private, no-store" } });
         result = await compareProjects(ids); break;
       }
-      default: return NextResponse.json({ error: "not_found" }, { status: 404 });
+      default: return NextResponse.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
     }
-    return result === null ? NextResponse.json({ error: "not_found" }, { status: 404 }) : NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
-  } catch (error) { return NextResponse.json({ error: error instanceof DataError ? error.message : "Сохраненные данные недоступны. Анализ не запускался." }, { status: error instanceof DataError ? error.status : 503 }); }
+    return result === null ? NextResponse.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } }) : NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
+  } catch (error) { return NextResponse.json({ error: error instanceof DataError ? error.message : "Сохраненные данные недоступны. Анализ не запускался." }, { status: error instanceof DataError ? error.status : 503, headers: { "Cache-Control": "private, no-store" } }); }
 }

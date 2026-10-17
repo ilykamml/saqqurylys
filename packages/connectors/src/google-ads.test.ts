@@ -15,7 +15,8 @@ const lookup = () => ({ "1": { "1": advertiser, "2": creativeId, "4": { "1": "10
   "5": [{ "3": { "2": `<div>${creativeText}<img src="${image}" width="380" height="260"></div>` } }],
   "17": [{ "1": 2398, "5": 20261015 }] } });
 
-function nativeTransport(options: { suggestions?: unknown; creative?: unknown; rootStatus?: 403 | 429; redirect?: string; rpcHtml?: boolean } = {}) {
+function nativeTransport(options: { suggestions?: unknown; creative?: unknown; searchPage?: (payload: Record<string, unknown> | undefined) => unknown;
+  lookupPage?: (payload: Record<string, unknown> | undefined) => unknown; rootStatus?: 403 | 429; redirect?: string; rpcHtml?: boolean } = {}) {
   const calls: { url: string; options: HttpRequestOptions; payload?: Record<string, unknown> }[] = [];
   const http: HttpClient = { async request(value, request = {}): Promise<HttpResult> {
     const url = new URL(value);
@@ -26,8 +27,8 @@ function nativeTransport(options: { suggestions?: unknown; creative?: unknown; r
     let data: unknown;
     if (url.pathname === "/") data = "<main>Google Ads Transparency</main>";
     else if (url.pathname.endsWith("SearchSuggestions")) data = options.suggestions ?? { "1": [{ "1": { "1": "Рекламодатель", "2": advertiser, "3": "KZ" } }] };
-    else if (url.pathname.endsWith("SearchCreatives")) data = { "1": [{ "1": advertiser, "2": creativeId, "12": "Рекламодатель", ...(payload?.["1"] ? { "14": payload["1"] } : {}) }] };
-    else if (url.pathname.endsWith("GetCreativeById")) data = options.creative ?? lookup();
+    else if (url.pathname.endsWith("SearchCreatives")) data = options.searchPage?.(payload) ?? { "1": [{ "1": advertiser, "2": creativeId, "12": "Рекламодатель", ...(payload?.["1"] ? { "14": payload["1"] } : {}) }] };
+    else if (url.pathname.endsWith("GetCreativeById")) data = options.creative ?? options.lookupPage?.(payload) ?? lookup();
     else throw new Error(`Unexpected fixed protocol request: ${url.pathname}`);
     const contentType = typeof data === "string" || options.rpcHtml ? "text/html" : "application/json";
     const body = new TextEncoder().encode(typeof data === "string" ? data : options.rpcHtml ? "<script>globalThis.__unexpectedGoogleScript = true</script>" : JSON.stringify(data));
@@ -72,6 +73,122 @@ test("ordinary Google project-name discovery uses native source cards and repeat
   assert.equal(normalized[1]!.significantHash, first.significantHash);
   assert.equal(normalized[1]!.externalId, first.externalId);
   assert.doesNotMatch(JSON.stringify(first), /source-owned|foreign=blocked|set-cookie/);
+});
+
+test("native suggestions may combine advertiser and website lists without increasing the acquisition candidate cap", async () => {
+  // Actual anonymous Kaspi response, 2026-10-16: ten advertisers plus four websites.
+  // Observation: /tmp/saq-google-kaspi-positive-control.json; neither list replaces per-creative KZ proof.
+  const advertisers = Array.from({ length: 10 }, (_, index) => ({ "1": { "1": `Advertiser ${index + 1}`, "2": index ? `AR${100000 + index}` : advertiser,
+    "3": index ? "DE" : "KZ", "4": { "2": { "1": "200", "2": "300" } } } }));
+  const websites = Array.from({ length: 4 }, (_, index) => ({ "2": { "1": `website${index + 1}.example` } }));
+  const { context, calls } = nativeTransport({ suggestions: { "1": [...advertisers, ...websites], "3": "source-issued-suggestion-cursor" } });
+  const result = await createAdvertisingAdapter("google-ads").discover({ target, limit: 1 }, context);
+  assert.equal(result.access.status, "available");
+  assert.equal(result.records[0]?.externalId, creativeId);
+  assert.equal(calls.length, 4);
+  assert.equal(calls.filter(call => new URL(call.url).pathname.endsWith("SearchCreatives")).length, 1);
+  assert.deepEqual(context.confirmedDomains, []);
+  assert.deepEqual(context.confirmedAdvertiserIds, []);
+});
+
+test("native suggestion overbound and unknown entity shapes are errors, not successful empty search", async () => {
+  const overflow = { "1": Array.from({ length: 21 }, (_, index) => ({ "2": { "1": `website${index + 1}.example` } })) };
+  for (const suggestions of [overflow, { "1": [{}] }, { unknownStatus: true }]) {
+    const { context, calls } = nativeTransport({ suggestions });
+    const rejected = await createAdvertisingAdapter("google-ads").discover({ target, limit: 1 }, context);
+    assert.equal(rejected.access.status, "error");
+    assert.deepEqual(rejected.records, []);
+    assert.equal(calls.length, 2);
+  }
+});
+
+test("native Google continuation rederives its advertiser and returns a distinct source page with current country proof", async () => {
+  const secondId = "CR654322";
+  const scopeTarget = { ...target, developerNames: [] };
+  const { context, calls } = nativeTransport({
+    searchPage: payload => ({ "1": [{ "1": advertiser, "2": payload?.["4"] ? secondId : creativeId, "12": "Рекламодатель" }],
+      ...(payload?.["4"] ? {} : { "2": "source-issued-next-page" }) }),
+    lookupPage: payload => { const data = lookup(); data["1"]["2"] = String(payload?.["2"]); return data; },
+  });
+  const adapter = createAdvertisingAdapter("google-ads");
+  const first = await adapter.discover({ target: scopeTarget, limit: 1 }, context);
+  assert.equal(first.records[0]?.externalId, creativeId);
+  assert.ok(first.nextCursor);
+  const second = await adapter.discover({ target: scopeTarget, limit: 1, cursor: first.nextCursor }, context);
+  assert.equal(second.access.status, "available");
+  assert.equal(second.records[0]?.externalId, secondId);
+  assert.equal(second.nextCursor, undefined);
+  const normalized = await adapter.normalize(await adapter.fetch(second.records[0]!, context), context);
+  assert.equal(normalized.text, creativeText);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.equal(normalized.metadata.identityVerification, "candidate");
+  assert.equal(calls.filter(call => new URL(call.url).pathname.endsWith("SearchSuggestions")).length, 2);
+  const changed = await adapter.discover({ target: { ...scopeTarget, city: "Алматы" }, limit: 1, cursor: first.nextCursor }, context);
+  assert.equal(changed.records[0]?.externalId, creativeId, "Changed target scope restarts discovery instead of applying a stale page token");
+  const alien = JSON.stringify({ ...JSON.parse(first.nextCursor!), active: { key: sha256("advertiser:AR999999"), token: "not-a-source-candidate" } });
+  const rejected = await adapter.discover({ target: scopeTarget, limit: 1, cursor: alien }, context);
+  assert.equal(rejected.access.status, "needs_configuration");
+  assert.deepEqual(rejected.records, []);
+  assert.ok(calls.every(call => !call.payload || !JSON.stringify(call.payload).includes("AR999999")));
+});
+
+test("a repeated native page cursor cannot loop or advertise complete Google coverage", async () => {
+  const { context, calls } = nativeTransport({ searchPage: () => ({ "1": [{ "1": advertiser, "2": creativeId }], "2": "same-native-token" }) });
+  const result = await createAdvertisingAdapter("google-ads").discover({ target, limit: 2 }, context);
+  assert.equal(result.access.status, "error");
+  assert.deepEqual(result.records, []);
+  assert.equal(result.coverage?.complete, false);
+  assert.equal(calls.length, 4);
+});
+
+test("an exact-sized exhausted advertiser page continues to a different rederived KZ advertiser despite reordered suggestions", async () => {
+  const secondAdvertiser = "AR654321";
+  const secondId = "CR654322";
+  const suggestions = { "1": [{ "1": { "1": "Первый", "2": advertiser } }, { "1": { "1": "Второй", "2": secondAdvertiser } }] };
+  const { context } = nativeTransport({ suggestions,
+    searchPage: payload => {
+      const selected = (payload?.["3"] as { "13": { "1": string[] } })["13"]["1"][0]!;
+      return { "1": [{ "1": selected, "2": selected === advertiser ? creativeId : secondId }] };
+    },
+    lookupPage: payload => { const data = lookup(); data["1"]["1"] = String(payload?.["1"]); data["1"]["2"] = String(payload?.["2"]); return data; },
+  });
+  const adapter = createAdvertisingAdapter("google-ads");
+  const scopeTarget = { ...target, developerNames: [] };
+  const first = await adapter.discover({ target: scopeTarget, limit: 1 }, context);
+  assert.equal(first.records[0]?.externalId, creativeId);
+  assert.ok(first.nextCursor, "Remaining advertisers survive even without a native token on the exhausted current account");
+  suggestions["1"].reverse();
+  const second = await adapter.discover({ target: scopeTarget, limit: 1, cursor: first.nextCursor }, context);
+  assert.equal(second.records[0]?.externalId, secondId);
+  assert.equal(second.nextCursor, undefined);
+  const normalized = await adapter.normalize(await adapter.fetch(second.records[0]!, context), context);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.equal(normalized.metadata.advertiserId, secondAdvertiser);
+  assert.equal((normalized.metadata.verifiedFilters as { country: string }).country, "KZ");
+});
+
+test("the ten-candidate budget resumes native website candidates instead of losing the tail of combined suggestions", async () => {
+  const advertisers = Array.from({ length: 10 }, (_, index) => ({ "1": { "1": `Candidate ${index + 1}`, "2": `AR${100000 + index}` } }));
+  const websites = Array.from({ length: 4 }, (_, index) => ({ "2": { "1": `website${index + 1}.example` } }));
+  const suggestions = { "1": [...advertisers, ...websites] };
+  const { context } = nativeTransport({ suggestions, searchPage: payload => payload?.["1"]
+    ? { "1": [{ "1": advertiser, "2": creativeId, "14": payload["1"] }] } : {} });
+  const adapter = createAdvertisingAdapter("google-ads");
+  const scopeTarget = { ...target, developerNames: [] };
+  const first = await adapter.discover({ target: scopeTarget, limit: 1 }, context);
+  assert.equal(first.records.length, 0);
+  assert.ok(first.nextCursor);
+  assert.equal(first.coverage?.complete, false);
+  suggestions["1"].reverse();
+  const second = await adapter.discover({ target: scopeTarget, limit: 1, cursor: first.nextCursor }, context);
+  assert.equal(second.access.status, "available");
+  assert.equal(second.records[0]?.externalId, creativeId);
+  assert.ok(second.nextCursor, "Other source-discovered websites still remain");
+  const normalized = await adapter.normalize(await adapter.fetch(second.records[0]!, context), context);
+  assert.equal(normalized.text, creativeText);
+  assert.equal(normalized.metadata.identityVerification, "candidate");
+  assert.deepEqual(context.confirmedDomains, []);
+  assert.deepEqual(context.confirmedAdvertiserIds, []);
 });
 
 test("native website suggestions are discovery candidates, not silently confirmed domains or advertisers", async () => {
@@ -175,6 +292,21 @@ test("a successful but empty name index is not a claim that the project has no a
   assert.deepEqual(result.records, []);
   assert.equal(result.coverage?.complete, false);
   assert.ok(result.coverage?.limitations.some(value => value.includes("не доказывают отсутствие")));
+});
+
+test("observed native empty completion does not admit unknown Google status or error envelopes", async () => {
+  // Actual 2026-10-16 ordinary AINALAIYN/company trace: /tmp/saq-google-ainalaiyn-native-trace.json.
+  const { context } = nativeTransport({ suggestions: { "2": { "2": true } } });
+  const empty = await createAdvertisingAdapter("google-ads").discover({ target, limit: 1 }, context);
+  assert.equal(empty.access.status, "available");
+  assert.deepEqual(empty.records, []);
+  assert.equal(empty.coverage?.complete, false);
+  for (const suggestions of [{ "2": { "2": false } }, { "2": { "2": true }, "5": 403 }, { "2": "Publisher error", "5": 403 }]) {
+    const { context: rejected } = nativeTransport({ suggestions });
+    const result = await createAdvertisingAdapter("google-ads").discover({ target, limit: 1 }, rejected);
+    assert.equal(result.access.status, "error");
+    assert.deepEqual(result.records, []);
+  }
 });
 
 test("Google does not execute HTML returned instead of a native RPC response", async () => {

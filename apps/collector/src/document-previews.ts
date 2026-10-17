@@ -17,7 +17,7 @@ import { LocalStorage, storage } from '../../../packages/db/src/storage.js';
 
 const runFile = promisify(execFile);
 // Reuse the image engine's POSIX native ceilings. execv replaces Python: only one bounded child is alive.
-const nativeLimits = 'import os,resource,sys\nresource.setrlimit(resource.RLIMIT_AS,(1536*1024*1024,1536*1024*1024))\nresource.setrlimit(resource.RLIMIT_CPU,(45,46))\nos.execv("/usr/bin/pdftoppm",["pdftoppm",*sys.argv[1:]])';
+const nativeLimits = 'import os,resource,sys\nresource.setrlimit(resource.RLIMIT_AS,(1536*1024*1024,1536*1024*1024))\nresource.setrlimit(resource.RLIMIT_CPU,(45,46))\nos.execv(sys.argv[1],sys.argv[1:])';
 
 export function jpegPageSize(bytes: Uint8Array): { width: number; height: number } {
   if (bytes.byteLength < 4 || bytes.byteLength > DOCUMENT_PREVIEW_MAX_PAGE_BYTES || bytes[0] !== 0xff || bytes[1] !== 0xd8
@@ -61,33 +61,27 @@ async function verifiedOriginal(file: FileHandle,expectedSha256: string,signal?:
   return after;
 }
 
-async function renderBatch(file: FileHandle,directory: string,first: number,last: number,signal?: AbortSignal) {
-  const prefix = join(directory,'page');
+function runNativePdf(program: 'pdfinfo' | 'pdftoppm',args: string[],signal?: AbortSignal) {
   const python = process.env.IMAGE_PYTHON_EXECUTABLE || resolve(process.env.SAQ_ROOT_DIR || process.cwd(),'.eve/images-venv/bin/python');
-  // The immutable, verified open inode is read directly. No second 25-MB PDF is copied to a temporary SSD file.
-  const { stderr } = await runFile(python,['-I','-c',nativeLimits,'-f',String(first),'-l',String(last),'-scale-to',String(DOCUMENT_PREVIEW_MAX_SIDE),
-    '-jpeg','-jpegopt',`quality=${DOCUMENT_PREVIEW_JPEG_QUALITY},progressive=y,optimize=y`,'-progress',`/proc/${process.pid}/fd/${file.fd}`,prefix],
-  { encoding: 'utf8',timeout: 60_000,maxBuffer: 64 * 1024,killSignal: 'SIGKILL',signal,
-    env: { ...process.env,LC_ALL: 'C',OPENBLAS_NUM_THREADS: '1',OMP_NUM_THREADS: '1',MKL_NUM_THREADS: '1' } });
-  let pageCount: number | undefined;
-  for (const line of stderr.split(/\r?\n/u)) {
-    const progress = /^(\d+) (\d+) (.+)$/u.exec(line);
-    if (!progress || !progress[3]!.startsWith(`${prefix}-`) || !progress[3]!.endsWith('.jpg')) continue;
-    const count = Number(progress[2]);
-    if (!Number.isSafeInteger(count) || count < 1 || pageCount !== undefined && pageCount !== count) throw new Error('Противоречивое число страниц PDF');
-    pageCount = count;
-  }
-  if (pageCount === undefined) throw new Error('Нативный renderer не подтвердил полное число страниц PDF');
+  return runFile(python,['-I','-c',nativeLimits,`/usr/bin/${program}`,...args],
+    { encoding: 'utf8',timeout: 60_000,maxBuffer: 64 * 1024,killSignal: 'SIGKILL',signal,
+      env: { ...process.env,LC_ALL: 'C',OPENBLAS_NUM_THREADS: '1',OMP_NUM_THREADS: '1',MKL_NUM_THREADS: '1' } });
+}
+
+async function renderBatch(inputPath: string,directory: string,first: number,last: number,signal?: AbortSignal) {
+  const prefix = join(directory,'page');
+  await runNativePdf('pdftoppm',['-f',String(first),'-l',String(last),'-scale-to',String(DOCUMENT_PREVIEW_MAX_SIDE),
+    '-jpeg','-jpegopt',`quality=${DOCUMENT_PREVIEW_JPEG_QUALITY},progressive=y,optimize=y`,inputPath,prefix],signal);
   const files = (await readdir(directory,{ withFileTypes: true })).flatMap(entry => {
     const number = /^page-(\d+)\.jpg$/u.exec(entry.name);
     const pageNumber = number ? Number(number[1]) : 0;
-    return entry.isFile() && pageNumber >= first && pageNumber <= Math.min(last,pageCount!)
+    return entry.isFile() && pageNumber >= first && pageNumber <= last
       ? [{ pageNumber,path: join(directory,entry.name) }] : [];
   }).sort((left,right) => left.pageNumber-right.pageNumber);
-  if (files.length !== Math.min(last,pageCount)-first+1 || files.some((file,index) => file.pageNumber !== first+index)) {
+  if (files.length !== last-first+1 || files.some((file,index) => file.pageNumber !== first+index)) {
     throw new Error('Нативный renderer вернул неполный пакет страниц PDF');
   }
-  return { pageCount,files };
+  return files;
 }
 
 export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSignal): Promise<unknown> {
@@ -124,6 +118,14 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
     if (!(storage instanceof LocalStorage)) throw new Error('Предпросмотр PDF требует настроенного неизменяемого локального архива');
     file = await open(join(storage.root,original.storageKey),constants.O_RDONLY | constants.O_NOFOLLOW);
     const snapshot = await verifiedOriginal(file,reference.originalSha256,signal);
+    // pdfinfo reads the same open immutable inode. pdftoppm progress reports the batch size, not the full PDF count.
+    const inputPath = `/proc/${process.pid}/fd/${file.fd}`;
+    const info = await runNativePdf('pdfinfo',[inputPath],signal);
+    const pageCount = Number(/^Pages:\s+(\d+)\s*$/mu.exec(info.stdout)?.[1]);
+    if (!Number.isSafeInteger(pageCount) || pageCount < 1 || manifest.pageCount !== null && manifest.pageCount !== pageCount) {
+      throw new Error('Полное число страниц выбранного PDF не подтверждено');
+    }
+    manifest.pageCount = pageCount;
     directory = await mkdtemp(join(tmpdir(),'saq-document-preview-'));
     const deadline = Date.now()+60_000;
     const known = new Set(manifest.pages.map(page => page.pageNumber));
@@ -141,16 +143,14 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
         return manifest;
       }
       while (known.has(first)) first++;
-      let last = manifest.pageCount === null ? first : Math.min(first+7,manifest.pageCount);
+      let last = manifest.pages.length === 0 ? first : Math.min(first+7,pageCount);
       for (let number = first+1; number <= last; number++) {
         if (known.has(number)) { last = number-1;break; }
       }
-      const rendered = await renderBatch(file,directory,first,last,signal);
+      const rendered = await renderBatch(inputPath,directory,first,last,signal);
       const after = await file.stat();
-      if (snapshot.size !== after.size || snapshot.mtimeMs !== after.mtimeMs || snapshot.ctimeMs !== after.ctimeMs
-        || manifest.pageCount !== null && manifest.pageCount !== rendered.pageCount) throw new Error('Исходный PDF изменился во время предпросмотра');
-      manifest.pageCount = rendered.pageCount;
-      for (const page of rendered.files) {
+      if (snapshot.size !== after.size || snapshot.mtimeMs !== after.mtimeMs || snapshot.ctimeMs !== after.ctimeMs) throw new Error('Исходный PDF изменился во время предпросмотра');
+      for (const page of rendered) {
         signal?.throwIfAborted();
         if ((await stat(page.path)).size > DOCUMENT_PREVIEW_MAX_PAGE_BYTES) throw new Error('Страница превышает размер лёгкого предпросмотра');
         const bytes = await readFile(page.path);
@@ -161,10 +161,10 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
         await rm(page.path);
       }
       manifest.pages.sort((left,right) => left.pageNumber-right.pageNumber);
-      manifest.status = manifest.pages.length === rendered.pageCount ? 'ready' : 'pending';
+      manifest.status = manifest.pages.length === pageCount ? 'ready' : 'pending';
       manifest = documentPreviewManifestSchema.parse(manifest);
       await setJobState(job.id,{ ...(manifest.status === 'ready' ? { status: 'completed' as const } : {}),stage: manifest.status === 'ready' ? 'document_preview_ready' : 'document_preview_render',
-        progress: Math.floor(100*manifest.pages.length/rendered.pageCount),error: null,result: manifest });
+        progress: Math.floor(100*manifest.pages.length/pageCount),error: null,result: manifest });
       if (manifest.status !== 'ready' && Date.now() >= deadline) {
         await setJobState(job.id,{ status: 'queued',stage: 'document_preview_pending',nextRunAt: new Date(Date.now()+15_000).toISOString(),result: manifest });
         return manifest;

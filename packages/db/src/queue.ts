@@ -112,7 +112,7 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
     if(row.blocked){waiting++;continue;}
     const queue = getQueue(job.kind === 'analysis' ? 'analysis' : job.payload.operation === 'image' ? 'images' : 'collector');
     const data = job.kind === 'analysis' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: job.payload.rulesVersion || getConfig().analysisRulesVersion, analysisVersion: job.payload.analysisVersion || getConfig().analysisVersion } : { jobId: job.id };
-    const priority = job.payload.critical === true ? job.payload.operation === 'research-source' ? job.sourceId === 'homeportal-search' || job.sourceId === 'public-web-search' ? 1 : job.payload.fast === true ? 2 : 5 : 1 : 100;
+    const priority = job.kind === 'fetch' && job.payload.operation === 'image' && job.payload.purpose === 'document_preview' ? 1 : job.payload.critical === true ? job.payload.operation === 'research-source' ? job.sourceId === 'homeportal-search' || job.sourceId === 'public-web-search' ? 1 : job.payload.fast === true ? 2 : 5 : 1 : 100;
     const existing = await queue.getJob(job.id);
     if (!existing) {
       await queue.add(job.kind, data, { jobId: job.id, priority, delay: Math.max(0, new Date(job.nextRunAt).getTime() - Date.now()), attempts: job.maxAttempts, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 14 * 86400, count: 5000 }, removeOnFail: { age: 30 * 86400, count: 5000 } });

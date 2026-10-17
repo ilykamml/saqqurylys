@@ -15,29 +15,6 @@ import { evidenceViews, externalUrl, loadMaterials, mapGeometryView, projectTime
 import { catalogueLocation } from "../../../lib/catalogue-location";
 import { projectGallery } from "../../../lib/gallery";
 import { currentStaff } from "../../../lib/auth";
-import type { Metadata as PageMetadata } from "next";
-import { headers } from "next/headers";
-import { getConfig } from "@saq/config";
-import { isAdminHost, webOrigins } from "../../../lib/host-policy";
-
-export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<PageMetadata> {
-  const unavailable: PageMetadata = { title: "Карточка недоступна", robots: { index: false, follow: false } };
-  if (isAdminHost(await headers())) return unavailable;
-  const { id } = await params;
-  const project = await getProject(id);
-  if (!project || project.identityStatus !== "confirmed" || project.redirectedTo) return unavailable;
-  const demo = getConfig().demoMode && project.synthetic === true && project.dataset === "demo";
-  if (project.synthetic && !demo) return unavailable;
-  const title = demo ? `${project.name} — вымышленный ЖК Оскемена` : `${project.name} — ${project.city}`;
-  const description = demo
-    ? `${project.name} — вымышленный ЖК в Оскемене. Застройщик: ${project.companyName}. Условные координаты и изображения ИИ, не сведения о реальном строительстве.`
-    : `${project.name}. ${project.address || project.city}. Сведения о застройщике и доступных материалах объекта.`;
-  const canonical = new URL(`/projects/${encodeURIComponent(project.id)}`, webOrigins().public).href;
-  return {
-    title, description, alternates: { canonical },
-    openGraph: { type: "website", siteName: "SAQ QURYLYS", locale: "ru_RU", title: `${title} — SAQ QURYLYS`, description, url: canonical },
-  };
-}
 
 export default async function ProjectPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);

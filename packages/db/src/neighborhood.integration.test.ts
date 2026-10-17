@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,6 +11,8 @@ import { neighborhoodAdapter, type NeighborhoodCapture, type NeighborhoodPlace }
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import { createRegions } from '../../domain/src/demo.js';
 import { createSources } from '../../domain/src/sources.js';
+import { createInternalAuthFixture } from './test-support/internal-auth-fixture.js';
+import type { GET as NeighborhoodGET } from '../../../apps/web/app/api/projects/[projectId]/neighborhood/route.js';
 
 const center: [number, number] = [82.619097, 49.917561];
 const initialObservedAt = '2026-10-15T12:00:00.000Z';
@@ -41,6 +44,7 @@ test('saved neighborhood respects current versions, publication permission, geog
   const admin = new pg.Client({ connectionString: requireDatabaseUrl() });
   let created = false;
   let closeDatabase: (() => Promise<void>) | undefined;
+  let cleanupAuth: (() => void) | undefined;
   try {
     await admin.connect();
     await admin.query(`CREATE DATABASE ${databaseName}`);
@@ -51,6 +55,8 @@ test('saved neighborhood respects current versions, publication permission, geog
     process.env.DEMO_MODE = 'false';
     process.env.STORAGE_DIR = directory;
     delete process.env.REDIS_URL;
+    const access = createInternalAuthFixture(directory);
+    cleanupAuth = access.cleanup;
     // Test initialization boundary: storage captures STORAGE_DIR on import, so static imports would bind production storage.
     const { migrate } = await import('./migrate.js');
     const { getPool, closeDatabase: close } = await import('./client.js');
@@ -59,7 +65,13 @@ test('saved neighborhood respects current versions, publication permission, geog
     const { createProject } = await import('./service.js');
     const { readProjectNeighborhood } = await import('./neighborhood.js');
     const { mayAnalyzeMaterialVersion } = await import('./analysis-repository.js');
-    const { GET } = await import('../../../apps/web/app/api/projects/[projectId]/neighborhood/route.js');
+    // The real server route must load after the server-only resolution boundary, not through a static runtime import.
+    const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+      return nextResolve(specifier, specifier === 'server-only' ? { ...context, conditions: [...context.conditions, 'react-server'] } : context);
+    } });
+    let GET: typeof NeighborhoodGET;
+    try { ({ GET } = await import('../../../apps/web/app/api/projects/[projectId]/neighborhood/route.js')); }
+    finally { hooks.deregister(); }
     closeDatabase = close;
     await migrate();
     await mutateState(state => {
@@ -74,8 +86,19 @@ test('saved neighborhood respects current versions, publication permission, geog
       saved.city = 'Оскемен';
     }, { scope: { projectIds: [project.id] } });
     const target = { projectId: project.id, city: 'Оскемен', point: center };
-    const request = new Request(`http://localhost/api/projects/${project.id}/neighborhood`);
+    const request = new Request(`${access.origin}/api/projects/${project.id}/neighborhood`, { headers: access.headers });
     const context = { params: Promise.resolve({ projectId: project.id }) };
+
+    await t.test('anonymous and foreign-host requests cannot read saved neighborhood facts', async () => {
+      for (const method of ['GET', 'HEAD']) {
+        const anonymous = await GET(new Request(request.url, { method, headers: { host: access.host } }), context);
+        assert.equal(anonymous.status, 401);
+        assert.equal(anonymous.headers.get('cache-control'), 'private, no-store');
+        assert.deepEqual(await anonymous.json(), { error: 'unauthorized' });
+      }
+      const foreign = await GET(new Request(request.url, { headers: { ...access.headers, host: 'foreign.example.test', 'x-forwarded-host': access.host } }), context);
+      assert.equal(foreign.status, 401);
+    });
 
     await t.test('uncaptured public projects have no fabricated institutions and perform no collection', async () => {
       const before = (await getPool().query('SELECT count(*)::integer AS count FROM jobs')).rows[0]!.count;
@@ -112,7 +135,7 @@ test('saved neighborhood respects current versions, publication permission, geog
       assert.equal(saved.analysisJobId, null);
       const response = await GET(request, context);
       assert.equal(response.status, 200);
-      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
       assert.deepEqual(await response.json(), result);
     });
 
@@ -201,6 +224,7 @@ test('saved neighborhood respects current versions, publication permission, geog
       assert.equal(await admitted(), false);
     });
   } finally {
+    cleanupAuth?.();
     await closeDatabase?.();
     if (created) await admin.query(`DROP DATABASE ${databaseName} WITH (FORCE)`);
     await admin.end();

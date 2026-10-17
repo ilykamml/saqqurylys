@@ -54,6 +54,14 @@ export function evidenceViews(materials: Material[], lang: Language, reportId?: 
     }));
   }) : []);
 }
+export interface PublicMaterialCitation { anchor: string; quote: string }
+export function publicMaterialCitation(material: Material, version: Material["versions"][number], citation: NonNullable<ReportVersion["body"]["findings"][number]["evidenceCitations"]>[number]): PublicMaterialCitation | null {
+  const fragment = version.fragments.find(item => item.public && item.id === citation.evidenceId);
+  if (material.rights !== "public" || !fragment || citation.sourceVersionId !== version.sourceVersionId || citation.sourceVersionId !== fragment.sourceVersionId
+    || !Number.isSafeInteger(citation.start) || !Number.isSafeInteger(citation.end) || citation.start < 0 || citation.end <= citation.start || citation.end > fragment.text.length
+    || !citation.quote.trim() || citation.quote.length > MAX_ARTICLE_QUOTATION_CHARACTERS || fragment.text.slice(citation.start, citation.end) !== citation.quote) return null;
+  return { anchor: `citation-${fragment.id}-${citation.start}-${citation.end}`, quote: citation.quote };
+}
 export function timelineViews(events: TimelineEvent[], lang: Language, materials?: Material[], from?: string): TimelineView[] {
   const t = dictionary(lang);
   return events.map(event => {
@@ -86,8 +94,7 @@ export function projectTimelineSources(event: TimelineEvent, materials: Material
     if (!material) return { href: href(`/materials/${encodeURIComponent(id)}`, lang, { from }), label: dictionary(lang).material };
     const quotation = material.rights === "public" ? evidence.find(item => item.quote.trim()
       && item.quote.length <= MAX_ARTICLE_QUOTATION_CHARACTERS
-      && material.versions.some(version => !isStructuredMaterial(material, version)
-        && version.fragments.some(fragment => fragment.public && fragment.id === item.id && fragment.text.includes(item.quote)
+      && material.versions.some(version => version.fragments.some(fragment => fragment.public && fragment.id === item.id && fragment.text.includes(item.quote)
           && (event.evidenceIds.includes(fragment.id) || version.sourceVersionId === event.id)))) : undefined;
     const version = material.versions.find(item => quotation && item.fragments.some(fragment => fragment.id === quotation.id))
       ?? material.versions.find(item => item.fragments.some(fragment => event.evidenceIds.includes(fragment.id)))
@@ -135,11 +142,13 @@ export async function reportView(report: ReportVersion, materials: Material[], l
     if (!selected?.length) return [item];
     const material = materials.find(material => material.versions.some(version => version.fragments.some(fragment => fragment.id === id)));
     const version = material?.versions.find(version => version.fragments.some(fragment => fragment.id === id));
-    const fragment = version?.fragments.find(fragment => fragment.id === id);
-    return selected.map(citation => ({ ...item, quote: material && version && fragment && !isStructuredMaterial(material, version)
-      && citation.sourceVersionId === fragment.sourceVersionId && Number.isSafeInteger(citation.start) && Number.isSafeInteger(citation.end)
-      && citation.start >= 0 && citation.end > citation.start && citation.end <= fragment.text.length
-      && citation.quote.length <= MAX_ARTICLE_QUOTATION_CHARACTERS && fragment.text.slice(citation.start, citation.end) === citation.quote ? citation.quote : "" }));
+    const structured = material && version ? isStructuredMaterial(material, version) : false;
+    const sourceHref = structured ? item.href.split("#", 1)[0]! : item.href;
+    const capturedVersion = version && report.inputVersionIds.includes(version.sourceVersionId) ? version : null;
+    return selected.map(citation => {
+      const visible = material && capturedVersion ? publicMaterialCitation(material, capturedVersion, citation) : null;
+      return { ...item, quote: visible?.quote ?? "", href: visible && structured ? `${sourceHref}#${encodeURIComponent(visible.anchor)}` : item.href };
+    });
   }), laws: finding.lawReferences.map(law => {
     const material = materials.find(item => item.versions.some(version => version.id === law.lawVersionId || version.sourceVersionId === law.lawVersionId));
     const version = material?.versions.find(item => item.id === law.lawVersionId || item.sourceVersionId === law.lawVersionId);

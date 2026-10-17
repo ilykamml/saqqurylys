@@ -1,0 +1,83 @@
+.gate {
+  min-height: 100dvh;
+  padding: 38px clamp(24px, 6vw, 100px) 28px;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  color: var(--text);
+}
+.gateBrand { display: flex; align-items: baseline; justify-content: space-between; gap: 24px; font-size: 13px; }
+.gateBrand > span:first-child { font-size: 22px; font-weight: 600; letter-spacing: -.04em; }
+.gateBrand > span:last-child { color: #676d68; }
+.gateGrid { width: min(100%, 940px); margin: auto; padding: 56px 0; display: grid; grid-template-columns: minmax(240px, 340px) 1px minmax(280px, 360px); gap: clamp(32px, 5vw, 78px); align-items: center; }
+.lock { display: flex; flex-direction: column; align-items: center; }
+.shackle { color: #8b2539; display: block; width: 152px; height: 118px; margin-bottom: -25px; transform-origin: 81% 92%; }
+.lock[data-unlocked] .shackle { transform: translateY(-12px) rotate(-26deg); }
+.crest { display: block; width: min(100%, 300px); height: auto; position: relative; }
+.divider { align-self: stretch; min-height: 360px; width: 1px; background: var(--line); }
+.gatePanel { min-width: 0; }
+.gatePanel h1 { margin: 0 0 20px; font-size: clamp(26px, 3vw, 36px); line-height: 1.2; font-weight: 500; letter-spacing: -.035em; }
+.intro { margin: 0 0 32px; font-size: 15px; line-height: 1.65; color: #555e57; }
+.form { display: flex; flex-direction: column; gap: 16px; }
+.form label { display: flex; flex-direction: column; gap: 8px; font-size: 14px; font-weight: 500; }
+.form input, .form select { font-weight: 400; }
+.passkeyButton { width: 100%; min-height: 52px; padding: 14px 18px; gap: 12px; }
+.passkeyButton:disabled { opacity: .65; }
+.cancelButton { align-self: start; color: var(--primary); background: transparent; border: 1px solid var(--line); }
+.cancelButton:hover { color: var(--primary); background: var(--surface); }
+.status { margin: 0; font-size: 14px; line-height: 1.6; color: #555e57; }
+.status:empty { display: none; }
+.hint { display: block; margin: 12px 0 0; color: #626b64; font-size: 12px; line-height: 1.65; font-weight: 400; }
+.error { margin: 16px 0; padding: 13px 16px; border-left: 3px solid #a13732; background: #f8ecea; color: #732c29; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.success { margin: 16px 0; padding: 13px 16px; border-left: 3px solid #526943; background: #edf2eb; color: #354e28; font-size: 14px; line-height: 1.6; }
+.existing { display: inline-block; margin-top: 22px; font-size: 13px; }
+.gateLanguages { display: flex; justify-content: flex-end; gap: 20px; font-size: 13px; }
+.gateLanguages button { min-height: 32px; padding: 4px 0; border: 0; color: #626b64; background: transparent; font-size: 13px; font-weight: 400; }
+.gateLanguages button:hover { background: transparent; color: var(--primary); }
+.gateLanguages [aria-current="true"] { color: var(--text); text-decoration: underline; text-underline-offset: 5px; }
+.privateShell { min-height: 100dvh; }
+.privateShell[hidden] { display: none !important; }
+.accessLinks { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 24px; padding-block: 0 12px; font-size: 12px; }
+.management { max-width: 1100px; margin-inline: auto; padding-block: 24px 64px; }
+.management h1 { margin-bottom: 14px; }
+.lead { max-width: 720px; margin: 0 0 32px; color: #555e57; line-height: 1.7; }
+.section { margin-top: 36px; padding-top: 28px; border-top: 1px solid var(--line); }
+.section h2 { margin-bottom: 20px; font-size: 23px; font-weight: 500; }
+.section > .form { max-width: 540px; }
+.section .form > button { align-self: start; }
+.list { list-style: none; padding: 0; margin: 0; }
+.item { padding: 22px 0; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
+.item:first-child { padding-top: 0; }
+.itemBody { min-width: 0; overflow-wrap: anywhere; }
+.itemTitle { display: block; margin-bottom: 8px; font-size: 16px; font-weight: 500; }
+.itemBody p { margin: 5px 0; font-size: 13px; color: #555e57; line-height: 1.6; }
+.item button { flex: 0 0 auto; }
+.secondary { background: var(--surface); color: var(--primary); border-color: var(--line); }
+.secondary:hover { background: #eadce1; }
+.revoke { background: #fff; color: #8e302c; border-color: #d9b7b4; }
+.revoke:hover { background: #f8ecea; color: #732c29; }
+.identity { font-size: 14px; color: #555e57; }
+.invitationSecret { margin: 24px 0; border: 1px solid #cbd7c5; padding: 22px; background: #f4f7f2; }
+.invitationSecret h3 { font-size: 17px; margin: 0 0 12px; }
+.invitationSecret label { display: block; font-size: 13px; line-height: 1.6; }
+.invitationSecret textarea { min-height: 106px; margin: 12px 0; resize: vertical; font-family: var(--mono-font); font-size: 12px; background: #fff; border-color: var(--line); }
+.invitationSecret p { font-size: 13px; line-height: 1.6; color: #555e57; }
+.empty { color: #626b64; font-size: 14px; line-height: 1.6; }
+@media (max-width: 760px) {
+  .gate { padding: 24px; }
+  .gateBrand { font-size: 11px; }
+  .gateBrand > span:first-child { font-size: 19px; }
+  .gateGrid { max-width: 420px; grid-template-columns: 1fr; gap: 28px; padding: 42px 0 30px; }
+  .shackle { width: 92px; height: 72px; margin-bottom: -16px; }
+  .crest { width: 180px; }
+  .divider { min-height: 0; width: 100%; height: 1px; }
+  .gatePanel h1 { font-size: 28px; }
+  .intro { margin-bottom: 24px; }
+  .gateLanguages { margin-top: 12px; }
+  .accessLinks { justify-content: flex-start; }
+  .item { flex-direction: column; gap: 14px; }
+  .management { padding-top: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shackle { animation: none !important; transition: none !important; }
+}

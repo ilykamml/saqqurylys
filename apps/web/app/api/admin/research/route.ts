@@ -10,7 +10,7 @@ export async function GET() {
   const actor = await currentStaff();
   if (!actor) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   if (actor.role !== 'admin') return NextResponse.json({ error: 'forbidden' }, { status: 403 });
-  return NextResponse.json({ items: await listResearchRequests() }, { headers: { 'cache-control': 'no-store' } });
+  return NextResponse.json({ items: await listResearchRequests() }, { headers: { 'cache-control': 'private, no-store' } });
 }
 
 export async function POST(request: Request) {
@@ -40,7 +40,7 @@ export async function POST(request: Request) {
     const accepted = await createResearchRequest(actor, input as unknown as ResearchRequestInput);
     // Persistence is authoritative. A temporarily unavailable Redis is recovered by the collector dispatcher.
     try { await dispatchPendingJobs(); } catch { console.error('Не удалось немедленно доставить сохраненный запрос исследования в очередь'); }
-    return NextResponse.json(accepted, { status: 202, headers: { 'cache-control': 'no-store', location: accepted.statusUrl } });
+    return NextResponse.json(accepted, { status: 202, headers: { 'cache-control': 'private, no-store', location: accepted.statusUrl } });
   } catch (error) {
     if (error instanceof ResearchInputError) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error('Не удалось сохранить запрос исследования');

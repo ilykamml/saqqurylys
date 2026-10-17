@@ -1,19 +1,21 @@
 import { readPublicMaterialAdvertisementImage } from "@saq/db";
+import { readRequestSession } from "../../../../../../../lib/auth";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(_request: Request, context: { params: Promise<{ id: string; versionId: string; imageId: string }> }) {
+  if (!await readRequestSession(_request)) return Response.json({ error: "unauthorized" }, { status: 401, headers: { "Cache-Control": "private, no-store" } });
   const { id, versionId, imageId } = await context.params;
   try {
     const image = await readPublicMaterialAdvertisementImage(id, versionId, imageId);
-    if (!image) return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+    if (!image) return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
     return new Response(image.bytes as BodyInit, { headers: {
       "Content-Type": image.mediaType,
       "Content-Length": String(image.bytes.byteLength),
-      "Cache-Control": "no-store",
+      "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
     } });
   } catch {
-    return Response.json({ error: "Изображение недоступно" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+    return Response.json({ error: "Изображение недоступно" }, { status: 503, headers: { "Cache-Control": "private, no-store" } });
   }
 }

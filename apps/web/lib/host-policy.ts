@@ -11,16 +11,13 @@ export function webOrigins(env: Readonly<Record<string, string | undefined>> = p
   }
   const origins = { public: origin("APP_ORIGIN"), admin: origin("ADMIN_ORIGIN") };
   if (origins.public.hostname === origins.admin.hostname) throw new Error("APP_ORIGIN and ADMIN_ORIGIN must use separate hostnames");
+  if (origins.admin.protocol !== "https:" && origins.admin.hostname !== "localhost" && !origins.admin.hostname.endsWith(".localhost")) throw new Error("ADMIN_ORIGIN requires HTTPS or a localhost secure context");
   return origins;
 }
 
 /** Nginx Proxy Manager must preserve Host. Forwarded hosts are not authority. */
 export function isAdminHost(headers: Pick<Headers, "get">, origins = webOrigins()): boolean {
   return headers.get("host")?.toLowerCase() === origins.admin.host;
-}
-
-export function isAdminPath(pathname: string): boolean {
-  return ["/login", "/admin", "/api/auth", "/api/admin", "/demo", "/api/demo"].some(path => pathname === path || pathname.startsWith(`${path}/`));
 }
 
 export function isAdminMutation(headers: Pick<Headers, "get">, origins = webOrigins()): boolean {

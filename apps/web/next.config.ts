@@ -5,6 +5,8 @@ const config: NextConfig = {
   reactStrictMode: true,
   // Let the host boundary return 404 even for restricted paths with a trailing slash.
   skipTrailingSlashRedirect: true,
+  // Keep /_next/data and other resource paths visible to the closed perimeter.
+  skipProxyUrlNormalize: true,
   serverExternalPackages: ["pg", "bullmq", "ioredis", "pdfjs-dist"],
   webpack(webpackConfig) {
     // Shared Node packages use ESM .js specifiers for their TypeScript sources.
@@ -20,6 +22,8 @@ const config: NextConfig = {
       { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
       { key: "X-Frame-Options", value: "DENY" },
       { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
+      { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" },
+      { key: "Cache-Control", value: "private, no-store" },
     ] }];
   },
 };

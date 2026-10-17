@@ -24,17 +24,18 @@
     "collector": "tsx apps/collector/src/index.ts",
     "analysis": "tsx apps/analysis/src/index.ts",
     "analysis:eve": "tsx apps/analysis/src/eve-service.ts",
-    "auth:hash": "tsx apps/web/scripts/hash-password.ts"
+    "auth": "tsx apps/web/scripts/auth.ts"
   },
   "dependencies": {
     "@ai-sdk/openai": "4.0.94",
     "@ai-sdk/openai-compatible": "3.0.69",
+    "@simplewebauthn/browser": "14.0.0",
+    "@simplewebauthn/server": "14.0.3",
     "ai": "7.0.141",
     "bullmq": "6.3.15",
     "cheerio": "1.2.0",
     "eve": "0.79.1",
     "ioredis": "5.8.2",
-    "iron-session": "9.0.1",
     "js-tiktoken": "1.0.21",
     "just-bash": "3.1.0",
     "maplibre-gl": "6.14.0",

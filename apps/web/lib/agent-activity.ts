@@ -6,7 +6,7 @@ export function activityViews(jobs: DurableJob[], entries: AuditEntry[], project
   const jobEvents: ActivityItem[] = jobs.map(job => {
     const project = job.subject?.type === "project" ? projects.find(item => item.id === job.subject!.id) : undefined;
     const source = sources.find(item => item.id === job.sourceId);
-    const kind = label(job.kind === "analysis" ? "analysis_job" : job.kind, lang);
+    const kind = label(job.payload.purpose === "document_preview" ? "document_preview" : job.kind === "analysis" ? "analysis_job" : job.kind, lang);
     const state = label(job.status === "completed" ? "completed_job" : job.status, lang);
     return { id: `job-${job.id}`, at: job.finishedAt ?? job.startedAt ?? job.createdAt, action: `${kind} — ${state.toLocaleLowerCase("ru")}`, name: project?.name ?? source?.name ?? job.subject?.id ?? job.id, scope: project?.city ?? source?.name ?? "", actor: lang === "kz" ? "Сервис" : "Сервис", performer: "system", code: typeof job.payload.operation === "string" ? job.payload.operation : job.kind, state: job.status, category: job.status === "failed" ? "error" : job.kind === "analysis" ? "report" : "collection", message: job.error ?? job.stage ?? state, subjectHref: job.subject ? href(`/${job.subject.type === "company" ? "companies" : job.subject.type === "material" ? "materials" : "projects"}/${encodeURIComponent(job.subject.id)}`, lang) : undefined, jobHref: href("/admin/jobs", lang, { job: job.id }), progress: job.progress };
   });

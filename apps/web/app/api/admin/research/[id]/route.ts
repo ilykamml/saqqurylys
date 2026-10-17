@@ -13,5 +13,5 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
   if (!/^job-[a-f0-9]{40}$/.test(id)) return NextResponse.json({ error: 'not_found' }, { status: 404 });
   const detail = await readResearchRequest(id);
   if (!detail) return NextResponse.json({ error: 'not_found' }, { status: 404 });
-  return NextResponse.json(detail, { headers: { 'cache-control': 'no-store' } });
+  return NextResponse.json(detail, { headers: { 'cache-control': 'private, no-store' } });
 }

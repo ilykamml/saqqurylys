@@ -569,3 +569,33 @@ test("native image identity never folds query-addressed proxies or unknown resou
     assert.notEqual(advertisementCreativeImageIdentity(source, first), advertisementCreativeImageIdentity(source, second));
   }
 });
+
+test("Meta continuation uses native IDs across reordered fresh captures and preserves each current original", async () => {
+  const ads = Array.from({ length: 40 }, (_, index): BrowserAdvertisement => {
+    const id = String(123456 + index);
+    return { ...advertisement("meta-ads"), id, url: `https://www.facebook.com/ads/library/?id=${id}`,
+      provenance: { sourceUrl: "https://www.facebook.com/ads/library/?country=KZ&q=Сынақ", locator: `html:library-id:${id}` } };
+  });
+  const context = permittedContext("meta-ads");
+  let calls = 0;
+  context.browser = { securityPolicy: "public-network-only", async capture(input) {
+    calls += 1;
+    return { finalUrl: input.url, html: `<main>Fresh native capture ${calls}</main>`, capturedAt,
+      verifiedFilters: { country: "KZ" }, records: calls === 1 ? ads : [...ads].reverse(),
+      access: { status: "available", message: "Native cards", checkedAt: capturedAt, httpStatus: 200 } };
+  } };
+  const adapter = createAdvertisingAdapter("meta-ads");
+  const first = await adapter.discover({ query: "Сынақ", limit: 25 }, context);
+  assert.equal(first.records.length, 25);
+  assert.ok(first.nextCursor);
+  const second = await adapter.discover({ query: "Сынақ", limit: 25, cursor: first.nextCursor }, context);
+  assert.equal(second.records.length, 15);
+  assert.equal(second.nextCursor, undefined);
+  assert.equal(new Set([...first.records, ...second.records].map(record => record.externalId)).size, 40);
+  assert.ok(second.records.every(record => !first.records.some(previous => previous.externalId === record.externalId)));
+  assert.match(new TextDecoder().decode(second.records[0]!.document!.body), /Fresh native capture 2/);
+  assert.notEqual(new TextDecoder().decode(first.records[0]!.document!.body), new TextDecoder().decode(second.records[0]!.document!.body));
+  assert.equal(second.coverage?.complete, false);
+  const changed = await adapter.discover({ query: "Другая цель", limit: 25, cursor: first.nextCursor }, context);
+  assert.equal(changed.records.length, 25, "A different source query starts its own card set");
+});

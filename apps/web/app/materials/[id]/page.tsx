@@ -1,13 +1,14 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getCompany, getMaterial, getProject, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, type AcceptedProjectImage } from "@saq/db";
+import { getCompany, getMaterial, getProject, getPublicDocumentPreview, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, type AcceptedProjectImage } from "@saq/db";
 import { Badge, Metadata, Panel, Timeline } from "@saq/ui";
 import { StoredReport } from "../../../components/stored-report";
 import { SourceReader } from "../../../components/source-reader";
 import { MaterialReturnLink } from "../../../components/material-return-link";
+import { DocumentPreview } from "../../../components/document-preview";
 import { date, dictionary, href, label, language, one, type SearchValues } from "../../../lib/i18n";
 import { catalogueOrigin, documentReturnLocation } from "../../../lib/catalogue-location";
-import { externalUrl, loadMaterials, materialContextViews, materialReport, sourcedDate, timelineViews } from "../../../lib/present";
+import { externalUrl, loadMaterials, materialContextViews, materialReport, publicMaterialCitation, sourcedDate, timelineViews, type PublicMaterialCitation } from "../../../lib/present";
 import { isDocumentMedia, isStructuredMaterial, mapStructuredMaterialFields } from "../../../lib/structured-material";
 import { redactSensitiveText } from "../../../../../packages/analysis-contracts/src/validation";
 
@@ -79,6 +80,14 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const structuredGroups = publicText && version && isStructured ? mapStructuredMaterialFields(material, version, lang) : [];
   const isPublication = !isDocument && !isStructured;
   const publicFragments = publicText ? version?.fragments.filter(fragment => fragment.public) ?? [] : [];
+  const structuredCitations = publicText && isStructured && version && contextReport ? new Map<string, PublicMaterialCitation>() : null;
+  if (structuredCitations && version && contextReport) for (const finding of contextReport.body.findings) {
+    for (const citation of finding.evidenceCitations ?? []) {
+      if (!finding.evidenceIds.includes(citation.evidenceId)) continue;
+      const visible = publicMaterialCitation(material, version, citation);
+      if (visible) structuredCitations.set(visible.anchor, visible);
+    }
+  }
   const hasPublicPublicationText = publicText && Boolean(version && (publicFragments.some(fragment => fragment.text.trim()) || version.text.trim()));
   const description = publicText ? saleListing?.description : null;
   const images = isListing && !material.synthetic && material.dataset === "production"
@@ -87,6 +96,9 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const advertisementImages = material.kind === "advertisement" && !isListing && version && !material.synthetic && material.dataset === "production"
     ? await listMaterialAdvertisementImages(material.id, version.id)
     : [];
+  const documentPreview = version && version.contentType.split(";")[0].trim().toLowerCase() === "application/pdf" && !material.synthetic && material.dataset === "production"
+    ? await getPublicDocumentPreview(material.id, version.id)
+    : null;
   const dateSources = [...new Set([version?.publishedAt, version?.sourceCreatedAt].flatMap(value => value?.value ? [...value.provenance.matchAll(/https?:\/\/[^\s,<>"]+/g)].map(match => externalUrl(match[0])).filter((url): url is string => Boolean(url)) : []))].filter(url => url !== original);
   const contexts = materialContextViews(material, version?.id, lang);
   const materialHref = href(`/materials/${encodeURIComponent(material.id)}`, lang, { ...(version ? { version: version.id } : {}), ...(from ? { from } : {}), ...(contextReport ? { report: contextReport.id } : {}) });
@@ -117,10 +129,12 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     <MaterialReturnLink fallback={from ?? (contextReport ? href(`/reports/${encodeURIComponent(contextReport.id)}`, lang) : href("/", lang))} lang={lang}>{reportHref ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт") : t.catalogue}</MaterialReturnLink>
     <div className="page-heading source-heading"><div><h1>{attribution?.title ?? version?.title ?? material.title}</h1><div className="page-meta"><span>{isListing ? `${lang === "kz" ? "Жинау көзі" : "Источник сбора"}: ${material.sourceName}` : attribution?.publisher ?? material.sourceName}</span><span>{isListing ? (lang === "kz" ? "Хабарландыру" : "Объявление") : label(material.kind, lang)}</span>{version && <span>{t.version} {version.version}</span>}{material.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div><div className="actions">{fileHref && <a className="button secondary" href={fileHref}>{lang === "kz" ? "Түпнұсқаны жүктеу" : "Скачать оригинал"}</a>}{original && <a className="button secondary" href={original} target="_blank" rel="noreferrer">{t.original} ↗</a>}</div></div>
     {material.versions.length > 1 && <nav className="part-switch" aria-label={t.versions}>{material.versions.map(item => <Link replace key={item.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: item.id, ...(from ? { from } : {}), ...(contextReport?.inputVersionIds.includes(item.sourceVersionId) ? { report: contextReport.id } : {}) })} aria-current={item.id === version?.id ? "page" : undefined}>{t.version} {item.version} — {date(item.fetchedAt, lang)}</Link>)}</nav>}
+    {documentPreview && version && <DocumentPreview key={version.id} preview={documentPreview} title={version.title || material.title} lang={lang} />}
     {advertisementImages.length > 0 && <section aria-label={lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}><h2>{lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}</h2>{advertisementImages.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${lang === "kz" ? "Жарнамалық креатив" : "Рекламный креатив"}: ${material.sourceName}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /><figcaption>{material.sourceName}</figcaption></figure>)}</section>}
     {isStructured ? <div className="source-layout"><div>
       {publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
       {imageFigures}
+      {structuredCitations && structuredCitations.size > 0 && <section aria-label={lang === "kz" ? "Есептегі дәйексөздер" : "Цитаты из отчёта"}><h2>{lang === "kz" ? "Осы есептегі қысқа дәйексөздер" : "Короткие цитаты из этого отчёта"}</h2>{Array.from(structuredCitations.values(), citation => <blockquote className="fragment" id={citation.anchor} key={citation.anchor}>{citation.quote}</blockquote>)}</section>}
       {structuredGroups.length ? structuredGroups.map((group, index) => <section key={`${group.title}-${index}`}><h2>{group.title}</h2>{group.notice && <p role="status">{group.notice}</p>}{group.rows.length > 0 && <Metadata rows={group.rows} />}</section>) : <p className="muted">{publicText ? (lang === "kz" ? "Бұл форматта танылған жария өрістер әзірге жоқ." : "Для этого формата пока нет распознанных публичных полей.") : textNotice}</p>}
       {original && <p><a href={original} target="_blank" rel="noreferrer">{material.sourceName} ↗</a></p>}
     </div><aside className="source-aside"><Metadata rows={metadata} />{dateSources.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{lang === "kz" ? "Күн туралы дереккөз" : "Источник сведений о дате"} ↗</a></p>)}{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside></div> : isPublication ? <div className="source-layout">

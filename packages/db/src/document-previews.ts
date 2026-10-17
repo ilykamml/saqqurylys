@@ -71,6 +71,19 @@ export async function enqueuePublicDocumentPreview(materialId: string,sourceVers
   if (getConfig().demoMode) return false;
   const original = await getPublicMaterialFileMetadata(materialId);
   if (!original || original.sourceVersionId !== sourceVersionId || original.contentType.split(';')[0]?.trim().toLowerCase() !== 'application/pdf') return false;
+  return (await persistDocumentPreview(original)).created;
+}
+
+/** Bounded operator preparation of an existing selected version: no source fetch or analysis. */
+export async function enqueueSelectedPublicDocumentPreview(materialId: string,materialVersionId: string): Promise<{ jobId: string; created: boolean }> {
+  if (getConfig().demoMode) throw new Error('Подготовка документов запрещена в DEMO_MODE');
+  const original = await readPublicDocumentPreviewOriginal(materialId,materialVersionId);
+  if (!original) throw new Error('Публичный PDF выбранной версии недоступен');
+  return persistDocumentPreview(original);
+}
+
+async function persistDocumentPreview(original: NonNullable<Awaited<ReturnType<typeof getPublicMaterialFileMetadata>>>): Promise<{ jobId: string; created: boolean }> {
+  const { materialId,sourceVersionId } = original;
   const reference: DocumentPreviewReference = { operation: 'image',purpose: 'document_preview',materialId,
     materialVersionId: original.materialVersionId,originalSha256: original.sha256,recipe: DOCUMENT_PREVIEW_RECIPE };
   const job = createJobInState(emptyState('production'),{ kind: 'fetch',key: previewKey(reference),subject: { type: 'material',id: materialId },
@@ -82,7 +95,7 @@ export async function enqueuePublicDocumentPreview(materialId: string,sourceVers
   [job.id,job.kind,job.status,job.idempotencyKey,job.subject?.type,job.subject?.id,job.sourceId,job.regionId,job.inputVersionIds,
     job.attempts,job.maxAttempts,job.progress,job.stage,job.error,job.createdAt,job.startedAt,job.finishedAt,job.nextRunAt,
     job.cancelRequested,job.dependencies,job.costUsd,JSON.stringify(job)]);
-  return inserted.rowCount === 1;
+  return { jobId: job.id,created: inserted.rowCount === 1 };
 }
 
 async function publicPreview(materialId: string,materialVersionId: string): Promise<{ job: DurableJob; manifest: DocumentPreviewManifest } | null> {

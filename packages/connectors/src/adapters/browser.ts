@@ -23,6 +23,8 @@ const kzFiltersSchema = z.object({ country: z.literal("KZ") });
 const advertiserSearchSchema = z.object({ query: z.string().min(1).max(200), candidateCount: z.number().int().min(0).max(10),
   selectedAdvertiserId: z.string().regex(/^AR\d{1,30}$/).optional() });
 const googleNativeProofSchema = z.object({ lookupResponseSha256: z.string().regex(/^[a-f0-9]{64}$/) });
+const metaContinuationSchema = z.object({ version: z.literal("meta-native-1"), scopeHash: z.string().regex(/^[a-f0-9]{64}$/),
+  captureRawHash: z.string().regex(/^[a-f0-9]{64}$/), seen: z.array(z.string().regex(/^\d{1,30}$/)).max(100) }).strict();
 const MONTH_ABBREVIATIONS: Record<string, string> = { янв: "января", февр: "февраля", мар: "марта", апр: "апреля", июн: "июня", июл: "июля", авг: "августа", сен: "сентября", сент: "сентября", окт: "октября", нояб: "ноября", дек: "декабря" };
 const ENGLISH_AD_MONTHS: Record<string, string> = { jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06", jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12" };
 
@@ -157,7 +159,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       if (!context?.permissions?.automatedCollection) return failedDiscovery(sourceAccess("permission_required", "Рекламный сбор не разрешен в настройках источника."), coverage);
       if (context.settings?.transport === "meta-library-api") return meta ? discoverMetaApi(input, context) :
         failedDiscovery(sourceAccess("unsupported", "Meta Ads Library API неприменим к Google; используйте нативный Google HTTP-коннектор.", { action: accessInstructions }), coverage);
-      if (!meta && !input.url && !input.domain && !input.advertiserId && !input.query?.trim() &&
+      if (!meta && !context.http && !input.url && !input.domain && !input.advertiserId && !input.query?.trim() &&
         input.externalIds?.domain === undefined && input.externalIds?.advertiserId === undefined &&
         Array.isArray(context.settings?.targetDomains) && context.settings.targetDomains.length) {
         try {
@@ -221,6 +223,13 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       if (!context.browser) return failedDiscovery(sourceAccess("needs_configuration", "Не настроен отдельный разрешенный браузер.", { action: `Установить отдельный Chromium и подключить createPlaywrightBrowserBridge; для диагностической команды задать CONNECTOR_BROWSER=true. ${accessInstructions}` }), coverage);
       if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
       try {
+        const continuationScope = sha256(JSON.stringify({ sourceId: id, target: input.target ?? null, country: "KZ", url: url.toString() }));
+        let seen = new Set<string>();
+        if (meta && input.cursor) {
+          if (input.cursor.length > 4096) throw new Error("Курсор Meta превышает ограничение.");
+          const cursor = metaContinuationSchema.parse(JSON.parse(input.cursor));
+          if (cursor.scopeHash === continuationScope) seen = new Set(cursor.seen);
+        }
         const capture = await context.browser.capture({ url: url.toString(), purpose: "advertisement", maxBytes: 8 * 1024 * 1024, timeoutMs: 45_000, signal: context.signal,
           ...(advertiserQuery ? { advertiserQuery } : {}) });
         if (capture.access.status !== "available") return failedDiscovery({ ...capture.access,
@@ -246,7 +255,19 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         if (selectedAdvertiser && advertisements.some((advertisement) => advertisement.advertiserId !== selectedAdvertiser)) throw new Error("Карточки не подтверждают выбранного рекламодателя.");
         const selectedAd = meta ? url.searchParams.get("id") : url.pathname.match(/\/creative\/([^/]+)\/?$/)?.[1];
         if (selectedAd && advertisements.some((advertisement) => advertisement.id !== selectedAd)) throw new Error("Источник показал другую рекламную карточку.");
-        const records = advertisements.slice(0, Math.max(1, Math.min(100, input.limit ?? 25))).map((advertisement): SourceRecord => {
+        if (meta && advertisements.length > 100) throw new Error("Видимая выдача Meta превышает предел продолжения; она не объявляется полной.");
+        const pending = meta ? advertisements.filter(advertisement => !seen.has(advertisement.id)) : advertisements;
+        const selected = pending.slice(0, Math.max(1, Math.min(100, input.limit ?? 25)));
+        let nextCursor: string | undefined;
+        if (meta && pending.length > selected.length) {
+          const current = new Set(advertisements.map(advertisement => advertisement.id));
+          seen = new Set([...seen].filter(value => current.has(value)));
+          for (const advertisement of selected) seen.add(advertisement.id);
+          nextCursor = JSON.stringify({ version: "meta-native-1", scopeHash: continuationScope, captureRawHash: sha256(document.body), seen: [...seen] });
+          if (nextCursor.length > 4096) throw new Error("Нативное продолжение Meta не помещается в ограниченный курсор коллектора.");
+        }
+        // Continuation tracks native IDs, not DOM offsets; every selected card keeps this fresh capture's own original/proof.
+        const records = selected.map((advertisement): SourceRecord => {
           return { externalId: advertisement.id, url: advertisement.url, kind: "advertisement", title: `${meta ? "Meta Ads Library" : "Google Ads Transparency"} — объявление ${advertisement.id}`,
             data: { advertisement, target: input.target, transport: "browser", captureLimitations: capture.access.action ?? null, verifiedFilters: capture.verifiedFilters,
               ...(advertiserSearch ? { advertiserSearch } : {}) }, document };
@@ -262,8 +283,9 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         const resultCoverage = advertiserSearch ? { ...coverage, limitations: [...coverage.limitations,
           `Поиск по имени проверяет только первый аккаунт из ${advertiserSearch.candidateCount} кандидатов; остальные аккаунты и принадлежность компании не подтверждены.`] } : coverage;
         return { access: sourceAccess("available", records.length ? "Доступные карточки рекламы прочитаны." :
+          meta && advertisements.length ? "Все карточки этой ограниченной видимой выдачи уже прочитаны; полнота рекламного архива не установлена." :
           advertiserSearch && !advertiserSearch.selectedAdvertiserId ? "Источник явно сообщил, что рекламодатели по выбранному имени не найдены; отсутствие рекламы не установлено." :
-            "Источник явно сообщил об отсутствии результатов для выбранного поиска; отсутствие рекламы вне этой выдачи не установлено.", { checkedAt: capture.capturedAt }), records, coverage: resultCoverage };
+            "Источник явно сообщил об отсутствии результатов для выбранного поиска; отсутствие рекламы вне этой выдачи не установлено.", { checkedAt: capture.capturedAt }), records, coverage: resultCoverage, ...(nextCursor ? { nextCursor } : {}) };
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Ошибка браузерного доступа."), coverage); }
     },
     async fetch(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {

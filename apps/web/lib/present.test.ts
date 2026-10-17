@@ -21,7 +21,7 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context);
 } });
 // Static loading would evaluate the server-only marker before the test hook is installed.
-const { evidenceViews, materialReport, preliminaryRegistryChecks, projectTimelineSources, reportView, sourcedDate, timelineViews } = await import("./present");
+const { evidenceViews, materialReport, preliminaryRegistryChecks, projectTimelineSources, publicMaterialCitation, reportView, sourcedDate, timelineViews } = await import("./present");
 hooks.deregister();
 
 for (const lang of ["ru", "kz"] as const) {
@@ -218,6 +218,7 @@ for (const lang of ["ru", "kz"] as const) {
       attribution: { publisher: "Издание «Пример»", title: "Заголовок выбранной статьи", sourceUrl: "https://publisher.example.test/captured-article", authors: ["Редакция"] } }];
     const fragment = version.fragments[0]!;
     const report = material.report.report!;
+    report.inputVersionIds = [version.sourceVersionId];
     const finding = report.body.findings[0]!;
     finding.evidenceIds = [fragment.id];
     finding.evidenceCitations = [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: prefix.length, end: prefix.length + quote.length }];
@@ -236,10 +237,62 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal((await reportView(report, [material], lang)).findings[0]!.evidence[0]!.quote, "");
     delete finding.evidenceCitations;
     assert.equal((await reportView(report, [material], lang)).findings[0]!.evidence[0]!.quote, "");
-    version.text = JSON.stringify({ message: quote });
-    fragment.text = version.text;
-    finding.evidenceCitations = [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: version.text.indexOf(quote), end: version.text.indexOf(quote) + quote.length }];
-    assert.equal((await reportView(report, [material], lang)).findings[0]!.evidence[0]!.quote, "");
+  });
+
+  test(`structured source citations keep exact public ranges, distinct anchors and capture identity (${lang})`, async () => {
+    const { materials, projects } = createDemoData();
+    const material = materials[0]!;
+    material.rights = "public";
+    const version = material.versions[0]!;
+    material.versions = [version];
+    version.contentType = "text/plain";
+    version.metadata = { publicTextOnly: false };
+    const quotes = ["Городская больница", "Областная больница"];
+    version.text = JSON.stringify({ institutions: quotes, distanceMeasure: "not_computed" });
+    const fragment = { ...version.fragments[0]!, text: version.text, public: true };
+    version.fragments = [fragment];
+    const citations = quotes.map(quote => ({ evidenceId: fragment.id, sourceVersionId: version.sourceVersionId, quote, start: version.text.indexOf(quote), end: version.text.indexOf(quote) + quote.length }));
+    const report = material.report.report!;
+    report.inputVersionIds = [version.sourceVersionId];
+    const finding = report.body.findings[0]!;
+    finding.evidenceIds = [fragment.id];
+    finding.evidenceCitations = citations;
+    const before = JSON.stringify(material);
+    const view = await reportView(report, [material], lang);
+    const selections = view.findings[0]!.evidence;
+    assert.deepEqual(selections.map(item => item.quote), quotes);
+    assert.equal(new Set(selections.map(item => item.href)).size, quotes.length);
+    for (const [index, citation] of citations.entries()) {
+      const visible = publicMaterialCitation(material, version, citation)!;
+      const target = new URL(selections[index]!.href, "https://example.test");
+      assert.equal(decodeURIComponent(target.hash.slice(1)), visible.anchor);
+      assert.equal(target.searchParams.get("version"), version.id);
+      assert.equal(target.searchParams.get("report"), report.id);
+      assert.equal(visible.quote, fragment.text.slice(citation.start, citation.end));
+    }
+    assert.equal(evidenceViews([material], lang)[0]!.quote, "");
+    const event = { ...projects[0]!.timeline[0]!, id: version.sourceVersionId, materialIds: [material.id], evidenceIds: [fragment.id] };
+    assert.equal(projectTimelineSources(event, [material], selections, lang, "/projects/project-a?tab=history")[0]!.quote, quotes[0]);
+    assert.equal(JSON.stringify(material), before);
+    const citation = citations[0]!;
+    for (const invalid of [
+      { ...citation, sourceVersionId: "another-capture" },
+      { ...citation, evidenceId: "another-fragment" },
+      { ...citation, start: -1 },
+      { ...citation, start: citation.start + 0.5 },
+      { ...citation, end: fragment.text.length + 1 },
+      { ...citation, quote: "Несуществующая больница" },
+    ]) assert.equal(publicMaterialCitation(material, version, invalid), null);
+    fragment.public = false;
+    assert.equal(publicMaterialCitation(material, version, citation), null);
+    fragment.public = true;
+    material.rights = "metadata_only";
+    assert.equal(publicMaterialCitation(material, version, citation), null);
+    material.rights = "public";
+    fragment.text = "а".repeat(351);
+    assert.equal(publicMaterialCitation(material, version, { ...citation, quote: fragment.text, start: 0, end: fragment.text.length }), null);
+    fragment.text = " ";
+    assert.equal(publicMaterialCitation(material, version, { ...citation, quote: " ", start: 0, end: 1 }), null);
   });
 
   test(`a supplementary quote version does not hide the report for its unchanged current capture (${lang})`, async () => {

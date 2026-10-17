@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { NormalizedSourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import { matchSourceTarget } from '../../../packages/connectors/src/entity-match.js';
 import { IDENTITY_POLICY_VERSION } from './identity-contracts.js';
-import { prepareIdentityInput, resolveSourceIdentity, validateIdentityDecision } from './identity.js';
+import { identityCacheKey, prepareIdentityInput, resolveSourceIdentity, validateIdentityDecision } from './identity.js';
 
 const target: SourceTarget = { projectId: 'cedar', projectName: 'CEDAR CREST', city: 'Оскемен',
   companies: [{ id: 'builder', names: ['Cedar Builder'], bins: ['220740026935'] }] };
@@ -93,4 +93,58 @@ test('a namesake corporate BIN cannot hide a non-residential object behind a bra
   const input = prepareIdentityInput(article(body), target, limits);
   assert.throws(() => validateIdentityDecision(matched('CEDAR CREST'), input), /типу или идентификаторам/);
   assert.deepEqual(validateIdentityDecision(matched(body, 'p1', { type: 'company', id: 'builder' }), input).subject, { type: 'company', id: 'builder' });
+});
+
+function nativeAdvertisement(id: string): NormalizedSourceRecord {
+  const text = 'CEDAR CREST — проект, включающий три многоквартирных дома на 180 квартир.\n\nСтроительная площадка находится в Усть-Каменогорске, работы ведутся на основании проектной документации.';
+  const url = `https://www.facebook.com/ads/library/?id=${id}&country=KZ`;
+  return { ...article(text), sourceId: 'meta-ads', externalId: id, kind: 'advertisement', url,
+    title: `Meta Ads Library — объявление ${id}`, parserVersion: 'advertising-7',
+    rawHash: id.padStart(64, '0'), normalizedHash: id.padStart(64, '1'), significantHash: id.padStart(64, '2'),
+    metadata: { id, advertiserId: '100088242949424', advertiserName: 'Source-declared page', text, transport: 'browser',
+      verifiedFilters: { country: 'KZ' }, creativeTextStatus: 'source_text' } };
+}
+
+test('identical native creative copies share only their semantic verdict and rebuild each card citation', () => {
+  const first = nativeAdvertisement('1549679196454906');
+  const second = nativeAdvertisement('2511074262746069');
+  const firstInput = prepareIdentityInput(first, target, limits);
+  const secondInput = prepareIdentityInput(second, target, limits);
+  assert.equal(identityCacheKey(first, firstInput, 'luna'), identityCacheKey(second, secondInput, 'luna'));
+  const verdict = matched(first.text);
+  const firstMatch = validateIdentityDecision(verdict, firstInput);
+  const secondMatch = validateIdentityDecision(verdict, secondInput);
+  assert.equal(firstMatch.evidence[0]?.sourceUrl, first.url);
+  assert.equal(secondMatch.evidence[0]?.sourceUrl, second.url);
+  assert.notEqual(firstMatch.evidence[0]?.sourceUrl, secondMatch.evidence[0]?.sourceUrl);
+  assert.equal(secondMatch.evidence[0]?.quote, second.text);
+  const key = identityCacheKey(first, firstInput, 'luna');
+  for (const changedTarget of [{ ...target, city: 'Алматы' }, { ...target, address: 'Другая очередь, дом 32' },
+    { ...target, companies: [{ id: 'other-builder', names: ['Different Builder'], bins: ['220740026935'] }] }]) {
+    assert.notEqual(key, identityCacheKey(first, prepareIdentityInput(first, changedTarget, limits), 'luna'));
+  }
+  assert.notEqual(key, identityCacheKey(first, firstInput, 'other-model'));
+  // Future admitted independent context is part of the whole input, never silently dropped from the key.
+  assert.notEqual(identityCacheKey(first, { ...firstInput, targetEvidence: [{ sourceVersionId: 'independent-one' }] } as typeof firstInput, 'luna'),
+    identityCacheKey(first, { ...firstInput, targetEvidence: [{ sourceVersionId: 'independent-two' }] } as typeof firstInput, 'luna'));
+  const changedCopy = { ...second, text: `${second.text}\nДругой адрес стройки.`, metadata: { ...second.metadata, text: `${second.text}\nДругой адрес стройки.` } };
+  assert.notEqual(key, identityCacheKey(changedCopy, prepareIdentityInput(changedCopy, target, limits), 'luna'));
+});
+
+test('native semantic caching cannot merge different pages, unverified countries, legacy cards or account prose', () => {
+  const first = nativeAdvertisement('1549679196454906');
+  const second = nativeAdvertisement('2511074262746069');
+  const key = (record: NormalizedSourceRecord) => identityCacheKey(record, prepareIdentityInput(record, target, limits), 'luna');
+  assert.notEqual(key(first), key({ ...second, metadata: { ...second.metadata, advertiserId: '100099999999999' } }));
+  for (const override of [
+    { parserVersion: 'advertising-6' },
+    { url: 'https://foreign.example/ads/library/?id=1549679196454906&country=KZ' },
+    { metadata: { ...first.metadata, verifiedFilters: { country: 'US' } } },
+    { metadata: { ...first.metadata, transport: 'meta-library-api' } },
+    { metadata: { ...first.metadata, text: 'Account metadata, not the actual creative.' } },
+  ]) {
+    const changedFirst = { ...first, ...override };
+    const changedSecond = { ...second, ...override, metadata: override.metadata ? { ...override.metadata, id: second.externalId } : second.metadata };
+    assert.notEqual(key(changedFirst), key(changedSecond));
+  }
 });

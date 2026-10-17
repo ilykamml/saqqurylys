@@ -1,0 +1,7 @@
+import { registrationVerify, authFailure } from "../../../../../lib/auth";
+
+export const runtime = "nodejs";
+export async function POST(request: Request) {
+  try { return await registrationVerify(request); }
+  catch (error) { return authFailure(error); }
+}

@@ -39,7 +39,7 @@ export async function GET(request: Request) {
   });
   return new Response(stream, { headers: {
     'Content-Type': 'application/x-ndjson; charset=utf-8',
-    'Cache-Control': 'no-store, no-transform',
+    'Cache-Control': 'private, no-store, no-transform',
     'X-Accel-Buffering': 'no',
     'X-Content-Type-Options': 'nosniff',
   } });

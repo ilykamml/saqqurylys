@@ -17,6 +17,11 @@ export interface RuntimeConfig {
   analysisVersion: string;
 }
 
+/** Internal access never depends on the domain PostgreSQL/Redis configuration. */
+export function getInternalDbPath(): string {
+  return resolve(process.env.INTERNAL_DB_PATH || resolve(process.env.STORAGE_DIR || './storage', 'internal.sqlite'));
+}
+
 export function getConfig(): RuntimeConfig {
   const demo = process.env.DEMO_MODE;
   if (demo !== undefined && demo !== 'true' && demo !== 'false') throw new Error('DEMO_MODE должен быть true или false');

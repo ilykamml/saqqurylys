@@ -335,7 +335,7 @@ export const govPublicationsAdapter: SourceAdapter = {
               const document = originalText ? { ...result.document, headers: {} } : refreshed.document;
               if (!document) return { access: sourceAccess("unavailable", "API не предоставил текст выбранной публикации; пустая оболочка не сохранена."), record };
               const metadata = refreshed.data?.publication;
-              if (originalText && metadata && typeof metadata === "object" && !Array.isArray(metadata)) metadata.representation = "original-html-with-publication-metadata";
+              if (originalText && metadata && typeof metadata === "object" && !Array.isArray(metadata)) (metadata as Record<string, unknown>).representation = "original-html-with-publication-metadata";
               return { access: response.access, record: { ...record, ...refreshed, data: { ...record.data, ...refreshed.data } }, document };
             }
             if (payload.length < pageSize) break;

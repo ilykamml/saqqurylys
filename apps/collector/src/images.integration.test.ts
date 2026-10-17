@@ -18,6 +18,7 @@ import type { CanonicalImageResult, ImageOrigin } from '../../../packages/db/src
 import { createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import type { DurableJob } from '../../../packages/domain/src/index.js';
+import { createInternalAuthFixture } from '../../../packages/db/src/test-support/internal-auth-fixture.js';
 import type { ImageReviewResult, ImageReviewVerdict } from '../../analysis/src/image-review-contracts.js';
 
 interface PersistedFixtureImage extends CanonicalImageResult { origins: ImageOrigin[] }
@@ -75,6 +76,7 @@ test('image lifecycle preserves origins, verifies transformations before another
     const admin = new pg.Client({ connectionString: requireDatabaseUrl() });
     let created = false;
     let closeDatabase: (() => Promise<void>) | undefined;
+    let cleanupAccess: (() => void) | undefined;
     try {
       await admin.connect();
       await admin.query(`CREATE DATABASE ${databaseName}`);
@@ -85,6 +87,7 @@ test('image lifecycle preserves origins, verifies transformations before another
       process.env.SAQ_IMAGE_FIXTURE_TOKEN = 'synthetic-image-bearer-never-forwarded';
       process.env.SAQ_IMAGE_FIXTURE_COOKIE = 'synthetic-image-cookie-never-forwarded';
       delete process.env.REDIS_URL; // Enqueueing images must not require Redis or await model work.
+      const access = createInternalAuthFixture(directory);cleanupAccess = access.cleanup;
       // Module-loading boundary: LocalStorage captures STORAGE_DIR at import, so static imports would touch the caller's storage.
       const { migrate } = await import('../../../packages/db/src/migrate.js');
       const { getPool, closeDatabase: close } = await import('../../../packages/db/src/client.js');
@@ -194,11 +197,13 @@ test('image lifecycle preserves origins, verifies transformations before another
             assert.deepEqual(refreshed,result, 'A stale terminal job must reach the current review cache, not return its old policy/model');
           }
           assert.equal(request.mock.callCount(),3);
-          await setJobState(byName.exact!.id,{ status: 'cancelled',cancelRequested: true });
+          await getPool().query("UPDATE jobs SET cancel_requested=true,status='cancelled',payload=jsonb_set(jsonb_set(payload,'{cancelRequested}','true'::jsonb),'{status}','\"cancelled\"'::jsonb) WHERE id=$1",[byName.exact!.id]);
+          await setJobState(byName.exact!.id,{ status: 'cancelled' });
           assert.deepEqual(await runCollectionJob(byName.exact!.id),{ cancelled: true });
           assert.deepEqual(await collectImageJob(byName.exact!),{ status: 'cancelled' });
           assert.equal(request.mock.callCount(),3, 'Operator cancellation never reopens collection');
-          await setJobState(byName.exact!.id,{ status: 'completed',cancelRequested: false,result });
+          await getPool().query("UPDATE jobs SET cancel_requested=false,status='completed',payload=jsonb_set(jsonb_set(payload,'{cancelRequested}','false'::jsonb),'{status}','\"completed\"'::jsonb) WHERE id=$1",[byName.exact!.id]);
+          await setJobState(byName.exact!.id,{ status: 'completed',result });
         } finally { request.mock.restore(); }
       });
       const beautiful = await persist('beautiful');
@@ -218,9 +223,13 @@ test('image lifecycle preserves origins, verifies transformations before another
         assert.deepEqual((await listAcceptedProjectImages(projectId,{ page: 2,pageSize: 2 })).items.map(image => image.id),[original.asset.id]);
       });
       await t.test('a matched public gallery grants only the exact image without opening HTML, with live and per-origin revocation', async () => {
-        const { GET } = await import('../../web/app/api/images/[projectId]/[imageId]/route.js');
-        const request = new Request(`https://example.test/api/images/${projectId}/${original.asset.id}`);
+        const hooks = registerHooks({ resolve(specifier,context,nextResolve) {
+          return specifier === 'server-only' ? { url: 'data:text/javascript,export {}',shortCircuit: true } : nextResolve(specifier,context);
+        } });
+        const { GET } = await import('../../web/app/api/images/[projectId]/[imageId]/route.js').finally(() => hooks.deregister());
+        const request = new Request(`${access.origin}/api/images/${projectId}/${original.asset.id}`,{ headers: access.headers });
         const params = { params: Promise.resolve({ projectId, imageId: original.asset.id }) };
+        assert.equal((await GET(new Request(`${access.origin}/api/images/${projectId}/${original.asset.id}`,{ headers: { host: access.host } }),params)).status,401);
         assert.equal((await GET(request,params)).status,404);
         try {
           await mutateState(state => {
@@ -301,8 +310,9 @@ test('image lifecycle preserves origins, verifies transformations before another
         } });
         // Run the real server route and database outside Next, isolating only its compile-time server marker.
         const { GET } = await import('../../web/app/api/images/[projectId]/route.js').finally(() => hooks.deregister());
-        const request = new Request(`https://example.test/api/images/${projectId}`);
+        const request = new Request(`${access.origin}/api/images/${projectId}`,{ headers: access.headers });
         const params = { params: Promise.resolve({ projectId }) };
+        assert.equal((await GET(new Request(`${access.origin}/api/images/${projectId}`,{ headers: { host: access.host } }),params)).status,401);
         assert.equal((await GET(request,params)).status,200);
         await mutateState(state => { state.regions.find(region => region.id === 'vko')!.publicEnabled = false; },{ scope: { regionIds: ['vko'] } });
         try {
@@ -654,8 +664,11 @@ test('image lifecycle preserves origins, verifies transformations before another
           try { ({ GET } = await import('../../web/app/api/materials/[id]/advertisement-images/[versionId]/[imageId]/route.js')); }
           finally { hooks.deregister(); }
           const api = (materialId = current.saved.materialId,versionId = current.versionId,imageId = creative.asset.id) =>
-            GET(new Request(`https://example.test/api/materials/${materialId}/advertisement-images/${versionId}/${imageId}?url=${encodeURIComponent(imageUrl('123456'))}&purpose=project_gallery`),
+            GET(new Request(`${access.origin}/api/materials/${materialId}/advertisement-images/${versionId}/${imageId}?url=${encodeURIComponent(imageUrl('123456'))}&purpose=project_gallery`,{ headers: access.headers }),
               { params: Promise.resolve({ id: materialId,versionId,imageId }) });
+          const anonymous = await GET(new Request(`${access.origin}/api/materials/${current.saved.materialId}/advertisement-images/${current.versionId}/${creative.asset.id}`,{ headers: { host: access.host } }),
+            { params: Promise.resolve({ id: current.saved.materialId,versionId: current.versionId,imageId: creative.asset.id }) });
+          assert.equal(anonymous.status,401);
           const response = await api();
           assert.equal(response.status,200);
           const bytes = Buffer.from(await response.arrayBuffer());
@@ -705,6 +718,7 @@ test('image lifecycle preserves origins, verifies transformations before another
         } finally { transport.mock.restore(); noRemote.mock.restore(); }
       });
     } finally {
+      cleanupAccess?.();
       await closeDatabase?.();
       if (created) await admin.query(`DROP DATABASE ${databaseName} WITH (FORCE)`);
       await admin.end();

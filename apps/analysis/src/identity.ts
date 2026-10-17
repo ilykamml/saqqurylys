@@ -10,10 +10,10 @@ import type { NormalizedSourceRecord, SourceIdentityMatch, SourceTarget } from '
 import { getAnalysisConfiguration } from './config.js';
 import { IDENTITY_POLICY_VERSION, identityVerdictSchema } from './identity-contracts.js';
 import type { IdentityInput } from './identity-contracts.js';
-import { runEveIdentityMatch } from './identity-eve.js';
+import { type IdentityRun, runEveIdentityMatch } from './identity-eve.js';
 import { redactSensitiveText } from '../../../packages/analysis-contracts/src/validation.js';
 
-const inflight = new Map<string, Promise<SourceIdentityMatch>>();
+const inflight = new Map<string, Promise<IdentityRun>>();
 const cachedDecision = z.object({ version: z.literal(IDENTITY_POLICY_VERSION), model: z.string(), verdict: identityVerdictSchema });
 
 export function validateIdentityDecision(value: unknown, input: IdentityInput): SourceIdentityMatch {
@@ -65,6 +65,42 @@ export function prepareIdentityInput(normalized: NormalizedSourceRecord, target:
   return input;
 }
 
+/** Only native, creative-only ads may share a verdict; native IDs never become project/brand ownership proof. */
+export function identityCacheKey(normalized: NormalizedSourceRecord, input: IdentityInput, model: string): string {
+  const metadata = normalized.metadata;
+  const filters = metadata.verifiedFilters;
+  const account = metadata.advertiserId;
+  let native = false;
+  if (normalized.kind === 'advertisement' && normalized.parserVersion === 'advertising-7' && metadata.text === normalized.text
+    && (metadata.creativeTextStatus === 'source_text' || metadata.creativeTextStatus === 'frame_dom_text' || metadata.creativeTextStatus === 'ocr_frame_text' || metadata.creativeTextStatus === 'preview_payload_text')
+    && normalized.title === `${normalized.sourceId === 'meta-ads' ? 'Meta Ads Library' : 'Google Ads Transparency'} — объявление ${normalized.externalId}`
+    && filters && typeof filters === 'object' && !Array.isArray(filters) && 'country' in filters && filters.country === 'KZ'
+    && metadata.id === normalized.externalId && typeof account === 'string' && normalized.text.trim()) {
+    try {
+      const url = new URL(normalized.url);
+      if (!url.username && !url.password && url.protocol === 'https:' && url.searchParams.get('country') === 'KZ'
+        && normalized.sourceId === 'meta-ads' && metadata.transport === 'browser' && /^(?:www\.)?facebook\.com$/.test(url.hostname)
+        && url.pathname === '/ads/library/' && url.searchParams.get('id') === normalized.externalId
+        && /^\d{1,30}$/.test(account) && /^\d{1,30}$/.test(normalized.externalId)) native = true;
+      if (!url.username && !url.password && normalized.sourceId === 'google-ads' && metadata.transport === 'google-native-http' && url.origin === 'https://adstransparency.google.com'
+        && url.pathname === `/advertiser/${account}/creative/${normalized.externalId}` && url.searchParams.get('region') === 'KZ'
+        && /^AR\d{1,30}$/.test(account) && /^CR\d{1,30}$/.test(normalized.externalId)) {
+        const lookup = metadata.googleNative;
+        if (lookup && typeof lookup === 'object' && !Array.isArray(lookup) && 'lookupResponseSha256' in lookup && lookup.lookupResponseSha256 === normalized.rawHash
+          && 'countryEntry' in lookup && lookup.countryEntry && typeof lookup.countryEntry === 'object' && !Array.isArray(lookup.countryEntry)
+          && '1' in lookup.countryEntry && lookup.countryEntry['1'] === 2398
+          && 'countryProof' in filters && filters.countryProof === 'lookup:1.17[1=2398]') native = true;
+      }
+    } catch { /* An unproved card retains the original per-record cache, never a shared native verdict. */ }
+  }
+  const prepared = native ? { ...input, source: { ...input.source, title: '', url: '' } } : input;
+  // Keep the whole prepared target/context and every passage; strip only per-card ID title/URL after native validation.
+  return createHash('sha256').update(canonicalJson({ version: IDENTITY_POLICY_VERSION, model,
+    ...(native ? { nativeAdvertising: { version: 'native-creative-1', sourceId: normalized.sourceId, account, country: 'KZ',
+      advertiserName: typeof metadata.advertiserName === 'string' ? metadata.advertiserName : null } } : {}),
+    sourceHash: native ? createHash('sha256').update(normalized.text).digest('hex') : normalized.normalizedHash, input: prepared })).digest('hex');
+}
+
 /** The model sees prepared text only; the cache includes both source content and current target identifiers. */
 export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, target: SourceTarget, signal?: AbortSignal): Promise<SourceIdentityMatch> {
   const preliminary = normalized.identity ?? matchSourceTarget(normalized.text, target, normalized.url,
@@ -77,7 +113,7 @@ export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, 
   const config = await getAnalysisConfiguration();
   const input = prepareIdentityInput(normalized, target, config.limits);
   if (!input.passages.length) return { ...preliminary, reasons: [...preliminary.reasons, 'Настроенного лимита недостаточно для сопоставления текста.'] };
-  const key = createHash('sha256').update(canonicalJson({ version: IDENTITY_POLICY_VERSION, model: config.model, sourceHash: normalized.normalizedHash, input })).digest('hex');
+  const key = identityCacheKey(normalized, input, config.model);
   const directory = join(getConfig().storageDir, 'identity-matches');
   const path = join(directory, `${key}.json`);
   try {
@@ -87,9 +123,11 @@ export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, 
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
   }
   const existing = inflight.get(key);
-  if (existing) return existing;
-  const pending = (async () => {
-    const run = await runEveIdentityMatch(input, signal);
+  if (existing) return validateIdentityDecision((await existing).verdict, input);
+  const pending = runEveIdentityMatch(input, signal);
+  inflight.set(key, pending);
+  try {
+    const run = await pending;
     const match = validateIdentityDecision(run.verdict, input);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const temporary = join(directory, `${key}.${randomUUID()}.tmp`);
@@ -100,7 +138,5 @@ export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, 
       await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }
     return match;
-  })();
-  inflight.set(key, pending);
-  try { return await pending; } finally { inflight.delete(key); }
+  } finally { inflight.delete(key); }
 }

@@ -1,21 +1,34 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { isAdminHost, isAdminPath, webOrigins } from "./lib/host-policy";
+import { readRequestSession } from "./lib/auth";
+import { webOrigins } from "./lib/host-policy";
+import { perimeterPolicy, safeAccessDestination } from "./lib/private-perimeter";
 
-export function proxy(request: NextRequest) {
+const privateHeaders = { "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex, nofollow, noarchive" };
+
+export async function proxy(request: NextRequest) {
   const origins = webOrigins();
-  const adminHost = isAdminHost(request.headers, origins);
-  if (!adminHost && isAdminPath(request.nextUrl.pathname)) {
-    return new NextResponse("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
+  const pathname = request.nextUrl.pathname;
+  const policy = perimeterPolicy(request, pathname, origins);
+  if (policy === "not-found") return new NextResponse("Not found", { status: 404, headers: privateHeaders });
+  if (policy === "entry-redirect") {
+    const target = new URL(`${pathname}${request.nextUrl.search}`, origins.admin);
+    return NextResponse.redirect(target, { status: 307, headers: privateHeaders });
   }
-  // The same app still serves catalogue previews on the admin host.
-  if (adminHost && request.nextUrl.pathname === "/" && !request.nextUrl.searchParams.has("view")) {
-    const target = new URL("/admin", origins.admin);
-    target.search = request.nextUrl.search;
-    return NextResponse.redirect(target, 307);
+  if (policy !== "public" && !await readRequestSession(request)) {
+    if (policy === "private-page") {
+      const target = new URL("/login", origins.admin);
+      target.searchParams.set("next", safeAccessDestination(`${pathname}${request.nextUrl.search}`));
+      return NextResponse.redirect(target, { status: 307, headers: privateHeaders });
+    }
+    return NextResponse.json({ error: "Требуется вход с ключом доступа." }, { status: 401, headers: privateHeaders });
   }
-  return NextResponse.next();
+  const requestHeaders = new Headers(request.headers);
+  // Overwrite, never trust a caller-supplied hint used by the server layout.
+  requestHeaders.set("x-saq-auth-shell", pathname === "/login" || pathname === "/invite" ? "1" : "0");
+  // Do not replace Vary: Next owns the RSC/router response variants.
+  return NextResponse.next({ request: { headers: requestHeaders }, headers: privateHeaders });
 }
 
 export const config = {
-  matcher: ["/", "/login/:path*", "/admin/:path*", "/api/auth/:path*", "/api/admin/:path*", "/demo/:path*", "/api/demo/:path*"],
+  matcher: ["/:path*"],
 };
