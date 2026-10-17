@@ -17,6 +17,18 @@ export interface RuntimeConfig {
   analysisVersion: string;
 }
 
+/** DEMO_MODE selects persisted data, never whether runtime subsystems may run. */
+export function getActiveDataset(): 'demo' | 'production' {
+  const demo = process.env.DEMO_MODE;
+  if (demo !== undefined && demo !== 'true' && demo !== 'false') throw new Error('DEMO_MODE должен быть true или false');
+  return demo === 'true' ? 'demo' : 'production';
+}
+
+/** Only closed enum literals enter SQL; callers retain their existing bound parameters. */
+export function getActiveDatasetSql(): "'demo'" | "'production'" {
+  return getActiveDataset() === 'demo' ? "'demo'" : "'production'";
+}
+
 /** Internal access never depends on the domain PostgreSQL/Redis configuration. */
 export function getInternalDbPath(): string {
   return resolve(process.env.INTERNAL_DB_PATH || resolve(process.env.STORAGE_DIR || './storage', 'internal.sqlite'));
@@ -49,7 +61,7 @@ export function getConfig(): RuntimeConfig {
 
 export function requireDatabaseUrl(): string {
   const url = getConfig().databaseUrl;
-  if (!url) throw new Error('DATABASE_URL не настроен. Для автономной демонстрации укажите DEMO_MODE=true явно.');
+  if (!url) throw new Error('DATABASE_URL не настроен: PostgreSQL обязателен для demo и production.');
   const parsed = new URL(url);
   if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') throw new Error('DATABASE_URL должен быть PostgreSQL URL');
   return url;

@@ -51,3 +51,19 @@ export const DEMO_ASSET_SETS: DemoAssetSet[] = [
     {"imageUrl": "/demo-assets/zhk-08/photos/05-courtyard.jpg", "width": 1280, "height": 960, "sha256": "9a7199e05432be79695dcb7b53d8b5ad2323b5c13eb2171c7db2cdcfb01a7c7c", "bytes": 476354, "caption": "Северное сияние. Двор. Вымышленный объект, изображение создано ИИ.", "synthetic": true, "dataset": "demo"},
   ] },
 ];
+
+// Literal banner copy from the authored asset manifest, not OCR or an AI verdict.
+export const DEMO_BANNERS = [
+  { projectId: 'demo-samal', materialIndex: 1, file: 'zhk-01/banners/01-1200x628.png', width: 1200, height: 628, text: 'ЖК 1\nКвартиры с видом\nна тихий двор\nВыбрать квартиру' },
+  { projectId: 'demo-samal', materialIndex: 18, file: 'zhk-01/banners/02-300x600.png', width: 300, height: 600, text: 'ЖК 1\nСвоя\nквартира\nСмотреть планировки' },
+  { projectId: 'demo-samal', materialIndex: 19, file: 'zhk-01/banners/03-970x250.png', width: 970, height: 250, text: 'ЖК 1\n2-комнатные квартиры\nВыбрать' },
+  { projectId: 'demo-burkit', materialIndex: 2, file: 'zhk-03/banners/01-1080x1080.png', width: 1080, height: 1080, text: 'ЖК 3\nВыше города.\nБлиже к дому.\nОткрыть планировки' },
+  { projectId: 'demo-burkit', materialIndex: 20, file: 'zhk-03/banners/02-1600x900.png', width: 1600, height: 900, text: 'ЖК 3\nБольше света\nв каждом дне\nКвартиры в продаже' },
+  { projectId: 'demo-arly', materialIndex: 3, file: 'zhk-04/banners/01-728x90.png', width: 728, height: 90, text: 'ЖК 4\nКвартиры с собственным ритмом\nПодробнее' },
+  { projectId: 'demo-bastau', materialIndex: 21, file: 'zhk-05/banners/01-1080x1350.png', width: 1080, height: 1350, text: 'ЖК 5\nМесто для\nбольшой жизни\nСемейные планировки' },
+  { projectId: 'demo-bastau', materialIndex: 22, file: 'zhk-05/banners/02-1200x400.png', width: 1200, height: 400, text: 'ЖК 5\n3 комнаты для вашей семьи\nПосмотреть квартиры' },
+  { projectId: 'demo-bastau', materialIndex: 23, file: 'zhk-05/banners/03-600x600.png', width: 600, height: 600, text: 'ЖК 5\nВаш новый\nадрес\nВыбрать квартиру' },
+  { projectId: 'demo-eski', materialIndex: 24, file: 'zhk-07/banners/01-300x250.png', width: 300, height: 250, text: 'ЖК 7\nДом, куда\nхочется\nКвартиры' },
+  { projectId: 'demo-zharqyn', materialIndex: 12, file: 'zhk-08/banners/01-1200x628.png', width: 1200, height: 628, text: 'ЖК 8\nКвартира.\nСад. Ваш дом.\nНайти свою планировку' },
+  { projectId: 'demo-zharqyn', materialIndex: 25, file: 'zhk-08/banners/02-336x280.png', width: 336, height: 280, text: 'ЖК 8\n2 комнаты.\nБольше жизни.\nПосмотреть' },
+] as const;

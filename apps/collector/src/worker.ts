@@ -197,7 +197,6 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
 }
 
 export async function collectOnce(request:CollectionRequest,signal?:AbortSignal):Promise<{discovered:number;changed:number;unchanged:number;materials:string[];access:SourceAccess;nextCursor?:string}>{
-  if(getConfig().demoMode)throw new Error('Для реального сбора укажите DEMO_MODE=false. Демо никогда не подменяет результат источника.');
   const input=collectionRequestSchema.parse(request);
   const subject=input.projectId||input.target?.projectId?{type:'project' as const,id:(input.projectId||input.target?.projectId)!}:input.companyId||input.target?.companyId?{type:'company' as const,id:(input.companyId||input.target?.companyId)!}:undefined;
   const state=await readState(subject?{collectionSubject:subject}:{});
@@ -313,7 +312,9 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     if(!root||root.cancelRequested||root.status==='cancelled'){
       await setJobState(job.id,{status:'cancelled',error:'Исследование остановлено оператором'});return {cancelled:true};
     }
-    if(typeof root.payload.projectId==='string'){
+    // Refresh only the same project scope. Request lineage does not turn a
+    // company-only (or untargeted) acquisition into a root-project material.
+    if(typeof root.payload.projectId==='string'&&target?.projectId===root.payload.projectId){
       const current=await readState({collectionSubject:{type:'project',id:root.payload.projectId}});
       const project=current.projects.find(project=>project.id===root.payload.projectId);
       if(project)target=projectTarget(project,current.companies);
@@ -538,7 +539,6 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
 
 /** Enqueue real subject collection through the same durable queue and slot keys as the worker schedule. */
 export async function enqueueCollection(request:AutomaticCollectionRequest,now=new Date()):Promise<{jobs:{id:string;sourceId:string;subject:Subject;status:DurableJob['status']}[]}>{
-  if(getConfig().demoMode)throw new Error('Автоматический сбор требует DEMO_MODE=false');
   const input=automaticCollectionSchema.parse(request);
   const subject:Subject=input.projectId?{type:'project',id:input.projectId}:{type:'company',id:input.companyId!};
   const state=await readState({collectionSubject:subject});
@@ -572,7 +572,8 @@ export async function enqueueCollection(request:AutomaticCollectionRequest,now=n
 }
 
 export async function scheduleDueJobs(now=new Date()):Promise<number>{
-  if(getConfig().demoMode)throw new Error('Планировщик реального сбора требует DEMO_MODE=false');
+  // Demo is analyst-driven: continue explicit durable requests, never proactively discover or refresh.
+  if(getConfig().demoMode)return 0;
   const calendarJobs=await refreshDueOverdueProjects(now);
   const photoReviewJobs=await enqueueSavedNativeGalleryPolicyReviews();
   return mutateState(state=>{
@@ -632,7 +633,6 @@ export async function scheduleDueJobs(now=new Date()):Promise<number>{
 }
 
 export async function startCollector():Promise<void>{
-  if(getConfig().demoMode)throw new Error('Сборщик не запускается в DEMO_MODE. Для реальной очереди задайте DEMO_MODE=false.');
   const config=getConfig();
   const shutdown=new AbortController();
   const connection=new Redis(requireRedisUrl(),{maxRetriesPerRequest:null});

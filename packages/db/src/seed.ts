@@ -4,15 +4,8 @@ import { createRegions } from '../../domain/src/demo.js';
 import { createSources } from '../../domain/src/sources.js';
 import { closeDatabase } from './client.js';
 import { demoState, mutateState } from './state.js';
-import { getConfig } from '../../config/src/index.js';
 
-export async function seed(options:{demo?:boolean;demoFile?:boolean}={}):Promise<void>{
-  if(options.demoFile){
-    if(!getConfig().demoMode)throw new Error('--demo-file требует явный DEMO_MODE=true');
-    await mutateState(state=>{Object.assign(state,demoState({cardsOnly:true}));});
-    console.info('Созданы 8 вымышленных карточек Оскемена с условными точками карты. Отчёты, риски, сигналы и публикации не создавались.');
-    return;
-  }
+export async function seed(options:{demo?:boolean}={}):Promise<void>{
   await mutateState(state=>{
     for(const region of createRegions())if(!state.regions.some(r=>r.id===region.id))state.regions.push(region);
     for (const source of createSources()) {
@@ -35,8 +28,8 @@ export async function seed(options:{demo?:boolean;demoFile?:boolean}={}):Promise
   },{dataset:'production',forceDatabase:true});
   if(options.demo){
     await mutateState(state=>{
-      const fixtures=demoState({cardsOnly:true});
-      for(const key of ['companies','projects','materials','records','sourceVersions','signals','reportArchive'] as const){
+      const fixtures=demoState();
+      for(const key of ['companies','projects','materials','records','sourceVersions','signals','reportArchive','jobs','audit','identityQueue'] as const){
         const existing=new Set(state[key].map(item=>item.id));
         (state[key] as {id:string}[]).push(...fixtures[key].filter(item=>!existing.has(item.id)));
       }
@@ -47,6 +40,6 @@ export async function seed(options:{demo?:boolean;demoFile?:boolean}={}):Promise
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const args=process.argv.slice(2);
-  if(args.some(arg=>!['--demo','--demo-file'].includes(arg))){console.error('Параметры: --demo для изолированного набора PostgreSQL, --demo-file для сброса автономного демо');process.exitCode=1;}
-  else seed({demo:args.includes('--demo'),demoFile:args.includes('--demo-file')}).catch(error=>{console.error(error instanceof Error?error.message:error);process.exitCode=1;}).finally(closeDatabase);
+  if(args.some(arg=>arg!=='--demo')){console.error('Параметры: --demo для полного изолированного набора PostgreSQL; JSON --demo-file удалён');process.exitCode=1;}
+  else seed({demo:args.includes('--demo')}).catch(error=>{console.error(error instanceof Error?error.message:error);process.exitCode=1;}).finally(closeDatabase);
 }

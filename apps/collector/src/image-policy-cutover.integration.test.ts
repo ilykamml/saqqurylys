@@ -9,6 +9,7 @@ import test from 'node:test';
 import pg from 'pg';
 import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
 import { SafeHttpClient } from '../../../packages/connectors/src/http.js';
+import { extractHomeportalImageCandidates } from '../../../packages/connectors/src/image-candidates.js';
 import type { NormalizedSourceRecord, SourceImageCandidate } from '../../../packages/connectors/src/types.js';
 import type { ImageOrigin } from '../../../packages/db/src/image-repository.js';
 import { createRegions } from '../../../packages/domain/src/demo.js';
@@ -62,12 +63,12 @@ test('photo policy cutover revisits saved current native galleries without sourc
         state.sources.push(source);
       },{ forceDatabase: true });
       const bytes = (await execute('python3',['-c',
-        'import io,sys; from PIL import Image,ImageDraw; im=Image.new("RGB",(160,120),(80,120,160)); d=ImageDraw.Draw(im); d.rectangle((30,20,120,110),fill=(190,180,150)); d.text((35,40),"FIXTURE",fill=(20,20,20)); out=io.BytesIO(); im.save(out,format="JPEG"); sys.stdout.buffer.write(out.getvalue())',
+        'import io,sys; from PIL import Image,ImageDraw; im=Image.new("RGB",(800,600),(80,120,160)); d=ImageDraw.Draw(im); d.rectangle((150,100,600,550),fill=(190,180,150)); d.text((175,200),"FIXTURE",fill=(20,20,20)); out=io.BytesIO(); im.save(out,format="JPEG"); sys.stdout.buffer.write(out.getvalue())',
       ],{ encoding: 'buffer' })).stdout;
-      const oldPolicy = 'image-review-before-cutover-fixture';
+      const oldPolicy = 'image-review-1';
       const verdict = (policy: string,relevance: ImageReviewVerdict['relevance'] = 'project'): ImageReviewResult => ({
         model: IMAGE_REVIEW_MODEL,policyVersion: policy,reviewedAt: '2026-01-01T00:00:00.000Z',
-        verdict: { relevance,category: 'render',beautyScore: 85,confidence: 0.95,reason: 'Recorded policy-cutover fixture, not a model verdict' },
+        verdict: { relevance,category: 'render',displayQuality: 'usable',beautyScore: 85,confidence: 0.95,reason: 'Recorded policy-cutover fixture, not a model verdict' },
         usage: { inputTokens: null,outputTokens: null,costUsd: null },
       });
       const makePhoto = async (name: string,options: { duplicate?: boolean; placement?: SourceImageCandidate['placement']; current?: boolean } = {}) => {
@@ -79,10 +80,11 @@ test('photo policy cutover revisits saved current native galleries without sourc
           text,pages: [],extractionStatus: 'ready',dates: [],participants: [],geometries: [],provenance: [],warnings: [],
           metadata: { aiUsePermitted: true,publicImagesPermitted: true,publicDisplayPermitted: false },
           project: { name: text,address: 'Синтетическая улица, 10',stage: 'construction',parts: [] },
-          imageCandidates: (options.duplicate ? ['first','second'] : ['first']).map(locator => ({
-            url: `https://images.example.org/policy-cutover/${name}-${locator}.jpg`,placement: options.placement ?? 'project_gallery',
-            caption: `Synthetic saved native gallery ${name}`,provenance: { sourceUrl,locator: `gallery:${locator}` },
-          })) };
+          // Match the observed Homeportal objects-detail gallery shape, not a manufactured publication grant.
+          imageCandidates: extractHomeportalImageCandidates({ images: (options.duplicate ? ['first','second'] : ['first']).map(locator => ({
+            image_link: `https://images.example.org/policy-cutover/${name}-${locator}.jpg`,caption: `Synthetic saved native gallery ${name}`,
+            width: 800,height: 600,
+          })) },sourceUrl).map(candidate => ({ ...candidate,placement: options.placement ?? candidate.placement })) };
         const saved = await ingestSourceRecord({ normalized,regionId: 'oskemen' });
         assert.ok(saved.projectId);
         await enqueueImageCandidates({ normalized,saved });
@@ -173,6 +175,7 @@ test('photo policy cutover revisits saved current native galleries without sourc
           const reviewed = await runCollectionJob(job.id) as { accepted: boolean;reviewCached: boolean;policyVersion: string };
           assert.equal(reviewed.accepted,true); assert.equal(reviewed.reviewCached,false); assert.equal(reviewed.policyVersion,IMAGE_REVIEW_POLICY_VERSION);
           assert.equal((await listAcceptedProjectImages(positive.projectId,{ publicOnly: true })).total,1);
+          assert.equal((await listAcceptedProjectImages(positive.projectId,{ publicOnly: true })).items[0]?.origins[0]?.sourceUrl,positive.normalized.url);
           assert.deepEqual((await readPublicProjectImage(positive.projectId,positive.assetId))?.bytes,bytes);
           assert.deepEqual(await runCollectionJob(job.id),reviewed);
           assert.equal(modelCalls.get(positive.projectId),1);

@@ -7,6 +7,7 @@ import { extractHtmlImageCandidates } from "./image-candidates.js";
 import { MAX_DOCUMENT_BYTES } from "./documents.js";
 import { capturePublicDocumentPermission } from "./public-documents.js";
 import { extractSocialProfiles } from "./social-profiles.js";
+import { extractArchiveDocument, isArchiveDocument } from "./archive-documents.js";
 import type { AdapterCapabilities, ConnectorContext, DiscoveryResult, FetchResult, MaterialKind, NormalizedSourceRecord, SourceAccess, SourceCoverage } from "./types.js";
 
 export function sourceAccess(status: SourceAccess["status"], message: string, extra: Partial<SourceAccess> = {}): SourceAccess {
@@ -38,11 +39,12 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
   if (fetched.access.status !== "available" || !fetched.document) throw new Error(`Cannot normalize source access state ${fetched.access.status}`);
   const document = fetched.document;
   const headerFilename = responseFilename(document.headers["content-disposition"]);
-  const htmlSource = document.contentType.includes("html") ? decodeText(document.body) : undefined;
+  const archive = isArchiveDocument(document) ? await extractArchiveDocument(document, context?.signal) : undefined;
+  const htmlSource = !archive && document.contentType.includes("html") ? decodeText(document.body) : undefined;
   const html = htmlSource !== undefined ? await extractReadableHtml(document.body, document.url) : undefined;
   const socialProfiles = html ? extractSocialProfiles(html.links, document.url) : [];
   const socialFacts = socialProfiles.length ? { socialProfiles } : {};
-  const extraction = html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: headerFilename ?? document.filename,
+  const extraction = archive?.extraction ?? html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: headerFilename ?? document.filename,
     sourceUrl: document.url, signal: context?.signal, ...(kind === "document" ? { documentMaxBytes: MAX_DOCUMENT_BYTES } : {}) });
   const facts = extractStructuredFacts({ text: extraction.text, sourceUrl: document.url, pages: extraction.pages });
   if (htmlSource !== undefined) {
@@ -69,8 +71,10 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     parserVersion: `${extraction.parserVersion}${html ? "/source-dates-1" : ""}${!html && headerFilename ? "/source-filename-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
     dates: facts.dates, participants: facts.participants, geometries: [],
     imageCandidates: htmlSource !== undefined ? extractHtmlImageCandidates(htmlSource, document.url, { placement: kind === "project" ? "project_gallery" : kind === "advertisement" ? "advertisement" : kind === "news" ? "article" : "unknown" }) : [],
-    provenance: [{ sourceUrl: document.url, locator: document.contentType.includes("html") ? "html:main" : "document" }],
+    provenance: [{ sourceUrl: document.url, locator: archive ? "archive" : document.contentType.includes("html") ? "html:main" : "document" },
+      ...(archive?.provenance ?? [])],
     metadata: { contentType: document.contentType, filename: filename ?? null,
+      ...(archive ? { archive: archive.archive } : {}),
       ...(filename ? { filenameProvenance: { sourceUrl: document.url, locator: headerFilename || document.filename ? "http:header:content-disposition" : "url:pathname",
         quote: headerFilename || document.filename ? document.headers["content-disposition"] ?? document.filename : new URL(document.url).pathname } } : {}),
       finalUrl: document.url, requestedUrl: document.requestedUrl,

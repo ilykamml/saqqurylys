@@ -30,6 +30,7 @@ import { capturedSubjectReview } from './test-support/material-review.js';
 const execute = promisify(execFile);
 
 /** Captured source responses; real adapters' normalization, PostgreSQL, storage, queue delivery and coordinator. */
+// Launch with DEMO_MODE=false before module imports: scheduler SQL predicates capture the startup dataset.
 test('staff research without a preexisting project persists first native material before other sources and analyses it immediately; target budgets resume their cursor', { skip: process.env.SAQ_COLLECTOR_INTEGRATION !== '1', timeout: 120_000 }, async t => {
   const environment = { ...process.env };
   const suffix = randomUUID().replaceAll('-', '');
@@ -614,6 +615,9 @@ test('staff research without a preexisting project persists first native materia
         assert.equal(first?.status, 'collecting'); assert.deepEqual(cursors, [undefined]);
         assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1', [child.id])).rows[0]!.status, 'queued');
         const checkpoint = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1',[child.id])).rows[0]!.payload;
+        assert.equal(checkpoint.payload.critical, false, 'The saved continuation must yield interactive priority without losing its cursor or pending records');
+        await dispatchPendingJobs();
+        assert.equal((await getQueue('collector').getJob(child.id))?.priority, 100, 'The ordinary dispatcher demotes the resumed source pass');
         interruptDiscovery = new AbortController();
         await assert.rejects(runCollectionJob(child.id, interruptDiscovery.signal), error => error === interruptDiscovery?.signal.reason);
         interruptDiscovery = undefined;
@@ -640,6 +644,81 @@ test('staff research without a preexisting project persists first native materia
         assert.equal(last?.materialCount, 10); assert.equal(last?.firstResultAt, first?.firstResultAt);
         assert.equal(last?.sources[0]?.status, 'completed'); assert.equal(last?.sources[0]?.count, 10);
         assert.equal((await getPool().query("SELECT id FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source'", [request.id])).rowCount, 1);
+      } finally {
+        await mutateState(state => { state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = true; }, { scope: { sourceIds: ['homeportal-search'] } });
+      }
+    });
+
+    await t.test('failed discovery checkpoints its retry cursor and partial records without masquerading as a successful page loop', async st => {
+      await mutateState(state => { state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = false; }, { scope: { sourceIds: ['homeportal-search'] } });
+      try {
+        for (const sample of [
+          { status: 'error' as const, nextCursor: 'retry-page', pending: true, jobStatus: 'failed' },
+          { status: 'needs_user_action' as const, nextCursor: undefined, pending: false, jobStatus: 'needs_user_action' },
+          { status: 'available' as const, nextCursor: 'retry-page', pending: false, jobStatus: 'failed' },
+        ]) await st.test(sample.status, async caseTest => {
+          const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: `Неподготовленный Берег ${sample.status}` });
+          await runCollectionJob(request.id);
+          const child = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id='developer-page' AND payload->'payload'->>'researchRequestId'=$1", [request.id])).rows[0]!.payload;
+          await mutateState(state => {
+            state.jobs.find(candidate => candidate.id === child.id)!.result = { cursor: 'retry-page' };
+          }, { scope: { jobIds: [child.id] } });
+          const page = getAdapter('developer-page')!;
+          const sourceAccess = { status: sample.status, message: 'Captured source access outcome', checkedAt: new Date().toISOString() };
+          const partialUrl = `https://example.org/retry/${request.id}`;
+          let calls = 0; let resumed = false;
+          caseTest.mock.method(page, 'discover', async (input: DiscoveryInput = {}): Promise<DiscoveryResult> => {
+            calls++;
+            assert.equal(input.cursor, 'retry-page');
+            if (resumed) return { access: { ...sourceAccess, status: 'available' }, records: [],
+              coverage: { complete: false, description: 'Recovered final page', limitations: [] } };
+            return { access: sourceAccess, records: sample.pending ? [{ externalId: partialUrl, url: partialUrl, kind: 'document' }] : [],
+              ...(sample.nextCursor ? { nextCursor: sample.nextCursor } : {}), coverage: { complete: false, description: 'Captured retry access outcome', limitations: [] } };
+          });
+          caseTest.mock.method(page, 'fetch', async (record: SourceRecord): Promise<FetchResult> => {
+            assert.ok(resumed, 'A failed discovery must checkpoint partial records without fetching them');
+            return { access: { ...sourceAccess, status: 'available' }, record, document: {
+              body: Buffer.from('<html><body><main><p>Сохранённый документ после восстановления доступа.</p></main></body></html>'),
+              url: record.url, requestedUrl: record.url, contentType: 'text/html', fetchedAt: new Date().toISOString(), status: 200, headers: {} } };
+          });
+          await runCollectionJob(child.id);
+          const finished = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [child.id])).rows[0]!.payload;
+          const progress = z.object({ cursor: z.string().optional(), targetIndex: z.number(), targetDone: z.boolean(),
+            access: z.object({ status: z.string(), message: z.string(), checkedAt: z.string() }),
+            pendingRecords: z.array(z.object({ record: z.object({ externalId: z.string() }) })), seenRecordIds: z.array(z.string()) }).parse(finished.result);
+          assert.equal(calls, 1, 'Neither an access failure nor an actual page loop may spin or queue unlimited retries');
+          assert.equal(finished.status, sample.jobStatus);
+          if (sample.status === 'available') {
+            assert.match(progress.access.message, /тот же курсор/);
+          } else {
+            assert.deepEqual(progress.access, sourceAccess);
+            assert.equal(finished.error, sourceAccess.message);
+            assert.equal(progress.cursor, 'retry-page');
+            assert.equal(progress.targetIndex, 0);
+            assert.equal(progress.targetDone, false);
+            assert.deepEqual(progress.pendingRecords.map(item => item.record.externalId), sample.pending ? [partialUrl] : []);
+            assert.deepEqual(progress.seenRecordIds, []);
+            resumed = true;
+            await retryJob({ id: 'integration-admin', role: 'admin' }, child.id, 'Доступ восстановлен');
+            await runCollectionJob(child.id);
+            const recovered = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [child.id])).rows[0]!.payload;
+            assert.equal(recovered.status, 'completed', `Successful retry must retire only the failed discovery it actually repeated: ${recovered.error}`);
+            assert.equal(recovered.error, null);
+            if (sample.pending) {
+              const retained = await getPool().query('SELECT id FROM source_records WHERE external_id=$1 AND source_id=$2', [partialUrl, 'developer-page']);
+              assert.equal(retained.rowCount, 1, 'The checkpointed partial record is acquired once on retry');
+            }
+            await mutateState(state => {
+              state.jobs.find(candidate => candidate.id === child.id)!.result = {
+                ...progress, pendingRecords: [], access: { ...sourceAccess, status: 'error', message: 'Earlier unverified legacy target' } };
+            }, { scope: { jobIds: [child.id] } });
+            await retryJob({ id: 'integration-admin', role: 'admin' }, child.id, 'Проверка сохранившейся старой ошибки');
+            await runCollectionJob(child.id);
+            const legacy = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [child.id])).rows[0]!.payload;
+            assert.equal(legacy.status, 'failed');
+            assert.equal(legacy.error, 'Earlier unverified legacy target', 'A remaining target success cannot erase an earlier unverified failure');
+          }
+        });
       } finally {
         await mutateState(state => { state.sources.find(source => source.id === 'homeportal-search')!.discoveryEnabled = true; }, { scope: { sourceIds: ['homeportal-search'] } });
       }

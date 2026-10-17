@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { DelayedError, Worker } from 'bullmq';
 import { APICallError } from 'ai';
 import Redis from 'ioredis';
-import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
+import { requireRedisUrl, getActiveDataset } from '../../../packages/config/src/index.js';
 import { validatePublicUrl } from '../../../packages/connectors/src/http.js';
 import type { NormalizedSourceRecord, SourceImageCandidate, SourceTarget } from '../../../packages/connectors/src/types.js';
 import { nativeAdvertisementImageCapture } from '../../../packages/connectors/src/advertisement-image-publication.js';
@@ -71,14 +71,13 @@ export async function enqueueNativeAdImageOcr(materialId: string|null,sourceVers
 export async function enqueueImageCandidates(input: { normalized: NormalizedSourceRecord; saved: IngestSourceResult; target?: SourceTarget }): Promise<number> {
   const { normalized, saved, target } = input;
   if (normalized.identity?.status === 'unrelated') return 0;
-  if (!getConfig().demoMode && (normalized.kind === 'document' || normalized.metadata.publicDocument)) {
+  if ((normalized.kind === 'document' || normalized.metadata.publicDocument)) {
     await enqueuePublicDocumentPreview(saved.materialId,saved.sourceVersionId);
   }
-  if (!getConfig().demoMode && (normalized.sourceId==='meta-ads'||normalized.sourceId==='google-ads')) {
+  if ((normalized.sourceId==='meta-ads'||normalized.sourceId==='google-ads')) {
     await enqueueNativeAdImageOcr(saved.materialId,saved.sourceVersionId);
   }
   if (!normalized.imageCandidates?.length) return 0;
-  if (getConfig().demoMode) throw new Error('Сбор изображений запрещён в DEMO_MODE');
   const projectId = saved.projectId ?? target?.projectId;
   if (!projectId) return 0;
   const context = await readImageCollectionContext(projectId,normalized.sourceId,saved.sourceVersionId);
@@ -112,7 +111,7 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
         && candidates.every(candidate => nativeAdvertisementImageCapture({ sourceId: normalized.sourceId,sourceUrl: normalized.url,metadata: normalized.metadata,candidate })?.captureSha256 === normalized.rawHash)
       : publicDisplayPermitted;
     const key = `image-${createHash('sha256').update(JSON.stringify([imageCollectionVersion,saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,groupPublicDisplayPermitted,IMAGE_REVIEW_MODEL,reviewPolicy])).digest('hex')}`;
-    const job = createJobInState(emptyState('production'), { kind: 'fetch', key, subject: { type: 'project', id: projectId }, sourceId: normalized.sourceId,
+    const job = createJobInState(emptyState(getActiveDataset()), { kind: 'fetch', key, subject: { type: 'project', id: projectId }, sourceId: normalized.sourceId,
       regionId: context.project.cityId, inputVersionIds: [saved.sourceVersionId], payload: { operation: 'image', projectId, sourceVersionId: saved.sourceVersionId, imageUrl: url, collectionSlot: slot,
         ...(advertisementPreview ? { reviewPurpose: 'advertisement_preview' } : {}) } });
     if (await persistImageCandidateJob({ job, projectId, sourceVersionId: saved.sourceVersionId, sourceUrl: normalized.url, candidates,
@@ -128,7 +127,6 @@ export function isImageCollectionJob(job: DurableJob): boolean {
 
 export async function collectImageJob(received: DurableJob, signal?: AbortSignal): Promise<unknown> {
   if (!isImageCollectionJob(received)) throw new Error('Задание не относится к очереди изображений');
-  if (getConfig().demoMode) throw new Error('Сбор изображений запрещён в DEMO_MODE');
   const job = await readJob(received.id);
   if (!job || !isImageCollectionJob(job)) throw new Error('Сохранённое задание изображения не найдено');
   if (job.cancelRequested || job.status === 'cancelled') {
@@ -315,7 +313,6 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
 
 /** A dedicated worker owns slow image/model work; source worker concurrency is unaffected. */
 export function startImageWorker(): Worker {
-  if (getConfig().demoMode) throw new Error('Очередь изображений запрещена в DEMO_MODE');
   const connection = new Redis(requireRedisUrl(),{ maxRetriesPerRequest: null });
   const shutdown = new AbortController();
   const worker = new Worker(IMAGES_QUEUE,async (queued,token) => {

@@ -1,3 +1,4 @@
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { z } from 'zod';
@@ -142,7 +143,7 @@ export async function loadMaterialIdentityCandidates(capture: MaterialCapture, r
     && /^\d{12}$/u.test(identifier.value) && identifier.evidence.some(evidence => materialEvidence(capture, evidence)?.quote?.includes(identifier.value))).map(identifier => identifier.value)))];
   const native = ['krisha-projects', 'homeportal-search', 'homeportal-detail'].includes(normalized.sourceId);
   const projects = await client.query<{ payload: Project }>(`SELECT p.payload FROM projects p
-    WHERE p.dataset='production' AND p.redirected_to IS NULL
+    WHERE p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL
       AND (p.id=$1 OR p.id NOT LIKE 'project-research-%' OR p.identity_status='confirmed' AND cardinality(p.source_urls)>0)
       AND (p.id=$1 OR
       lower(regexp_replace(replace(regexp_replace(p.name,'^(МЖК|ЖК|жилой комплекс)[[:space:]]+','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($2::text[]) OR
@@ -151,7 +152,7 @@ export async function loadMaterialIdentityCandidates(capture: MaterialCapture, r
   [target?.projectId ?? null, projectNames, native ? normalized.sourceId : null, native ? normalized.externalId : null]);
   const legalPrefix = '^(ТОО|НАО|АО|АҚ|ЖШС|LLP|LLC|JSC|товарищество с ограниченной ответственностью|акционерное общество|жауапкершілігі шектеулі серіктестігі|жауапкершілігі шектеулі серіктестік)[[:space:]«"]+';
   const companies = await client.query<{ payload: Company }>(`SELECT c.payload FROM companies c
-    WHERE c.dataset='production' AND (c.id=$1 OR c.id=ANY($2::text[]) OR
+    WHERE c.dataset=${getActiveDatasetSql()} AND (c.id=$1 OR c.id=ANY($2::text[]) OR
       lower(regexp_replace(replace(regexp_replace(c.name,'${legalPrefix}','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($3::text[]) OR
       EXISTS(SELECT 1 FROM unnest(c.former_names) alias WHERE lower(regexp_replace(replace(regexp_replace(alias,'${legalPrefix}','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($3::text[])) OR
       EXISTS(SELECT 1 FROM brand_relations b JOIN legal_entities l ON l.id=b.legal_entity_id WHERE b.company_id=c.id AND b.confirmed AND

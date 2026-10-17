@@ -153,11 +153,9 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
         const best = bestImageSrcset(srcset, sourceUrl); return best ? [best] : [];
       });
       const best = variants.sort((a, b) => (b.width ?? 0) - (a.width ?? 0))[0];
-      const linked = image.closest("a[href]").attr("href");
-      const linkedImage = linked && /\.(?:jpe?g|png|webp)(?:[?#]|$)/iu.test(linked) ? linked : undefined;
-      // Lightboxes/lazy loaders often render a thumbnail while linking the acquired original.
-      // These are literal observed attributes, never synthesized CDN resize URLs.
-      const original = image.attr("data-original") ?? image.attr("data-full") ?? image.attr("data-large") ?? linkedImage;
+      // Explicit lazy-loader originals are media attributes. An enclosing link is
+      // navigation, even when its HTML description-page URL ends in .jpg.
+      const original = image.attr("data-original") ?? image.attr("data-full") ?? image.attr("data-large");
       const raw = original ?? best?.url ?? image.attr("poster") ?? image.attr("data-src") ?? image.attr("src");
       const caption = text(image.closest("figure").find("figcaption").first().text());
       add(raw, `${prefix}:${selector}:${regionIndex}:${image.is("video") ? "video" : "img"}:${index}${original ? ":original" : best ? ":srcset" : ""}`, { alt: text(image.attr("alt")), caption, width: original ? undefined : best?.width ?? width, height: original || best ? undefined : height,

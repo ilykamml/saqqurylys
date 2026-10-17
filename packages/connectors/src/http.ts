@@ -254,7 +254,11 @@ export class SafeHttpClient implements HttpClient {
               return { access };
             }
           }
-          const contentType = (responseHeaders["content-type"] ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase();
+          const responseMediaType = (responseHeaders["content-type"] ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase();
+          // Some attachment servers omit the hyphen. Preserve the wire header and
+          // admit this alias only when the bounded body has a supported signature.
+          const binaryAttachmentAlias = responseMediaType === "application/octetstream";
+          const contentType = binaryAttachmentAlias ? "application/octet-stream" : responseMediaType;
           if (options.acceptedMediaTypes?.length && !options.acceptedMediaTypes.includes(contentType)) {
             await response.body.dump({ limit: 1, signal });
             throw new SourceHttpError("unsupported_media_type", `Unsupported source media type: ${contentType}`);
@@ -297,7 +301,15 @@ export class SafeHttpClient implements HttpClient {
           } finally { stream.destroy(); meter.destroy(); response.body.destroy(); }
           if (pdfResponse && pdfPrefixBytes < 5) throw new SourceHttpError("invalid_document", "PDF response has no PDF signature");
           const filename = responseFilename(responseHeaders["content-disposition"]);
-          const document: FetchedDocument = { body: Buffer.concat(chunks, size), url: url.toString(), requestedUrl, contentType: pdfResponse ? "application/pdf" : contentType,
+          const responseBody = Buffer.concat(chunks, size);
+          if (binaryAttachmentAlias && !(
+            responseBody.subarray(0, 5).equals(Buffer.from("%PDF-")) ||
+            responseBody.subarray(0, 7).equals(Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00])) ||
+            responseBody.subarray(0, 8).equals(Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00])) ||
+            responseBody.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])) ||
+            responseBody.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
+          )) throw new SourceHttpError("invalid_document", "Binary attachment MIME alias has no supported PDF, RAR or ZIP signature");
+          const document: FetchedDocument = { body: responseBody, url: url.toString(), requestedUrl, contentType: pdfResponse ? "application/pdf" : contentType,
             fetchedAt: checkedAt, status: response.statusCode, headers: responseHeaders,
             ...(options.browser && setCookieHeaders ? { setCookieHeaders } : {}), ...(filename ? { filename } : {}) };
           return { access, document };

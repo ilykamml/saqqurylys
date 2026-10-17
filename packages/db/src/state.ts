@@ -1,9 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { createHash } from 'node:crypto';
 import type pg from 'pg';
-import { getConfig } from '../../config/src/index.js';
+import { getActiveDataset } from '../../config/src/index.js';
 import { createDemoData, type DemoData } from '../../domain/src/demo.js';
 import type { Dataset, ReportVersion, Subject } from '../../domain/src/index.js';
 import type { AnalysisReport, LegalChunk, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
@@ -143,41 +140,15 @@ async function persistPostgres(client: pg.PoolClient, state: StoreState, previou
   }
 }
 
-async function readDemo(): Promise<StoreState> {
-  try { const state=JSON.parse(await readFile(join(getConfig().storageDir,'demo-state.json'),'utf8')) as StoreState;projectStateReports(state);return state; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return demoState({ cardsOnly: true }); }
-}
-
 export async function readState(scope?:StateScope): Promise<StoreState> {
-  if (getConfig().demoMode) return readDemo();
-  if(!scope)throw new Error('Для производственного чтения требуется явная область данных');
+  if(!scope)throw new Error('Для чтения требуется явная область данных');
   return transaction(async client => { await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'); return loadScopedState(client,scope); });
 }
 
 export async function mutateState<T>(operation: (state: StoreState) => T | Promise<T>, options?: { dataset?: Dataset; forceDatabase?: boolean; scope?:StateScope }): Promise<T> {
-  const config = getConfig();
-  if (config.demoMode && !options?.forceDatabase) {
-    await mkdir(config.storageDir,{recursive:true,mode:0o700});
-    const lock = join(config.storageDir,'demo-state.lock');
-    let acquired = false;
-    for (let attempt=0;attempt<150;attempt++) {
-      try { await mkdir(lock,{mode:0o700}); acquired=true; break; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; await delay(50); }
-    }
-    if (!acquired) throw new Error('Демонстрационные данные заняты другим процессом. Проверьте, не остался ли demo-state.lock после аварийной остановки.');
-    try {
-      const state = await readDemo();
-      const result = await operation(state);
-      const temporary = join(config.storageDir,`.demo-${randomUUID()}.json`);
-      const file = await open(temporary,'wx',0o600);
-      try { await file.writeFile(JSON.stringify(state)); await file.sync(); } finally { await file.close(); }
-      await rename(temporary,join(config.storageDir,'demo-state.json'));
-      return result;
-    } finally { await rm(lock,{recursive:true,force:true}); }
-  }
   return transaction(async client => {
-    const dataset = options?.dataset || 'production';
-    if(!options?.forceDatabase&&!options?.scope)throw new Error('Производственная запись требует область сущности; полный набор разрешен только команде seed');
+    const dataset = options?.dataset ?? getActiveDataset();
+    if(!options?.forceDatabase&&!options?.scope)throw new Error('Запись требует область сущности; полный набор разрешен только команде seed');
     if(options?.forceDatabase)await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',[`saq-seed-${dataset}`]);
     if(options?.scope?.runKey)await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`analysis-key-${options.scope.runKey}`]);
     if(options?.scope?.runId)await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`analysis-run-${options.scope.runId}`]);

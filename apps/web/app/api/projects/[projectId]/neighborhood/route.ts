@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { getActiveDataset } from '@saq/config';
 import { getProject, getRegions, readProjectNeighborhood } from '@saq/db';
 import { readRequestSession } from '../../../../../lib/auth';
 
@@ -10,7 +11,7 @@ export async function GET(_request: Request, context: { params: Promise<{ projec
   const { projectId } = await context.params;
   try {
     const project = await getProject(projectId);
-    if (!project || project.synthetic || project.dataset !== 'production' || project.identityStatus !== 'confirmed' || project.redirectedTo) {
+    if (!project || project.synthetic || project.dataset !== getActiveDataset() || project.identityStatus !== 'confirmed' || project.redirectedTo) {
       return NextResponse.json({ error: 'not_found' }, { status: 404, headers: { 'Cache-Control': 'private, no-store' } });
     }
     const regions = await getRegions();

@@ -19,3 +19,4 @@ six==1.17.0
 tld==0.13.2
 tzlocal==5.4.4
 urllib3==2.8.0
+libarchive-c==5.3

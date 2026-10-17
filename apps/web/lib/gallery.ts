@@ -2,7 +2,7 @@ import "server-only";
 import { listAcceptedProjectImages } from "@saq/db";
 import type { AcceptedProjectImage } from "@saq/db";
 import type { ProjectSummary } from "@saq/domain";
-import { getConfig } from "@saq/config";
+import { getActiveDataset, getConfig } from "@saq/config";
 import { DEMO_ASSET_SETS } from "../../../packages/domain/src/demo-assets";
 
 type GalleryImage = Pick<AcceptedProjectImage, "id" | "width" | "height" | "category" | "publication" | "imageUrl" | "origins">;
@@ -26,7 +26,7 @@ export function demoProjectGallery(project: Pick<ProjectSummary, "id" | "synthet
 export async function projectGallery(project: Pick<ProjectSummary, "id" | "synthetic" | "dataset">, { pageSize = 24, publicOnly = false }: { pageSize?: number; publicOnly?: boolean } = {}): Promise<GalleryPage> {
   const demo = demoProjectGallery(project, 1, pageSize);
   if (demo) return demo;
-  if (project.synthetic || project.dataset !== "production") return { items: [], total: 0, page: 1, pageSize, unavailable: false };
+  if (project.synthetic || project.dataset !== getActiveDataset()) return { items: [], total: 0, page: 1, pageSize, unavailable: false };
   try { return { ...await listAcceptedProjectImages(project.id, { pageSize, publicOnly }), unavailable: false }; }
   catch { return { items: [], total: 0, page: 1, pageSize, unavailable: true }; }
 }

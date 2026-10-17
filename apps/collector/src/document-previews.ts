@@ -5,7 +5,6 @@ import { mkdtemp, open, readFile, readdir, rm, stat, type FileHandle } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { getConfig } from '../../../packages/config/src/index.js';
 import { hasPdfSignature, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/src/documents.js';
 import type { DurableJob } from '../../../packages/domain/src/index.js';
 import { DOCUMENT_PREVIEW_JPEG_QUALITY, DOCUMENT_PREVIEW_MAX_PAGE_BYTES, DOCUMENT_PREVIEW_MAX_SIDE,
@@ -85,7 +84,6 @@ async function renderBatch(inputPath: string,directory: string,first: number,las
 }
 
 export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSignal): Promise<unknown> {
-  if (getConfig().demoMode) throw new Error('Подготовка документов запрещена в DEMO_MODE');
   const reference = documentPreviewJobReference(job);
   if (!reference) throw new Error('Происхождение задания предпросмотра документа не подтверждено');
   let manifest: DocumentPreviewManifest = readDocumentPreviewManifest(job,reference)

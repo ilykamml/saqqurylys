@@ -1,3 +1,4 @@
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import { createHash } from 'node:crypto';
 import { deriveVerifiedOverdueFactors, overdueDeadlineEnd, type OverdueCompletionCard } from '../../analysis-contracts/src/overdue-factors.js';
 import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
@@ -189,7 +190,7 @@ export async function refreshDueOverdueProjects(now = new Date()): Promise<numbe
      FROM materials m JOIN material_versions v ON v.id=m.current_version_id
      JOIN material_links l ON l.material_id=m.id AND l.confirmed AND l.subject_type='project'
      JOIN projects p ON p.id=l.subject_id
-     WHERE m.dataset='production' AND m.source_id IN ('homeportal-detail','homeportal-search')
+     WHERE m.dataset=${getActiveDatasetSql()} AND m.source_id IN ('homeportal-detail','homeportal-search')
        AND p.identity_status='confirmed' AND p.redirected_to IS NULL AND m.rights='public'
        AND v.payload #>> '{metadata,completionCard,actualCompletion,state}'='absent'
        AND NOT EXISTS (

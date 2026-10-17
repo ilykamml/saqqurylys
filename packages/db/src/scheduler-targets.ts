@@ -1,8 +1,9 @@
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import type pg from 'pg';
 import type { Company, DurableJob, Project, Source, Subject } from '../../domain/src/index.js';
 import type { StoreState } from './state.js';
 
-const ACTIVE_PROJECT = `p.dataset='production' AND p.redirected_to IS NULL
+const ACTIVE_PROJECT = `p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL
   AND COALESCE((p.payload->>'synthetic')::boolean,false)=false
   AND city.discovery_enabled AND city.schedules_enabled
   AND (parent.kind='country' OR (parent.discovery_enabled AND parent.schedules_enabled))`;
@@ -35,19 +36,19 @@ export async function loadSchedulerTargets(client: pg.PoolClient, state: StoreSt
       const rows = await client.query<{ payload: Project }>(
         `SELECT p.payload FROM projects p ${REGION_JOINS} WHERE ${ACTIVE_PROJECT}
          AND ($1::text[]='{}' OR p.id=ANY($1::text[])) AND p.city_id=ANY($4::text[])
-         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.dataset='production'
+         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.dataset=${getActiveDatasetSql()}
            AND j.idempotency_key=$6||'project-'||p.id||'-'||$7)
          ORDER BY CASE WHEN ('project:'||p.id)=ANY($5::text[]) THEN 0 ELSE 1 END,
            CASE WHEN p.id>$2 THEN 0 ELSE 1 END,p.id LIMIT $3`, [ids, cursor, limit, supportedCities, unfinished, keyPrefix, String(slot)]);
       for (const row of rows.rows) projects.set(row.payload.id, row.payload);
     } else if (source.config.collectionScope === 'company') {
       const rows = await client.query<{ payload: Company }>(
-        `SELECT c.payload FROM companies c WHERE c.dataset='production'
+        `SELECT c.payload FROM companies c WHERE c.dataset=${getActiveDatasetSql()}
          AND COALESCE((c.payload->>'synthetic')::boolean,false)=false
          AND ($1::text[]='{}' OR c.id=ANY($1::text[]))
          AND EXISTS (SELECT 1 FROM projects p ${REGION_JOINS} WHERE ${ACTIVE_PROJECT}
            AND p.city_id=ANY($4::text[]) AND (p.company_id=c.id OR COALESCE(c.payload->'projectIds','[]'::jsonb) ? p.id))
-         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.dataset='production'
+         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.dataset=${getActiveDatasetSql()}
            AND j.idempotency_key=$6||'company-'||c.id||'-'||$7)
          ORDER BY CASE WHEN ('company:'||c.id)=ANY($5::text[]) THEN 0 ELSE 1 END,
            CASE WHEN c.id>$2 THEN 0 ELSE 1 END,c.id LIMIT $3`, [ids, cursor, limit, supportedCities, unfinished, keyPrefix, String(slot)]);
@@ -74,10 +75,10 @@ export async function loadSchedulerTargets(client: pg.PoolClient, state: StoreSt
   // Other sources' windows may overlap. Load their exact slot keys for dedupe,
   // plus only each source's queue tail to preserve minDelayMs across batches.
   state.jobs = (await client.query<{ payload: DurableJob }>(`
-    SELECT payload FROM jobs WHERE dataset='production' AND
+    SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()} AND
       (idempotency_key=ANY($1::text[]) OR id IN (
         SELECT DISTINCT ON(source_id) id FROM jobs
-        WHERE dataset='production' AND source_id=ANY($2::text[])
+        WHERE dataset=${getActiveDatasetSql()} AND source_id=ANY($2::text[])
           AND status IN ('queued','running') AND NOT cancel_requested AND next_run_at >= $3
         ORDER BY source_id,next_run_at DESC,id
       ))`, [keys, dueSourceIds, now.toISOString()])).rows.map(row => row.payload);
@@ -90,7 +91,7 @@ async function loadTargetCompanies(client: pg.PoolClient, projects: Project[], e
   if (ids.length || bins.length) {
     const rows = await client.query<{ payload: Company }>(
       `SELECT DISTINCT c.id,c.payload FROM companies c LEFT JOIN brand_relations b ON b.company_id=c.id
-       LEFT JOIN legal_entities l ON l.id=b.legal_entity_id WHERE c.dataset='production'
+       LEFT JOIN legal_entities l ON l.id=b.legal_entity_id WHERE c.dataset=${getActiveDatasetSql()}
        AND (c.id=ANY($1::text[]) OR l.bin=ANY($2::text[]))`, [ids, bins]);
     for (const row of rows.rows) companies.set(row.payload.id, row.payload);
   }
@@ -100,10 +101,10 @@ async function loadTargetCompanies(client: pg.PoolClient, projects: Project[], e
 export async function loadCollectionSubject(client: pg.PoolClient, state: StoreState, subject: Subject): Promise<void> {
   if (subject.type === 'project') {
     state.projects = (await client.query<{ payload: Project }>(
-      "SELECT payload FROM projects WHERE id=$1 AND dataset='production' AND redirected_to IS NULL", [subject.id])).rows.map(row => row.payload);
+      `SELECT payload FROM projects WHERE id=$1 AND dataset=${getActiveDatasetSql()} AND redirected_to IS NULL`, [subject.id])).rows.map(row => row.payload);
   } else if (subject.type === 'company') {
     state.companies = (await client.query<{ payload: Company }>(
-      "SELECT payload FROM companies WHERE id=$1 AND dataset='production'", [subject.id])).rows.map(row => row.payload);
+      `SELECT payload FROM companies WHERE id=$1 AND dataset=${getActiveDatasetSql()}`, [subject.id])).rows.map(row => row.payload);
     state.projects = (await client.query<{ payload: Project }>(
       `SELECT DISTINCT ON (p.city_id) p.payload FROM projects p ${REGION_JOINS} JOIN companies c
        ON (p.company_id=c.id OR COALESCE(c.payload->'projectIds','[]'::jsonb) ? p.id)

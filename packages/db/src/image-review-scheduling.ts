@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION } from '../../../apps/analysis/src/image-review-contracts.js';
-import { getConfig } from '../../config/src/index.js';
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import type { DurableJob } from '../../domain/src/index.js';
 import { getPool } from './client.js';
 import { readImageJobOrigins } from './image-repository.js';
@@ -31,11 +31,11 @@ const savedNativeGallerySql = `SELECT origin.id AS origin_id,origin.job_id AS or
   JOIN regions region ON region.id=project.region_id AND region.public_enabled
   WHERE origin.native_project_gallery AND origin.placement='project_gallery' AND origin.identity_status='matched'
     AND origin.ai_use_permitted AND origin.public_display_permitted
-    AND original_job.dataset='production' AND original_job.kind='fetch' AND original_job.status='completed' AND NOT original_job.cancel_requested
+    AND original_job.dataset=${getActiveDatasetSql()} AND original_job.kind='fetch' AND original_job.status='completed' AND NOT original_job.cancel_requested
     AND original_job.subject_type='project' AND original_job.subject_id=origin.project_id AND original_job.source_id=origin.source_id
     AND original_job.payload#>>'{payload,operation}'='image' AND origin.source_version_id=ANY(original_job.input_version_ids)
-    AND project.dataset='production' AND project.redirected_to IS NULL AND project.payload->>'identityStatus'='confirmed'
-    AND COALESCE(project.payload->>'synthetic','false') <> 'true' AND material.dataset='production'
+    AND project.dataset=${getActiveDatasetSql()} AND project.redirected_to IS NULL AND project.payload->>'identityStatus'='confirmed'
+    AND COALESCE(project.payload->>'synthetic','false') <> 'true' AND material.dataset=${getActiveDatasetSql()}
     AND COALESCE(material.payload->>'synthetic','false') <> 'true' AND capture.status='available' AND source.enabled
     AND source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
     AND COALESCE(source.payload#>>'{config,publicImages}','true') <> 'false'
@@ -47,7 +47,6 @@ const savedNativeGallerySql = `SELECT origin.id AS origin_id,origin.job_id AS or
 
 /** Bounded bootstrap/tick work only; the ordinary image worker owns all visual review and leases. */
 export async function enqueueSavedNativeGalleryPolicyReviews(): Promise<number> {
-  if (getConfig().demoMode) throw new Error('Повторная оценка изображений запрещена в DEMO_MODE');
   const rows = await getPool().query<SavedGalleryRow & { review_key: string }>(`WITH eligible AS (${savedNativeGallerySql})
     SELECT DISTINCT ON (photo.project_id,photo.asset_id) photo.*,
       'image-policy-review-' || $1 || '-' || $2 || '-' || photo.project_id || '-' || photo.asset_id AS review_key

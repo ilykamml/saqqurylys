@@ -1,3 +1,4 @@
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { z } from 'zod';
@@ -39,15 +40,19 @@ export async function readImageCollectionContext(projectId: string, sourceId: st
   const result = await getPool().query<{ project: Project; source: Source; metadata: Record<string, unknown> }>(
     `WITH RECURSIVE project_path AS (
        SELECT id,redirected_to,payload,ARRAY[id] AS visited FROM projects
-       WHERE id=$1 AND dataset='production' AND COALESCE(payload->>'synthetic','false') <> 'true'
+       WHERE id=$1 AND dataset=${getActiveDatasetSql()} AND COALESCE(payload->>'synthetic','false') <> 'true'
        UNION ALL
        SELECT p.id,p.redirected_to,p.payload,path.visited || p.id FROM projects p
        JOIN project_path path ON p.id=path.redirected_to
-       WHERE p.dataset='production' AND COALESCE(p.payload->>'synthetic','false') <> 'true' AND NOT p.id=ANY(path.visited)
+       WHERE p.dataset=${getActiveDatasetSql()} AND COALESCE(p.payload->>'synthetic','false') <> 'true' AND NOT p.id=ANY(path.visited)
      )
      SELECT p.payload AS project,s.payload AS source,v.payload->'metadata' AS metadata
      FROM project_path p JOIN source_versions v ON v.id=$3 JOIN sources s ON s.id=v.source_id
-     WHERE p.redirected_to IS NULL AND s.id=$2 AND (p.id=$1 OR EXISTS (
+     JOIN source_records record ON record.id=v.source_record_id AND record.dataset=${getActiveDatasetSql()}
+     JOIN materials material ON material.id=record.material_id AND material.dataset=record.dataset
+     WHERE COALESCE(material.payload->>'synthetic','false')<>'true'
+       AND COALESCE(v.payload#>>'{metadata,synthetic}','false')<>'true'
+       AND p.redirected_to IS NULL AND s.id=$2 AND (p.id=$1 OR EXISTS (
        SELECT 1 FROM material_versions mv JOIN material_links link ON link.material_id=mv.material_id
        WHERE mv.source_version_id=v.id AND link.subject_type='project' AND link.subject_id=p.id AND link.confirmed
      ))`, [projectId, sourceId, sourceVersionId]);
@@ -81,7 +86,7 @@ export async function persistImageCandidateJob(input: {
     // Reconfirmation must fetch anonymously again, not reuse a terminal job's cached bytes.
     const inserted = await client.query<{ reopened: boolean }>(`INSERT INTO jobs(id,dataset,kind,status,idempotency_key,subject_type,subject_id,source_id,region_id,input_version_ids,
       attempts,max_attempts,progress,stage,error,created_at,started_at,finished_at,next_run_at,cancel_requested,dependencies,cost_usd,payload)
-      VALUES($1,'production',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+      VALUES($1,${getActiveDatasetSql()},$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
       ON CONFLICT(idempotency_key) DO UPDATE SET status='queued',attempts=0,progress=0,stage=NULL,error=NULL,
         started_at=NULL,finished_at=NULL,next_run_at=EXCLUDED.next_run_at,cost_usd=NULL,
         payload=jobs.payload || jsonb_build_object('status','queued','attempts',0,'progress',0,'stage',NULL,'error',NULL,
@@ -147,12 +152,12 @@ export async function readPriorityNativeGalleryJobs(): Promise<Set<string>> {
     JOIN regions region ON region.id=project.region_id AND region.public_enabled
     WHERE origin.native_project_gallery AND origin.placement='project_gallery'
       AND origin.identity_status='matched' AND origin.public_display_permitted AND origin.ai_use_permitted
-      AND job.dataset='production' AND job.kind='fetch' AND job.status IN ('queued','running') AND NOT job.cancel_requested
+      AND job.dataset=${getActiveDatasetSql()} AND job.kind='fetch' AND job.status IN ('queued','running') AND NOT job.cancel_requested
       AND job.subject_type='project' AND job.subject_id=origin.project_id AND job.source_id=origin.source_id
       AND origin.source_version_id=ANY(job.input_version_ids) AND job.payload#>>'{payload,operation}'='image'
       AND NOT EXISTS(SELECT 1 FROM unnest(job.dependencies) dependency_id(id) LEFT JOIN jobs dependency ON dependency.id=dependency_id.id
         WHERE dependency.status IS DISTINCT FROM 'completed')
-      AND project.dataset='production' AND project.redirected_to IS NULL AND project.payload->>'identityStatus'='confirmed'
+      AND project.dataset=${getActiveDatasetSql()} AND project.redirected_to IS NULL AND project.payload->>'identityStatus'='confirmed'
       AND COALESCE(project.payload->>'synthetic','false') <> 'true' AND source.enabled
       AND source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
       AND COALESCE(source.payload#>>'{config,publicImages}','true') <> 'false'
@@ -320,11 +325,11 @@ export async function failImageReview(projectId: string, assetId: string, token:
 }
 // Redirected IDs remain historical locators. Only a confirmed material link can carry their photos to the canonical project.
 const projectImageScopeSql = `WITH RECURSIVE project_aliases(id) AS (
-  SELECT id FROM projects WHERE id=$1 AND redirected_to IS NULL AND dataset='production'
+  SELECT id FROM projects WHERE id=$1 AND redirected_to IS NULL AND dataset=${getActiveDatasetSql()}
     AND COALESCE(payload->>'synthetic','false') <> 'true'
   UNION
   SELECT p.id FROM projects p JOIN project_aliases alias ON p.redirected_to=alias.id
-    WHERE p.dataset='production' AND COALESCE(p.payload->>'synthetic','false') <> 'true'
+    WHERE p.dataset=${getActiveDatasetSql()} AND COALESCE(p.payload->>'synthetic','false') <> 'true'
 ), canonical_origins AS (
   SELECT origin.* FROM image_origins origin WHERE origin.project_id IN (SELECT id FROM project_aliases)
     AND origin.placement <> 'advertisement'
@@ -533,8 +538,9 @@ const nativeAdOriginsSql = `SELECT origin.job_id,origin.id AS origin_id,origin.o
     AND source.adapter_id IN ('meta-ads','google-ads') AND source.id=source.adapter_id AND source.enabled
     AND COALESCE(source.payload#>>'{config,publicImages}','true')<>'false'
     AND COALESCE(mv.payload#>>'{metadata,publicImagesPermitted}','true')<>'false'
-    AND m.dataset='production' AND m.kind='advertisement' AND mv.payload->>'extractionStatus' IN ('ready','partial')
-    AND p.dataset='production' AND p.redirected_to IS NULL AND COALESCE(p.payload->>'synthetic','false')<>'true'
+    AND m.dataset=${getActiveDatasetSql()} AND m.kind='advertisement' AND mv.payload->>'extractionStatus' IN ('ready','partial')
+    AND COALESCE(m.payload->>'synthetic','false')<>'true'
+    AND p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL AND COALESCE(p.payload->>'synthetic','false')<>'true'
     AND p.payload->>'identityStatus'='confirmed'
     AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)
     AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
@@ -572,7 +578,7 @@ export async function readNativeAdPreviewJobContext(jobId: string, originIds: st
 export async function readPriorityNativeAdPreviewJobs(): Promise<Set<string>> {
   const result = await getPool().query<NativeAdOriginRow & { origin_ids: string[] }>(`WITH pending_ad_jobs AS (
     SELECT job.id,job.subject_id,job.source_id,job.input_version_ids,job.next_run_at FROM jobs job
-    WHERE job.dataset='production' AND job.kind='fetch' AND job.status IN ('queued','running') AND NOT job.cancel_requested
+    WHERE job.dataset=${getActiveDatasetSql()} AND job.kind='fetch' AND job.status IN ('queued','running') AND NOT job.cancel_requested
       AND job.subject_type='project' AND job.source_id IN ('meta-ads','google-ads')
       AND job.payload#>>'{payload,operation}'='image' AND job.payload#>>'{payload,reviewPurpose}'='advertisement_preview'
       AND NOT EXISTS(SELECT 1 FROM unnest(job.dependencies) dependency_id(id) LEFT JOIN jobs dependency ON dependency.id=dependency_id.id
@@ -764,7 +770,7 @@ export async function readCachedNativeAdImageOcr(context: NativeAdImageOcrContex
   const rows = await getPool().query<{ reading: unknown }>(`SELECT reading FROM material_versions mv
     JOIN materials m ON m.id=mv.material_id CROSS JOIN LATERAL jsonb_array_elements(
       CASE WHEN jsonb_typeof(mv.payload#>'{metadata,nativeAdImageOcr}')='array' THEN mv.payload#>'{metadata,nativeAdImageOcr}' ELSE '[]'::jsonb END) reading
-    WHERE m.dataset='production' AND m.source_id IN ('meta-ads','google-ads')
+    WHERE m.dataset=${getActiveDatasetSql()} AND m.source_id IN ('meta-ads','google-ads')
       AND m.source_id=$3 AND reading->>'sourceId'=$3 AND reading->>'nativeId'=$4
       AND reading->>'observedSha256'=$1 AND reading->>'policyVersion'='native-ad-image-ocr-1' AND reading->>'model'=$2
     ORDER BY mv.created_at DESC LIMIT 100`,[context.observedSha256,IMAGE_REVIEW_MODEL,context.sourceId,context.nativeId]);

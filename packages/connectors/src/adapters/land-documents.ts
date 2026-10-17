@@ -19,7 +19,8 @@ const SOURCES: DocumentSource[] = [
   // The cabinet's official OIDC redirect is https://id.epsd.kz/cas/oidc/authorize, then /cas/login.
   { id: "epsd", name: "EPSD: доступные проектные документы", root: "https://epsd.kz/", hosts: ["epsd.kz", "www.epsd.kz", "id.epsd.kz"], login: "https://epsd.kz/Modules/security/Account/Register" },
 ];
-const DOCUMENT_TYPES = ["text/html", "application/xhtml+xml", "application/pdf", "text/plain", "application/octet-stream", "application/json"];
+const DOCUMENT_TYPES = ["text/html", "application/xhtml+xml", "application/pdf", "text/plain", "application/octet-stream", "application/json",
+  "application/vnd.rar", "application/x-rar-compressed", "application/x-rar", "application/rar", "application/zip", "application/x-zip-compressed"];
 const govDocumentSchema = z.object({
   id: z.union([z.string().regex(/^[1-9]\d*$/), z.number().int().positive().safe()]),
   projects: z.union([z.string(), z.array(z.string())]).nullish().transform((value) =>
@@ -97,8 +98,8 @@ function documentLinks(document: FetchedDocument, source: DocumentSource): { lin
     const title = element.text().replace(/\s+/g, " ").trim() || element.attr("title") || "";
     let url: URL;
     try { url = new URL(raw, document.url); } catch { return; }
-    const downloadable = /\.(?:pdf|txt|html?)(?:$|[?#])/i.test(url.href) || /\/(?:LoadFile|DownloadFile|ShowPdf)(?:\/|\?|$)/i.test(url.href) ||
-      /\.(?:pdf|txt)$/i.test(title) || element.attr("type") === "application/pdf";
+    const downloadable = /\.(?:pdf|txt|html?|rar|zip)(?:$|[?#])/i.test(url.href) || /\/(?:LoadFile|DownloadFile|ShowPdf)(?:\/|\?|$)/i.test(url.href) ||
+      /\.(?:pdf|txt|rar|zip)$/i.test(title) || element.attr("type") === "application/pdf";
     if (!downloadable) return;
     try { validatePublicUrl(url.href, source.hosts); }
     catch { rejected.push(url.href); return; }
@@ -168,7 +169,7 @@ function attachIdentity(normalized: NormalizedSourceRecord, record: SourceRecord
 }
 
 function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
-  const coverage = sourceCoverage("Только ограниченный поиск по цели, прочитанные карточки и явно опубликованные ссылки на HTML/PDF; не полный реестр экспертиз или прав на землю.", [
+  const coverage = sourceCoverage("Только ограниченный поиск по цели, прочитанные карточки и явно опубликованные ссылки на HTML/PDF/текст и архивы; не полный реестр экспертиз или прав на землю.", [
     "Совпадение названия без адреса, города или идентификатора остается кандидатом.",
     "Экологическое обсуждение, заключение экспертизы и земельное право — разные документы; правовой статус из наличия приложения не выводится.",
     "Авторские права и персональные данные вложений проверяются отдельно; доступность файла не означает разрешение его публичного показа.",
@@ -568,7 +569,7 @@ function govLinks(document: FetchedDocument, source: DocumentSource): { links: D
     let title = "";
     if ("name" in value && typeof value.name === "string") title = value.name;
     for (const [key, item] of Object.entries(value)) {
-      if (typeof item === "string" && /^(?:url|href|file_url|download_url|path)$/i.test(key) && /(?:\.(?:pdf|txt)(?:$|[?#])|\/uploads\/)/i.test(item)) {
+      if (typeof item === "string" && /^(?:url|href|file_url|download_url|path)$/i.test(key) && /(?:\.(?:pdf|txt|rar|zip)(?:$|[?#])|\/uploads\/)/i.test(item)) {
         try {
           const url = validatePublicUrl(new URL(item.replace("/api/v1/public/assets/", "/uploads/"), source.root).href, source.hosts);
           const id = canonicalUrl(url.href);

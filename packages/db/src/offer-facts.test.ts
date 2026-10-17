@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 import { scoreRisk } from '../../analysis-contracts/src/index.js';
 import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
@@ -13,6 +10,7 @@ import { deriveSelectedOfferFactors, recordOfferFactsInState } from './offer-fac
 import type { SelectedOfferSource } from './offer-facts.js';
 import { demoState } from './state.js';
 import type { StoreState } from './state.js';
+import { contextFromState } from './analysis-repository.js';
 
 type AdvertisementFixture = { state: StoreState; project: Project; material: Material; link: MaterialLink };
 
@@ -242,13 +240,6 @@ test('selected R2 never borrows a payment fragment from a sibling or unselected 
 });
 
 test('selected context recomputes stale automatic R2 under zero/archive guards and preserves human precedence', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'saq-selected-offer-'));
-  const environment = { DEMO_MODE: process.env.DEMO_MODE, STORAGE_DIR: process.env.STORAGE_DIR };
-  process.env.DEMO_MODE = 'true';
-  process.env.STORAGE_DIR = directory;
-  try {
-    // Storage captures STORAGE_DIR on import; it must bind this test's disposable directory, never the runtime store.
-    const { analysisRepository } = await import('./analysis-repository.js');
     for (const [text, confirmed] of [
       ['Платная бронь — 0 тенге.', false],
       ['Архивное предложение 2024 года: «Внесите 100 000 тенге за бронь».', false],
@@ -268,20 +259,44 @@ test('selected context recomputes stale automatic R2 under zero/archive guards a
           evidence: [{ evidenceId: fragment.id, sourceVersionId: capture.source.id, start: 0, end: text.length, quote: text }],
           details: { verificationMethod: 'literal_first_party_payment_offer_v1' } } };
       fixture.state.riskFacts = [cached];
-      await writeFile(join(directory, 'demo-state.json'), JSON.stringify(fixture.state));
-      const context = await analysisRepository.readAnalysisContext({ type: 'project', id: fixture.project.id }, [capture.source.id]);
+      const context = await contextFromState(fixture.state, { type: 'project', id: fixture.project.id }, [capture.source.id]);
       const automatic = context.riskFacts.find(fact => fact.factor === 'R2');
       assert.equal(!!automatic, confirmed, text);
       if (automatic) assert.notEqual(automatic.explanation, cached.fact.explanation, 'Selected evidence replaces the cached automatic fact');
       const human = { ...cached, id: 'human-payment-review', fact: { ...cached.fact, state: 'not_confirmed' as const, verifiedBy: 'human' as const } };
       fixture.state.riskFacts.push(human);
-      await writeFile(join(directory, 'demo-state.json'), JSON.stringify(fixture.state));
-      const reviewed = await analysisRepository.readAnalysisContext({ type: 'project', id: fixture.project.id }, [capture.source.id]);
+      const reviewed = await contextFromState(fixture.state, { type: 'project', id: fixture.project.id }, [capture.source.id]);
       assert.equal(reviewed.riskFacts.find(fact => fact.factor === 'R2')?.verifiedBy, 'human');
       assert.equal(reviewed.riskFacts.find(fact => fact.factor === 'R2')?.state, 'not_confirmed');
     }
-  } finally {
-    for (const [key, value] of Object.entries(environment)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    await rm(directory, { recursive: true, force: true });
+});
+
+test('a verified manual advertisement without an original URL can prove payment, but an unrelated capture cannot', async () => {
+  for (const [url, manual, expectedScore] of [
+    ['import:manual-payment', true, 25],
+    ['import:manual-payment', false, 0],
+    ['import:another-material', true, 0],
+    ['https://example.test/unrelated-publication', true, 0],
+  ] as const) {
+    const fixture = advertisementFixture();
+    const capture = selectedCapture(fixture, 'manual-payment', {
+      sourceId: 'document-import', url, text: 'Первоначальный взнос: 30%.',
+      metadata: {}, parserVersion: 'manual-1', fetchedAt: '2026-10-16T09:00:00Z',
+    });
+    capture.material.url = null;
+    fixture.state.sourceVersions = [{
+      ...fixture.state.sourceVersions[0]!, id: capture.source.id,
+      sourceRecordId: 'manual-payment-record', sourceId: capture.material.sourceId, url,
+      rawHash: capture.version.rawHash, significantHash: capture.version.significantHash,
+      normalizedHash: capture.version.significantHash, metadata: { manual },
+    }];
+    fixture.state.materials = [capture.material];
+    fixture.state.projects = [fixture.project];
+    const context = await contextFromState(fixture.state, { type: 'material', id: capture.material.id });
+    assert.equal(scoreRisk(context.riskFacts).score, expectedScore, `${url}, manual=${manual}`);
+    for (const fact of context.riskFacts) for (const citation of fact.evidence) {
+      const fragment = context.evidence.find(fragment => fragment.id === citation.evidenceId)!;
+      assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
+    }
   }
 });

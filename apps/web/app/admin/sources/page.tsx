@@ -1,4 +1,5 @@
 import { getRegions, getSources } from "@saq/db";
+import { getActiveDataset } from "@saq/config";
 import { AdminForm, Badge, Field, Metadata, Panel } from "@saq/ui";
 import { AdminNotice, ReasonField } from "../../../components/admin-fields";
 import { requireStaff } from "../../../lib/auth";
@@ -11,9 +12,11 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
   const lang = language(query.lang);
   const t = dictionary(lang);
   const [sources, regions] = await Promise.all([getSources(), getRegions()]);
+  const demo = getActiveDataset() === "demo";
   return <main id="main" lang={lang === "kz" ? "kk" : "ru"}>
     <h1>{t.sources}</h1>
     <AdminNotice query={query} lang={lang} />
+    {demo && <p className="notice">{lang === "kz" ? "Көрсетілімде автоматты мониторинг пен кестелік жаңарту өшірулі. Жинау тек зерттеу сұрауынан басталады." : "В демо автоматический мониторинг и обновление по расписанию отключены. Сбор начинается только по запросу исследования."}</p>}
     {sources.map(source => <Panel key={source.id} title={source.name}>
       <div className="badge-row"><Badge>{source.adapterId}</Badge><Badge>{label(source.access, lang)}</Badge></div>
       {externalUrl(source.baseUrl) && <p><a href={externalUrl(source.baseUrl)!} rel="noreferrer">{source.baseUrl}</a></p>}
@@ -33,12 +36,13 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
         <input type="hidden" name="id" value={source.id} />
         <div className="inline-controls">
           <label className="check"><input name="enabled" type="checkbox" defaultChecked={source.enabled} />{t.enabled}</label>
-          <label className="check"><input name="discoveryEnabled" type="checkbox" defaultChecked={source.discoveryEnabled} />{t.monitoring}</label>
+          <label className="check"><input name="discoveryEnabled" type="checkbox" defaultChecked={source.discoveryEnabled} disabled={demo} />{t.monitoring}</label>
+          {demo && source.discoveryEnabled && <input type="hidden" name="discoveryEnabled" value="on" />}
         </div>
         <div className="form-grid">
-          <Field label={lang === "kz" ? "Тексеру аралығы, сағат" : "Интервал обхода, часы"}><input type="number" name="intervalHours" min={1} max={8760} defaultValue={source.schedule.intervalHours} required /></Field>
-          <Field label={lang === "kz" ? "Талдауды бастау сағаты" : "Час начала анализа"}><input type="number" name="analysisHour" min={0} max={23} defaultValue={source.schedule.analysisHour} required /></Field>
-          <Field label={lang === "kz" ? "Уақыт белдеуі IANA" : "Часовой пояс IANA"}><input name="timezone" defaultValue={source.schedule.timezone} required /></Field>
+          <Field label={lang === "kz" ? "Тексеру аралығы, сағат" : "Интервал обхода, часы"}><input type="number" name="intervalHours" min={1} max={8760} defaultValue={source.schedule.intervalHours} readOnly={demo} required /></Field>
+          <Field label={lang === "kz" ? "Талдауды бастау сағаты" : "Час начала анализа"}><input type="number" name="analysisHour" min={0} max={23} defaultValue={source.schedule.analysisHour} readOnly={demo} required /></Field>
+          <Field label={lang === "kz" ? "Уақыт белдеуі IANA" : "Часовой пояс IANA"}><input name="timezone" defaultValue={source.schedule.timezone} readOnly={demo} required /></Field>
           <Field label={lang === "kz" ? "Бір мезгілдегі тапсырмалар" : "Одновременные задания"}><input type="number" name="concurrency" min={1} max={8} defaultValue={source.schedule.concurrency} required /></Field>
           <Field label={lang === "kz" ? "Сұраулар аралығы, мс" : "Пауза между запросами, мс"}><input type="number" name="minDelayMs" min={250} max={3600000} defaultValue={source.schedule.minDelayMs} required /></Field>
           <Field label={lang === "kz" ? "Бір айналымдағы сұрау шегі" : "Лимит запросов за обход"}><input type="number" name="maxRequestsPerRun" min={1} max={10000} defaultValue={source.schedule.maxRequestsPerRun} required /></Field>

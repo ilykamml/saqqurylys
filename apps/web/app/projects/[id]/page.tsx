@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { getProject, getReport, readProjectNeighborhood } from "@saq/db";
+import { getProject, getReport, getSignals, readProjectNeighborhood } from "@saq/db";
 import { Badge, Metadata, Timeline } from "@saq/ui";
 import { ProjectDetails, Deadlines } from "../../../components/project-details";
 import { ProjectNeighborhood } from "../../../components/project-neighborhood";
@@ -31,7 +31,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   const selectedReport = reportId ? await getReport(reportId) : null;
   if (reportId && (!selectedReport || selectedReport.subject.type !== "project" || selectedReport.subject.id !== project.id)) notFound();
   const visibleMaterialIds = [...new Set([...project.materialIds, ...(project.acquiredMaterialIds ?? [])])];
-  const [materials, gallery, neighborhood] = await Promise.all([loadMaterials(visibleMaterialIds, selectedReport?.id ?? project.report.report?.id), projectGallery(project), readProjectNeighborhood(project.id)]);
+  const [materials, gallery, neighborhood, signals] = await Promise.all([loadMaterials(visibleMaterialIds, selectedReport?.id ?? project.report.report?.id), projectGallery(project), readProjectNeighborhood(project.id), staff && !selectedReport ? getSignals(project.id) : Promise.resolve([])]);
   const partId = one(query.part);
   const selectedPart = project.parts.find(part => part.id === partId);
   if (partId && !selectedPart) notFound();
@@ -43,6 +43,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   const projectHref = href(path, lang, { ...(from ? { from: catalogueHref } : {}), ...(partId ? { part: partId } : {}), ...(reportId ? { report: reportId } : {}) });
   const evidence = evidenceViews(materials.filter(material => project.materialIds.includes(material.id)), lang, undefined, projectHref);
   const report = project.report.report;
+  const currentSignal = signals.find(signal => signal.versions.some(version => version.id === signal.currentVersionId && version.reportVersionId === report?.id));
   const savedRisk = report?.body.riskAssessment ?? report?.body.projectSnapshot?.risk;
   const risk = savedRisk ?? project.risk;
   const geometries = [...project.geometries, ...project.parts.flatMap(part => part.geometries)].filter((item, index, all) => all.findIndex(other => other.id === item.id) === index).map(mapGeometryView);
@@ -141,6 +142,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
           {!selectedReport && report?.runnerVersion === "deterministic-project-risk-1" && <p className="notice">{lang === "kz" ? "Бағалау сақталған дереккөздер бойынша R1–R6 ережелерімен есептелген. Модельдің жоба бойынша бөлек есебі жасалмаған. Материалдар жинағының толықтығы анықталмаған." : "Оценка рассчитана по правилам R1–R6 на сохранённых источниках. Отдельный модельный отчёт по проекту не создавался. Полнота сбора материалов не установлена."}</p>}
           {selectedReport?.runnerVersion === "deterministic-project-risk-1" && <p className="muted">{lang === "kz" ? "Бұл ережелер бойынша есептелген бағалаудың сақталған нұсқасы, модельдің қорытындысы емес." : "Это сохранённая версия оценки по правилам, а не модельное заключение."}</p>}
           {selectedReport ? <><h2>{lang === "kz" ? "Тарихи нұсқа" : "Историческая версия"} {selectedReport.version}</h2><p className="notice">{date(selectedReport.publishedAt, lang)}. {lang === "kz" ? "Төмендегі қорытындылар, баллдар мен дәлелдер сақталған нұсқаға жатады. Нысан деректері, материалдар мен жоба тарихы ағымдағы күйінде көрсетіледі." : "Выводы, баллы и доказательства ниже относятся к сохранённой версии. Сведения об объекте, материалы и история проекта остаются текущими."} <Link href={`${liveHref}#report`}>{lang === "kz" ? "Ағымдағы бетке" : "К текущей странице"} →</Link></p><ReportDocument report={selectedReport} materials={materials} lang={lang} from={`${projectHref}#report`} /></> : <><p className="muted">{savedRisk && report ? `${lang === "kz" ? "Бағалау деректерінің шекті күні" : "Срез источников оценки"}: ${date(report.observationCutoffAt, lang)}. ` : ""}{lang === "kz" ? "Бағалау нақты дереккөз нұсқаларына сүйенеді. Әр фактордың негіздемесі мен дереккөз күнін тексеріңіз." : "Оценка относится к конкретным версиям источников. Проверяйте основание каждого фактора и дату источника."}</p><ProjectRiskEvidence report={savedRisk ? report : null} risk={project.risk} materials={materials} lang={lang} from={`${projectHref}#report`} /></>}
+          {currentSignal && <p><Link className="button button-secondary" href={href(`/work/signals/${encodeURIComponent(currentSignal.id)}`, lang, { version: currentSignal.currentVersionId })}>{lang === "kz" ? "Осы бағалау бойынша шешім" : "Решение по этой оценке"} →</Link></p>}
           <details className="map-geometry-details"><summary>{lang === "kz" ? "Сақталған нұсқалар" : "Сохранённые версии"}</summary>{[...new Map([...(report ? [report] : []), ...project.report.history].map(version => [version.id, version])).values()].map(version => <p key={version.id}><Link href={`${href(path, lang, { report: version.id, ...(from ? { from: catalogueHref } : {}) })}#report`}>{t.version} {version.version} — {date(version.publishedAt, lang)}</Link></p>)}</details>
         </section>
         <section className="panel" data-reveal><h2>{lang === "kz" ? "Соңғы өзгерістер" : "Последние изменения"}</h2><Timeline items={scopedEvents.slice(0, 3)} labels={t} /><Link href={historyHref} scroll={false}>{lang === "kz" ? "Жобаның толық тарихы" : "Вся история проекта"} →</Link></section>

@@ -1,17 +1,17 @@
 import { createHash } from 'node:crypto';
 import { Queue } from 'bullmq';
 import Redis from 'ioredis';
-import { getConfig, requireRedisUrl } from '../../config/src/index.js';
+import { getConfig, requireRedisUrl, getActiveDataset, getActiveDatasetSql } from '../../config/src/index.js';
 import { canonicalJson } from '../../connectors/src/hash.js';
 import type { DurableJob, JobKind, Subject } from '../../domain/src/index.js';
 import { mutateState, type StoreState } from './state.js';
 import { getPool, transaction } from './client.js';
 import { readPriorityNativeAdPreviewJobs, readPriorityNativeGalleryJobs } from './image-repository.js';
 
-export const COLLECTOR_QUEUE = 'saq-collector';
-export const ANALYSIS_QUEUE = 'saq-analysis';
-export const IMAGES_QUEUE = 'images';
-export const MATERIAL_READINGS_QUEUE = 'saq-material-readings';
+export const COLLECTOR_QUEUE = getActiveDataset() === 'demo' ? 'saq-demo-collector' : 'saq-collector';
+export const ANALYSIS_QUEUE = getActiveDataset() === 'demo' ? 'saq-demo-analysis' : 'saq-analysis';
+export const IMAGES_QUEUE = getActiveDataset() === 'demo' ? 'saq-demo-images' : 'images';
+export const MATERIAL_READINGS_QUEUE = getActiveDataset() === 'demo' ? 'saq-demo-material-readings' : 'saq-material-readings';
 let connection: Redis | undefined;
 const queues: Partial<Record<'collector' | 'analysis' | 'images' | 'readings', Queue>> = {};
 let dispatching: Promise<{ dispatched: number; waiting: number }> | undefined;
@@ -31,11 +31,13 @@ export function getQueue(kind: 'collector' | 'analysis' | 'images' | 'readings')
 
 export function createJobInState(state: StoreState, input: { kind: JobKind; key: string; subject?: Subject | null; sourceId?: string | null; regionId?: string | null; inputVersionIds?: string[]; payload?: Record<string, unknown>; nextRunAt?: string; dependencies?: string[] }): DurableJob {
   if (input.kind === 'analysis' && input.subject?.type === 'project') throw new Error('Project model analysis has been retired; use refreshProjectRisk');
-  const existing = state.jobs.find(job => job.idempotencyKey === input.key);
+  // Subjectless regional/global discovery otherwise shares deterministic keys across datasets.
+  const key = state.dataset === 'demo' && !input.subject ? `demo-${input.key}` : input.key;
+  const existing = state.jobs.find(job => job.idempotencyKey === key);
   if (existing) return existing;
   const now = new Date().toISOString();
-  const id = `job-${createHash('sha256').update(input.key).digest('hex').slice(0, 40)}`;
-  const job: DurableJob = { id, kind: input.kind, status: 'queued', idempotencyKey: input.key, subject: input.subject || null, sourceId: input.sourceId || null, regionId: input.regionId || null, payload: input.payload || {}, attempts: 0, maxAttempts: 5, progress: 0, stage: null, error: null, result: null, createdAt: now, startedAt: null, finishedAt: null, nextRunAt: input.nextRunAt || now, dependencies: input.dependencies || [], costUsd: null, inputVersionIds: [...new Set(input.inputVersionIds || [])].sort(), cancelRequested: false };
+  const id = `job-${createHash('sha256').update(key).digest('hex').slice(0, 40)}`;
+  const job: DurableJob = { id, kind: input.kind, status: 'queued', idempotencyKey: key, subject: input.subject || null, sourceId: input.sourceId || null, regionId: input.regionId || null, payload: input.payload || {}, attempts: 0, maxAttempts: 5, progress: 0, stage: null, error: null, result: null, createdAt: now, startedAt: null, finishedAt: null, nextRunAt: input.nextRunAt || now, dependencies: input.dependencies || [], costUsd: null, inputVersionIds: [...new Set(input.inputVersionIds || [])].sort(), cancelRequested: false };
   state.jobs.push(job);
   if (job.subject) {
     const entity = job.subject.type === 'project' ? state.projects.find(p => p.id === job.subject!.id) : job.subject.type === 'company' ? state.companies.find(c => c.id === job.subject!.id) : state.materials.find(m => m.id === job.subject!.id);
@@ -108,7 +110,6 @@ export async function dispatchPendingJobs(): Promise<{ dispatched: number; waiti
 }
 
 async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> {
-  if (getConfig().demoMode) return { dispatched: 0, waiting: 0 };
   await initializeQueuePriorities();
   const [nativeGalleryJobs,nativeAdJobs] = await Promise.all([readPriorityNativeGalleryJobs(),readPriorityNativeAdPreviewJobs()]);
   const pending=await getPool().query<{payload:DurableJob;blocked:boolean;priority:number}>(`WITH pending AS (
@@ -121,7 +122,7 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
           CASE WHEN j.payload->>'sourceId' IN ('homeportal-search','public-web-search') THEN 1
             WHEN j.payload#>'{payload,fast}'='true'::jsonb THEN 2 ELSE 5 END ELSE 1 END
         WHEN j.id=ANY($1::text[]) THEN 5 WHEN j.id=ANY($2::text[]) THEN 10 ELSE 100 END AS priority
-    FROM jobs j WHERE j.dataset='production' AND j.status IN ('queued','running') AND NOT j.cancel_requested
+    FROM jobs j WHERE j.dataset=${getActiveDatasetSql()} AND j.status IN ('queued','running') AND NOT j.cancel_requested
       AND NOT (j.kind='analysis' AND j.payload#>>'{subject,type}'='project')
   ) SELECT payload,blocked,priority FROM pending
     ORDER BY CASE WHEN blocked THEN 100 ELSE priority END,next_run_at,id LIMIT 1000`,[[...nativeAdJobs],[...nativeGalleryJobs]]);
@@ -166,9 +167,8 @@ export async function setJobState(id: string, update: Partial<Pick<DurableJob, '
     else if (job.status === 'queued' || job.status === 'running') job.finishedAt = null;
     return job;
   };
-  if(getConfig().demoMode)return mutateState(state=>{const job=state.jobs.find(j=>j.id===id);if(!job)throw new Error('Задание не найдено');return apply(job);});
   return transaction(async client=>{
-    const row=await client.query<{payload:DurableJob}>("SELECT payload FROM jobs WHERE id=$1 AND dataset='production' FOR UPDATE",[id]);
+    const row=await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs WHERE id=$1 AND dataset=${getActiveDatasetSql()} FOR UPDATE`,[id]);
     if(!row.rows[0])throw new Error('Задание не найдено');
     const job=apply(row.rows[0].payload);
     await client.query('UPDATE jobs SET status=$2,attempts=$3,progress=$4,stage=$5,error=$6,started_at=$7,finished_at=$8,next_run_at=$9,cost_usd=$10,payload=$11 WHERE id=$1',[id,job.status,job.attempts,job.progress,job.stage,job.error,job.startedAt,job.finishedAt,job.nextRunAt,job.costUsd,JSON.stringify(job)]);

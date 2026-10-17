@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { getConfig } from '../../../packages/config/src/index.js';
 import { listAdapters, validatePublicUrl } from '../../../packages/connectors/src/index.js';
 import { selectNamedRegistration } from '../../../packages/connectors/src/legal-identity.js';
 import type { AccessStatus, BrowserCaptureInput, ConnectorContext, DiscoveryInput, HttpClient, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceTarget } from '../../../packages/connectors/src/types.js';
@@ -211,7 +210,6 @@ function resolvedProject(normalized: NormalizedSourceRecord, initial: SourceTarg
 export async function searchPreview(query: string, emit: (event: PreviewEvent) => void, signal?: AbortSignal): Promise<void> {
   const parsed = previewSearchSchema.parse({ query });
   signal?.throwIfAborted();
-  if (getConfig().demoMode) { emit({ type: 'error', message: 'Живой поиск требует DEMO_MODE=false, учебные записи не используются' }); return; }
   let state: StoreState;
   try { state = await readState({}); }
   catch { emit({ type: 'error', message: 'Не удалось прочитать конфигурацию источников, проверьте DATABASE_URL и выполните db:seed' }); return; }

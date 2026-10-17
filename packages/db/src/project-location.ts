@@ -1,3 +1,4 @@
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { Geometry, Material, Project } from '../../domain/src/index.js';
@@ -110,7 +111,7 @@ export async function selectProjectLocations(projects: readonly Project[], pendi
   const phaseSources = new Map<string, ProjectPhaseSource[]>();
   if (projects.length) {
     const ids = projects.map(project => project.id);
-    const captures = await getPool().query<{ payload: Material }>(`SELECT m.payload FROM materials m WHERE m.dataset='production' AND (
+    const captures = await getPool().query<{ payload: Material }>(`SELECT m.payload FROM materials m WHERE m.dataset=${getActiveDatasetSql()} AND (
       (m.source_id='egkn' AND m.payload#>>'{metadata,target,projectId}'=ANY($1::text[]))
       OR (m.source_id IN ('homeportal-search','homeportal-detail') AND m.payload#>>'{metadata,researchNativePhaseLink,projectId}'=ANY($1::text[]))
       OR (m.source_id='krisha-projects' AND EXISTS(SELECT 1 FROM material_links l WHERE l.material_id=m.id AND l.subject_type='project' AND l.subject_id=ANY($1::text[]) AND l.confirmed)))`, [ids]);
@@ -145,7 +146,7 @@ export async function selectProjectLocations(projects: readonly Project[], pendi
       SELECT l.subject_id AS project_id,v.source_version_id,m.source_id,v.payload#>>'{metadata,sourceCity,id}' AS source_city
       FROM materials m JOIN material_versions v ON v.id=m.current_version_id
       JOIN material_links l ON l.material_id=m.id AND l.subject_type='project' AND l.confirmed AND cardinality(l.part_ids)=0
-      WHERE m.dataset='production' AND l.subject_id IN (SELECT id FROM projects_input)
+      WHERE m.dataset=${getActiveDatasetSql()} AND l.subject_id IN (SELECT id FROM projects_input)
         AND v.source_version_id IN (SELECT "sourceVersionId" FROM geometry_input)
         AND NOT EXISTS(SELECT 1 FROM pending c WHERE c."materialId"=m.id)
         AND (l.valid_from IS NULL OR l.valid_from<=CURRENT_DATE) AND (l.valid_to IS NULL OR l.valid_to>=CURRENT_DATE)

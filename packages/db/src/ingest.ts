@@ -5,7 +5,7 @@ import type { MaterialCapture, PageReviewResult } from '../../connectors/src/pag
 import { canReusePageReview, validateMaterialCapture, validateStoredPageReview } from '../../../apps/analysis/src/page-review-contracts.js';
 import type { Company, Evidence, Geometry, LegalEntity, Material, MaterialKind, Project, Source, SourcedDate, Subject } from '../../domain/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
-import { getConfig } from '../../config/src/index.js';
+import { getConfig, getActiveDataset, getActiveDatasetSql } from '../../config/src/index.js';
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
 import { mutateState, type StoreState } from './state.js';
 import { storage } from './storage.js';
@@ -88,7 +88,7 @@ export async function findReusableMaterialReview(normalized: NormalizedSourceRec
     SELECT mv.payload->'metadata'->'pageReview' AS pointer
     FROM source_records record
     JOIN material_versions mv ON mv.material_id=record.material_id
-    WHERE record.dataset='production' AND record.source_id=$1 AND record.external_id=$2
+    WHERE record.dataset=${getActiveDatasetSql()} AND record.source_id=$1 AND record.external_id=$2
       AND mv.payload->>'rawHash'=$3
       AND mv.payload->'metadata'->'pageReview'->>'captureHash'=$4
     ORDER BY mv.version DESC`, [normalized.sourceId, normalized.externalId, capture.origin.rawHash, capture.captureHash])).rows;
@@ -176,7 +176,7 @@ function identifyProject(state:StoreState,input:IngestSourceInput,recordId:strin
   if(!city)return null;
   const area=state.regions.find(r=>r.id===city.parentId)||city;
   const now=new Date().toISOString();
-  const id=`project-${createHash('sha256').update(`${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,32)}`;
+  const id=`project-${createHash('sha256').update(`${state.dataset==='demo'?'demo:':''}${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,32)}`;
   const identityConfirmed=!!normalized.project.address&&['homeportal-search','homeportal-detail'].includes(normalized.sourceId);
   const stage:Project['stage']=identityConfirmed?(normalized.project.stage==='suspended'?'paused':normalized.project.stage):'unknown';
   const project:Project={id,name:normalized.project.name,formerNames:[],address:normalized.project.address||'Адрес не установлен',regionId:area.id,cityId:city.id,city:city.name,stage,companyId:null,companyName:'Компания не установлена',score:null,zone:null,unknownCount:6,highlights:['Новая находка источника. Отчет еще не подготовлен.'],reportAt:null,updateStatus:'missing',point:null,basisKinds:['unknown'],dataAvailability:'missing',synthetic:false,dataset:state.dataset,description:'Автоматически обнаруженная запись с сохраненным происхождением.',parts:normalized.project.parts.map((part,index)=>({id:`${id}-part-${createHash('sha256').update(part.externalId||part.name||String(index)).digest('hex').slice(0,16)}`,name:part.name,stage,deadlines:[],bases:[],geometries:[]})),participants:[],geometries:[],deadlines:[],bases:[],materialIds:[],timeline:[],report:{status:'missing',lastError:null,report:null,history:[]},risk:null,sourceUrls:[normalized.url],identityStatus:identityConfirmed?'confirmed':'needs_review',redirectedTo:null,createdAt:now,updatedAt:now};
@@ -433,7 +433,6 @@ function applySourceProjectFacts(state: StoreState, project: Project, material: 
 }
 
 export async function ingestSourceRecord(input:IngestSourceInput):Promise<IngestSourceResult>{
-  if(getConfig().demoMode)throw new Error('Сбор реальных источников запрещен в DEMO_MODE. Укажите DEMO_MODE=false для производственной базы.');
   const normalized={...input.normalized,metadata:{...input.normalized.metadata}};
   const verifiedReview=await verifyMaterialReview(normalized);
   const semanticReview=verifiedReview?.pointer;
@@ -729,7 +728,6 @@ export async function resolveNamedResearchCompany(input: {
 }
 
 export async function recordSourceAccess(sourceId:string,access:SourceAccess,options?:{recordId?:string;externalId?:string;url?:string}):Promise<void>{
-  if(getConfig().demoMode)throw new Error('Реальная проверка источника недоступна в DEMO_MODE');
   await transaction(async client=>{
     const row=await client.query<{payload:Source}>('SELECT payload FROM sources WHERE id=$1 FOR UPDATE',[sourceId]);const source=row.rows[0]?.payload;if(!source)throw new Error('Источник не найден');
     source.lastAttemptAt=access.checkedAt;
@@ -739,7 +737,7 @@ export async function recordSourceAccess(sourceId:string,access:SourceAccess,opt
     if(access.status==='available')source.lastSuccessAt=access.checkedAt;
     await client.query('UPDATE sources SET access_state=$2,last_attempt_at=$3,last_success_at=$4,last_error=$5,payload=$6,updated_at=now() WHERE id=$1',[source.id,source.access,source.lastAttemptAt,source.lastSuccessAt,source.lastError,JSON.stringify(source)]);
     if(access.status!=='available'&&(options?.recordId||options?.externalId)){
-      const records=await client.query<{id:string}>('SELECT id FROM source_records WHERE dataset=$1 AND (id=$2 OR (source_id=$3 AND external_id=$4))',['production',options.recordId||null,sourceId,options.externalId||null]);
+      const records=await client.query<{id:string}>('SELECT id FROM source_records WHERE dataset=$1 AND (id=$2 OR (source_id=$3 AND external_id=$4))',[getActiveDataset(),options.recordId||null,sourceId,options.externalId||null]);
       // Bind as text first so the JSON payload preserves the original ISO timestamp.
       for(const record of records.rows){const observation={id:randomUUID(),sourceRecordId:record.id,sourceVersionId:null,observedAt:access.checkedAt,rawHash:null,status:access.status,httpStatus:access.httpStatus||null,error:access.message};await client.query('INSERT INTO fetch_observations(id,source_record_id,observed_at,status,http_status,error,payload) VALUES($1,$2,$3,$4,$5,$6,$7)',[observation.id,record.id,observation.observedAt,observation.status,observation.httpStatus,observation.error,JSON.stringify(observation)]);await client.query(`UPDATE source_records SET last_seen_at=$2::text::timestamptz,payload=jsonb_set(payload,'{lastSeenAt}',to_jsonb($2::text)) WHERE id=$1`,[record.id,access.checkedAt]);}
     }
@@ -804,7 +802,7 @@ async function saveNativeAdImageExtraction(state: StoreState,material: Material,
       FROM material_versions mv JOIN materials m ON m.id=mv.material_id JOIN source_versions sv ON sv.id=mv.source_version_id
       JOIN source_records record ON record.id=sv.source_record_id
       CROSS JOIN LATERAL jsonb_array_elements(mv.payload->'fragments') fragment
-      WHERE m.dataset='production' AND m.source_id=$1 AND record.external_id=$2 AND fragment->'public'='true'::jsonb
+      WHERE m.dataset=${getActiveDatasetSql()} AND m.source_id=$1 AND record.external_id=$2 AND fragment->'public'='true'::jsonb
         AND fragment->>'locator' LIKE 'public-native-ad-image-quotation:%'`,[context.sourceId,context.nativeId])).rows;
     const byImage=new Map<string,string[]>();
     for(const fragment of published){

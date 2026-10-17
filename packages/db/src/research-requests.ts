@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { getConfig } from '../../config/src/index.js';
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
 import { canonicalUrl, normalizeText } from '../../connectors/src/hash.js';
 import { cityAliases, projectSearchName } from '../../connectors/src/entity-match.js';
@@ -53,7 +53,6 @@ export function researchProgress(job: DurableJob): ResearchProgress {
 /** User notes remain request context. They never become an address, participant, source URL or evidence. */
 export async function createResearchRequest(actor: Actor, input: ResearchRequestInput): Promise<{ id: string; statusUrl: string; projectId: string; projectUrl: string }> {
   if (!actor.id || !['admin', 'analyst'].includes(actor.role)) throw new ResearchInputError('Требуется вход аналитика');
-  if (getConfig().demoMode) throw new ResearchInputError('Исследование реальных источников требует DEMO_MODE=false');
   const parsed = researchRequestSchema.safeParse(input);
   if (!parsed.success) throw new ResearchInputError(parsed.error.issues[0]?.message ?? 'Проверьте поля запроса');
   const accepted = await mutateState(state => createResearchRequestInState(state, actor, parsed.data), { scope: {} });
@@ -69,7 +68,7 @@ function createResearchRequestInState(state: StoreState, actor: { id: string; ro
     const projectId = `project-research-${randomUUID()}`;
     const project: Project = { id: projectId, name: input.name, formerNames: [], address: '', regionId: city.parentId ?? city.id, cityId: city.id, city: city.name,
       stage: 'unknown', companyId: null, companyName: 'Компания не установлена', score: null, zone: null, unknownCount: 6, highlights: [], reportAt: null,
-      updateStatus: 'missing', point: null, basisKinds: ['unknown'], dataAvailability: 'missing', synthetic: false, dataset: 'production',
+      updateStatus: 'missing', point: null, basisKinds: ['unknown'], dataAvailability: 'missing', synthetic: false, dataset: state.dataset,
       description: 'Запрос исследования. Сведения и принадлежность устанавливаются только по сохраненным источникам.', parts: [], participants: [], geometries: [],
       deadlines: [], bases: [], materialIds: [], timeline: [], report: { status: 'missing', lastError: null, report: null, history: [] }, risk: null, sourceUrls: [],
       identityStatus: 'needs_review', redirectedTo: null, createdAt: now, updatedAt: now };
@@ -78,7 +77,7 @@ function createResearchRequestInState(state: StoreState, actor: { id: string; ro
     const actualProjectId = existing?.id ?? projectId;
     const request: PersistedResearchInput = { ...input, cityId: city.id, city: city.name, actorId: actor.id };
     const root = createJobInState(state, { kind: 'discovery', key: discovery?.key ?? `research-${randomUUID()}`, subject: { type: 'project', id: actualProjectId }, regionId: city.id,
-      payload: { operation: 'research-request', projectId: actualProjectId, request, critical: true, sourceJobIds: [] } });
+      payload: { operation: 'research-request', projectId: actualProjectId, request, critical: !discovery, sourceJobIds: [] } });
     root.payload.researchRequestId = root.id;
     root.result = { status: 'queued', firstResultAt: null, finishedAt: null, planned: false, expanded: false, materialIds: [] } satisfies ResearchProgress;
     state.audit.push({ id: randomUUID(), actorId: actor.id, actorRole: actor.role, action: 'research-request', subjectType: 'project', subjectId: actualProjectId,
@@ -89,7 +88,6 @@ function createResearchRequestInState(state: StoreState, actor: { id: string; ro
 
 /** Only a fetched, verified native project enters the ordinary name/city research workflow. */
 export async function createRegionalResearchRequest(normalized: NormalizedSourceRecord, regionId: string): Promise<{ id: string; projectId: string }> {
-  if (getConfig().demoMode) throw new ResearchInputError('Исследование реальных источников требует DEMO_MODE=false');
   const reported = z.object({ id: z.union([z.string(), z.number()]), name: z.string().min(1).max(200), region: z.string().min(1) }).safeParse(normalized.metadata.sourceReported);
   if (normalized.sourceId !== 'krisha-projects' || normalized.kind !== 'project' || !normalized.project || normalized.metadata.nativeIdentityVerified !== true
     || !reported.success || String(reported.data.id) !== normalized.externalId || reported.data.name !== normalized.project.name
@@ -117,16 +115,15 @@ export async function createRegionalResearchRequest(normalized: NormalizedSource
 }
 
 export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot | null> {
-  if (getConfig().demoMode) return null;
   return transaction(async client => {
     await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const rootRows = await client.query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE dataset='production' AND id=$1", [id]);
+    const rootRows = await client.query<{ payload: DurableJob }>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()} AND id=$1`, [id]);
     const root = rootRows.rows[0]?.payload;
     if (!root || !isResearchRequest(root)) return null;
     const request = root.payload.request as PersistedResearchInput;
     const progress = researchProgress(root);
     const sourceJobIds = Array.isArray(root.payload.sourceJobIds) ? root.payload.sourceJobIds.filter((value): value is string => typeof value === 'string') : [];
-    const rows = await client.query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE dataset='production' AND id=ANY($1::text[]) ORDER BY created_at,id", [sourceJobIds]);
+    const rows = await client.query<{ payload: DurableJob }>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[]) ORDER BY created_at,id`, [sourceJobIds]);
     const jobs = rows.rows.map(row => row.payload);
     const materialIds = [...new Set([...progress.materialIds, ...jobs.flatMap(job => {
       const result = job.result as { materials?: unknown; materialId?: unknown } | null;
@@ -235,8 +232,7 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
 }
 export async function readResearchRequest(id: string): Promise<ResearchRequestDetail | null> { const snapshot = await loadResearchSnapshot(id); return snapshot ? researchDetail(snapshot) : null; }
 export async function listResearchRequests(): Promise<ResearchRequestSummary[]> {
-  if (getConfig().demoMode) return [];
-  const roots = await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE dataset='production' AND payload->'payload'->>'operation'='research-request' ORDER BY created_at DESC LIMIT 50");
+  const roots = await getPool().query<{ id: string }>(`SELECT id FROM jobs WHERE dataset=${getActiveDatasetSql()} AND payload->'payload'->>'operation'='research-request' ORDER BY created_at DESC LIMIT 50`);
   const summaries: ResearchRequestSummary[] = [];
   for (const { id } of roots.rows) { const item = await readResearchRequest(id); if (item) { const { materials: _materials, ...summary } = item; summaries.push(summary); } }
   return summaries;
@@ -287,7 +283,7 @@ export function ensureResearchMaterialAnalysesInState(state: StoreState, root: D
         { immediate: true, inputFingerprint: `${root.id}:${fingerprint}` });
       analysis.payload.researchMaterialAttemptKey = analysis.id;
     }
-    analysis.payload.critical = true; analysis.payload.researchMaterialInputFingerprint = fingerprint;
+    analysis.payload.critical = analysis.payload.critical === true || root.payload.critical === true; analysis.payload.researchMaterialInputFingerprint = fingerprint;
     analysis.payload.researchRequestIds = [...new Set([
       ...(Array.isArray(analysis.payload.researchRequestIds) ? analysis.payload.researchRequestIds.filter((id): id is string => typeof id === 'string') : []),
       ...(typeof analysis.payload.researchRequestId === 'string' ? [analysis.payload.researchRequestId] : []), root.id,
@@ -481,7 +477,7 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
     SELECT p.id FROM projects p JOIN projects canonical ON canonical.id=$1
     JOIN materials m ON m.id=$2
     JOIN source_records native ON native.material_id=m.id AND native.project_id=canonical.id AND native.source_id=m.source_id
-    WHERE p.dataset='production' AND p.city_id=canonical.city_id AND p.redirected_to IS NULL
+    WHERE p.dataset=${getActiveDatasetSql()} AND p.city_id=canonical.city_id AND p.redirected_to IS NULL
       AND p.id LIKE 'project-research-%' AND p.id<>canonical.id
       AND m.source_id IN ('krisha-projects','homeportal-search','homeportal-detail')
       AND EXISTS (SELECT 1 FROM jobs j WHERE j.subject_type='project' AND j.subject_id=p.id AND j.payload->'payload'->>'operation'='research-request')

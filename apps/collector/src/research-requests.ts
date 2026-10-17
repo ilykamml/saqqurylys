@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { getConfig } from '../../../packages/config/src/index.js';
+import { getActiveDataset } from '../../../packages/config/src/index.js';
 import { documentByteLimit, getAdapter, normalizeText } from '../../../packages/connectors/src/index.js';
 import { cityAliases, matchSourceTarget, projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { legalNameKey, selectNamedRegistration } from '../../../packages/connectors/src/legal-identity.js';
@@ -20,7 +20,7 @@ import { companyTarget, discoveryDefaults, projectTarget, researchPhaseParcelTar
 import { storage } from '../../../packages/db/src/storage.js';
 
 export const RESEARCH_LIMITS = { sourceTimeoutMs: 35_000, requestTimeoutMs: 12_000, requestsPerSource: 12, recordsPerSource: 4, nativeRecords: 8 } as const;
-const fastAdapters: Record<string, true> = { 'krisha-projects': true, 'homeportal-search': true, 'public-web-search': true, 'google-news': true, 'gdelt-news': true };
+const fastAdapters: Record<string, true> = { 'krisha-projects': true, 'homeportal-search': true, 'public-web-search': true, 'google-ads': true, 'meta-ads': true, 'google-news': true, 'gdelt-news': true };
 const sourcePassBudgetMessage = 'Достигнут лимит обращений этого прохода источника';
 const interruptedRecordPassLimit = 3;
 interface ResearchNativePhase { partName: string; sourceVersionId: string; sourceUrl: string }
@@ -35,6 +35,7 @@ interface ResearchSourceProgress extends NamedCompanyProgress {
   pauseSignature?: string; stalledPasses?: number;
   legacyBudgetRecoveryUsed?: boolean;
   pendingRecords: QueuedResearchRecord[]; seenRecordIds: string[]; access?: SourceAccess;
+  discoveryRetryState?: { access?: SourceAccess; nativeIncomplete: boolean };
   recordFailures?: { key: string; externalId: string; url?: string; targetIndex: number; attempts: number; access: SourceAccess }[];
   nativeExactIds: string[]; nativeCandidate?: QueuedResearchRecord; nativeIncomplete: boolean; nativeConfirmationQueued: boolean;
   nativeVersions?: Record<string, { sourceVersionId: string; candidate: QueuedResearchRecord }>;
@@ -128,7 +129,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
     return target;
   }
   const nativeSources = krisha ? ['krisha-projects'] : ['homeportal-search', 'homeportal-detail'];
-  const previous = await getPool().query<{ project_id: string }>("SELECT DISTINCT r.project_id FROM source_records r JOIN projects p ON p.id=r.project_id WHERE r.dataset='production' AND r.source_id=ANY($3::text[]) AND r.external_id=$1 AND p.city_id=$2 AND p.redirected_to IS NULL", [normalized.externalId, options.regionId, nativeSources]);
+  const previous = await getPool().query<{ project_id: string }>("SELECT DISTINCT r.project_id FROM source_records r JOIN projects p ON p.id=r.project_id WHERE r.dataset=$4 AND p.dataset=$4 AND r.source_id=ANY($3::text[]) AND r.external_id=$1 AND p.city_id=$2 AND p.redirected_to IS NULL", [normalized.externalId, options.regionId, nativeSources, getActiveDataset()]);
   if (previous.rows.length === 1 && previous.rows[0]!.project_id !== target.projectId) {
     const canonicalId = previous.rows[0]!.project_id;
     const canonical = await readState({ collectionSubject: { type: 'project', id: canonicalId } });
@@ -237,7 +238,7 @@ export async function runResearchCoordinator(job: DurableJob): Promise<unknown> 
       for (const source of sources) {
         const fast = fastAdapters[source.adapterId] === true;
         const child = createJobInState(state, { kind: 'discovery', key: `research-source-${root.id}-${source.id}`, subject: root.subject, sourceId: source.id, regionId: request.cityId,
-          payload: { operation: 'research-source', researchRequestId: root.id, critical: true, ...(fast ? { fast: true } : {}) } });
+          payload: { operation: 'research-source', researchRequestId: root.id, critical: root.payload.critical === true, ...(fast ? { fast: true } : {}) } });
         sourceJobIds.push(child.id);
       }
       root.payload.sourceJobIds = sourceJobIds;
@@ -265,6 +266,12 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   const previous = (await readJob(job.id))?.result as Partial<ResearchSourceProgress> | null;
   const progress: ResearchSourceProgress = { materials: [], targetIndex: 0, targetDone: false, pendingRecords: [], seenRecordIds: [],
     nativeExactIds: [], nativeIncomplete: false, nativeConfirmationQueued: false, ...previous };
+  if (progress.discoveryRetryState) {
+    // Retry only this failed discovery; retain earlier failures and any new pending-record failure.
+    progress.access = progress.discoveryRetryState.access;
+    progress.nativeIncomplete = progress.discoveryRetryState.nativeIncomplete;
+    delete progress.discoveryRetryState;
+  }
   let activeRecord: { pending: QueuedResearchRecord; key: string } | undefined;
   // An explicit retry of a finished, failed search must actually search again.
   // Pagination resumes retain their cursor; successfully saved records remain deduplicated.
@@ -315,6 +322,12 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     progress.stalledPasses = progress.pauseSignature === signature ? (progress.stalledPasses ?? 0) + 1 : 0;
     progress.pauseSignature = signature;
     if (progress.stalledPasses >= 2) return finish(access('error', 'Ограниченные проходы не продвигают курсор или очередь источника; продолжение сохранено, бесконечный повтор остановлен'));
+    // Only the first bounded pass is interactive. Preserve the cursor and tail,
+    // but let other sources' first passes run before this catalogue/document continuation.
+    await mutateState(state => {
+      const child = state.jobs.find(candidate => candidate.id === job.id);
+      if (child) child.payload.critical = false;
+    }, { scope: { jobIds: [job.id] } });
     await setJobState(job.id, { status: 'queued', stage: 'source-pagination', nextRunAt: new Date(Date.now() + source.schedule.minDelayMs).toISOString(), result: progress, error: null });
     await reconcileResearchRequest(requestId);
     await dispatchPendingJobs();
@@ -551,7 +564,15 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
         parentSignal?.throwIfAborted();
         const passInterrupted = budgetExhausted || deadline.signal.aborted;
         // Local budget failures are transport interruptions, not a terminal source access result.
-        if (discovered.access.status !== 'available' && !passInterrupted) { progress.access = discovered.access; if (native) progress.nativeIncomplete = true; }
+        if (discovered.access.status !== 'available' && !passInterrupted) {
+          progress.discoveryRetryState = { access: progress.access, nativeIncomplete: progress.nativeIncomplete };
+          if (native) progress.nativeIncomplete = true;
+          // A failed request may retain its retry cursor; it is not a successful page loop.
+          progress.cursor = discovered.nextCursor ?? progress.cursor;
+          progress.targetDone = false;
+          progress.pendingRecords = records.filter(item => item.nativeUnique || !progress.seenRecordIds.includes(recordKey(item.record.externalId)));
+          return await finish(discovered.access);
+        }
         if (discovered.nextCursor && discovered.nextCursor === progress.cursor && !passInterrupted) {
           progress.access = access('error', 'Источник вернул тот же курсор следующей страницы; неполная история не выдается за полный поиск');
           progress.nativeIncomplete = true; progress.targetDone = true;
@@ -757,7 +778,6 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
 
 /** Resume collection coordinators after process restarts, including source failures. */
 export async function reconcileResearchRequests(): Promise<void> {
-  if (getConfig().demoMode) return;
-  const rows = await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE dataset='production' AND payload->'payload'->>'operation'='research-request' AND payload->'result'->>'finishedAt' IS NULL AND status IN ('waiting','running','queued','cancelled') ORDER BY created_at LIMIT 50");
+  const rows = await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE dataset=$1 AND payload->'payload'->>'operation'='research-request' AND payload->'result'->>'finishedAt' IS NULL AND status IN ('waiting','running','queued','cancelled') ORDER BY created_at LIMIT 50", [getActiveDataset()]);
   for (const row of rows.rows) await reconcileResearchRequest(row.id);
 }

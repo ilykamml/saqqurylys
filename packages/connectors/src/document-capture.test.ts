@@ -83,7 +83,7 @@ test("only explicit PDF capture crosses ordinary HTTP, extraction and original a
       const response = await new SafeHttpClient().request(`${origin}${path}`, { documentMaxBytes: MAX_DOCUMENT_BYTES });
       assert.equal(response.access.status, "error"); assert.match(response.access.message, /response_too_large/); assert.equal(response.document, undefined);
     }
-    for (const [path, type] of [["/false-pdf", "application/pdf"], ["/false-binary", "application/octet-stream"]]) {
+    for (const [path, type] of [["/false-pdf", "application/pdf"], ["/false-binary", "application/octet-stream"], ["/false-binary-alias", "application/octetstream"]]) {
       pool.intercept({ path }).reply(200, "<html><title>Sign in</title></html>", { headers: { "content-type": type! } });
       const response = await new SafeHttpClient().request(`${origin}${path}`, { documentMaxBytes: MAX_DOCUMENT_BYTES });
       assert.equal(response.access.status, "error"); assert.match(response.access.message, /invalid_document/); assert.equal(response.document, undefined);

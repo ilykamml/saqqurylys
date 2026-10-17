@@ -4,6 +4,7 @@ x-app: &app
   image: saq-qurylys-app:local
   env_file: .env
   environment: &runtime-env
+    DEMO_MODE: ${DEMO_MODE:-false}
     DATABASE_URL: postgresql://saq:${POSTGRES_PASSWORD}@db:5432/saq
     REDIS_URL: redis://redis:6379
     STORAGE_DIR: /app/storage
@@ -31,7 +32,6 @@ services:
     command: ["npm", "run", "collector"]
     environment:
       <<: *runtime-env
-      DEMO_MODE: "false"
       SAQ_WAIT_FOR: database,redis
     depends_on:
       db:
@@ -52,7 +52,6 @@ services:
     environment:
       <<: *runtime-env
       ANALYSIS_EVE_HOST: "0.0.0.0"
-      DEMO_MODE: "false"
     volumes:
       - application-storage:/app/storage
       - proxy-state:/app/.eve/codex-proxy
@@ -65,7 +64,6 @@ services:
     command: ["npm", "run", "analysis", "--", "worker"]
     environment:
       <<: *runtime-env
-      DEMO_MODE: "false"
       SAQ_WAIT_FOR: database,redis,analysis
     depends_on:
       db:

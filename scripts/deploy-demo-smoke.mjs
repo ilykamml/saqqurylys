@@ -5,9 +5,46 @@ import { relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { request } from 'node:http';
 import { Readable } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
+import { execFileSync } from 'node:child_process';
 
 const [release, endpoint] = process.argv.slice(2);
-assert(release && endpoint, 'Usage: deploy-demo-smoke.mjs RELEASE files|PORT|https://ORIGIN');
+assert(release && endpoint, 'Usage: deploy-demo-smoke.mjs RELEASE files|auth|extractor|PORT|https://ORIGIN');
+if (endpoint === 'auth') {
+  assert(process.env.INTERNAL_DB_PATH, 'Set INTERNAL_DB_PATH to the existing demo auth store; deployment never initializes it');
+  const db = new DatabaseSync(process.env.INTERNAL_DB_PATH, { readOnly: true });
+  try {
+    const version = db.prepare('PRAGMA user_version').get().user_version;
+    assert.equal(version, 3, `Auth SQLite schema ${version} is incompatible: back up the existing store and explicitly run the accepted auth migration to schema 3 before deployment; do not bootstrap or replace existing accounts`);
+    assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal', 'Auth SQLite must already use WAL; deployment does not modify it');
+    const account = db.prepare("SELECT 1 FROM users u JOIN credentials c ON c.user_id=u.id WHERE u.role='admin' AND u.disabled_at IS NULL AND c.revoked_at IS NULL LIMIT 1").get();
+    if (!account) console.log('Auth enrollment pending: operator must issue the domain registration link and enroll a real administrator after private deployment; authenticated routes remain fail-closed');
+  } finally { db.close(); }
+  console.log('Auth prerequisite: existing schema 3 WAL store; read-only, no migration or account creation');
+  process.exit(0);
+}
+if (endpoint === 'extractor') {
+  const python = process.env.HTML_PYTHON_EXECUTABLE || resolve(release, '.eve/html-venv/bin/python');
+  let result;
+  try {
+    result = JSON.parse(execFileSync(python, ['-I', '-B', resolve(release, 'packages/connectors/html_extract.py'), 'https://example.org/deployment-readiness'], {
+      input: '<html><head><title>Deployment readiness</title></head><body><article><h1>Deployment readiness</h1><p>The dedicated demo extractor reads acquired public material without network access.</p></article></body></html>',
+      encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 * 1024,
+    }));
+  } catch {
+    throw new Error('Python HTML extractor unavailable: install the release packages/connectors/requirements.txt in .eve/html-venv or configure HTML_PYTHON_EXECUTABLE for saq-demo');
+  }
+  assert.equal(result.version, '2.3.1', 'Python HTML extractor must match pinned Trafilatura 2.3.1');
+  assert(result.blocks?.some(block => block.text.includes('dedicated demo extractor')), 'Python HTML extractor did not return the acquired material');
+  const imagePython = process.env.IMAGE_PYTHON_EXECUTABLE || resolve(release, '.eve/images-venv/bin/python');
+  try {
+    execFileSync(imagePython, ['-I', '-B', '-c', 'import cv2, numpy; from PIL import Image'], { timeout: 15_000, stdio: 'pipe' });
+  } catch {
+    throw new Error('Python image runtime unavailable: install packages/images/requirements.txt in .eve/images-venv or configure IMAGE_PYTHON_EXECUTABLE');
+  }
+  console.log('Python HTML extractor: pinned runtime executed on in-memory HTML; no source collection');
+  process.exit(0);
+}
 const { DEMO_ASSET_SETS: sets } = await import(pathToFileURL(resolve(release, 'packages/domain/src/demo-assets.ts')).href);
 assert.equal(sets.length, 8, 'Reference must contain eight fictional projects');
 assert.equal(new Set(sets.map(set => set.projectId)).size, 8);
@@ -63,31 +100,33 @@ async function check(path, admin = false, expected = 200, init = {}) {
   return { response, body };
 }
 
-for (const path of ['/', '/?view=map', '/compare', '/methodology', '/demo', '/admin', '/admin/jobs', '/account/passkeys', '/admin/access', ...sets.map(set => `/projects/${set.projectId}`)]) {
-  const entry = await check(path, false, 307);
-  assert.equal(new URL(entry.response.headers.get('location'), origins.public).href, new URL(path, origins.admin).href);
-  const locked = await check(path, true, 307);
-  const login = new URL(locked.response.headers.get('location'), origins.admin);
-  assert.equal(login.origin, origins.admin.origin);
-  assert.equal(login.pathname, '/login');
-  assert.equal(login.searchParams.get('next'), path);
-}
-for (const path of ['/login', '/invite']) {
-  const entry = await check(path, false, 307);
-  assert.equal(new URL(entry.response.headers.get('location'), origins.public).href, new URL(path, origins.admin).href);
-  const login = await check(path, true);
-  assert.equal(login.response.headers.get('referrer-policy'), 'same-origin');
-  // Match Next's real router request; missing _rsc is a protocol-normalization redirect, not an auth denial.
-  const prefetch = await check(`${path}?_rsc=${prefetchHash}`, true, 200, { headers: { RSC: '1', 'Next-Router-Prefetch': '1' } });
-  assert.match(prefetch.response.headers.get('content-type') ?? '', /^text\/x-component(?:;|$)/i);
-  assert.match(prefetch.response.headers.get('vary') ?? '', /\brsc\b/i);
-}
-const login = await check('/login', true);
-const nextAssets = [...login.body.matchAll(/(?:src|href)="(\/_next\/static\/[^"]+)"/g)].map(match => match[1].replaceAll('&amp;', '&'));
-assert(nextAssets.length > 0, 'Login must expose its technical build assets');
-for (const path of new Set(['/identity/saq-qurylys-crest.svg', '/fonts/fonts.css', '/fonts/font-02.woff2', ...nextAssets])) {
-  await check(path, true);
-  await check(path, false, 404);
+for (const admin of [false, true]) {
+  const origin = admin ? origins.admin : origins.public;
+  for (const path of ['/', '/?view=map', '/compare', '/methodology', '/demo', '/research', '/work/materials', '/work/signals', '/account/passkeys', ...sets.map(set => `/projects/${set.projectId}`), '/admin', '/admin/jobs', '/admin/access']) {
+    if (!admin && path.startsWith('/admin')) {
+      await check(path, admin, 404);
+      continue;
+    }
+    const locked = await check(path, admin, 307);
+    const login = new URL(locked.response.headers.get('location'), origin);
+    assert.equal(login.origin, origin.origin, 'Private login must stay on the requested browser origin');
+    assert.equal(login.pathname, '/login');
+    assert.equal(login.searchParams.get('next'), path);
+  }
+  for (const path of ['/login', '/invite']) {
+    const login = await check(path, admin);
+    assert.equal(login.response.headers.get('referrer-policy'), 'same-origin');
+    // Match Next's real router request; missing _rsc is a protocol-normalization redirect, not an auth denial.
+    const prefetch = await check(`${path}?_rsc=${prefetchHash}`, admin, 200, { headers: { RSC: '1', 'Next-Router-Prefetch': '1' } });
+    assert.match(prefetch.response.headers.get('content-type') ?? '', /^text\/x-component(?:;|$)/i);
+    assert.match(prefetch.response.headers.get('vary') ?? '', /\brsc\b/i);
+  }
+  const login = await check('/login', admin);
+  const nextAssets = [...login.body.matchAll(/(?:src|href)="(\/_next\/static\/[^"]+)"/g)].map(match => match[1].replaceAll('&amp;', '&'));
+  assert(nextAssets.length > 0, 'Login must expose its technical build assets');
+  for (const path of new Set(['/identity/saq-qurylys-crest.svg', '/fonts/fonts.css', '/fonts/font-02.woff2', ...nextAssets])) {
+    await check(path, admin);
+  }
 }
 const assetRoot = resolve(release, 'apps/web/public/demo-assets');
 const assets = (await readdir(assetRoot, { recursive: true, withFileTypes: true }))
@@ -105,16 +144,17 @@ const protectedPaths = [
 ];
 for (const path of protectedPaths) {
   for (const method of ['GET', 'HEAD']) {
-    await check(path, false, 404, { method });
+    await check(path, false, path.startsWith('/api/admin/') ? 404 : 401, { method });
     await check(path, true, 401, { method });
   }
 }
-for (const path of ['/api/public/catalogue', assets[0]]) {
-  await check(`${path}?_rsc=${prefetchHash}`, true, 401, { headers: { RSC: '1', 'Next-Router-Prefetch': '1', purpose: 'prefetch', Range: 'bytes=0-99' } });
-}
-for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
-  await check('/api/public/catalogue', false, 404, { method });
-  await check('/api/public/catalogue', true, 401, { method });
+for (const admin of [false, true]) {
+  for (const path of ['/api/public/catalogue', assets[0]]) {
+    await check(`${path}?_rsc=${prefetchHash}`, admin, 401, { headers: { RSC: '1', 'Next-Router-Prefetch': '1', purpose: 'prefetch', Range: 'bytes=0-99' } });
+  }
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+    await check('/api/public/catalogue', admin, 401, { method });
+  }
 }
 for (const admin of [false, true]) {
   const robots = await check('/robots.txt', admin);
@@ -126,20 +166,30 @@ if (!external) {
     await check(path, false, 404, { headers: { Host: 'unknown.invalid', 'X-Forwarded-Host': origins.admin.host } });
   }
 }
-const authHeaders = { Origin: origins.admin.origin, 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' };
-for (const path of ['/api/admin/access/invitations', '/api/admin/access/invitations/revoke', '/api/admin/access/users/revoke', '/api/account/passkeys/revoke', '/api/account/profile', '/api/auth/logout']) {
-  const init = { method: 'POST', headers: authHeaders, body: '{}' };
-  await check(path, false, 404, init);
-  await check(path, true, 401, init);
+for (const admin of [false, true]) {
+  const origin = admin ? origins.admin : origins.public;
+  const otherOrigin = admin ? origins.public : origins.admin;
+  const authHeaders = { Origin: origin.origin, 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' };
+  for (const path of ['/api/admin/access/invitations', '/api/admin/access/invitations/revoke', '/api/admin/access/users/revoke', '/api/account/passkeys/revoke', '/api/account/profile', '/api/auth/logout']) {
+    await check(path, admin, !admin && path.startsWith('/api/admin/') ? 404 : 401, { method: 'POST', headers: authHeaders, body: '{}' });
+  }
+  // Ordinary guest ceremony on each origin: expiring challenge only, no user, credential or session.
+  const authentication = await check('/api/auth/authentication/options', admin, 200, { method: 'POST', headers: authHeaders, body: '{}' });
+  const options = JSON.parse(authentication.body);
+  assert.equal(typeof options.challengeId, 'string');
+  assert.equal(typeof options.options?.challenge, 'string');
+  assert.equal(options.options?.rpId, origin.hostname);
+  assert.equal(options.options?.userVerification, 'required');
+  const cookie = authentication.response.headers.get('set-cookie') ?? '';
+  const secure = origin.protocol === 'https:';
+  assert.match(cookie, new RegExp(`^${secure ? '__Host-' : ''}saq_challenge=[A-Za-z0-9_-]{43};`));
+  assert.match(cookie, /;\s*Path=\//i);
+  assert.match(cookie, /;\s*HttpOnly\b/i);
+  assert.match(cookie, /;\s*SameSite=Lax\b/i);
+  assert.equal(/;\s*Secure\b/i.test(cookie), secure);
+  assert.doesNotMatch(cookie, /(?:Domain|Max-Age|Expires)=|saq_session=/i, 'Challenge cookie must be host-only and must not create a session');
+  for (const path of ['/api/auth/authentication/options', '/api/auth/authentication/verify', '/api/auth/registration/options', '/api/auth/registration/verify']) {
+    await check(path, admin, 403, { method: 'POST', headers: { ...authHeaders, Origin: otherOrigin.origin }, body: '{}' });
+  }
 }
-// This is the ordinary guest ceremony: one expiring challenge, no user, credential or session is created.
-const authentication = await check('/api/auth/authentication/options', true, 200, { method: 'POST', headers: authHeaders, body: '{}' });
-const options = JSON.parse(authentication.body);
-assert.equal(typeof options.challengeId, 'string');
-assert.equal(typeof options.options?.challenge, 'string');
-assert.equal(options.options?.rpId, origins.admin.hostname);
-assert.equal(options.options?.userVerification, 'required');
-for (const path of ['/api/auth/authentication/options', '/api/auth/authentication/verify', '/api/auth/registration/options', '/api/auth/registration/verify']) {
-  await check(path, true, 403, { method: 'POST', headers: { ...authHeaders, Origin: origins.public.origin }, body: '{}' });
-}
-console.log(`${base}: private entry/admin boundary, ${assets.length} protected demo assets, APIs/media/RSC/methods, login assets, robots and guest WebAuthn readiness passed; no account was registered`);
+console.log(`${base}: both origin-local private logins, admin-only management boundary, ${assets.length} protected demo assets, APIs/media/RSC/methods, login assets, robots and origin-scoped guest WebAuthn cookies passed; no account was registered`);

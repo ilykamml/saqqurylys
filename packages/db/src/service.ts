@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import removeMarkdown from 'remove-markdown';
-import { getConfig } from '../../config/src/index.js';
+import { getActiveDataset, getActiveDatasetSql } from '../../config/src/index.js';
 import type { Actor, AddMaterialInput, AdminOverview, AuditEntry, CatalogFilters, CatalogResult, Company, Comparison, CreateProjectInput, Geometry, ImportGeometryInput, LinkMaterialInput, Material, MergeProjectsInput, Project, ProjectSummary, RefreshInput, RegionUpdate, ReportState, ReviewSignalInput, Signal, SourceUpdate, SplitProjectInput, Subject } from '../../domain/src/index.js';
 import { STAGE_LABELS } from '../../domain/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
 import { extractDocument } from '../../connectors/src/extraction.js';
 import { isServiceNavigationLink } from '../../connectors/src/adapters/public-web-links.js';
 import { createJobInState, enqueueAnalysisInState, getQueue } from './queue.js';
-import { mutateState, readState, type StoreState } from './state.js';
+import { mutateState, type StoreState } from './state.js';
 import { storage } from './storage.js';
 import { validateGeometry } from '../../connectors/src/adapters/wfs.js';
 import { getPool } from './client.js';
@@ -108,7 +108,7 @@ async function publicDocumentRestrictions(material: Material): Promise<Map<strin
       return target && typeof target === 'object' && 'projectId' in target && typeof target.projectId === 'string' ? [target.projectId] : [];
     })])];
   const projects = projectIds.length ? (await getPool().query<{ payload: Project }>(
-    "SELECT payload FROM projects WHERE dataset='production' AND id=ANY($1::text[])", [projectIds])).rows.map(row => row.payload) : [];
+    `SELECT payload FROM projects WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[])`, [projectIds])).rows.map(row => row.payload) : [];
   const visibleProjects = projects.filter(project => project.identityStatus === 'confirmed' && !project.redirectedTo
     && regions.find(region => region.id === project.cityId)?.publicEnabled === true
     && regions.find(region => region.id === project.regionId)?.publicEnabled === true);
@@ -134,7 +134,7 @@ async function publicAdvertisementQuotations(material: Material): Promise<Map<st
   if (!source) return result;
   const projectIds = [...new Set(material.links.filter(link => link.confirmed && link.subject.type === 'project').map(link => link.subject.id))];
   const projects = projectIds.length ? (await getPool().query<{ payload: Project }>(
-    "SELECT payload FROM projects WHERE dataset='production' AND id=ANY($1::text[])", [projectIds])).rows.map(row => row.payload) : [];
+    `SELECT payload FROM projects WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[])`, [projectIds])).rows.map(row => row.payload) : [];
   for (const version of versions) {
     const quote = publicNativeAdvertisementQuotation(source, material, version);
     const project = quote && projects.find(item => item.id === quote.projectId && item.identityStatus === 'confirmed' && !item.redirectedTo
@@ -218,6 +218,7 @@ function subjectEntity(state: StoreState, subject: Subject): Project | Company |
 }
 
 function scheduleDiscovery(state: StoreState, regionId: string, key: string): void {
+  if (getActiveDataset() === 'demo') return;
   const region = state.regions.find(r => r.id === regionId);
   if (!region?.discoveryEnabled) return;
   let count = 0;
@@ -233,39 +234,17 @@ function scheduleDiscovery(state: StoreState, regionId: string, key: string): vo
 }
 
 export async function getCatalog(filters: CatalogFilters = {}, options: { includeDrafts?: boolean } = {}): Promise<CatalogResult> {
-  if(!getConfig().demoMode)return readCatalog(filters,false,options.includeDrafts===true);
-  const state = await readState();
-  const page = Math.max(1, Math.min(100000, Number.isFinite(Number(filters.page)) ? Math.trunc(Number(filters.page)) : 1));
-  const pageSize = Math.max(1, Math.min(100, Number.isFinite(Number(filters.pageSize)) ? Math.trunc(Number(filters.pageSize)) : 20));
-  const search = (filters.q || '').trim().toLocaleLowerCase('ru');
-  const regionId = filters.regionId || filters.region;
-  const visible = state.projects.filter(project => {
-    if (project.redirectedTo || (project.identityStatus !== 'confirmed' && !(options.includeDrafts === true && project.identityStatus === 'needs_review'))) return false;
-    if (!filters.includeHistory && ['commissioned','cancelled'].includes(project.stage)) return false;
-    if (!state.regions.some(r => (r.id === project.cityId || r.id === project.regionId) && r.publicEnabled) || state.regions.some(r => (r.id === project.cityId || r.id === project.regionId) && !r.publicEnabled)) return false;
-    if (regionId && project.regionId !== regionId && project.cityId !== regionId) return false;
-    if (filters.cityId && project.cityId !== filters.cityId) return false;
-    if (filters.stage && project.stage !== filters.stage) return false;
-    if (filters.zone && project.zone !== filters.zone) return false;
-    if (filters.basis && !project.basisKinds.includes(filters.basis as Project['basisKinds'][number])) return false;
-    if (filters.factor && !project.risk?.factors.some(f => f.code === filters.factor && f.state === 'confirmed')) return false;
-    if (filters.dataAvailability && project.dataAvailability !== filters.dataAvailability) return false;
-    if (filters.reportStatus && project.report.status !== filters.reportStatus) return false;
-    return !search || [project.name,...project.formerNames,project.address,project.companyName,...project.participants.map(p => `${p.legalEntityName} ${p.bin}`)].join(' ').toLocaleLowerCase('ru').includes(search);
-  });
-  visible.sort((a,b)=>{const byDate=a.updatedAt<b.updatedAt?-1:a.updatedAt>b.updatedAt?1:0;return (filters.sort==='updated_asc'?byDate:-byDate)||(a.id<b.id?-1:a.id>b.id?1:0);});
-  return { items:visible.slice((page-1)*pageSize,page*pageSize).map(projectSummary),total:visible.length,page,pageSize,mode:state.dataset };
+  return readCatalog(filters,false,options.includeDrafts===true);
 }
 
 /** Request acquisitions are a display-only list, not confirmed project evidence or report input. */
 export async function getProject(id: string): Promise<(Project & { phaseSources?: ProjectPhaseSource[]; acquiredMaterialIds?: string[]; collectionActive?: boolean; materialProcessingStatuses?: Record<string, 'active' | 'failed' | 'completed'> }) | null> {
   const project=await readProject(id);if(!project)return null;
   const visible=publicProject(project);
-  if(getConfig().demoMode)return visible;
   const acquired=await getPool().query<{materials:{id:string;url:string|null;title:string}[];active:boolean}>(`
     WITH requests AS (
       SELECT dataset,payload,status,cancel_requested FROM jobs
-      WHERE dataset='production' AND payload#>>'{payload,operation}'='research-request'
+      WHERE dataset=${getActiveDatasetSql()} AND payload#>>'{payload,operation}'='research-request'
         AND payload#>>'{payload,projectId}'=$1
     )
     SELECT COALESCE((SELECT jsonb_agg(item ORDER BY item.id) FROM (
@@ -289,7 +268,7 @@ export async function getProject(id: string): Promise<(Project & { phaseSources?
           OR j.payload->'inputVersionIds' ? v.source_version_id)
         AND (j.payload#>>'{payload,rawHash}' IS NULL OR j.payload#>>'{payload,rawHash}'=v.payload->>'rawHash')
       ORDER BY j.payload->>'createdAt' DESC,j.id DESC LIMIT 1
-    ) latest WHERE m.dataset='production' AND m.id=ANY($1::text[])
+    ) latest WHERE m.dataset=${getActiveDatasetSql()} AND m.id=ANY($1::text[])
       AND latest.status IN ('queued','running','waiting','completed','failed')
       AND (NOT latest.cancel_requested OR latest.status IN ('completed','failed'))`,
   [[...new Set([...visible.materialIds,...acquiredMaterialIds])]]);
@@ -298,22 +277,15 @@ export async function getProject(id: string): Promise<(Project & { phaseSources?
 }
 export async function getCompany(id: string): Promise<Company | null> {
   const company=await readCompany(id);if(!company)return null;
-  if(getConfig().demoMode){
-    const state=await readState();
-    const confirmedLegalIds=new Set(company.relations.filter(relation=>relation.confirmed).map(relation=>relation.legalEntityId));
-    company.projects=state.projects.filter(p=>!p.redirectedTo&&p.identityStatus==='confirmed'&&(p.companyId===id||p.participants.some(participant=>participant.confirmed&&confirmedLegalIds.has(participant.legalEntityId)))).map(projectSummary);
-    company.materialIds=[...new Set([...company.materialIds,...state.materials.filter(m=>m.links.some(l=>l.confirmed&&l.subject.type==='company'&&l.subject.id===id)).map(m=>m.id)])];
-  }else{
     const projects=await getPool().query<{payload:Project}>(`SELECT p.payload FROM projects p
-      WHERE p.dataset='production' AND p.redirected_to IS NULL AND p.identity_status='confirmed'
+      WHERE p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL AND p.identity_status='confirmed'
         AND (p.company_id=$1 OR EXISTS(
           SELECT 1 FROM participations r JOIN brand_relations b ON b.legal_entity_id=r.legal_entity_id
           WHERE r.project_id=p.id AND r.confirmed AND b.confirmed AND b.company_id=$1))
       ORDER BY p.created_at`,[id]);
     company.projects=projects.rows.map(row=>projectSummary(row.payload));
-    const materials=await getPool().query<{id:string}>("SELECT DISTINCT m.id FROM materials m JOIN material_links l ON l.material_id=m.id WHERE m.dataset='production' AND l.confirmed AND l.subject_type='company' AND l.subject_id=$1",[id]);
+    const materials=await getPool().query<{id:string}>(`SELECT DISTINCT m.id FROM materials m JOIN material_links l ON l.material_id=m.id WHERE m.dataset=${getActiveDatasetSql()} AND l.confirmed AND l.subject_type='company' AND l.subject_id=$1`,[id]);
     company.materialIds=[...new Set([...company.materialIds,...materials.rows.map(m=>m.id)])];
-  }
   company.projectIds=company.projects.map(p=>p.id);
   return company;
 }
@@ -337,7 +309,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     && material.rights !== 'restricted' && version.extractionStatus !== 'restricted'
     && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata });
   if (!source?.enabled || (options?.readingActor ? !internalReading
-    : !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
+    : result.rights !== 'public' || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
   try {
     const { readArchivedMaterialReview } = await import('./ingest.js');
     const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
@@ -410,8 +382,8 @@ export async function getMaterialsForReport(reportId: string): Promise<Material[
   const versions=[...new Set([...report.inputVersionIds,...report.body.source_versions])];
   const evidence=report.body.findings.flatMap(f=>f.evidenceIds);
   const sources=await readReferenceRows('sources');
-  if(!getConfig().demoMode){const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT DISTINCT m.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset='production' AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))",[versions,evidence]);return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});return publicMaterial(row.payload,sources);}));}
-  return Promise.all((await readState()).materials.filter(m=>m.versions.some(v=>versions.includes(v.sourceVersionId)||v.fragments.some(e=>evidence.includes(e.id)))).map(material=>publicMaterial(material,sources)));
+  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>(`SELECT DISTINCT m.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset=${getActiveDatasetSql()} AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))`,[versions,evidence]);
+  return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});return publicMaterial(row.payload,sources);}));
 }
 /** Server-only admission descriptor. Never serialize its storage key into a public DTO. */
 export async function getPublicMaterialFileMetadata(id: string, versionId?: string): Promise<{
@@ -439,12 +411,17 @@ export async function compareProjects(ids: string[]): Promise<Comparison> {
   const unique=[...new Set(ids)];if(unique.length<2||unique.length>4)throw new DataError('Выберите от двух до четырех разных ЖК');
   const current=await Promise.all(unique.map(readProject));
   if(current.some(p=>!p||p.identityStatus!=='confirmed'||p.redirectedTo))throw new DataError('Один из проектов не опубликован или не найден',404);
-  return {projects:current.map(project=>publicProject(project!)),generatedAt:new Date().toISOString(),mode:getConfig().demoMode?'demo':'production'};
+  return {projects:current.map(project=>publicProject(project!)),generatedAt:new Date().toISOString(),mode:getActiveDataset()};
 }
 export async function getRegions() { return readReferenceRows('regions'); }
 export async function getSources() { return readReferenceRows('sources'); }
 export async function getJobs() { return (await readReferenceRows('jobs')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,500).map(publicJob); }
-export async function getSignals() { return readReferenceRows('signals'); }
+export async function getSignals(projectId?: string): Promise<Signal[]> {
+  if (!projectId) return readReferenceRows('signals');
+  const result = await getPool().query<{ payload: Signal }>(
+    `SELECT t.payload FROM signals t JOIN projects p ON p.id=t.project_id WHERE p.dataset=${getActiveDatasetSql()} AND t.project_id=$1`, [projectId]);
+  return result.rows.map(row => row.payload);
+}
 export async function getSignal(id: string, options?: {versionId?:string}): Promise<Signal|null> {
   const signal = (await getSignals()).find(s => s.id === id);
   if (!signal) return null;
@@ -454,21 +431,18 @@ export async function getSignal(id: string, options?: {versionId?:string}): Prom
 export async function getAuditEntries() { return (await readReferenceRows('audit')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,500); }
 export async function getIdentityQueue() { return readReferenceRows('identityQueue'); }
 export async function getLegalChunk(id: string) {
-  if(!getConfig().demoMode){const result=await getPool().query<{payload:LegalChunk}>('SELECT payload FROM legal_chunks WHERE id=$1 OR law_version_id=$1 ORDER BY (id=$1) DESC,id LIMIT 1',[id]);return result.rows[0]?.payload||null;}
-  const chunks=(await readState()).lawChunks;return chunks.find(chunk=>chunk.id===id)||chunks.find(chunk=>chunk.lawVersionId===id)||null;
+  const result=await getPool().query<{payload:LegalChunk}>('SELECT payload FROM legal_chunks WHERE id=$1 OR law_version_id=$1 ORDER BY (id=$1) DESC,id LIMIT 1',[id]);
+  return result.rows[0]?.payload||null;
 }
 export async function getAdminOverview(): Promise<AdminOverview> {
   const [regions,sources,jobs,signals,identityQueue,audit]=await Promise.all([getRegions(),getSources(),getJobs(),getSignals(),getIdentityQueue(),getAuditEntries()]);
-  return {regions,sources,jobs,signals,identityQueue,audit,mode:getConfig().demoMode?'demo':'production'};
+  return {regions,sources,jobs,signals,identityQueue,audit,mode:getActiveDataset()};
 }
 
 export async function getJob(id:string) { const job=await readJob(id);return job?publicJob(job):null; }
 export async function getAdminProjects(actor:Actor,filters:CatalogFilters={}):Promise<CatalogResult>{
   authorize(actor);
-  if(!getConfig().demoMode)return readCatalog(filters,true);
-  const state=await readState();const q=(filters.q||'').trim().toLocaleLowerCase('ru');const page=Math.max(1,Math.trunc(filters.page||1));const pageSize=Math.max(1,Math.min(100,Math.trunc(filters.pageSize||50)));
-  const projects=state.projects.filter(p=>(!q||[p.id,p.name,...p.formerNames,p.address,p.companyName].join(' ').toLocaleLowerCase('ru').includes(q))&&(!filters.regionId||p.regionId===filters.regionId||p.cityId===filters.regionId)&&(!filters.stage||p.stage===filters.stage));
-  return {items:projects.slice((page-1)*pageSize,page*pageSize).map(projectSummary),total:projects.length,page,pageSize,mode:state.dataset};
+  return readCatalog(filters,true);
 }
 
 export async function resolveIdentityCandidate(actor:Actor,input:{id:string;action:'confirm'|'dismiss';reason:string}){
@@ -507,7 +481,7 @@ export async function createProject(actor: Actor, input: CreateProjectInput): Pr
     const now = new Date().toISOString();
     const id = randomUUID();
     const report: ReportState = { status:'missing',lastError:null,report:null,history:[] };
-    const project: Project = { id,name,formerNames:[],address,regionId:region.id,cityId:city.id,city:city.name,stage:input.stage || 'unknown',companyId:company?.id || null,companyName:company?.name || 'Компания не установлена',score:null,zone:null,unknownCount:6,highlights:['Новая карточка: сведения требуют обогащения'],reportAt:null,updateStatus:'missing',point:null,basisKinds:['unknown'],dataAvailability:'missing',synthetic:state.dataset==='demo',dataset:state.dataset,description:input.description || '',parts:[],participants:[],geometries:[],deadlines:[],bases:[],materialIds:[],timeline:[],report,risk:null,sourceUrls,identityStatus:'confirmed',redirectedTo:null,createdAt:now,updatedAt:now };
+    const project: Project = { id,name,formerNames:[],address,regionId:region.id,cityId:city.id,city:city.name,stage:input.stage || 'unknown',companyId:company?.id || null,companyName:company?.name || 'Компания не установлена',score:null,zone:null,unknownCount:6,highlights:['Новая карточка: сведения требуют обогащения'],reportAt:null,updateStatus:'missing',point:null,basisKinds:['unknown'],dataAvailability:'missing',synthetic:false,dataset:state.dataset,description:input.description || '',parts:[],participants:[],geometries:[],deadlines:[],bases:[],materialIds:[],timeline:[],report,risk:null,sourceUrls,identityStatus:'confirmed',redirectedTo:null,createdAt:now,updatedAt:now };
     state.projects.push(project);
     for (const url of sourceUrls) createJobInState(state,{kind:'fetch',key:`project-source-${id}-${createHash('sha256').update(url).digest('hex')}`,sourceId:'document-import',regionId:city.id,subject:{type:'project',id},payload:{record:{externalId:url,url},projectId:id}});
     const candidates = state.projects.filter(p => p.id !== id && p.name.toLocaleLowerCase('ru') === name.toLocaleLowerCase('ru'));
@@ -568,7 +542,7 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
     const versionId=`material-${id}-${versionNumber}`;
     const links=prior?.links||[];
     if(input.subject&&!links.some(l=>l.subject.id===input.subject!.id&&l.subject.type===input.subject!.type))links.push({id:randomUUID(),subject:input.subject,partIds:input.partIds||[],legalEntityId:input.legalEntityId||null,basis:input.basis||'Явная привязка сотрудником',confirmed:true,validFrom:null,validTo:null});
-    const material:Material=prior||{id,title:input.title.trim(),kind:input.kind,sourceId,sourceName:source.name,url,author:input.author||null,language:input.language||(extraction?.language==='kk'?'kk':extraction?.language==='ru'?'ru':'unknown'),rights:input.rights||'restricted',versions:[],currentVersionId:'',links,report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:state.dataset==='demo',dataset:state.dataset,originalPublicationId:null,repostIds:[],metadata:{filename:input.filename||null,extractionWarnings:extraction?.warnings||[]}};
+    const material:Material=prior||{id,title:input.title.trim(),kind:input.kind,sourceId,sourceName:source.name,url,author:input.author||null,language:input.language||(extraction?.language==='kk'?'kk':extraction?.language==='ru'?'ru':'unknown'),rights:input.rights||'restricted',versions:[],currentVersionId:'',links,report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:null,repostIds:[],metadata:{filename:input.filename||null,extractionWarnings:extraction?.warnings||[]}};
     if(!prior)state.materials.push(material);
     if(input.rights&&prior&&input.rights!==prior.rights)throw new DataError('Для изменения прав показа создайте отдельную разрешенную обезличенную копию; старые права не меняются задним числом.');
     material.title=input.title.trim();
@@ -641,14 +615,14 @@ export async function updateRegion(actor: Actor, input: RegionUpdate) {
     return region;
   },{scope:{regionIds:[input.id],pendingJobs:true}});
   if(input.publicEnabled!==undefined){
-    const projects=getConfig().demoMode?{rows:(await readState()).projects.filter(project=>project.regionId===input.id||project.cityId===input.id)}:
-      await getPool().query<{id:string}>("SELECT id FROM projects WHERE dataset='production' AND (region_id=$1 OR city_id=$1)",[input.id]);
+    const projects=await getPool().query<{id:string}>(`SELECT id FROM projects WHERE dataset=${getActiveDatasetSql()} AND (region_id=$1 OR city_id=$1)`,[input.id]);
     for(const project of projects.rows)await refreshProjectRisk(project.id);
   }
   return result;
 }
 export async function enableAllKazakhstan(actor: Actor, input: {reason:string} = {reason:'Включение мониторинга Казахстана'}) {
   authorize(actor,true);
+  if (getActiveDataset() === 'demo') throw new DataError('В демонстрационном наборе сбор запускается только явным запросом исследования; автоматический мониторинг отключён.');
   const result=await mutateState(state => {
     const now=new Date().toISOString();
     const before=structuredClone(state.regions);
@@ -656,7 +630,7 @@ export async function enableAllKazakhstan(actor: Actor, input: {reason:string} =
     audit(state,actor,'enable_all_regions',{type:'region',id:'kz'},input.reason,before,state.regions);
     return state.regions;
   },{scope:{regionIds:['kz'],pendingJobs:true}});
-  const projects=getConfig().demoMode?{rows:(await readState()).projects}:await getPool().query<{id:string}>("SELECT id FROM projects WHERE dataset='production'");
+  const projects=await getPool().query<{id:string}>(`SELECT id FROM projects WHERE dataset=${getActiveDatasetSql()}`);
   for(const project of projects.rows)await refreshProjectRisk(project.id);
   return result;
 }
@@ -679,10 +653,10 @@ export async function updateSource(actor: Actor, input: SourceUpdate) {
     return source;
   },{scope:{sourceIds:[input.id],pendingJobs:true}});
   if(input.enabled!==undefined||input.config||input.coverage){
-    const projects=getConfig().demoMode?{rows:(await readState()).projects}:await getPool().query<{id:string}>(`SELECT DISTINCT p.id FROM projects p
-      WHERE p.dataset='production' AND EXISTS(
+    const projects=await getPool().query<{id:string}>(`SELECT DISTINCT p.id FROM projects p
+      WHERE p.dataset=${getActiveDatasetSql()} AND EXISTS(
         SELECT 1 FROM materials m JOIN material_links l ON l.material_id=m.id
-        WHERE m.dataset='production' AND m.source_id=$1 AND l.confirmed AND
+        WHERE m.dataset=p.dataset AND m.source_id=$1 AND l.confirmed AND
           (l.subject_type='project' AND l.subject_id=p.id OR l.subject_type='company' AND
             (l.subject_id=p.company_id OR EXISTS(SELECT 1 FROM participations r
               JOIN brand_relations b ON b.legal_entity_id=r.legal_entity_id
@@ -739,7 +713,8 @@ export async function cancelJob(actor: Actor, value: string | {id?:string;jobId?
     audit(state,actor,'cancel_job',{type:'job',id:job.id},input.reason,before,job);
     return job;
   },{scope:{jobIds:[input.id||input.jobId||'']}});
-  if (!getConfig().demoMode) { const queued=await getQueue(result.kind==='analysis'?'analysis':result.payload.operation==='image'?'images':result.kind==='extract'&&result.payload.purpose==='material_semantics'?'readings':'collector').getJob(result.id); if (queued && (await queued.getState())!=='active') await queued.remove(); }
+  const queued=await getQueue(result.kind==='analysis'?'analysis':result.payload.operation==='image'?'images':result.kind==='extract'&&result.payload.purpose==='material_semantics'?'readings':'collector').getJob(result.id);
+  if (queued && (await queued.getState())!=='active') await queued.remove();
   return result;
 }
 export async function reviewSignal(actor: Actor, input: ReviewSignalInput): Promise<Signal> {

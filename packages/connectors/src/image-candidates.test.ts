@@ -41,6 +41,24 @@ test("unsupported picture formats do not hide the available JPEG fallback", () =
   }
 });
 
+test("image navigation links never replace actual src/srcset resources", () => {
+  const html = `<article>
+    <a href="/description:building.JPG"><img src="/thumb.jpg" srcset="/medium.jpg 400w, /large.jpg 800w" width="200" height="100"></a>
+    <a href="/description:second.png"><img src="/second.png" width="400" height="300"></a>
+    <a href="/description:third.webp"><img src="/small.webp" data-original="/original.webp"></a>
+  </article>`;
+  const images = extractHtmlImageCandidates(html, sourceUrl);
+  assert.deepEqual(images.map(image => image.url), [
+    "https://publisher.example.com/large.jpg",
+    "https://publisher.example.com/second.png",
+    "https://publisher.example.com/original.webp",
+  ]);
+  assert.equal(images[0]!.width, 800);
+  assert.match(images[0]!.provenance.locator, /:srcset$/);
+  assert.equal(images[1]!.width, 400);
+  assert.match(images[2]!.provenance.locator, /:original$/);
+});
+
 test("article images preserve attribution, caption and dimensions but ignore page chrome and related cards", () => {
   const html = `<head><meta property="og:image" content="/original.webp"><meta property="og:image:width" content="1280"><meta property="og:image:height" content="720"><meta property="og:image:alt" content="Строительство"></head>
     <body><header><img src="/header.jpg"></header><img src="/unscoped.jpg"><main><article><div class="article-body"><figure><picture><source srcset="/small.webp 400w, /largest.webp 1800w"><img src="/thumb.jpg" alt="ЖК PARK LINE" width="900" height="600" data-author="Фото автора"></picture><figcaption>Фасад, октябрь 2026</figcaption></figure>

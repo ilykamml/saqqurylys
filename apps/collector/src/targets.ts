@@ -1,3 +1,4 @@
+import { getActiveDataset } from '../../../packages/config/src/index.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { DiscoveryInput, FetchedDocument, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
@@ -56,7 +57,7 @@ function names(values: (string | null | undefined)[]): string[] {
 export function projectTarget(project: Project, companies: Company[] = []): SourceTarget {
   const participants = project.participants.filter(participant => participant.confirmed);
   const developers = participants.filter(participant => ['developer', 'authorized_company', 'brand_owner'].includes(participant.role));
-  const related = companies.filter(company => company.dataset === 'production' && !company.synthetic && (company.id === project.companyId || company.legalEntities.some(entity => participants.some(participant => participant.bin === entity.bin)))).slice(0, 20);
+  const related = companies.filter(company => company.dataset === getActiveDataset() && !company.synthetic && (company.id === project.companyId || company.legalEntities.some(entity => participants.some(participant => participant.bin === entity.bin)))).slice(0, 20);
   const developerCompanies = related.filter(company => company.id === project.companyId || company.legalEntities.some(entity => developers.some(participant => participant.bin === entity.bin)));
   const sourceUrls = [...new Set(project.sourceUrls.flatMap(value => {
     if (!publicUrl.safeParse(value).success) return [];
@@ -144,11 +145,11 @@ export function activeCities(regions: Region[]): Region[] {
 
 export function scheduledTargets(source: Source, state: TargetDescriptors, now?: Date): CollectionTarget[] {
   const cities = activeCities(state.regions).filter(city => source.coverage.some(coverage => coverage.regionId === city.id && coverage.supported));
-  const projects = state.projects.filter(project => project.dataset === 'production' && !project.synthetic && !project.redirectedTo && cities.some(city => city.id === project.cityId));
+  const projects = state.projects.filter(project => project.dataset === getActiveDataset() && !project.synthetic && !project.redirectedTo && cities.some(city => city.id === project.cityId));
   const scope = collectionScope(source);
   const candidates: CollectionTarget[] = scope === 'project' ? projects.map(project => ({
     target: projectTarget(project, state.companies), subject: { type: 'project', id: project.id }, regionId: project.cityId,
-  })) : scope === 'company' ? state.companies.filter(company => company.dataset === 'production' && !company.synthetic).flatMap(company => {
+  })) : scope === 'company' ? state.companies.filter(company => company.dataset === getActiveDataset() && !company.synthetic).flatMap(company => {
     const city = cities.find(candidate => projects.some(project => project.cityId === candidate.id && (project.companyId === company.id || company.projectIds.includes(project.id) || project.participants.some(participant => participant.confirmed && company.legalEntities.some(entity => entity.bin === participant.bin)))));
     return city ? [{ target: companyTarget(company, city), subject: { type: 'company' as const, id: company.id }, regionId: city.id }] : [];
   }) : [];
@@ -176,7 +177,7 @@ export function requestedTarget(input: Pick<CollectionRequest, 'projectId' | 'co
   const projectId = input.projectId ?? input.target?.projectId;
   const companyId = input.companyId ?? input.target?.companyId;
   if (projectId) {
-    const project = state.projects.find(candidate => candidate.id === projectId && candidate.dataset === 'production' && !candidate.synthetic && !candidate.redirectedTo);
+    const project = state.projects.find(candidate => candidate.id === projectId && candidate.dataset === getActiveDataset() && !candidate.synthetic && !candidate.redirectedTo);
     if (!project) throw new Error('Реальный проект сбора не найден');
     if (input.regionId && input.regionId !== project.cityId) throw new Error('Регион сбора не соответствует городу проекта');
     const target = projectTarget(project, state.companies);
@@ -184,10 +185,10 @@ export function requestedTarget(input: Pick<CollectionRequest, 'projectId' | 'co
     return { target, subject: { type: 'project', id: project.id }, regionId: project.cityId };
   }
   if (!companyId) return undefined;
-  const company = state.companies.find(candidate => candidate.id === companyId && candidate.dataset === 'production' && !candidate.synthetic);
+  const company = state.companies.find(candidate => candidate.id === companyId && candidate.dataset === getActiveDataset() && !candidate.synthetic);
   if (!company) throw new Error('Реальная компания сбора не найдена');
   const participantProjectIds = new Set(state.projects.filter(project => project.participants.some(participant => participant.confirmed && company.legalEntities.some(entity => entity.bin === participant.bin))).map(project => project.id));
-  const linkedProjects = [...state.projects, ...company.projects].filter(project => project.dataset === 'production' && !project.synthetic && (project.companyId === company.id || company.projectIds.includes(project.id) || participantProjectIds.has(project.id)));
+  const linkedProjects = [...state.projects, ...company.projects].filter(project => project.dataset === getActiveDataset() && !project.synthetic && (project.companyId === company.id || company.projectIds.includes(project.id) || participantProjectIds.has(project.id)));
   const cities = activeCities(state.regions);
   const city = cities.find(candidate => (!input.regionId || candidate.id === input.regionId) && linkedProjects.some(project => project.cityId === candidate.id));
   if (!city) throw new Error('У компании нет проекта в указанном активном городе');

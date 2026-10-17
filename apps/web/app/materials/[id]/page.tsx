@@ -13,6 +13,7 @@ import { externalUrl, loadMaterials, materialContextViews, materialReport, publi
 import { isDocumentMedia, isStructuredMaterial, mapStructuredMaterialFields } from "../../../lib/structured-material";
 import { redactSensitiveText } from "../../../../../packages/analysis-contracts/src/validation";
 import { requireStaff } from "../../../lib/auth";
+import { DEMO_BANNERS } from "../../../../../packages/domain/src/demo-assets";
 
 function materialReadingMetadata(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -93,6 +94,13 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const original = externalUrl(attribution?.sourceUrl ?? material.url);
   const publicText = material.rights === "public";
   const isNativeAdvertisement = material.kind === "advertisement" && ["google-ads", "meta-ads"].includes(material.sourceId);
+  // Demo creatives come only from the authored asset allowlist, never a material-supplied URL.
+  const demoBanner = material.synthetic && material.dataset === "demo" && material.kind === "advertisement" && publicText
+    && version?.extractionVersion === "demo-authored-1" && version.id === `${material.id}-v1`
+    && version.sourceVersionId === `${material.id}-source-v1`
+    ? DEMO_BANNERS.find(banner => material.id === `demo-material-${banner.materialIndex}`
+      && material.links.some(link => link.confirmed && link.subject.type === "project" && link.subject.id === banner.projectId))
+    : undefined;
   const saleListing = saleListingMetadata(version?.metadata?.saleListing);
   const isListing = Boolean(saleListing) || legacySaleListing(original);
   const isDocument = Boolean(version && isDocumentMedia(version));
@@ -167,6 +175,13 @@ export default async function MaterialPage({ params, searchParams }: { params: P
       {citedVersions.map(item => <p key={item.version.id}><Link href={`${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: item.version.id, report: contextReport.id, ...(from ? { from } : {}) })}#fragment-${encodeURIComponent(item.fragmentId)}`}>{t.version} {item.version.version} — {lang === "kz" ? "есепте пайдаланылған фрагмент" : "фрагмент, использованный в отчёте"} →</Link></p>)}
     </aside>}
     {documentPreview && version && <DocumentPreview key={version.id} preview={documentPreview} title={version.title || material.title} lang={lang} />}
+    {demoBanner && <section aria-label={lang === "kz" ? "Оқу жарнамасының макеті" : "Макет учебной рекламы"}>
+      <h2>{lang === "kz" ? "Оқу жарнамасының макеті" : "Макет учебной рекламы"}</h2>
+      <figure><img src={`/demo-assets/${demoBanner.file}`} alt={demoBanner.text.replaceAll("\n", " ")} width={demoBanner.width} height={demoBanner.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} />
+        <figcaption>{lang === "kz" ? "Ойдан шығарылған жарнама. Суреттегі мәтін:" : "Вымышленная реклама. Текст изображения:"}<p className="preserve-lines">{demoBanner.text}</p></figcaption>
+      </figure>
+      <p className="muted">{lang === "kz" ? "Төлем шарттары суреттен алынбаған: олар оқу хабарландыруының ілеспе мәтінінде бөлек көрсетілген. Бұл жаңа ЖИ талдауы емес." : "Условия оплаты не извлечены из изображения: они отдельно указаны в сопроводительном тексте учебного объявления. Это не новый ИИ-анализ."}</p>
+    </section>}
     {advertisementImages.length > 0 && <section aria-label={lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}><h2>{lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}</h2>{advertisementImages.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${lang === "kz" ? "Жарнамалық креатив" : "Рекламный креатив"}: ${material.sourceName}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /><figcaption>{material.sourceName}</figcaption></figure>)}</section>}
     {reading && <section><p className="eyebrow">{lang === "kz" ? "Қысқаша сипаттама" : "Краткое описание"}</p>
       {reading.summary && <p style={{ whiteSpace: "pre-wrap" }}>{reading.summary}</p>}

@@ -62,7 +62,7 @@ const settings: Record<string, Record<string, unknown>> = {
   'egov-liquidations': { credentialsEnv: dataEgovCredentials },
   'egov-khc-history': { credentialsEnv: dataEgovCredentials },
   'egov-license-history': { credentialsEnv: dataEgovCredentials },
-  'neighborhood-data': { credentialsEnv: dataEgovCredentials, collectionScope: 'project', targetRequirements: 'project' },
+  'neighborhood-data': { credentialsEnv: dataEgovCredentials, collectionScope: 'project', targetRequirements: 'project', automatedCollection: false },
   kgd: { credentialsEnv: { apiKey: 'KGD_PORTAL_TOKEN', bearerToken: 'KGD_PERSONAL_ACCOUNT_TOKEN' } },
   egkn: { regionCode: '05_085' },
   hearings: { oblast: '54518', begin: '01/01/2000' },
@@ -87,7 +87,7 @@ export function createSources(): Source[] {
     rights: id === 'krisha-projects'
       ? 'Открытый доступ без ключа не означает лицензию на сайт или фотографии. Оригиналы и изображения сохраняются отдельно; публикуются только ограниченные фактические сведения с указанием Krisha.kz. Рекламные заявления и отметка площадки о документах не являются самостоятельной юридической проверкой.'
       : 'Исходные материалы хранятся отдельно от разрешённых к публикации фактов и цитат.',
-    enabled: id !== 'ashyq-mio', discoveryEnabled: !internal.has(id) && id !== 'ashyq-mio', lastAttemptAt: null, lastSuccessAt: null, lastError: null,
+    enabled: id !== 'ashyq-mio' && id !== 'neighborhood-data', discoveryEnabled: !internal.has(id) && id !== 'ashyq-mio' && id !== 'neighborhood-data', lastAttemptAt: null, lastSuccessAt: null, lastError: null,
     schedule: { intervalHours: 24, analysisHour: 1, timezone: 'Asia/Almaty', concurrency: 1, minDelayMs: 1000, maxRequestsPerRun: 20 },
     config: { automatedCollection: !internal.has(id), aiUse: true, publicDisplay: false, publicFacts: true, searchable: !internal.has(id),
       collectionScope: companies.has(id) ? 'company' : 'project', targetRequirements: companies.has(id) ? 'bin' : 'project', maxTargetsPerRun: 5, ...structuredClone(settings[id] ?? {}) },

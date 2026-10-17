@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import pg from 'pg';
 import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
@@ -13,6 +15,8 @@ import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord } from
 import type { PageReviewInput, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
 import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../analysis/src/page-review-contracts.js';
 
+const execute = promisify(execFile);
+
 /** Offline captures and injected semantic responses; SQL/storage/ingestion/retry consumers are real and isolated. */
 test('material boundary retains unlinked captures, reuses target-free review, retries stored bytes and binds late OCR immutably', { skip: process.env.SAQ_COLLECTOR_INTEGRATION !== '1', timeout: 120_000 }, async t => {
   const environment = { ...process.env };
@@ -20,20 +24,34 @@ test('material boundary retains unlinked captures, reuses target-free review, re
   const directory = await mkdtemp(join(tmpdir(), 'saq-material-'));
   const admin = new pg.Client({ connectionString: requireDatabaseUrl() });
   let closeDatabase: (() => Promise<void>) | undefined;
+  let closeQueues: (() => Promise<void>) | undefined;
+  const redisName = `saq-material-${randomUUID().replaceAll('-', '')}`;
+  let redisCreated = false;
   let created = false;
   try {
     await admin.connect(); await admin.query(`CREATE DATABASE ${name}`); created = true;
     const url = new URL(requireDatabaseUrl()); url.pathname = `/${name}`;
     Object.assign(process.env, { DATABASE_URL: url.href, DEMO_MODE: 'false', STORAGE_DIR: directory });
+    // Never inherit the workstation queue. An explicit test-only URL must name an owned Redis.
+    if (environment.SAQ_MATERIAL_TEST_REDIS_URL) process.env.REDIS_URL = environment.SAQ_MATERIAL_TEST_REDIS_URL;
+    else {
+      await execute('docker', ['run', '--detach', '--rm', '--name', redisName, '--publish', '127.0.0.1::6379', 'redis:7.4-alpine', 'redis-server', '--save', '', '--appendonly', 'no']);
+      redisCreated = true;
+      const port = (await execute('docker', ['inspect', '--format', '{{(index (index .NetworkSettings.Ports "6379/tcp") 0).HostPort}}', redisName])).stdout.trim();
+      assert.match(port, /^\d+$/);
+      process.env.REDIS_URL = `redis://127.0.0.1:${port}/0`;
+    }
     // Intentionally exercise module-loading boundaries: storage/database consumers load only after isolated configuration.
     const { migrate } = await import('../../../packages/db/src/migrate.js');
-    const { closeDatabase: close } = await import('../../../packages/db/src/client.js'); closeDatabase = close;
+    const { getPool, closeDatabase: close } = await import('../../../packages/db/src/client.js'); closeDatabase = close;
     const { mutateState, readState } = await import('../../../packages/db/src/state.js');
     const { ingestSourceRecord, saveMaterialExtraction, readArchivedMaterialReview } = await import('../../../packages/db/src/ingest.js');
     const { storage } = await import('../../../packages/db/src/storage.js');
     const { getMaterial } = await import('../../../packages/db/src/service.js');
     const { processCollectedMaterial } = await import('./context.js');
     const { runCollectionJob } = await import('./worker.js');
+    const { createJobInState, closeQueues: closeQueueConnections } = await import('../../../packages/db/src/queue.js');
+    closeQueues = closeQueueConnections;
     await migrate();
     const demo = createDemoData();
     const project = { ...structuredClone(demo.projects[0]!), id: 'material-first', name: 'Лунный Берег', formerNames: [], city: 'Оскемен', cityId: 'oskemen', regionId: 'oskemen', address: 'ул. Абая, 10', materialIds: [] as string[], participants: [], companyId: null, dataset: 'production' as const, synthetic: false };
@@ -113,6 +131,47 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     assert.equal(retried.jobs.find(job => job.id === retry.id)!.status, 'queued', 'The consumer cannot fake successful parsing while unavailable');
     await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = true; }, { scope: { sourceIds: [source.id] } });
 
+    await t.test('research semantic continuation preserves company-only acquisition scope', async () => {
+      const company = {
+        id: 'material-company', name: 'ТОО «Корпоративный Сынақ»', formerNames: [], description: 'Isolated company scope fixture',
+        legalEntities: [], relations: [], projectIds: [], projects: [], timeline: [], materialIds: [], metrics: [],
+        report: { status: 'missing' as const, lastError: null, report: null, history: [] },
+        dataset: 'production' as const, synthetic: false,
+      };
+      await mutateState(state => { state.companies.push(company); }, { forceDatabase: true });
+      const companyTarget = { companyId: company.id, city: project.city, developerNames: [company.name] };
+      const companyDocument = document('<main><p>Независимая публикация без подтвержденной связи с компанией.</p><img src="/candidate.jpg"></main>', 'company-candidate');
+      const companyNormalized = normalize(companyDocument, 'Независимая публикация без подтвержденной связи с компанией.');
+      const companyCapture = await processCollectedMaterial({
+        source, context: { extractMaterial: async input => unavailablePageReview(input, 'Offline company reading') },
+        normalized: companyNormalized, document: companyDocument, target: companyTarget,
+        persist: value => ingestSourceRecord({ normalized: value, document: companyDocument, target: companyTarget }),
+      });
+      const captured = await readState({ materialIds: [companyCapture.saved.materialId] });
+      const continuation = captured.jobs.find(job => job.kind === 'extract' && job.payload.purpose === 'material_semantics')!;
+      const originalVersion = structuredClone(captured.materials.find(item => item.id === companyCapture.saved.materialId)!.versions[0]!);
+      const rootId = await mutateState(state => {
+        const root = createJobInState(state, { kind: 'discovery', key: 'company-scope-root', subject: { type: 'project', id: project.id },
+          regionId: project.cityId, payload: { operation: 'research-request', projectId: project.id } });
+        state.jobs.find(job => job.id === continuation.id)!.payload.researchRequestId = root.id;
+        return root.id;
+      }, { scope: { jobIds: [continuation.id], projectIds: [project.id] } });
+      await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = false; }, { scope: { sourceIds: [source.id] } });
+      try {
+        await runCollectionJob(continuation.id);
+        const after = await readState({ materialIds: [companyCapture.saved.materialId] });
+        const material = after.materials.find(item => item.id === companyCapture.saved.materialId)!;
+        assert.deepEqual(material.versions.find(version => version.id === originalVersion.id), originalVersion, 'Acquisition remains immutable');
+        const current = material.versions.find(version => version.id === material.currentVersionId)!;
+        assert.deepEqual(current.metadata?.target, companyTarget, `Request ${rootId} cannot replace a company target with its project`);
+        assert.equal(material.links.some(link => link.confirmed && link.subject.type === 'project'), false);
+        const imageJobs = await getPool().query("SELECT id FROM jobs WHERE payload->'payload'->>'operation'='image' AND payload->'payload'->>'sourceVersionId'=$1", [companyCapture.saved.sourceVersionId]);
+        assert.equal(imageJobs.rowCount, 0, 'Company-only candidate images cannot acquire the root project through continuation');
+      } finally {
+        await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = true; }, { scope: { sourceIds: [source.id] } });
+      }
+    });
+
     const pdf = document('%PDF-offline-scanned-original', 'scan.pdf', 'application/pdf');
     const scan = normalize(pdf, ''); scan.kind = 'document'; scan.pages = []; scan.extractionStatus = 'needs_ocr';
     const initial = await processCollectedMaterial({ source, context: { extractMaterial: async input => unavailablePageReview(input, 'OCR pending') }, normalized: scan, document: pdf, target,
@@ -174,9 +233,8 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const apiMaterial = await processCollectedMaterial({ source: publicSource, context: readableContext, normalized: apiNormalized, document: apiDocument,
       persist: value => ingestSourceRecord({ normalized: value, document: apiDocument }) });
     const apiPublic = await getMaterial(apiMaterial.saved.materialId, { includeReading: true });
-    const apiReading = apiPublic!.versions.find(version => version.id === apiPublic!.currentVersionId)!.metadata!.materialReading as { status: string; groups: unknown[] };
-    assert.equal(apiReading.status, 'reviewed');
-    assert.deepEqual(apiReading.groups, [], 'Even model-assigned groups cannot publish structured API field blocks');
+    assert.equal(apiPublic!.versions.find(version => version.id === apiPublic!.currentVersionId)!.metadata?.materialReading, undefined,
+      'Structured API records are not submitted for a duplicate semantic reading');
     assert.doesNotMatch(JSON.stringify(apiPublic), /DO_NOT_RENDER_API_ROW|internalRegistryField|pageReview|captureHash|instructionFingerprint|private\//u);
 
     const quotationSource = structuredClone(publicSource);
@@ -211,7 +269,9 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     assert.equal(restricted!.versions.some(version => version.metadata?.materialReading !== undefined), false, 'Restricted material does not gain a summary by opting into reading');
     assert.doesNotMatch(JSON.stringify(restricted), /pageReview|captureHash|instructionFingerprint|private\//u);
   } finally {
+    await closeQueues?.();
     await closeDatabase?.();
+    if (redisCreated) await execute('docker', ['stop', redisName]);
     if (created) await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
     await admin.end(); process.env = environment; await rm(directory, { recursive: true, force: true });
   }

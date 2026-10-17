@@ -1,0 +1,26 @@
+[Unit]
+Description=SAQ live-demo normal analysis worker
+After=network-online.target saq-demo-analysis-eve.service
+Wants=network-online.target
+Requires=saq-demo-analysis-eve.service
+
+[Service]
+Type=simple
+User=saq-demo
+Group=saq-demo
+WorkingDirectory=/opt/saq-demo/current
+EnvironmentFile=/etc/saq-demo.env
+Environment=PATH=/opt/node-v24.21.0-linux-x64/bin:/usr/sbin:/usr/bin:/bin
+Environment=DEMO_MODE=true
+ExecStartPre=/usr/bin/env DEMO_MODE=true SAQ_WAIT_FOR=database,redis,analysis /opt/node-v24.21.0-linux-x64/bin/node --import tsx scripts/wait-for-services.ts
+ExecStart=/usr/bin/env DEMO_MODE=true /opt/node-v24.21.0-linux-x64/bin/npm run analysis -- worker
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=150
+TimeoutStopSec=60
+KillMode=control-group
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

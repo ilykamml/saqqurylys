@@ -1,0 +1,27 @@
+[Unit]
+Description=SAQ live-demo explicit-request collector
+After=network-online.target saq-demo-analysis-eve.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=saq-demo
+Group=saq-demo
+WorkingDirectory=/opt/saq-demo/current
+EnvironmentFile=/etc/saq-demo.env
+Environment=PATH=/opt/node-v24.21.0-linux-x64/bin:/usr/sbin:/usr/bin:/bin
+Environment=DEMO_MODE=true
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/saq-demo/current/.eve/browsers
+ExecStartPre=/usr/bin/env DEMO_MODE=true SAQ_WAIT_FOR=database,redis /opt/node-v24.21.0-linux-x64/bin/node --import tsx scripts/wait-for-services.ts
+# Explicit analyst requests and their continuations remain enabled; only proactive scheduling is disabled.
+ExecStart=/usr/bin/env DEMO_MODE=true COLLECTOR_SCHEDULER_ENABLED=false /opt/node-v24.21.0-linux-x64/bin/npm run collector
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=150
+TimeoutStopSec=60
+KillMode=control-group
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

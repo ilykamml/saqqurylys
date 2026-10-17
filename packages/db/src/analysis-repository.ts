@@ -61,7 +61,7 @@ export function mayAnalyzeMaterialVersion(state: StoreState, material: Material,
     && (!version.metadata?.analysisInput || source.config.aiUse === true);
 }
 
-async function contextFromState(state: StoreState,subject:Subject,requested?:string[],registrySelection?:HomeportalRegistryCheck[]):Promise<AnalysisContext> {
+export async function contextFromState(state: StoreState,subject:Subject,requested?:string[],registrySelection?:HomeportalRegistryCheck[]):Promise<AnalysisContext> {
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
   const company=subject.type==='company'?state.companies.find(c=>c.id===subject.id):null;
   const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
@@ -106,7 +106,10 @@ async function contextFromState(state: StoreState,subject:Subject,requested?:str
     const linkedCompanyIds=state.companies.filter(company=>state.projects.some(project=>linkedProjects.includes(project.id)&&(project.companyId===company.id||companyParticipates(project,company)))).map(company=>company.id);
     const subjects:Subject[]=[{type:'material',id:m.id},...links.map(link=>link.subject),...linkedCompanyIds.map(id=>({type:'company' as const,id})),...(project&&links.some(link=>companyLinkSupportsProject(state,project,link))?[{type:'project' as const,id:project.id}]:[])];
     const partIds=[...new Set(links.flatMap(l=>l.partIds))];
-    return {id:v.sourceVersionId,materialId:m.id,contentHash:createHash('sha256').update(`${v.significantHash}:${v.extractionVersion}:${v.id}`).digest('hex'),fetchedAt:v.fetchedAt,issuedAt:v.sourceCreatedAt.value,eventAt:typeof v.metadata?.eventAt==='string'?v.metadata.eventAt:typeof record?.metadata.eventAt==='string'?record.metadata.eventAt:null,publishedAt:v.publishedAt.value,mediaType:record?.contentType??v.contentType,sourceUrl:record?.url??m.url,extractionStatus:v.extractionStatus==='ready'?'ready':v.extractionStatus==='partial'?'partial':v.extractionStatus==='needs_ocr'?'needs_ocr':'unavailable',identityStatus:subject.type==='material'||links.length&&involved.every(p=>p.identityStatus==='confirmed')?'verified':'uncertain',subjects,scope:{projectId:linkedProjects.length===1?linkedProjects[0]!:null,partIds,companyBins:[...new Set(links.map(l=>l.legalEntityId).filter((id):id is string=>!!id).flatMap(id=>state.companies.flatMap(c=>c.legalEntities).filter(e=>e.id===id).map(e=>e.bin)))]},kind:m.kind};
+    // A manual import's internal identity is not an original publication URL.
+    const sourceUrl = m.url === null && record?.metadata.manual === true && record.sourceId === m.sourceId
+      && record.url === `import:${m.id}` ? null : record?.url ?? m.url;
+    return {id:v.sourceVersionId,materialId:m.id,contentHash:createHash('sha256').update(`${v.significantHash}:${v.extractionVersion}:${v.id}`).digest('hex'),fetchedAt:v.fetchedAt,issuedAt:v.sourceCreatedAt.value,eventAt:typeof v.metadata?.eventAt==='string'?v.metadata.eventAt:typeof record?.metadata.eventAt==='string'?record.metadata.eventAt:null,publishedAt:v.publishedAt.value,mediaType:record?.contentType??v.contentType,sourceUrl,extractionStatus:v.extractionStatus==='ready'?'ready':v.extractionStatus==='partial'?'partial':v.extractionStatus==='needs_ocr'?'needs_ocr':'unavailable',identityStatus:subject.type==='material'||links.length&&involved.every(p=>p.identityStatus==='confirmed')?'verified':'uncertain',subjects,scope:{projectId:linkedProjects.length===1?linkedProjects[0]!:null,partIds,companyBins:[...new Set(links.map(l=>l.legalEntityId).filter((id):id is string=>!!id).flatMap(id=>state.companies.flatMap(c=>c.legalEntities).filter(e=>e.id===id).map(e=>e.bin)))]},kind:m.kind};
   });
   const readingContexts=(await Promise.all(selected.map(async ({m,v})=>{
     const reading=await loadSourceReading(m.id,v,sourceVersions.find(source=>source.id===v.sourceVersionId)?.sourceUrl??null);
@@ -535,8 +538,7 @@ export const analysisRepository:AnalysisRepository={
     },{scope:{subjects:[input.subject],expandSubjects:true,analysisDependents:true,legalFor:input.subject,jobIds:[input.jobId],runKey:input.idempotencyKey}});
   },
   async saveAnalysisStage(runId,stage,payload){
-    if(!getConfig().demoMode)return saveProductionAnalysisStage(runId,stage,payload);
-    await mutateState(state=>{const run=state.runs.find(r=>r.id===runId);if(!run)throw new Error('Запуск анализа не найден');if(run.status==='published')return;if(stage.startsWith('__'))throw new Error('Зарезервированное имя этапа');run.stages[stage]=payload;run.leaseUntil=new Date(Date.now()+30*60_000).toISOString();const job=state.jobs.find(j=>j.id===run.jobId);if(job){if(job.cancelRequested)throw new Error('Задание остановлено оператором');job.stage=stage;const progress:Record<string,number>={prepared:25,invocation:40,narrative:75,validated:90};job.progress=progress[stage]||job.progress;}});
+    return saveProductionAnalysisStage(runId,stage,payload);
   },
   async publishAnalysisAtomically(input){
     if(input.subject.type==='project')throw new Error('Project model analysis has been retired; use refreshProjectRisk');
@@ -578,8 +580,7 @@ export const analysisRepository:AnalysisRepository={
     });
   },
   async failAnalysisJob(runId,status,error){
-    if(!getConfig().demoMode)return failProductionAnalysisJob(runId,status,error);
-    await mutateState(state=>{const run=state.runs.find(r=>r.id===runId);if(!run)throw new Error('Запуск анализа не найден');if(run.status==='published')return;run.status=status;run.error=error;run.finishedAt=new Date().toISOString();run.leaseUntil=null;const entity=run.subject.type==='project'?state.projects.find(p=>p.id===run.subject.id):run.subject.type==='company'?state.companies.find(c=>c.id===run.subject.id):state.materials.find(m=>m.id===run.subject.id);if(entity){entity.report.status=status==='needs_configuration'?'needs_configuration':'failed';entity.report.lastError=error.message;if('updateStatus'in entity)entity.updateStatus=entity.report.status;}const job=state.jobs.find(j=>j.id===run.jobId);if(job){job.error=`${error.code}: ${error.message}`;job.status=error.code==='dependency_missing'?'waiting':status==='needs_configuration'?'needs_configuration':'failed';}});
+    return failProductionAnalysisJob(runId,status,error);
   },
   async enqueueDependentAnalysis(subject,_inputVersionIds,rulesVersion){
     await mutateState(state=>enqueueDependentsInState(state,subject,rulesVersion),{scope:{subjects:[subject],expandSubjects:true,analysisDependents:true,legalFor:subject}});
@@ -603,12 +604,8 @@ export const legalCorpusRepository={
   },
   async searchLegalChunks(input:{query:string;applicableAt:string;topics?:string[];limit?:number;embedding?:number[]}):Promise<LegalChunk[]>{
     const limit=Math.max(1,Math.min(50,input.limit||8));
-    if(!getConfig().demoMode){
       const vector=input.embedding?.length?JSON.stringify(input.embedding):null;
       const result=await getPool().query<{payload:LegalChunk}>(`SELECT c.payload FROM legal_chunks c JOIN law_versions l ON l.id=c.law_version_id WHERE (l.valid_from IS NULL OR l.valid_from<=$2::date) AND (l.valid_to IS NULL OR l.valid_to>=$2::date) AND ($3::text[] IS NULL OR c.topics&&$3::text[]) AND (to_tsvector('simple',c.text_content) @@ plainto_tsquery('simple',$1) OR ($4::vector IS NOT NULL AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=vector_dims($4::vector))) ORDER BY ts_rank_cd(to_tsvector('simple',c.text_content),plainto_tsquery('simple',$1)) DESC, CASE WHEN $4::vector IS NOT NULL AND c.embedding IS NOT NULL AND vector_dims(c.embedding)=vector_dims($4::vector) THEN c.embedding <=> $4::vector ELSE 2 END ASC LIMIT $5`,[input.query,input.applicableAt,input.topics?.length?input.topics:null,vector,limit]);
       return result.rows.map(row=>row.payload);
-    }
-    const tokens=input.query.toLocaleLowerCase('ru').split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-    return (await readState()).lawChunks.filter(c=>(!c.validFrom||c.validFrom<=input.applicableAt)&&(!c.validTo||c.validTo>=input.applicableAt)&&(!input.topics?.length||c.topics.some(t=>input.topics!.includes(t)))).map(chunk=>({chunk,rank:tokens.reduce((score,token)=>score+(chunk.text.toLocaleLowerCase('ru').includes(token)?1:0),0)})).filter(item=>item.rank>0).sort((a,b)=>b.rank-a.rank).slice(0,limit).map(item=>item.chunk);
   },
 };

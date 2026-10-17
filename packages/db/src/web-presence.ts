@@ -1,3 +1,4 @@
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import { getPool } from './client.js';
 import { legalNameKey } from '../../connectors/src/legal-identity.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
@@ -31,7 +32,7 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
     JOIN source_versions sv ON sv.id=v.source_version_id AND sv.source_id=m.source_id
     JOIN sources s ON s.id=m.source_id
     LEFT JOIN projects p ON p.id=$1 LEFT JOIN regions city ON city.id=p.city_id LEFT JOIN regions region ON region.id=p.region_id
-    WHERE m.dataset='production' AND l.confirmed AND sv.status='available' AND s.enabled
+    WHERE m.dataset=${getActiveDatasetSql()} AND l.confirmed AND sv.status='available' AND s.enabled
       AND (l.valid_from IS NULL OR l.valid_from<=CURRENT_DATE) AND (l.valid_to IS NULL OR l.valid_to>=CURRENT_DATE)
       AND v.extraction_status IN ('ready','partial')
       AND ((l.subject_type='project' AND l.subject_id=$1) OR (l.subject_type='company' AND l.subject_id=ANY($2::text[])))

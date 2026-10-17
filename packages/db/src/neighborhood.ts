@@ -1,4 +1,4 @@
-import { getConfig } from '../../config/src/index.js';
+import { getActiveDatasetSql } from '../../config/src/index.js';
 import { cityAliases } from '../../connectors/src/entity-match.js';
 import {
   NEIGHBORHOOD_CATEGORIES,
@@ -17,10 +17,9 @@ interface CaptureRow { metadata: Record<string, unknown> | null; observed_at: Da
 
 /** Public saved data only: no provider request, geocoder, AI invocation or work creation on a read. */
 export async function readProjectNeighborhood(projectId: string): Promise<ProjectNeighborhood | null> {
-  if (getConfig().demoMode) return null;
   const project = (await getPool().query<{ point: unknown; city: string }>(
     `SELECT p.payload->'point' AS point,p.payload->>'city' AS city FROM projects p
-     WHERE p.id=$1 AND p.dataset='production' AND p.identity_status='confirmed' AND p.redirected_to IS NULL
+     WHERE p.id=$1 AND p.dataset=${getActiveDatasetSql()} AND p.identity_status='confirmed' AND p.redirected_to IS NULL
        AND COALESCE(p.payload->>'synthetic','false')<>'true'
        AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
        AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)`, [projectId])).rows[0];
@@ -29,7 +28,7 @@ export async function readProjectNeighborhood(projectId: string): Promise<Projec
     `SELECT COALESCE(mv.payload->'metadata',sv.payload->'metadata') AS metadata,
        COALESCE(sr.last_successful_check_at,sv.fetched_at) AS observed_at
      FROM material_links link
-     JOIN materials m ON m.id=link.material_id AND m.dataset='production' AND m.rights='public'
+     JOIN materials m ON m.id=link.material_id AND m.dataset=${getActiveDatasetSql()} AND m.rights='public'
      JOIN material_versions mv ON mv.id=m.current_version_id AND mv.material_id=m.id
      JOIN source_versions sv ON sv.id=mv.source_version_id
      JOIN source_records sr ON sr.id=sv.source_record_id AND sr.material_id=m.id AND sr.project_id=$1

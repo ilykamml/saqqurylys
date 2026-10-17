@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import Redis from 'ioredis';
-import { getConfig, requireDatabaseUrl, requireRedisUrl } from '../packages/config/src/index.js';
+import { requireDatabaseUrl, requireRedisUrl } from '../packages/config/src/index.js';
 
 const dependencies = [...new Set((process.env.SAQ_WAIT_FOR || '').split(',').map(value => value.trim()).filter(Boolean))];
 const supported = new Set(['database', 'redis', 'analysis']);
@@ -9,8 +9,7 @@ if (dependencies.some(value => !supported.has(value))) throw new Error('SAQ_WAIT
 const once = process.argv.includes('--check');
 const timeout = Number(process.env.SAQ_STARTUP_TIMEOUT_MS || 120_000);
 if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 900_000) throw new Error('Invalid SAQ_STARTUP_TIMEOUT_MS');
-const runtime = getConfig();
-const databaseUrl = dependencies.includes('database') && !runtime.demoMode ? requireDatabaseUrl() : undefined;
+const databaseUrl = dependencies.includes('database') ? requireDatabaseUrl() : undefined;
 const redisUrl = dependencies.includes('redis') ? requireRedisUrl() : undefined;
 
 async function check(service: string): Promise<boolean> {

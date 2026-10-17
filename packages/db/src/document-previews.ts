@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { getConfig } from '../../config/src/index.js';
+import { getActiveDataset, getActiveDatasetSql } from '../../config/src/index.js';
 import type { DurableJob } from '../../domain/src/index.js';
 import { getPool } from './client.js';
 import { createJobInState } from './queue.js';
@@ -69,7 +69,7 @@ export async function readPublicDocumentPreviewOriginal(materialId: string,mater
   const original = await getPublicMaterialFileMetadata(materialId,materialVersionId);
   if (original?.contentType.split(';')[0]?.trim().toLowerCase() === 'application/pdf') return { ...original,maxPreviewPages: null };
   const material = await readMaterial(materialId);
-  if (!material || material.dataset !== 'production' || material.synthetic) return null;
+  if (!material || material.dataset !== getActiveDataset() || material.synthetic) return null;
   const version = material.versions.find(item => item.id === (materialVersionId ?? material.currentVersionId));
   if (!version || version.contentType.split(';')[0]?.trim().toLowerCase() !== 'application/pdf') return null;
   const source = (await readReferenceRows('sources')).find(item => item.id === material.sourceId);
@@ -83,7 +83,6 @@ export async function readPublicDocumentPreviewOriginal(materialId: string,mater
 
 /** Source ingestion only. HTTP reads never call this function or create jobs. */
 export async function enqueuePublicDocumentPreview(materialId: string,sourceVersionId: string): Promise<boolean> {
-  if (getConfig().demoMode) return false;
   const original = await readPublicDocumentPreviewOriginal(materialId);
   if (!original || original.sourceVersionId !== sourceVersionId) return false;
   return (await persistDocumentPreview(original)).created;
@@ -91,7 +90,6 @@ export async function enqueuePublicDocumentPreview(materialId: string,sourceVers
 
 /** Bounded operator preparation of an existing selected version: no source fetch or analysis. */
 export async function enqueueSelectedPublicDocumentPreview(materialId: string,materialVersionId: string): Promise<{ jobId: string; created: boolean }> {
-  if (getConfig().demoMode) throw new Error('Подготовка документов запрещена в DEMO_MODE');
   const original = await readPublicDocumentPreviewOriginal(materialId,materialVersionId);
   if (!original) throw new Error('Публичный PDF выбранной версии недоступен');
   return persistDocumentPreview(original);
@@ -101,12 +99,12 @@ async function persistDocumentPreview(original: DocumentPreviewOriginal): Promis
   const { materialId,sourceVersionId } = original;
   const reference: DocumentPreviewReference = { operation: 'image',purpose: 'document_preview',materialId,
     materialVersionId: original.materialVersionId,originalSha256: original.sha256,recipe: DOCUMENT_PREVIEW_RECIPE };
-  const job = createJobInState(emptyState('production'),{ kind: 'fetch',key: previewKey(reference),subject: { type: 'material',id: materialId },
+  const job = createJobInState(emptyState(getActiveDataset()),{ kind: 'fetch',key: previewKey(reference),subject: { type: 'material',id: materialId },
     sourceId: original.sourceId,inputVersionIds: [sourceVersionId],payload: reference });
   job.result = { ...reference,status: 'pending',pageCount: null,pages: [] } satisfies DocumentPreviewManifest;
   const inserted = await getPool().query(`INSERT INTO jobs(id,dataset,kind,status,idempotency_key,subject_type,subject_id,source_id,region_id,input_version_ids,
     attempts,max_attempts,progress,stage,error,created_at,started_at,finished_at,next_run_at,cancel_requested,dependencies,cost_usd,payload)
-    VALUES($1,'production',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT(idempotency_key) DO NOTHING`,
+    VALUES($1,${getActiveDatasetSql()},$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT(idempotency_key) DO NOTHING`,
   [job.id,job.kind,job.status,job.idempotencyKey,job.subject?.type,job.subject?.id,job.sourceId,job.regionId,job.inputVersionIds,
     job.attempts,job.maxAttempts,job.progress,job.stage,job.error,job.createdAt,job.startedAt,job.finishedAt,job.nextRunAt,
     job.cancelRequested,job.dependencies,job.costUsd,JSON.stringify(job)]);
@@ -114,7 +112,6 @@ async function persistDocumentPreview(original: DocumentPreviewOriginal): Promis
 }
 
 async function publicPreview(materialId: string,materialVersionId: string): Promise<{ job: DurableJob; manifest: DocumentPreviewManifest; maxPreviewPages: number | null } | null> {
-  if (getConfig().demoMode) return null;
   const original = await readPublicDocumentPreviewOriginal(materialId,materialVersionId);
   if (!original) return null;
   const reference: DocumentPreviewReference = { operation: 'image',purpose: 'document_preview',materialId,materialVersionId,
