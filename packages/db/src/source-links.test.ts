@@ -3,11 +3,12 @@ import test from 'node:test';
 import { buildMaterialCapture } from '../../connectors/src/material-capture.js';
 import type { MaterialCapture, PageReviewResult, CaptureEvidence } from '../../connectors/src/page-review.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
-import { contentHashes } from '../../connectors/src/hash.js';
+import { canonicalJson, contentHashes, sha256 } from '../../connectors/src/hash.js';
 import { createDemoData } from '../../domain/src/demo.js';
 import { emptyState } from './state.js';
-import { applySourceIdentity, materialEvidence, resolveMaterialIdentities } from './source-links.js';
+import { applySourceIdentity, materialEvidence, nativeAdvertisementImageContext, resolveMaterialIdentities } from './source-links.js';
 import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../../apps/analysis/src/page-review-contracts.js';
+import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult } from '../../../apps/analysis/src/image-review-contracts.js';
 
 async function fixture() {
   const demo = createDemoData();
@@ -281,4 +282,49 @@ test('a generic project alias cannot establish a requested phase without its own
       target: { projectId: f.first.id } });
     assert.equal(result.identity.subject?.id ?? null, phase === 'Очередь II.' ? f.first.id : null);
   }
+});
+
+test('native image rejection is exact-target/capture/image bound and never supplies positive identity', async () => {
+  const f = await fixture();
+  const rawHash = 'a'.repeat(64), imageSha = 'b'.repeat(64), id = 'CR123';
+  const sourceUrl = 'https://adstransparency.google.com/anji/_/rpc/LookupService/GetCreativeById?authuser=0';
+  const imageUrl = 'https://tpc.googlesyndication.com/archive/simgad/123';
+  const locator = `json:creative:${id}:native-creative:1.5[*].3.2:capture-sha256:${rawHash}:[data-saq-image-region]:0:img:0`;
+  Object.assign(f.normalized, { sourceId: 'google-ads', externalId: id, kind: 'advertisement', rawHash,
+    url: `https://adstransparency.google.com/advertiser/AR123/creative/${id}?region=KZ` });
+  f.normalized.imageCandidates = [{ url: imageUrl, placement: 'advertisement', provenance: { sourceUrl, locator, quote: imageUrl } }];
+  f.normalized.metadata = { id, transport: 'google-native-http', aiUsePermitted: true, verifiedFilters: { country: 'KZ' },
+    creativeImageStatus: 'source_candidates', creativeImageIdentities: [imageUrl],
+    googleNative: { nativeFormat: 1, lookupResponseSha256: rawHash, media: [{ url: imageUrl, responseSha256: imageSha }] } };
+  f.capture.parserVersion = 'material-capture-4/google-native-material-1';
+  Object.assign(f.capture.origin, { sourceUrl, rawHash, textOrigin: 'ocr', contentType: 'application/json' });
+  f.capture.images = [{ index: 0, locator, blockIndices: [], candidates: [{ rawUrl: imageUrl, resolvedUrl: imageUrl, origin: 'src' }],
+    alt: null, caption: null, width: 760, height: 520 }];
+  f.capture.metadata = [{ index: 0, key: 'image:responseSha256', locator, rawValue: imageSha }];
+  f.review.status = 'partial'; f.review.entities = [];
+  const target = { projectId: f.first.id, projectName: f.first.name, city: f.first.city };
+  const context = nativeAdvertisementImageContext({ ...f, target, project: f.first });
+  assert.ok(context);
+  const result: ImageReviewResult = { model: IMAGE_REVIEW_MODEL, policyVersion: IMAGE_REVIEW_POLICY_VERSION,
+    reviewedAt: '2026-10-18T00:00:00Z', usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+    verdict: { relevance: 'unrelated', category: 'other', beautyScore: 0, confidence: 1, displayQuality: 'usable', reason: 'Synthetic unit fixture: another project.' } };
+  f.normalized.metadata.materialRelevance = { captureHash: f.capture.captureHash, targetHash: sha256(canonicalJson(target)),
+    decision: { status: 'unrelated', subject: null, method: 'model', evidence: [], reasons: [result.verdict.reason] },
+    image: { index: 0, sha256: imageSha, contextHash: context.contextHash, result } };
+  const resolve = (currentTarget = target) => resolveMaterialIdentities({ ...f, target: currentTarget, projects: [f.first], companies: [] });
+  assert.equal(resolve().identity.status, 'unrelated');
+  assert.equal(resolve({ ...target, city: 'Алматы' }).identity.status, 'ambiguous', 'Another target context cannot inherit rejection');
+  const captureHash = f.capture.captureHash;
+  f.capture.captureHash = 'c'.repeat(64);
+  assert.equal(resolve().identity.status, 'ambiguous', 'A new capture cannot inherit rejection');
+  f.capture.captureHash = captureHash;
+  f.capture.metadata[0]!.rawValue = 'd'.repeat(64);
+  assert.equal(resolve().identity.status, 'ambiguous', 'A different observed image SHA cannot inherit rejection');
+  f.capture.metadata[0]!.rawValue = imageSha;
+  result.verdict.relevance = 'uncertain';
+  assert.equal(resolve().identity.status, 'ambiguous');
+  result.verdict.relevance = 'project';
+  assert.equal(resolve().identity.status, 'ambiguous', 'Vision alone does not confirm a project or its events');
+  f.normalized.imageCandidates = [];
+  assert.equal(resolve().identity.status, 'ambiguous', 'A withdrawn candidate has no usable image verdict');
 });

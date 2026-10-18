@@ -6,6 +6,8 @@ import type { NormalizedSourceRecord, Provenance, SourceIdentityMatch, SourceTar
 import type { CaptureEvidence, MaterialCapture, PageReviewResult } from '../../connectors/src/page-review.js';
 import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
 import { matchSourceTarget, projectSearchName } from '../../connectors/src/entity-match.js';
+import { nativeAdvertisementImageCapture } from '../../connectors/src/advertisement-image-publication.js';
+import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, imageReviewVerdictSchema } from '../../../apps/analysis/src/image-review-contracts.js';
 import { isProjectMediaOnly, matchProjectLocation, type ProjectLocationWitness } from '../../connectors/src/project-location.js';
 import { legalNameKey } from '../../connectors/src/legal-identity.js';
 import { canonicalJson, sha256 } from '../../connectors/src/hash.js';
@@ -142,7 +144,65 @@ export function materialHasTargetSupport(capture: MaterialCapture, target: Sourc
 
 const materialRelevanceSchema = z.object({
   captureHash: z.string(), targetHash: z.string(), decision: sourceIdentityChecksSchema.valueType,
+  image: z.object({
+    index: z.number().int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/u), contextHash: z.string(),
+    result: z.object({ model: z.literal(IMAGE_REVIEW_MODEL), policyVersion: z.literal(IMAGE_REVIEW_POLICY_VERSION), verdict: imageReviewVerdictSchema }),
+  }).optional(),
 });
+
+/** Association-only context for one source-proved static creative, never a gallery/publication grant. */
+export function nativeAdvertisementImageContext(input: {
+  capture: MaterialCapture; normalized: NormalizedSourceRecord; target?: SourceTarget; project?: Project;
+}) {
+  const { capture, normalized, target, project } = input;
+  if (!target?.projectId || !project || project.id !== target.projectId || project.redirectedTo
+    || normalized.sourceId !== 'google-ads' || normalized.metadata.transport !== 'google-native-http'
+    || normalized.metadata.aiUsePermitted === false || capture.origin.rawHash !== normalized.rawHash
+    || !capture.parserVersion.endsWith('/google-native-material-1') || capture.origin.textOrigin !== 'ocr'
+    || capture.images.length !== 1) return;
+  const native = z.object({ nativeFormat: z.literal(1), lookupResponseSha256: z.string(),
+    media: z.array(z.object({ url: z.string(), responseSha256: z.string().regex(/^[a-f0-9]{64}$/u) })) }).safeParse(normalized.metadata.googleNative);
+  if (!native.success || native.data.lookupResponseSha256 !== capture.origin.rawHash) return;
+  const image = capture.images[0]!;
+  const candidate = normalized.imageCandidates?.find(candidate => image.candidates.some(resource => resource.resolvedUrl === candidate.url));
+  if (!candidate || !image.locator.startsWith(candidate.provenance.locator)) return;
+  const origin = nativeAdvertisementImageCapture({ sourceId: normalized.sourceId, sourceUrl: normalized.url, metadata: normalized.metadata, candidate });
+  if (!origin || origin.creativeId !== normalized.externalId || origin.captureSha256 !== capture.origin.rawHash) return;
+  const sha256 = capture.metadata.find(field => field.key === 'image:responseSha256' && field.locator === image.locator)?.rawValue;
+  if (!sha256 || !native.data.media.some(media => media.url === candidate.url && media.responseSha256 === sha256)) return;
+  const projectContext = { id: project.id, name: project.name, aliases: project.formerNames, city: project.city, address: project.address,
+    developerNames: target.developerNames ?? [], sourceUrls: project.sourceUrls };
+  return { image, candidate, sha256, project: projectContext,
+    contextHash: sha256Value({ captureHash: capture.captureHash, target, project: projectContext, imageIndex: image.index, imageSha256: sha256 }) };
+}
+
+const sha256Value = (value: unknown): string => sha256(canonicalJson(value));
+
+/** A stored model result is usable only for this current target, capture and still-present image. */
+export function nativeAdvertisementImageReview(input: Parameters<typeof nativeAdvertisementImageContext>[0]) {
+  const context = nativeAdvertisementImageContext(input);
+  const saved = materialRelevanceSchema.safeParse(input.normalized.metadata.materialRelevance);
+  if (!context || !saved.success || !saved.data.image || saved.data.captureHash !== input.capture.captureHash
+    || saved.data.targetHash !== sha256Value(input.target) || saved.data.image.index !== context.image.index
+    || saved.data.image.sha256 !== context.sha256 || saved.data.image.contextHash !== context.contextHash) return;
+  return { ...context, result: saved.data.image.result };
+}
+
+/** Reuse only the current version's exact association; historical/changed targets are not a cache hit. */
+export async function findNativeAdvertisementImageReview(input: Parameters<typeof nativeAdvertisementImageContext>[0]): Promise<unknown> {
+  if (!nativeAdvertisementImageContext(input)) return;
+  if (nativeAdvertisementImageReview(input)) return input.normalized.metadata.materialRelevance;
+  const rows = (await getPool().query<{ proof: unknown }>(`SELECT m.payload#>'{metadata,materialRelevance}' AS proof
+    FROM source_records record JOIN materials m ON m.id=record.material_id
+    JOIN material_versions mv ON mv.id=m.current_version_id
+    WHERE record.dataset=${getActiveDatasetSql()} AND record.source_id=$1 AND record.external_id=$2
+      AND mv.payload->>'rawHash'=$3 AND m.payload#>>'{metadata,materialRelevance,captureHash}'=$4
+      AND m.payload#>>'{metadata,materialRelevance,targetHash}'=$5 LIMIT 1`,
+  [input.normalized.sourceId, input.normalized.externalId, input.capture.origin.rawHash, input.capture.captureHash, sha256Value(input.target)])).rows;
+  const proof = rows[0]?.proof;
+  const normalized = { ...input.normalized, metadata: { ...input.normalized.metadata, materialRelevance: proof } };
+  return nativeAdvertisementImageReview({ ...input, normalized }) ? proof : undefined;
+}
 
 /** An association-only rejection is target/content-bound and cannot represent a full page reading. */
 export function rejectedMaterialRelevance(input: {
@@ -337,6 +397,12 @@ export function resolveMaterialIdentities(input: {
   if (key && !checks[key]) checks[key] = fallback;
   const relevance = rejectedMaterialRelevance(input);
   if (key && relevance) checks[key] = relevance;
+  const imageReview = nativeAdvertisementImageReview({ capture, normalized, target, project: targetProject });
+  if (key && imageReview && imageReview.result.verdict.relevance !== 'project') {
+    checks[key] = { status: imageReview.result.verdict.relevance === 'unrelated' ? 'unrelated' : 'ambiguous',
+      subject: null, method: 'model', reasons: [imageReview.result.verdict.reason],
+      evidence: [{ sourceUrl: capture.origin.sourceUrl, locator: `${imageReview.image.locator}:sha256:${imageReview.sha256}` }] };
+  }
   const identity = key ? checks[key]! : Object.values(checks).length === 1 ? Object.values(checks)[0]! : { ...fallback, status: 'ambiguous' as const };
   return { identity, checks };
 }

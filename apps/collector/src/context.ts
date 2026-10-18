@@ -9,7 +9,7 @@ import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../p
 import { projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { canReusePageReview, unavailablePageReview, validateStoredPageReview } from '../../analysis/src/page-review-contracts.js';
 import { archiveMaterialReview, findReusableMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
-import { loadMaterialIdentityCandidates, materialEvidence, materialHasTargetSupport, rejectedMaterialRelevance, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
+import { findNativeAdvertisementImageReview, loadMaterialIdentityCandidates, materialEvidence, materialHasTargetSupport, nativeAdvertisementImageContext, nativeAdvertisementImageReview, rejectedMaterialRelevance, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
 import { storage } from '../../../packages/db/src/storage.js';
 import type { DurableJob, Source } from '../../../packages/domain/src/index.js';
 import { createJobInState } from '../../../packages/db/src/queue.js';
@@ -25,6 +25,8 @@ import { INSTAGRAM_POST_TYPE } from '../../../packages/analysis-contracts/src/st
 import { redactSensitiveText } from '../../../packages/analysis-contracts/src/validation.js';
 import { prepareIdentityInput, resolveSourceIdentity } from '../../analysis/src/identity.js';
 import { extractDocument } from '../../../packages/connectors/src/extraction.js';
+import { prepareImageForReview } from '../../../packages/images/src/index.js';
+import { reviewProjectImage } from '../../analysis/src/image-review.js';
 
 const httpClient = new SafeHttpClient();
 
@@ -32,6 +34,8 @@ const httpClient = new SafeHttpClient();
 export const materialParser = { run: runEvePageReview };
 /** Existing identity purpose, bounded text only; never receives PDF bytes or a detailed-reading task. */
 export const materialRelevanceMatcher = { run: resolveSourceIdentity };
+/** Association only: a visual result never grants gallery or public-ad-preview permission. */
+export const nativeAdvertisementImageReviewer = { run: reviewProjectImage };
 const RELEVANCE_LIMITS = { maxMaterialCharacters: 32_000, maxInputTokens: 140_000 };
 
 export function createConnectorContext(source: Source, signal?: AbortSignal): ConnectorContext {
@@ -182,6 +186,7 @@ export async function processCollectedMaterial<T>(input: {
     normalized.warnings.push('MATERIAL_ORIGINAL_UNAVAILABLE: сохранено только наблюдение адаптера, не полный захват оригинала.');
     return { saved: await input.persist(normalized), attachments: [] };
   }
+  const previousMaterialRelevance = normalized.metadata.materialRelevance;
   delete normalized.metadata.materialRelevance;
   // Old retained captures can contain only the first pages. Reuse the ordinary
   // deterministic extractor before any negative decision, not a first-page guess.
@@ -263,7 +268,47 @@ export async function processCollectedMaterial<T>(input: {
   context.signal?.throwIfAborted();
   const candidates = await loadMaterialIdentityCandidates(capture, review, normalized, target);
   const projectLocationWitnesses = await loadProjectLocationWitnesses(target);
-  const resolved = resolveMaterialIdentities({ capture, review, normalized, target, projectLocationWitnesses, ...candidates });
+  const targetProject = candidates.projects.find(project => project.id === target?.projectId);
+  const imageInput = { capture, normalized, target, project: targetProject };
+  const imageContext = source.config.aiUse === true ? nativeAdvertisementImageContext(imageInput) : undefined;
+  if (imageContext) {
+    normalized.metadata.materialRelevance = previousMaterialRelevance;
+    const retained = await findNativeAdvertisementImageReview(imageInput);
+    if (retained) normalized.metadata.materialRelevance = retained;
+    else delete normalized.metadata.materialRelevance;
+  }
+  let resolved = resolveMaterialIdentities({ capture, review, normalized, target, projectLocationWitnesses, ...candidates });
+  if (imageContext && !input.deferSemantics && resolved.identity.status !== 'matched' && !nativeAdvertisementImageReview(imageInput)) {
+    try {
+      let bytes: Uint8Array;
+      try { bytes = await storage.get(`private/${imageContext.sha256.slice(0, 2)}/${imageContext.sha256}`); }
+      catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT') || !context.http) throw error;
+        const fetched = await context.http.request(imageContext.candidate.url, { signal: context.signal,
+          acceptedMediaTypes: ['image/png', 'image/jpeg', 'image/webp'],
+          limits: { maxBytes: 2 * 1024 * 1024, maxRedirects: 0, timeoutMs: 20_000 } });
+        if (fetched.access.status !== 'available' || !fetched.document || fetched.redirect
+          || fetched.document.url !== imageContext.candidate.url) throw new Error('Native advertisement image bytes unavailable');
+        bytes = fetched.document.body;
+      }
+      if (!bytes.length || bytes.length > 2 * 1024 * 1024 || sha256(bytes) !== imageContext.sha256) throw new Error('Native advertisement image SHA mismatch');
+      await storage.put(bytes, 'private');
+      const prepared = await prepareImageForReview(bytes, context.signal);
+      const result = await nativeAdvertisementImageReviewer.run({ image: { bytes: prepared.bytes, mediaType: prepared.mediaType },
+        project: imageContext.project, origin: { sourceId: normalized.sourceId, sourceUrl: normalized.url,
+          placement: 'advertisement', identityStatus: 'ambiguous', nativeProjectGallery: false }, references: [] }, context.signal);
+      normalized.metadata.materialRelevance = { captureHash: capture.captureHash, targetHash: sha256(canonicalJson(target)),
+        decision: { status: result.verdict.relevance === 'unrelated' ? 'unrelated' : 'ambiguous', subject: null, method: 'model',
+          evidence: [{ sourceUrl: capture.origin.sourceUrl, locator: `${imageContext.image.locator}:sha256:${imageContext.sha256}` }],
+          reasons: [result.verdict.reason] },
+        image: { index: imageContext.image.index, sha256: imageContext.sha256, contextHash: imageContext.contextHash, result } };
+      // Reuse the ordinary consumer; a visual 'project' result is not positive identity evidence.
+      resolved = resolveMaterialIdentities({ capture, review, normalized, target, projectLocationWitnesses, ...candidates });
+    } catch (error) {
+      context.signal?.throwIfAborted();
+      normalized.warnings.push(`NATIVE_AD_IMAGE_ASSOCIATION_UNAVAILABLE: ${error instanceof Error ? error.message : 'image review failed'}`);
+    }
+  }
   normalized.identity = resolved.identity;
   normalized.identityChecks = resolved.checks;
   normalized.kind = reviewedMaterialKind(review, normalized.kind);

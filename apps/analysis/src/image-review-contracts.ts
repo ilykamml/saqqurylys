@@ -6,7 +6,7 @@ export const IMAGE_REVIEW_POLICY_VERSION = 'image-review-2';
 
 export interface ImageReviewInput {
   image: { bytes: Uint8Array; mediaType: 'image/jpeg' };
-  project: { id: string; name: string; city: string; address: string; developerNames: string[] };
+  project: { id: string; name: string; city: string; address: string; developerNames: string[]; aliases?: string[]; sourceUrls?: string[] };
   origin: {
     sourceId: string;
     sourceUrl: string;
