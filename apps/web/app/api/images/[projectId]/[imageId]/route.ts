@@ -4,10 +4,11 @@ import { readRequestSession } from '../../../../../lib/auth';
 export const dynamic = 'force-dynamic';
 
 export async function GET(_request: Request, context: { params: Promise<{ projectId: string; imageId: string }> }) {
-  if (!await readRequestSession(_request)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: { 'Cache-Control': 'private, no-store' } });
+  const actor = await readRequestSession(_request);
+  if (!actor) return Response.json({ error: 'unauthorized' }, { status: 401, headers: { 'Cache-Control': 'private, no-store' } });
   const { projectId, imageId } = await context.params;
   try {
-    const image = await readPublicProjectImage(projectId, imageId);
+    const image = await readPublicProjectImage(projectId, imageId, actor);
     if (!image) return Response.json({ error: 'not_found' }, { status: 404, headers: { 'Cache-Control': 'private, no-store' } });
     return new Response(image.bytes as BodyInit, { headers: {
       'Content-Type': image.mediaType,

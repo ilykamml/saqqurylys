@@ -7,7 +7,7 @@ import { AD_PREVIEW_POLICY_VERSION, adPreviewResultSchema, isSafeAdPreview, type
 import { nativeAdvertisementImageCapture } from '../../connectors/src/advertisement-image-publication.js';
 import type { SourceImageCandidate } from '../../connectors/src/types.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
-import type { DurableJob, Material, MaterialVersion, Project, Source } from '../../domain/src/index.js';
+import type { Actor, DurableJob, Material, MaterialVersion, Project, Source } from '../../domain/src/index.js';
 import { computeImageFingerprint, findVisualMatches, verifyVisualDuplicate, type ImageFingerprint } from '../../images/src/index.js';
 import { getPool, transaction } from './client.js';
 import { storage } from './storage.js';
@@ -376,7 +376,7 @@ function safeAttributionUrl(value: string): string | null {
     return url.toString();
   } catch { return null; }
 }
-const publicImageFileSql = `SELECT origin.observed_sha256 AS sha256,
+const publicImageFileSql = (internal = false) => `SELECT origin.observed_sha256 AS sha256,
     CASE WHEN origin.observed_sha256=a.sha256 THEN a.storage_key ELSE variant.storage_key END AS storage_key,
     CASE WHEN origin.observed_sha256=a.sha256 THEN a.media_type ELSE variant.media_type END AS media_type,
     CASE WHEN origin.observed_sha256=a.sha256 THEN a.byte_length ELSE variant.byte_length END AS byte_length,
@@ -385,14 +385,14 @@ const publicImageFileSql = `SELECT origin.observed_sha256 AS sha256,
   FROM canonical_origins origin JOIN sources source ON source.id=origin.source_id
   LEFT JOIN image_asset_hashes variant ON variant.sha256=origin.observed_sha256 AND variant.asset_id=a.id
   WHERE origin.asset_id=a.id
-    AND COALESCE(r.result->'verdict'->>'displayQuality','usable')<>'low_quality'
+    ${internal ? '' : "AND COALESCE(r.result->'verdict'->>'displayQuality','usable')<>'low_quality'"}
     AND (origin.observed_sha256=a.sha256 OR variant.storage_key IS NOT NULL)
-    AND GREATEST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
+    ${internal ? '' : `AND GREATEST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
       CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=640
     AND LEAST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
       CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=320
     AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id)
-    AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id)
+    AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id)`}
   ORDER BY CASE WHEN origin.observed_sha256=a.sha256 THEN a.width::bigint*a.height ELSE variant.width::bigint*variant.height END DESC,
     (origin.observed_sha256=a.sha256) DESC,origin.id LIMIT 1`;
 
@@ -425,14 +425,14 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
     AND EXISTS(SELECT 1 FROM canonical_origins origin WHERE origin.asset_id=r.asset_id)`;
   const total = (await getPool().query<{ total: number }>(`${projectImageScopeSql}
     SELECT count(*)::integer AS total FROM current_reviews r JOIN projects p ON p.id=$1
-    JOIN image_assets a ON a.id=r.asset_id LEFT JOIN LATERAL (${publicImageFileSql}) public_file ON true
+    JOIN image_assets a ON a.id=r.asset_id LEFT JOIN LATERAL (${publicImageFileSql()}) public_file ON true
     WHERE ${where}${publicFilter}`, parameters)).rows[0]!.total;
   const selected = await getPool().query<{ id: string; width: number; height: number; category: ImageReviewVerdict['category']; beauty_score: number; confidence: number; result: ImageReviewResult; publishable: boolean }>(
     `${projectImageScopeSql}
      SELECT a.id,COALESCE(public_file.width,a.width) AS width,COALESCE(public_file.height,a.height) AS height,
        r.category,r.beauty_score,r.confidence,r.result,(public_file.storage_key IS NOT NULL) AS publishable FROM current_reviews r
      JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
-     LEFT JOIN LATERAL (${publicImageFileSql}) public_file ON true WHERE ${where}${publicFilter}
+     LEFT JOIN LATERAL (${publicImageFileSql()}) public_file ON true WHERE ${where}${publicFilter}
      ORDER BY r.beauty_score DESC,a.id ASC LIMIT $4 OFFSET $5`, [...parameters,pageSize,(page-1)*pageSize]);
   const origins = selected.rows.length ? (await getPool().query<{ asset_id: string; source_id: string; name: string; source_url: string; rights: string; observed_at: Date }>(
     `${projectImageScopeSql}
@@ -445,14 +445,18 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
       sourceUrl: safeAttributionUrl(origin.source_url), rights: origin.rights, observedAt: origin.observed_at.toISOString() })) })), total, page, pageSize };
 }
 
-/** Read the exact saved crop bound to the confirmed project, never a different duplicate. */
-export async function readPublicProjectImage(projectId: string, imageId: string): Promise<{ bytes: Uint8Array; mediaType: ImageAsset['mediaType'] } | null> {
+/** Staff may read retained exact-origin bytes without a gallery publication/review grant. */
+export async function readPublicProjectImage(projectId: string, imageId: string, actor?: Actor): Promise<{ bytes: Uint8Array; mediaType: ImageAsset['mediaType'] } | null> {
+  if (actor && (!actor.id || !['admin','analyst'].includes(actor.role))) throw new Error('Требуется учетная запись сотрудника');
   const selected = await getPool().query<{ storage_key: string; media_type: ImageAsset['mediaType']; byte_length: number; sha256: string }>(
     `${projectImageScopeSql}
      SELECT public_file.storage_key,public_file.media_type,public_file.byte_length,public_file.sha256
-     FROM current_reviews r JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
-     JOIN LATERAL (${publicImageFileSql}) public_file ON true
-     WHERE a.id=$4 AND r.relevance='project' AND ${projectGallerySubjectSql} LIMIT 1`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
+     ${actor ? `FROM projects p JOIN image_assets a ON a.id=$4
+       JOIN LATERAL (${publicImageFileSql(true)}) public_file ON true WHERE p.id=$1`
+       : `FROM current_reviews r JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
+       JOIN LATERAL (${publicImageFileSql()}) public_file ON true
+       WHERE a.id=$4 AND r.relevance='project' AND ${projectGallerySubjectSql}`} LIMIT 1`,
+    [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
   const row = selected.rows[0];
   if (!row) return null;
   const bytes = await storage.get(row.storage_key);
