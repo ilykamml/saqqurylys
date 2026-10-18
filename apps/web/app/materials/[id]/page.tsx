@@ -17,6 +17,7 @@ import { requireStaff } from "../../../lib/auth";
 import { DEMO_BANNERS } from "../../../../../packages/domain/src/demo-assets";
 import { OpenedVersion } from "../../../components/opened-version";
 import { openedVersionToken } from "../../../lib/view-receipts";
+import { NativeAdReading } from "../../../components/native-ad-reading";
 
 function materialReadingMetadata(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -218,6 +219,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     </section></DocumentEvidence> : isStructured ? <div className="source-layout"><div>
       {sourceFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
       {structuredCitationAnchors && Array.from(structuredCitationAnchors, anchor => <span id={anchor} key={anchor} />)}
+      {isNativeAdvertisement && material.sourceId === "meta-ads" && version && <NativeAdReading version={version} lang={lang} />}
       {advertisementQuotations.length > 0 && <section><h2>{lang === "kz" ? "Жарнамадан жарияланған үзінділер" : "Опубликованные цитаты из рекламы"}</h2><EvidenceList title={t.evidence} items={advertisementQuotations.map(fragment => ({
         id: fragment.id, quote: fragment.text, title: fragment.attribution!.title, publisher: fragment.attribution!.publisher,
         sourceUrl: externalUrl(fragment.attribution!.sourceUrl) ?? undefined, authors: fragment.attribution!.authors,
