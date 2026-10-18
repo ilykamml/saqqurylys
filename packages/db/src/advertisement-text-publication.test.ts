@@ -102,6 +102,26 @@ for (const platform of ['meta-ads', 'google-ads'] as const) test(`${platform} pu
   assert.equal(publicNativeAdvertisementQuotation(value.source, material, version), undefined);
 });
 
+test('ready Meta collector preserves its permitted native quotation through publication and selected-version reading', () => {
+  const value = fixture('meta-ads');
+  value.normalized.parserVersion = 'meta-ready-1';
+  value.normalized.metadata.transport = 'meta-ready-collector';
+  const body = Buffer.from(JSON.stringify({ id: value.normalized.externalId, text: value.normalized.text }));
+  value.document = { ...value.document, contentType: 'application/json', body };
+  value.normalized.rawHash = sha256(body);
+  value.normalized.metadata.nativeCreativeTextProof = {
+    ...value.normalized.metadata.nativeCreativeTextProof as Record<string, unknown>,
+    transport: 'meta-ready-collector', countryProof: 'request:countries=[KZ]',
+    captureRawHash: value.normalized.rawHash, locator: `json:meta-ad:${value.normalized.externalId}`,
+  };
+  const { material, version } = published(value);
+  assert.ok(version.fragments.some(fragment => fragment.text === value.first && fragment.locator?.startsWith('public-native-ad-quotation:')));
+  assert.equal(publicNativeAdvertisementQuotation(value.source, material, version)?.text, value.first);
+  assert.equal(publicNativeAdvertisementQuotation({ ...value.source, config: { ...value.source.config, publicQuotations: false } }, material, version), undefined);
+  material.links[0]!.confirmed = false;
+  assert.equal(publicNativeAdvertisementQuotation(value.source, material, version), undefined);
+});
+
 test('native quotation never promotes a legacy private version or empty creative from account-city metadata', () => {
   const value = fixture('meta-ads');
   const { material, version } = published(value);

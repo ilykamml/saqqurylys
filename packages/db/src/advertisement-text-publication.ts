@@ -120,7 +120,8 @@ export function prepareNativeAdvertisementQuotation(source: Source, normalized: 
 
 /** Only the explicit ingestion grant augments facts; a raw creative field is never a public projection. */
 export function nativeAdvertisementQuotationProjection(source: Source, normalized: NormalizedSourceRecord): NativeAdvertisementQuotation | undefined {
-  if (normalized.sourceId !== source.id || normalized.kind !== 'advertisement' || normalized.parserVersion !== 'advertising-8'
+  const readyMeta = source.id === 'meta-ads' && normalized.parserVersion === 'meta-ready-1' && normalized.metadata.transport === 'meta-ready-collector';
+  if (normalized.sourceId !== source.id || normalized.kind !== 'advertisement' || !readyMeta && normalized.parserVersion !== 'advertising-8'
     || normalized.extractionStatus !== 'ready' || normalized.identity?.status !== 'matched' || normalized.identity.subject?.type !== 'project'
     || normalized.metadata.text !== normalized.text) return;
   const quote = savedQuotation(source, normalized.metadata, normalized.rawHash, normalized.url);
@@ -129,8 +130,9 @@ export function nativeAdvertisementQuotationProjection(source: Source, normalize
 
 /** Reads only this selected frozen version; neither current metadata nor a whole-library permission can replace it. */
 export function nativeAdvertisementQuotation(source: Source, material: Material, version: MaterialVersion): NativeAdvertisementQuotation | undefined {
+  const readyMeta = source.id === 'meta-ads' && version.extractionVersion.startsWith('meta-ready-1:') && version.metadata?.transport === 'meta-ready-collector';
   if (!permittedSource(source) || material.sourceId !== source.id || material.kind !== 'advertisement' || material.rights !== 'public'
-    || version.metadata?.publicTextOnly !== true || !version.extractionVersion.startsWith('advertising-8:') || !version.rawHash) return;
+    || version.metadata?.publicTextOnly !== true || !readyMeta && !version.extractionVersion.startsWith('advertising-8:') || !version.rawHash) return;
   const sourceUrl = typeof version.metadata.adUrl === 'string' ? version.metadata.adUrl : '';
   const quote = savedQuotation(source, version.metadata, version.rawHash, sourceUrl);
   if (!quote || version.storageKey !== `private/${quote.creativeCopy.captureRawHash.slice(0, 2)}/${quote.creativeCopy.captureRawHash}`
