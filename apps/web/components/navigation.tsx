@@ -41,7 +41,7 @@ export function Navigation({ staff, adminHost }: { staff: Pick<AccessIdentity, "
   const catalogueHref = `${catalogue.pathname}${catalogue.search}${catalogue.hash}`;
   return <>
     <Link className="brand" href={catalogueHref} aria-label={lang === "kz" ? "Saq Qurylys — басты бет" : "Saq Qurylys — главная"}><img src="/identity/saq-qurylys-mark.svg" alt="" width={42} height={42} /><span>saq qurylys</span></Link>
-    <button ref={menuButton} className="mobile-menu-toggle" type="button" aria-expanded={menuOpen} aria-controls={menuId} onClick={() => setMenuOpen(open => !open)}>{menuOpen ? (lang === "kz" ? "Жабу" : "Закрыть") : (lang === "kz" ? "Мәзір" : "Меню")} <span aria-hidden="true">{menuOpen ? "×" : "☰"}</span></button>
+    <button ref={menuButton} className="mobile-menu-toggle" type="button" aria-expanded={menuOpen} aria-controls={menuId} onClick={() => setMenuOpen(open => !open)} onKeyDown={event => { if (event.key === "Escape") setMenuOpen(false); }}>{menuOpen ? (lang === "kz" ? "Жабу" : "Закрыть") : (lang === "kz" ? "Мәзір" : "Меню")} <span aria-hidden="true">{menuOpen ? "×" : "☰"}</span></button>
     <div id={menuId} className="header-menu" data-open={menuOpen} onKeyDown={event => {
       if (event.key === "Escape") {
         setMenuOpen(false);
