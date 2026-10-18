@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import removeMarkdown from 'remove-markdown';
 import { getActiveDataset, getActiveDatasetSql } from '../../config/src/index.js';
-import type { Actor, AddMaterialInput, AdminOverview, AuditEntry, CatalogFilters, CatalogResult, Company, Comparison, CreateProjectInput, Geometry, ImportGeometryInput, LinkMaterialInput, Material, MergeProjectsInput, Project, ProjectSummary, RefreshInput, RegionUpdate, ReportState, ReviewSignalInput, Signal, SourceUpdate, SplitProjectInput, Subject } from '../../domain/src/index.js';
+import type { Actor, AddMaterialInput, AdminOverview, AuditEntry, CatalogFilters, CatalogResult, Company, Comparison, CreateProjectInput, Evidence, Geometry, ImportGeometryInput, LinkMaterialInput, Material, MergeProjectsInput, Project, ProjectSummary, RefreshInput, RegionUpdate, ReportState, ReviewSignalInput, Signal, SourceUpdate, SplitProjectInput, Subject } from '../../domain/src/index.js';
 import { STAGE_LABELS } from '../../domain/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
 import { extractDocument } from '../../connectors/src/extraction.js';
@@ -31,7 +31,8 @@ import { HOMEPORTAL_REGISTRY_URL } from '../../connectors/src/homeportal-registr
 import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
 import { materialEvidence } from './source-links.js';
 import { readArchivedMaterialReview } from './ingest.js';
-import { nativeAdCreativeFields } from './native-ad-reading.js';
+import { nativeAdCreativeFields, nativeAdPublisherEvidence } from './native-ad-reading.js';
+import { loadSourceReading } from './analysis-input.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -348,6 +349,15 @@ async function staffMaterial(material: Material): Promise<Material> {
         && typeof projection.text === 'string' ? projection.text : version.text;
       version.title = publicMaterialTitle(result.sourceId, version.title, text);
     }
+    if (result.sourceId === 'meta-ads' && version.metadata?.analysisInput) {
+      const reading = await loadSourceReading(result.id, version, result.url);
+      const publisher = nativeAdPublisherEvidence(result, version, reading ?? undefined);
+      if (publisher) {
+        const fragment: Evidence = { ...publisher, page: null, bbox: null, public: false };
+        version.fragments.push(fragment);
+        version.metadata = { ...version.metadata, internalSourceReading: { versionId: version.id, fragments: [fragment] } };
+      }
+    }
     if (version.contentType.split(';')[0].trim().toLowerCase() !== 'application/pdf' || !version.metadata?.pageReview) return;
     try {
       const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
@@ -383,7 +393,6 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
   if (internalReading) {
     visible.text = version.text;
-    visible.fragments = structuredClone(version.fragments);
   }
   const metadata = version.metadata ?? {};
   if (metadata.materialCaptureStatus === 'unavailable') {

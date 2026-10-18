@@ -69,7 +69,22 @@ async function assertLineage(f: RiskE2eFixture, publication: RiskE2eCheckpoint, 
     const state = await f.readState({ materialIds: [fragment.materialId] });
     const material = state.materials.find(material => material.id === fragment.materialId)!;
     const version = material.versions.find(version => version.sourceVersionId === citation.sourceVersionId && version.extractionVersion === fragment.extractionVersion)!;
-    assert.ok(version.fragments.some(original => original.public && original.id === fragment.id && original.text === fragment.text));
+    if (material.sourceId === 'meta-ads' && fragment.id === `${version.id}-native-publisher-body`) {
+      assert.ok(!version.fragments.some(original => original.id === fragment.id), 'Internal citation is not a new persisted/public material version');
+      const reader = await f.getMaterial(material.id, { versionId: version.id, includeReading: true, readingActor: { id: 'advertisement-reader', role: 'analyst' } });
+      const selected = reader!.versions.find(current => current.id === version.id)!;
+      assert.equal(reader!.selectedVersionId, version.id);
+      assert.equal(selected.fragments.find(original => original.id === fragment.id)?.text, fragment.text);
+      assert.equal(selected.fragments.find(original => original.id === fragment.id)?.public, false);
+      const reportMaterials = await f.getMaterialsForReport(publication.report.id, { id: 'advertisement-reader', role: 'analyst' });
+      assert.equal(reportMaterials.find(current => current.id === material.id)?.versions.find(current => current.id === version.id)?.fragments.find(original => original.id === fragment.id)?.text, fragment.text);
+      const persisted = await f.getReport(publication.report.id);
+      assert.ok(persisted!.body.findings.some(finding => finding.evidenceCitations?.some(saved => saved.evidenceId === citation.evidenceId && saved.quote === citation.quote)));
+      const guest = await f.getMaterial(material.id);
+      assert.ok(!guest!.versions.some(current => current.fragments.some(original => original.id === fragment.id)));
+    } else {
+      assert.ok(version.fragments.some(original => original.public && original.id === fragment.id && original.text === fragment.text));
+    }
     const source = (await f.getPool().query<{ payload: SourceVersion }>('SELECT payload FROM source_versions WHERE id=$1', [citation.sourceVersionId])).rows[0]!.payload;
     assert.ok(source.storageKey);
     assert.ok(source.storageKey.startsWith('private/'));
@@ -86,6 +101,10 @@ async function assertLineage(f: RiskE2eFixture, publication: RiskE2eCheckpoint, 
 }
 
 async function assertAdvertising(f: RiskE2eFixture, projectId: string, score: number): Promise<{ publication: RiskE2eCheckpoint; fact: VerifiedRiskFact | undefined }> {
+  // Collection commits a pending native capture; immediateAnalysis does not execute its separate mandatory reading job.
+  const extractions = await f.getPool().query<{ id: string }>(
+    "SELECT id FROM jobs WHERE kind='extract' AND status='queued' AND subject_type='material' AND payload#>>'{payload,purpose}'='material_semantics' AND payload#>>'{payload,target,projectId}'=$1", [projectId]);
+  for (const extraction of extractions.rows) await f.runCollectionJob(extraction.id);
   const publication = await f.publishProject(projectId);
   const assessment = publication.report.body.riskAssessment!;
   assert.equal(assessment.score, score);
@@ -253,9 +272,6 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       assert.equal(acquired.access.status, 'available');
       assert.equal(acquired.discovered, 2);
       assert.ok(newsIndexFetched && articleFetched);
-      const extractions = await f.getPool().query<{ id: string }>(
-        "SELECT id FROM jobs WHERE kind='extract' AND status='queued' AND subject_type='material' AND subject_id=ANY($1::text[]) AND payload#>>'{payload,purpose}'='material_semantics'", [acquired.materials]);
-      for (const extraction of extractions.rows) await f.runCollectionJob(extraction.id);
       const { publication } = await assertAdvertising(f, projectId, 0);
       const newsCapture = publication.context.sourceVersions.find(source => source.sourceUrl === 'https://news.example.org/construction-report');
       assert.ok(newsCapture, 'The exact fetched publication, not its search listing or city decoy, is selected');
@@ -301,9 +317,20 @@ test('R3: independently acquired native/Meta advertising, exact stage lineage an
       const advertisingSources = await assertLineage(f, publication, fact!.evidence);
       assert.deepEqual([...new Set(advertisingSources.map(source => source.sourceId))].sort(), ['krisha-projects', 'meta-ads']);
       const frozen = [...paymentSources, ...advertisingSources].map(source => ({ hash: source.rawHash, key: source.storageKey! }));
+      const before = new Map((await f.readState({ materialIds: acquired.materials })).materials.map(material =>
+        [material.id, material.versions.find(version => version.id === material.currentVersionId)!]));
       card.creative = 'Новые квартиры и выбор планировок. Запишитесь на просмотр.';
       const changed = await f.collectOnce({ sourceId: 'meta-ads', projectId, limit: 5, immediateAnalysis: true });
-      assert.equal(changed.changed, 1);
+      assert.equal(changed.changed, acquired.materials.length, 'Every native material retains the newly changed shared library response bytes');
+      const after = (await f.readState({ materialIds: changed.materials })).materials;
+      const semanticChanges: string[] = [];
+      for (const material of after) {
+        const version = material.versions.find(version => version.id === material.currentVersionId)!;
+        assert.notEqual(version.rawHash, before.get(material.id)!.rawHash);
+        if (version.significantHash !== before.get(material.id)!.significantHash) semanticChanges.push(material.id);
+      }
+      assert.equal(semanticChanges.length, 1, 'Only the selected publisher copy changed semantically, not the neighboring creatives');
+      assert.equal(new URL(after.find(material => material.id === semanticChanges[0])!.url!).searchParams.get('id'), String(card.id + 1_000_000));
       assert.deepEqual(changed.materials, acquired.materials, 'The same discovered advertisement receives a second capture');
       const current = await assertAdvertising(f, projectId, 10);
       assert.ok(!current.publication.context.riskFacts.some(fact => fact.factor === 'R2'));

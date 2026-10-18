@@ -176,3 +176,21 @@ test("structured factual evidence suppresses quotes without reinterpreting publi
       { ...source, contentType: "application/json" }, { ...fragment, locator }), false);
   }
 });
+
+test("authenticated native publisher evidence stays literal only for its exact saved descriptor", () => {
+  const material = { ...createDemoData().materials[0]!, kind: "advertisement" as const, sourceId: "meta-ads" };
+  const source = version({ id: "native-version", contentType: "application/json", metadata: { id: "1549679196454906" } });
+  const text = "Узнайте условия покупки квартир.";
+  const fragment = { ...source.fragments[0]!, id: `${source.id}-native-publisher-body`, sourceVersionId: source.sourceVersionId,
+    extractionVersion: source.extractionVersion, locator: `json:meta-ad:1549679196454906/text:offset:0-${text.length}`, text, public: false };
+  source.metadata = { ...source.metadata, internalSourceReading: { versionId: source.id, fragments: [fragment] } };
+  assert.equal(isStructuredMaterialFragment(material, source, fragment), false);
+  for (const invalid of [
+    { ...fragment, sourceVersionId: "foreign-capture" },
+    { ...fragment, extractionVersion: "foreign-extraction" },
+    { ...fragment, locator: `json:meta-ad:2511074262746069/text:offset:0-${text.length}` },
+    { ...fragment, text: "Другой текст такой же длины......" },
+  ]) assert.equal(isStructuredMaterialFragment(material, source, invalid), true);
+  delete source.metadata.internalSourceReading;
+  assert.equal(isStructuredMaterialFragment(material, source, fragment), true);
+});

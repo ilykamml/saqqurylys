@@ -24,9 +24,23 @@ export function isStructuredMaterial(material: Pick<Material, "sourceId"> & Part
   return material.kind !== "news" && material.kind !== "telegram" && isStructuredFactInput({ sourceId: material.sourceId, ...version });
 }
 
+/** Only the authenticated DTO's exact-version native publisher passage is an internal literal fragment. */
+export function isInternalNativeAdFragment(material: Pick<Material, "sourceId" | "kind">, version: MaterialVersion, fragment: Evidence): boolean {
+  const reading = version.metadata?.internalSourceReading;
+  const nativeId = version.metadata?.id;
+  if (material.sourceId !== "meta-ads" || material.kind !== "advertisement" || fragment.public || typeof nativeId !== "string"
+    || fragment.id !== `${version.id}-native-publisher-body` || fragment.sourceVersionId !== version.sourceVersionId
+    || fragment.extractionVersion !== version.extractionVersion || fragment.locator !== `json:meta-ad:${nativeId}/text:offset:0-${fragment.text.length}`
+    || !reading || typeof reading !== "object" || !("versionId" in reading) || reading.versionId !== version.id
+    || !("fragments" in reading) || !Array.isArray(reading.fragments)) return false;
+  return reading.fragments.some(value => value && typeof value === "object" && value.id === fragment.id
+    && value.sourceVersionId === fragment.sourceVersionId && value.extractionVersion === fragment.extractionVersion
+    && value.locator === fragment.locator && value.text === fragment.text);
+}
+
 /** A factual API projection is not a verbatim quote; separately admitted literal quotes keep their origin. */
 export function isStructuredMaterialFragment(material: Pick<Material, "sourceId" | "kind">, version: MaterialVersion, fragment: Evidence): boolean {
-  return fragment.origin !== "article_quotation" && !fragment.locator.startsWith("public-native-ad-")
+  return !isInternalNativeAdFragment(material, version, fragment) && fragment.origin !== "article_quotation" && !fragment.locator.startsWith("public-native-ad-")
     && (fragment.locator === "public-facts:text" || isStructuredMaterial(material, version));
 }
 

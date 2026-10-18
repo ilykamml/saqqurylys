@@ -2,6 +2,7 @@ import { FACTOR_WEIGHTS, type Material, type Project, type ReportVersion, type R
 import { href, type Language } from "./i18n";
 import { documentReturnLocation } from "./catalogue-location";
 import { readStructuredFacts } from "../../../packages/analysis-contracts/src/structured-facts";
+import { isInternalNativeAdFragment } from "./structured-material";
 
 const titles: Record<Language, Record<RiskFactor["code"], string>> = {
   ru: {
@@ -59,7 +60,7 @@ export function reportRiskViews(report: ReportVersion | null, materials: Materia
           .find(row => row.key === "stateText" && ["Строящийся", "Приостановлен"].includes(row.value))?.value
         : undefined;
       for (const [fragmentIndex, fragment] of version.fragments.entries()) {
-        if (!fragment.public || fragment.sourceVersionId !== version.sourceVersionId) continue;
+        if ((!fragment.public && !isInternalNativeAdFragment(material, version, fragment)) || fragment.sourceVersionId !== version.sourceVersionId) continue;
         sources.set(fragment.id, {
           id: fragment.id,
           materialId: material.id,

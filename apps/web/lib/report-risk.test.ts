@@ -195,3 +195,31 @@ test("one source heading retains every historical R4 fragment without merging a 
   assert.equal(factor.points, 15);
   assert.equal(JSON.stringify({ report, material, other }), before);
 });
+
+test("R3 resolves an authenticated native publisher passage without making arbitrary private fragments visible", () => {
+  const { report, material, saved, risk } = fixture();
+  material.kind = "advertisement"; material.sourceId = "meta-ads";
+  const text = "Узнайте условия покупки квартир.";
+  const fragment = { ...saved.fragments[0]!, id: `${saved.id}-native-publisher-body`, public: false, text,
+    extractionVersion: saved.extractionVersion, locator: `json:meta-ad:1549679196454906/text:offset:0-${text.length}` };
+  saved.fragments = [fragment];
+  saved.metadata = { id: "1549679196454906", internalSourceReading: { versionId: saved.id, fragments: [fragment] } };
+  risk.factors.find(factor => factor.code === "R3")!.evidenceIds = [fragment.id];
+  const factor = reportRiskViews(report, [material], "ru").find(factor => factor.code === "R3")!;
+  assert.equal(factor.evidence.length, 1);
+  const link = new URL(factor.evidence[0]!.href, "https://example.test");
+  assert.equal(link.searchParams.get("version"), saved.id);
+  assert.equal(link.searchParams.get("report"), report.id);
+  assert.equal(link.hash, `#fragment-${fragment.id}`);
+  for (const invalid of [
+    { ...fragment, sourceVersionId: "foreign-capture" },
+    { ...fragment, extractionVersion: "foreign-extraction" },
+    { ...fragment, locator: `json:meta-ad:2511074262746069/text:offset:0-${text.length}` },
+    { ...fragment, text: "Другой текст такой же длины......" },
+  ]) {
+    saved.fragments = [invalid];
+    assert.deepEqual(reportRiskViews(report, [material], "ru").find(factor => factor.code === "R3")!.evidence, []);
+  }
+  saved.fragments = [fragment]; delete saved.metadata.internalSourceReading;
+  assert.deepEqual(reportRiskViews(report, [material], "ru").find(factor => factor.code === "R3")!.evidence, []);
+});

@@ -374,6 +374,33 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(JSON.stringify(material), before);
   });
 
+  test(`authenticated native publisher support remains a literal report quotation without public admission (${lang})`, async () => {
+    const material = createDemoData().materials[0]!;
+    material.sourceId = "meta-ads"; material.kind = "advertisement";
+    const version = material.versions[0]!;
+    const quote = "Узнайте условия покупки квартир.";
+    const text = `Сохранённое объявление.\n${quote}`;
+    const fragment = { ...version.fragments[0]!, id: `${version.id}-native-publisher-body`, materialId: material.id,
+      sourceVersionId: version.sourceVersionId, extractionVersion: version.extractionVersion, public: false, text,
+      locator: `json:meta-ad:1549679196454906/text:offset:0-${text.length}` };
+    version.contentType = "application/json"; version.fragments = [fragment];
+    version.metadata = { id: "1549679196454906", internalSourceReading: { versionId: version.id, fragments: [fragment] } };
+    material.versions = [version]; material.currentVersionId = version.id;
+    const report = material.report.report!;
+    report.inputVersionIds = [version.sourceVersionId];
+    const finding = report.body.findings[0]!;
+    report.body.findings = [finding]; finding.evidenceIds = [fragment.id];
+    finding.evidenceCitations = [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote,
+      start: text.indexOf(quote), end: text.length }];
+    const view = await reportView(report, [material], lang);
+    assert.equal(view.findings[0]!.evidence[0]!.quote, quote);
+    const link = new URL(view.findings[0]!.evidence[0]!.href, "https://example.test");
+    assert.equal(link.searchParams.get("version"), version.id);
+    assert.equal(link.hash, `#fragment-${fragment.id}`);
+    finding.evidenceCitations[0]!.quote = "Чужое предложение покупки.";
+    assert.equal((await reportView(report, [material], lang)).findings[0]!.evidence[0]!.quote, "");
+  });
+
   test(`internal HTML quotations retain exact selections beyond publication caps and reject empty selections (${lang})`, () => {
     const material = createDemoData().materials[0]!;
     material.kind = "news";
