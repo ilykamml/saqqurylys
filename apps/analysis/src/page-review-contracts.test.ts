@@ -87,6 +87,35 @@ test('duplicate quotes retain their exact UTF16 occurrence through deterministic
   assert.throws(() => validatePageReview(input, invalid), /UTF-16/);
 });
 
+test('merged duplicate entities and dates keep unique references without losing distinct subjects', () => {
+  const input = fixture(['Строй и Бета строятся в 2025 и 2026 году.']);
+  const result = semantic(input);
+  result.entities = ['Строй', 'Строй', 'Бета'].map((name, index) => ({
+    index, kind: 'company', name, identifiers: [], city: null, address: null,
+    evidence: [quote(input, name)],
+  }));
+  result.dates = ['2025', '2025', '2026'].map((raw, index) => ({
+    index, raw, value: raw, end: null, precision: 'year', timezone: null,
+    role: 'event', evidence: [quote(input, raw)],
+  }));
+  result.statements = [{
+    index: 0, kind: 'event', text: 'Строй и Бета строятся.',
+    subjectEntityIndices: [0, 1, 2], objectEntityIndices: [1, 0],
+    attributedToEntityIndex: 1, dateIndices: [0, 1, 2],
+    evidence: [quote(input, 'Строй и Бета строятся в 2025 и 2026 году.')],
+  }];
+  const scope = fullPageReviewScope(input.capture);
+  const validated = validatePageReview(input, result, scope);
+  const merged = mergePageReviewBatches(input, [{ scope, result: validated }]);
+  assert.deepEqual(merged.entities.map(entity => entity.name), ['Строй', 'Бета']);
+  assert.deepEqual(merged.dates.map(date => date.value), ['2025', '2026']);
+  assert.deepEqual(merged.statements[0]!.subjectEntityIndices, [0, 1]);
+  assert.deepEqual(merged.statements[0]!.objectEntityIndices, [0]);
+  assert.deepEqual(merged.statements[0]!.dateIndices, [0, 1]);
+  assert.equal(merged.statements[0]!.attributedToEntityIndex, 0);
+  assert.deepEqual(merged.statements[0]!.evidence, validated.statements[0]!.evidence);
+});
+
 test('partial transport, index-only text and omitted inventory never claim complete coverage', () => {
   const input = fixture();
   input.capture.completeness.text = 'partial';

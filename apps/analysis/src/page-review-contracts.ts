@@ -633,6 +633,9 @@ export function mergePageReviewBatches(input: PageReviewInput, batches: { scope:
   const entityKeys = new Map<string, number>();
   const dateKeys = new Map<string, number>();
   const statementKeys = new Map<string, number>();
+  // Distinct local claims can resolve to the same global entity or date.
+  const remapIndices = (indices: number[], mapping: Map<number, number>): number[] =>
+    [...new Set(indices.map(index => mapping.get(index)!))];
   const blockCoverage = new Map<number, PageReviewSemanticResult['coverage']['blocks'][number]>();
   const processedMetadata = new Set<number>();
   const summaries = new Set<string>();
@@ -689,16 +692,16 @@ export function mergePageReviewBatches(input: PageReviewInput, batches: { scope:
     }
     for (const mention of result.mentions) merged.mentions.push({ ...mention, entityIndex: entities.get(mention.entityIndex)! });
     for (const statement of [...result.statements].sort((left, right) => left.index - right.index)) {
-      const remapped = { ...statement, subjectEntityIndices: statement.subjectEntityIndices.map(index => entities.get(index)!), objectEntityIndices: statement.objectEntityIndices.map(index => entities.get(index)!), attributedToEntityIndex: statement.attributedToEntityIndex === null ? null : entities.get(statement.attributedToEntityIndex)!, dateIndices: statement.dateIndices.map(index => dates.get(index)!) };
+      const remapped = { ...statement, subjectEntityIndices: remapIndices(statement.subjectEntityIndices, entities), objectEntityIndices: remapIndices(statement.objectEntityIndices, entities), attributedToEntityIndex: statement.attributedToEntityIndex === null ? null : entities.get(statement.attributedToEntityIndex)!, dateIndices: remapIndices(statement.dateIndices, dates) };
       const key = JSON.stringify([remapped.kind, remapped.text, remapped.subjectEntityIndices, remapped.objectEntityIndices, remapped.attributedToEntityIndex, remapped.dateIndices, remapped.evidence]);
       const previous = statementKeys.get(key);
       if (previous === undefined) { statementKeys.set(key, merged.statements.length); merged.statements.push({ ...remapped, index: merged.statements.length }); }
       else merged.statements[previous]!.evidence = mergeEvidence(merged.statements[previous]!.evidence, statement.evidence);
     }
-    for (const link of result.links) merged.links.push({ ...link, entityIndices: link.entityIndices.map(index => entities.get(index)!) });
-    for (const image of result.images) merged.images.push({ ...image, entityIndices: image.entityIndices.map(index => entities.get(index)!) });
-    for (const attachment of result.attachments) merged.attachments.push({ ...attachment, entityIndices: attachment.entityIndices.map(index => entities.get(index)!) });
-    for (const unknown of result.unknowns) merged.unknowns.push({ ...unknown, entityIndices: unknown.entityIndices.map(index => entities.get(index)!) });
+    for (const link of result.links) merged.links.push({ ...link, entityIndices: remapIndices(link.entityIndices, entities) });
+    for (const image of result.images) merged.images.push({ ...image, entityIndices: remapIndices(image.entityIndices, entities) });
+    for (const attachment of result.attachments) merged.attachments.push({ ...attachment, entityIndices: remapIndices(attachment.entityIndices, entities) });
+    for (const unknown of result.unknowns) merged.unknowns.push({ ...unknown, entityIndices: remapIndices(unknown.entityIndices, entities) });
     for (const block of result.coverage.blocks) {
       const previous = blockCoverage.get(block.index);
       if (!previous || block.status === 'processed' || (previous.status === 'unprocessed' && block.status === 'excluded')) blockCoverage.set(block.index, block);
