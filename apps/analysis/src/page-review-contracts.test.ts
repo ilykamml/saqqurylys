@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildPageReviewBatches, canReusePageReview, fullPageReviewScope, mergePageReviewBatches, pageReviewCacheKey, pageReviewPrompt, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, unavailablePageReview, validateMaterialCapture, validatePageReview, validateStoredPageReview, type CaptureEvidence, type MaterialCapture, type PageReviewInput, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+import { buildPageReviewBatches, canReusePageReview, fullPageReviewScope, mergePageReviewBatches, pageReviewCacheKey, pageReviewPrompt, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, unavailablePageReview, validateArchivedPageReview, validateMaterialCapture, validatePageReview, validateStoredPageReview, type CaptureEvidence, type MaterialCapture, type PageReviewInput, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
 
 function fixture(paragraphs = ['Альфа и Бета строятся компанией Строй. Строй сменил директора в 2025 году.']): PageReviewInput {
   let start = 0;
@@ -118,6 +118,21 @@ test('cache identity and stored validation are target-free, immutable and exact-
   const changed = structuredClone(input);
   changed.capture.metadata[0]!.rawValue = 'Другое';
   assert.notEqual(pageReviewCacheKey(changed), first);
+});
+
+test('historical instructions remain readable without becoming current cache entries', () => {
+  const input = fixture();
+  const statement = { index: 0, kind: 'event', text: 'Строй сменил директора.', subjectEntityIndices: [], objectEntityIndices: [], attributedToEntityIndex: null, dateIndices: [], evidence: [quote(input, 'Строй сменил директора в 2025 году.')] };
+  const archived = { ...unavailablePageReview(input, 'initial'), ...semantic(input), modelObserved: PAGE_REVIEW_MODEL, instructionFingerprint: '0'.repeat(64), statements: [statement] };
+  const result = validateArchivedPageReview(input, archived);
+  assert.equal(result.instructionFingerprint, archived.instructionFingerprint);
+  assert.deepEqual(result.statements, [statement]);
+  assert.throws(() => validateStoredPageReview(input, archived));
+  assert.throws(() => validateArchivedPageReview(input, { ...archived, instructionFingerprint: 'invalid' }));
+  assert.throws(() => validateArchivedPageReview(input, { ...archived, captureHash: 'c'.repeat(64) }), /hash mismatch/);
+  const corrupted = structuredClone(archived);
+  corrupted.statements[0]!.evidence[0]!.quote = 'Другой факт';
+  assert.throws(() => validateArchivedPageReview(input, corrupted));
 });
 
 test('stable batches retain metadata evidence and all related image/link/attachment blocks', () => {

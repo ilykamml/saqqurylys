@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceDate, SourceParticipant, SourceTarget } from '../../connectors/src/types.js';
 import type { MaterialCapture, PageReviewResult } from '../../connectors/src/page-review.js';
-import { canReusePageReview, validateMaterialCapture, validateStoredPageReview } from '../../../apps/analysis/src/page-review-contracts.js';
+import { canReusePageReview, validateArchivedPageReview, validateMaterialCapture, validateStoredPageReview } from '../../../apps/analysis/src/page-review-contracts.js';
 import type { Company, Evidence, Geometry, LegalEntity, Material, MaterialKind, Project, Source, SourcedDate, Subject } from '../../domain/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
 import { getConfig, getActiveDataset, getActiveDatasetSql } from '../../config/src/index.js';
@@ -75,7 +75,7 @@ export async function readArchivedMaterialReview(value: unknown): Promise<Archiv
   const capture = validateMaterialCapture(saved.capture);
   const { captureHash, ...inventory } = saved.capture;
   if (createHash('sha256').update(JSON.stringify(inventory)).digest('hex') !== captureHash) throw new Error('MATERIAL_CAPTURE_HASH_MISMATCH');
-  const review = validateStoredPageReview({ capture }, saved.review);
+  const review = validateArchivedPageReview({ capture }, saved.review);
   const checked = materialReviewPointer(saved.capture, review, pointer.storageKey, pointer.sha256);
   if (checked.fingerprint !== pointer.fingerprint || checked.captureHash !== pointer.captureHash || checked.rawHash !== pointer.rawHash)
     throw new Error('MATERIAL_REVIEW_POINTER_MISMATCH');
