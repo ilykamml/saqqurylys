@@ -1,9 +1,13 @@
 "use client";
 
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
-export function CatalogueForm({ children, values }: { children: ReactNode; values: Record<string, string | number> }) {
+export function CatalogueForm({ children, values, viewSwitch }: { children: ReactNode; values: Record<string, string | number>; viewSwitch?: ReactNode }) {
   const form = useRef<HTMLFormElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const filtersId = useId();
+  const isMap = values.view === "map";
+  const kazakh = values.lang === "kz";
 
   useLayoutEffect(() => {
     let frame = 0;
@@ -34,6 +38,7 @@ export function CatalogueForm({ children, values }: { children: ReactNode; value
   }, [values]);
 
   return <form ref={form} method="get" action="/" className="catalogue-form">
-    {children}
+    {isMap && <div className="map-catalogue-controls"><button type="button" className="catalogue-filter-toggle" aria-expanded={expanded} aria-controls={filtersId} onClick={() => setExpanded(open => !open)}>{expanded ? (kazakh ? "Сүзгілерді жасыру" : "Скрыть фильтры") : (kazakh ? "Сүзгілер" : "Фильтры")} <span aria-hidden="true">{expanded ? "↑" : "↓"}</span></button>{viewSwitch}</div>}
+    <div id={filtersId} data-expanded={!isMap || expanded} className="catalogue-filter-panel">{children}</div>
   </form>;
 }
