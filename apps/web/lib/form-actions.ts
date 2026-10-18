@@ -112,8 +112,7 @@ export async function handleFormAction(request: Request, action: string, surface
         }
         const text = field("text", false, 500000);
         if (!text && !url && !bytes) throw new InputError("Добавьте текст, ссылку или файл");
-        const rights = field("rights") || "metadata_only";
-        if (!["public", "metadata_only", "restricted"].includes(rights)) throw new InputError("Неизвестные права показа");
+        const rights = "metadata_only";
         const issued = field("sourceCreatedAt"); const published = field("publishedAt");
         for (const value of [issued, published]) if (value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) throw new InputError("Проверьте дату");
         const metadata = json("metadata", 32000);

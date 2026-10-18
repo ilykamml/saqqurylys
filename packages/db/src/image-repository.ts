@@ -384,7 +384,7 @@ const publicImageFileSql = `SELECT origin.observed_sha256 AS sha256,
     CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END AS height
   FROM canonical_origins origin JOIN sources source ON source.id=origin.source_id
   LEFT JOIN image_asset_hashes variant ON variant.sha256=origin.observed_sha256 AND variant.asset_id=a.id
-  WHERE origin.asset_id=a.id AND origin.public_display_permitted AND source.enabled
+  WHERE origin.asset_id=a.id
     AND COALESCE(r.result->'verdict'->>'displayQuality','usable')<>'low_quality'
     AND (origin.observed_sha256=a.sha256 OR variant.storage_key IS NOT NULL)
     AND GREATEST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
@@ -392,9 +392,8 @@ const publicImageFileSql = `SELECT origin.observed_sha256 AS sha256,
     AND LEAST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
       CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=320
     AND p.payload->>'identityStatus'='confirmed'
-    AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)
-    AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
-    AND COALESCE(source.payload->'config'->>'publicImages','true') <> 'false'
+    AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id)
+    AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id)
     AND EXISTS(SELECT 1 FROM material_versions mv JOIN material_links link ON link.material_id=mv.material_id
       WHERE mv.source_version_id=origin.source_version_id AND link.subject_type='project' AND link.subject_id=p.id AND link.confirmed)
   ORDER BY CASE WHEN origin.observed_sha256=a.sha256 THEN a.width::bigint*a.height ELSE variant.width::bigint*variant.height END DESC,
@@ -449,7 +448,7 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
       sourceUrl: safeAttributionUrl(origin.source_url), rights: origin.rights, observedAt: origin.observed_at.toISOString() })) })), total, page, pageSize };
 }
 
-/** A visual duplicate's permission cannot publish a different canonical crop or an unlicensed original. */
+/** Read the exact saved crop bound to the confirmed project, never a different duplicate. */
 export async function readPublicProjectImage(projectId: string, imageId: string): Promise<{ bytes: Uint8Array; mediaType: ImageAsset['mediaType'] } | null> {
   const selected = await getPool().query<{ storage_key: string; media_type: ImageAsset['mediaType']; byte_length: number; sha256: string }>(
     `${projectImageScopeSql}
@@ -515,7 +514,7 @@ interface NativeAdOriginRow {
 
 // Exact capture bytes are linked through immutable observations, not the first canonical source-version hash.
 // checkedAt and document.fetchedAt can differ; equality of timestamps is not capture identity.
-const nativeAdOriginsSql = `SELECT origin.job_id,origin.id AS origin_id,origin.observed_at,origin.source_id,origin.source_url,origin.image_url,
+const nativeAdOriginsSql = (savedContent = false) => `SELECT origin.job_id,origin.id AS origin_id,origin.observed_at,origin.source_id,origin.source_url,origin.image_url,
     m.id AS material_id,mv.id AS material_version_id,mv.source_version_id,p.id AS project_id,
     mv.payload#>>'{metadata,target,city}' AS target_city,p.payload->>'city' AS project_city,
     origin.provenance,origin.placement,record.external_id,m.payload->>'url' AS material_url,
@@ -535,22 +534,23 @@ const nativeAdOriginsSql = `SELECT origin.job_id,origin.id AS origin_id,origin.o
   JOIN source_records record ON record.id=version.source_record_id AND record.source_id=source.id
   JOIN material_versions mv ON mv.source_version_id=version.id
   JOIN materials m ON m.id=mv.material_id AND m.source_id=source.id
-  JOIN material_links link ON link.material_id=m.id AND link.subject_type='project' AND link.subject_id=origin.project_id AND link.confirmed
+  ${savedContent ? '' : "JOIN material_links link ON link.material_id=m.id AND link.subject_type='project' AND link.subject_id=origin.project_id AND link.confirmed"}
   JOIN projects p ON p.id=origin.project_id
   LEFT JOIN image_assets a ON a.id=origin.asset_id
   LEFT JOIN image_asset_hashes variant ON variant.sha256=origin.observed_sha256 AND variant.asset_id=a.id
   LEFT JOIN image_reviews review ON review.project_id=p.id AND review.asset_id=a.id AND review.model='${IMAGE_REVIEW_MODEL}'
     AND review.policy_version='${AD_PREVIEW_POLICY_VERSION}' AND review.status='completed'
-  WHERE origin.placement='advertisement' AND origin.identity_status='matched' AND origin.public_display_permitted AND origin.ai_use_permitted
-    AND source.adapter_id IN ('meta-ads','google-ads') AND source.id=source.adapter_id AND source.enabled
-    AND COALESCE(source.payload#>>'{config,publicImages}','true')<>'false'
-    AND COALESCE(mv.payload#>>'{metadata,publicImagesPermitted}','true')<>'false'
+  WHERE origin.placement='advertisement' AND origin.identity_status='matched'
+    AND source.adapter_id IN ('meta-ads','google-ads') AND source.id=source.adapter_id
+    ${savedContent ? '' : `AND origin.public_display_permitted AND origin.ai_use_permitted AND source.enabled
+      AND COALESCE(source.payload#>>'{config,publicImages}','true')<>'false'
+      AND COALESCE(mv.payload#>>'{metadata,publicImagesPermitted}','true')<>'false'`}
     AND m.dataset=${getActiveDatasetSql()} AND m.kind='advertisement' AND mv.payload->>'extractionStatus' IN ('ready','partial')
     AND COALESCE(m.payload->>'synthetic','false')<>'true'
-    AND p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL AND COALESCE(p.payload->>'synthetic','false')<>'true'
-    AND p.payload->>'identityStatus'='confirmed'
-    AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id AND city.public_enabled)
-    AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id AND region.public_enabled)
+    AND p.dataset=${getActiveDatasetSql()} AND COALESCE(p.payload->>'synthetic','false')<>'true'
+    ${savedContent ? '' : "AND p.redirected_to IS NULL AND p.payload->>'identityStatus'='confirmed'"}
+    AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id ${savedContent ? '' : 'AND city.public_enabled'})
+    AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id ${savedContent ? '' : 'AND region.public_enabled'})
     AND EXISTS(SELECT 1 FROM fetch_observations observation
       WHERE observation.source_record_id=record.id AND observation.source_version_id=version.id
         AND observation.raw_hash=substring(origin.provenance->>'locator' FROM ':capture-sha256:([a-f0-9]{64})(?::|$)')
@@ -577,7 +577,7 @@ function nativeAdPreviewContext(rows: NativeAdOriginRow[],originIds: string[]): 
 /** Collection-only lookup; it neither creates an origin nor grants access to an unverified candidate. */
 export async function readNativeAdPreviewJobContext(jobId: string, originIds: string[]): Promise<{ creativeId: string; observedSha256: string | null } | null> {
   if (!originIds.length) return null;
-  const rows = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql} AND origin.job_id=$1 AND mv.id=m.current_version_id`,[jobId])).rows;
+  const rows = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql()} AND origin.job_id=$1 AND mv.id=m.current_version_id`,[jobId])).rows;
   return nativeAdPreviewContext(rows,originIds);
 }
 
@@ -591,7 +591,7 @@ export async function readPriorityNativeAdPreviewJobs(): Promise<Set<string>> {
       AND NOT EXISTS(SELECT 1 FROM unnest(job.dependencies) dependency_id(id) LEFT JOIN jobs dependency ON dependency.id=dependency_id.id
         WHERE dependency.status IS DISTINCT FROM 'completed')
   ), native_origins AS (
-    ${nativeAdOriginsSql}
+    ${nativeAdOriginsSql()}
       AND mv.id=m.current_version_id AND source.payload#>'{config,aiUse}'='true'::jsonb
       AND mv.payload#>'{metadata,aiUsePermitted}'='true'::jsonb
       AND EXISTS(SELECT 1 FROM pending_ad_jobs job WHERE job.id=origin.job_id AND job.subject_id=origin.project_id
@@ -621,19 +621,14 @@ export async function readPriorityNativeAdPreviewJobs(): Promise<Set<string>> {
 }
 
 async function publicMaterialAdImages(materialId: string,selectedMaterialVersionId: string,imageId?: string): Promise<NativeAdOriginRow[]> {
-  const rows = (await getPool().query<NativeAdOriginRow>(`SELECT DISTINCT ON(image_id) * FROM (${nativeAdOriginsSql}
+  const rows = (await getPool().query<NativeAdOriginRow>(`SELECT DISTINCT ON(image_id) * FROM (${nativeAdOriginsSql(true)}
     AND m.id=$1 AND mv.id=$2 AND ($3::text IS NULL OR a.id=$3)
     AND origin.observed_sha256 IS NOT NULL AND a.id IS NOT NULL
-    AND review.result->>'observedSha256'=origin.observed_sha256
     AND (origin.observed_sha256=a.sha256 OR variant.storage_key IS NOT NULL)) material_images
     ORDER BY image_id,observed_at DESC,origin_id LIMIT 100`,
   [materialId,selectedMaterialVersionId,imageId ?? null])).rows;
-  return rows.filter(row => {
-    if (!row.image_id || !row.storage_key || !row.media_type || !row.width || !row.height || !row.byte_length
-      || !nativeAdOriginProof(row)) return false;
-    const review = adPreviewResultSchema.safeParse(row.review_result);
-    return review.success && review.data.observedSha256 === row.observed_sha256 && isSafeAdPreview(review.data);
-  });
+  return rows.filter(row => !!row.image_id && !!row.storage_key && !!row.media_type && !!row.width && !!row.height
+    && !!row.byte_length && !!nativeAdOriginProof(row));
 }
 
 export async function listMaterialAdvertisementImages(materialId: string,selectedMaterialVersionId: string): Promise<{
@@ -728,7 +723,7 @@ export async function readNativeAdImageOcrContexts(input: {
   materialId?: string; sourceVersionId?: string; materialVersionIds?: string[]; imageId?: string; observedSha256?: string; currentOnly?: boolean;
 }): Promise<NativeAdImageOcrContext[]> {
   if (!input.materialId && !input.sourceVersionId) return [];
-  const rows = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql}
+  const rows = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql()}
     AND ($1::text IS NULL OR m.id=$1) AND ($2::text IS NULL OR mv.source_version_id=$2) AND ($3::text[] IS NULL OR mv.id=ANY($3))
     AND ($4::text IS NULL OR a.id=$4) AND ($5::text IS NULL OR origin.observed_sha256=$5)
     AND (NOT $6::boolean OR mv.id=m.current_version_id)
@@ -813,7 +808,7 @@ export async function readPublicNativeAdImageQuotations(material: Material,versi
           && fragment.locator===nativeAdImageQuotationLocator(reading)
           && fragment.bbox?.length===4 && fragment.bbox.every((value,index)=>value===reading.quote!.bbox[index]))) continue;
       // Historical bindings remain immutable; their exact origin must still be present and currently permitted.
-      const origin = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql}
+      const origin = (await getPool().query<NativeAdOriginRow>(`${nativeAdOriginsSql()}
         AND m.id=$1 AND mv.id=$2 AND origin.id=$3 AND origin.observed_sha256=$4 AND origin.status='reviewed'
         AND NOT EXISTS(SELECT 1 FROM jobs cancelled WHERE cancelled.id=origin.job_id AND (cancelled.cancel_requested OR cancelled.status='cancelled'))`,
       [material.id,version.id,reading.originId,reading.observedSha256])).rows[0];

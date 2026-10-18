@@ -39,7 +39,7 @@ export async function GET(request: Request, context: { params: Promise<{ resourc
         break;
       }
       case "companies": result = id ? await getCompany(id) : null; break;
-      case "materials": result = id ? await getMaterial(id, { versionId: query.get("version") ?? undefined, includeReading: true }) : null; break;
+      case "materials": result = id ? await getMaterial(id, { versionId: query.get("version") ?? undefined, includeReading: true, readingActor: actor }) : null; break;
       case "reports": result = id ? await getReport(id) : null; break;
       case "regions": result = (await getRegions()).filter(region => region.publicEnabled); break;
       case "compare": {

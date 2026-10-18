@@ -142,6 +142,21 @@ test("PDF extraction keeps exact fragments, uncovered page text and honest missi
   assertOffsets(capture);
 });
 
+test("PDF font runs become bounded readable blocks without losing source text or page offsets", async () => {
+  const text = Array.from({ length: 600 },(_,index) => `word${index}`).join(' ') + '\n\nLast paragraph 😀';
+  const fragments = [...text.matchAll(/\S+/gu)].map(match => ({ text: match[0],start: match.index,end: match.index + match[0].length,
+    locator: `page:1:text:${match.index}-${match.index + match[0].length}` }));
+  const extraction: DocumentExtraction = { status: 'ready',text,pages: [{ number: 1,text,fragments }],
+    needsOcrPages: [],language: 'unknown',parserVersion: 'pdf-test-1',warnings: [] };
+  const capture = await buildMaterialCapture({ document: document('%PDF-1.7\nretained original','application/pdf'),extraction });
+  assert.equal(capture.text,text);
+  assert.ok(capture.blocks.length < 5,'font runs must not consume hundreds of model inventory items');
+  assert.ok(capture.blocks.every(block => block.end - block.start <= 4000 && block.page === 1));
+  assert.equal(capture.blocks.map(block => capture.text.slice(block.start,block.end)).join(''),text);
+  assert.equal(capture.completeness.text,'complete');
+  assertOffsets(capture);
+});
+
 test("normalized document pages retain their own fragments and OCR status without fabricating text from unknown bytes", async () => {
   const record = normalized("target");
   record.pages = [{ number: 1, text: "OCR readable page", fragments: [] }, { number: 3, text: "Third page", fragments: [] }];

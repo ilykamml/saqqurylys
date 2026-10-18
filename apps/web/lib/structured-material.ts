@@ -38,20 +38,19 @@ export function structuredMaterialFactValue(fact: Pick<StructuredFactRow, "key" 
   return /^\d{4}(?:-\d{2}(?:-\d{2})?)?(?:T.*)?$/.test(value) ? date(value, lang) : fact.value;
 }
 
-/** Maps only recognized, already-public normalized facts; unknown source fields never become UI labels. */
+/** Maps recognized normalized facts; technical source payloads never become a raw text dump. */
 export function mapStructuredMaterialFields(material: Pick<Material, "sourceId">, version: MaterialVersion, lang: Language): StructuredFactGroup[] {
   const language = lang === "kz" ? "kk" : "ru";
   const advertisement = ["google-ads", "meta-ads"].includes(material.sourceId);
-  const text = advertisement ? version.fragments.find(fragment => fragment.public && fragment.locator === "public-facts:text"
-    && fragment.sourceVersionId === version.sourceVersionId && fragment.extractionVersion === version.extractionVersion)?.text : version.text;
-  if (text === undefined) return [];
+  const text = advertisement ? version.fragments.find(fragment => fragment.locator === "public-facts:text"
+    && fragment.sourceVersionId === version.sourceVersionId && fragment.extractionVersion === version.extractionVersion)?.text ?? version.text : version.text;
   const groups = readStructuredFacts({ sourceId: material.sourceId, ...version, text }).map(group => ({
     title: structuredFactGroupTitle(group, language),
     rows: localizedStructuredRows<StructuredFactRow>(group.rows, language).map(row => ({ label: structuredFactLabel(row.key, language)!, value: structuredMaterialFactValue(row, lang) })),
     ...(group.parseFailure ? { notice: lang === "kz" ? "Құрылымдық жазбаны оқу мүмкін болмады. Дереккөз сілтемесі мен қолжетімді метадеректер сақталған." : "Не удалось разобрать структурированную запись. Ссылка на источник и доступные метаданные сохранены." } : {}),
   }));
-  // Native ad facts come only from the selected admitted fragment, never mixed text or private metadata.
-  if (advertisement && version.metadata?.publicTextOnly === true) {
+  // Prefer the exact normalized fragment; otherwise parse only recognized fields from the selected saved version.
+  if (advertisement) {
     let parsed: unknown;
     try { parsed = JSON.parse(text); } catch { return groups; }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return groups;

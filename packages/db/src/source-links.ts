@@ -227,11 +227,29 @@ export function resolveMaterialIdentities(input: {
       const locationContext = ['project', 'advertisement'].includes(reviewedMaterialKind(review, normalized.kind))
         || review.images.some(image => image.entityIndices.includes(entity.index) && /gallery/iu.test(image.role))
         || Boolean(entity.address && evidence.some(proof => proof.quote.includes(entity.address!)));
+      // As in public-web normalization, an acquired own description can precede
+      // the location block. Only this entity's validated metadata may supply it,
+      // and the retry may establish project media scope, never ordinary identity.
+      const descriptions = locationContext && input.projectLocationWitnesses?.length
+        ? evidence.filter(proof => proof.kind === 'metadata'
+          && /(?:^|:)description$/iu.test(capture.metadata.find(field => field.index === proof.index)?.key ?? ''))
+        : [];
       for (const text of scopes) {
         const scoped = { text, title: '', url: capture.origin.sourceUrl,
           identity: locationContext && ['public-web-search', 'project-documents'].includes(normalized.sourceId)
             ? matchProjectLocation(text, localTarget, capture.origin.sourceUrl, input.projectLocationWitnesses)
             : matchSourceTarget(text, localTarget, capture.origin.sourceUrl, 'publication') };
+        if (scoped.identity.status !== 'matched' && locationContext
+          && ['public-web-search', 'project-documents'].includes(normalized.sourceId)) {
+          for (const description of descriptions) {
+            const contextual = matchProjectLocation(`${description.quote}\n\n${text}`, localTarget,
+              capture.origin.sourceUrl, input.projectLocationWitnesses);
+            if (contextual.status === 'matched' && isProjectMediaOnly(contextual)) {
+              scoped.identity = contextual;
+              break;
+            }
+          }
+        }
         if (!isProjectMediaOnly(scoped.identity)) guardResearchPhase(scoped, localTarget);
         if (scoped.identity.status !== 'matched') continue;
         add({ type: 'project', id: project.id }, evidence, scoped.identity.reasons.join('; '));

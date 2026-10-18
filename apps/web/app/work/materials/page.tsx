@@ -15,7 +15,7 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
   const [catalogue, sources, selected] = await Promise.all([
     getAdminProjects(staff, { includeHistory: true, pageSize: 100 }),
     getSources(),
-    selectedId ? getMaterial(selectedId) : Promise.resolve(null),
+    selectedId ? getMaterial(selectedId, { readingActor: staff }) : Promise.resolve(null),
   ]);
   return <main id="main" lang={lang === "kz" ? "kk" : "ru"}>
     <h1>{t.materials}</h1>
@@ -31,7 +31,6 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
           <Field label={t.source}><select name="sourceId" defaultValue={selected?.sourceId ?? ""}><option value="">{lang === "kz" ? "Қолмен енгізу" : "Ручной импорт"}</option>{sources.map(source => <option key={source.id} value={source.id}>{source.name}</option>)}</select></Field>
           <Field label={t.actor}><input name="author" maxLength={300} defaultValue={selected?.author ?? ""} /></Field>
           <Field label={t.reportLanguage}><select name="language" defaultValue={selected?.language === "kk" ? "kk" : "ru"}><option value="ru">Русский</option><option value="kk">Қазақша</option></select></Field>
-          <Field label={t.rights}><select name="rights" defaultValue={selected?.rights ?? "metadata_only"}><option value="metadata_only">{label("metadata_only", lang)}</option><option value="public">{label("public", lang)}</option><option value="restricted">{label("restricted", lang)}</option></select></Field>
           <Field label={t.issuedDate}><input type="date" name="sourceCreatedAt" /></Field>
           <Field label={t.publicationDate}><input type="date" name="publishedAt" /></Field>
         </div>

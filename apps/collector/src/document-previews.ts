@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { hasPdfSignature, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/src/documents.js';
 import type { DurableJob } from '../../../packages/domain/src/index.js';
 import { DOCUMENT_PREVIEW_JPEG_QUALITY, DOCUMENT_PREVIEW_MAX_PAGE_BYTES, DOCUMENT_PREVIEW_MAX_SIDE,
-  documentPreviewJobReference, documentPreviewManifestSchema, readDocumentPreviewManifest, readPublicDocumentPreviewOriginal,
+  documentPreviewJobReference, documentPreviewManifestSchema, readDocumentPreviewManifest, readPublicDocumentPreviewOriginal, readInternalDocumentPreviewOriginal,
   type DocumentPreviewManifest } from '../../../packages/db/src/document-previews.js';
 import { setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
@@ -92,7 +92,8 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
   let directory: string | undefined;
   try {
     signal?.throwIfAborted();
-    const original = await readPublicDocumentPreviewOriginal(reference.materialId,reference.materialVersionId);
+    const readOriginal = reference.audience === 'internal' ? readInternalDocumentPreviewOriginal : readPublicDocumentPreviewOriginal;
+    const original = await readOriginal(reference.materialId,reference.materialVersionId);
     if (!original || original.sha256 !== reference.originalSha256 || job.sourceId !== original.sourceId
       || job.inputVersionIds.length !== 1 || job.inputVersionIds[0] !== original.sourceVersionId) {
       await setJobState(job.id,{ status: 'needs_configuration',stage: 'document_preview_admission',error: 'Публичный оригинал выбранной версии больше не доступен',result: manifest });
@@ -137,7 +138,7 @@ export async function collectDocumentPreviewJob(job: DurableJob,signal?: AbortSi
         await setJobState(job.id,{ status: 'cancelled',stage: 'document_preview_cancelled',result: manifest });
         return { status: 'cancelled' };
       }
-      const admitted = await readPublicDocumentPreviewOriginal(reference.materialId,reference.materialVersionId);
+      const admitted = await readOriginal(reference.materialId,reference.materialVersionId);
       if (!admitted || admitted.sha256 !== reference.originalSha256) {
         await setJobState(job.id,{ status: 'needs_configuration',stage: 'document_preview_admission',error: 'Доступ к публичному оригиналу отозван',result: manifest });
         return manifest;

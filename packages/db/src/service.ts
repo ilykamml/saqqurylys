@@ -315,7 +315,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   if (options?.versionId && !material.versions.some(v => v.id === options.versionId || v.sourceVersionId === options.versionId)) throw new DataError('Версия материала не найдена',404);
   if (options?.versionId) material.selectedVersionId = material.versions.find(v => v.id === options.versionId || v.sourceVersionId === options.versionId)!.id;
   const sources=await readReferenceRows('sources');
-  const result = await publicMaterial(material,sources);
+  const result = options?.readingActor ? structuredClone(material) : await publicMaterial(material,sources);
   if (!options?.includeReading) return result;
   const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
   const visible = result.versions.find(v => v.id === version?.id);
@@ -323,13 +323,14 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   if (!version || !visible || version.metadata?.materialReadingApplicable === false
     || (originMediaType !== INSTAGRAM_POST_TYPE && /^(?:application|text)\/(?:[^;]+\+)?json$/iu.test(originMediaType))) return result;
   const source = sources.find(source => source.id === material.sourceId);
-  // Publication flags govern redistribution, not an authenticated employee's saved reading.
-  // Keep explicit source/capture AI revocation effective for the saved semantic review.
-  const internalReading = !!options?.readingActor && !!source
-    && material.rights !== 'restricted' && version.extractionStatus !== 'restricted'
-    && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata });
-  if (!source?.enabled || (options?.readingActor ? !internalReading
-    : result.rights !== 'public' || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
+  // Collection/model/publication switches do not revoke retained staff reading.
+  const internalReading = !!options?.readingActor;
+  if (!internalReading && (!source?.enabled || result.rights !== 'public'
+    || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
+  if (internalReading) {
+    visible.text = version.text;
+    visible.fragments = structuredClone(version.fragments);
+  }
   const metadata = version.metadata ?? {};
   if (metadata.materialCaptureStatus === 'unavailable') {
     visible.metadata = { ...visible.metadata, materialReading: { status: 'fetch_failed', summary: null, groups: [] } };
@@ -365,7 +366,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       fragments: version.fragments.map(fragment => ({ id: fragment.id, materialId: fragment.materialId,
         sourceVersionId: fragment.sourceVersionId, extractionVersion: fragment.extractionVersion,
         page: fragment.page, bbox: fragment.bbox, locator: fragment.locator, public: fragment.public,
-        text: redactSensitiveText(fragment.text, []) })) } };
+        text: internalReading ? fragment.text : redactSensitiveText(fragment.text, []) })) } };
     return result;
   }
   try {
@@ -389,7 +390,10 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
           && (proof.kind !== 'block' || processed.has(proof.index)))
         && /(?:БИН|BIN|БСН)/iu.test(identifier.evidence.map(proof => proof.quote).join(' '))
         && identifier.evidence.some(proof => proof.quote.includes(identifier.value))).map(identifier => identifier.value));
-    const publicText = (text: string) => redactSensitiveText(removeMarkdown(text), companyBins).replace(/https?:\/\/[^\s<>]+/giu, '[ссылка]');
+    // Staff reading is of the received document, not a public quotation.
+    // Public/report projections keep PII masking and source publication limits.
+    const publicText = (text: string) => internalReading ? removeMarkdown(text)
+      : redactSensitiveText(removeMarkdown(text),companyBins).replace(/https?:\/\/[^\s<>]+/giu,'[ссылка]');
     // Keep the extractor's whitespace (including page/column breaks), not a paragraph per PDF text item.
     // Omitted non-whitespace content stays omitted; it must not leak through a selected group's gaps.
     const blockText = (selected: typeof capture.blocks): string => selected.sort((a, b) => a.start - b.start)
@@ -399,6 +403,8 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
         return (previous ? /^\s*$/u.test(gap) ? gap : '\n\n' : '') + capture.text.slice(block.start, block.end);
       }).join('');
     const shown = new Set<number>();
+    const semanticDocument = version.contentType.split(';', 1)[0]!.trim().toLowerCase() === 'application/pdf';
+    const shownStatements = new Set<number>();
     const groups: { label: string; text: string }[] = [];
     if (review.status !== 'unavailable') for (const group of review.contentGroups) {
       if (/(?:navigation|footer|menu|interface|cookie|login|related|recommend|comment|навигац|интерфейс|подвал|меню|рекоменд|комментар)/iu.test(group.role)) continue;
@@ -410,12 +416,12 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
         shown.add(index);
         return [block];
       });
-      const text = blockText(selected);
+      const indices = new Set(selected.map(block => block.index));
+      const semanticStatements = semanticDocument ? review.statements.filter(statement =>
+        !shownStatements.has(statement.index) && statement.evidence.some(proof => proof.kind === 'block' && indices.has(proof.index))) : [];
+      for (const statement of semanticStatements) shownStatements.add(statement.index);
+      const text = semanticDocument ? semanticStatements.map(statement => statement.text).join('\n\n') : blockText(selected);
       if (text) groups.push({ label: publicText(group.label), text: publicText(text) });
-    }
-    if (internalReading && !groups.length && metadata.materialReadingPending === true) {
-      const acquired = blockText(capture.blocks.filter(block => block.kind !== 'structured_field')).trim();
-      if (acquired) groups.push({ label: 'Полученный текст источника', text: publicText(acquired) });
     }
     visible.metadata = { ...visible.metadata, materialReading: {
       status: metadata.materialReadingPending === true ? 'pending' : review.status === 'unavailable' ? 'unavailable'
@@ -423,10 +429,14 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       textOrigin: capture.origin.textOrigin,
       visualPages: review.visual?.pages.map(page => page.page) ?? [],
       visualPageCount: review.visual?.pageCount ?? null,
+      reason: review.reason ? publicText(review.reason) : null,
+      coverage: { totalBlocks: capture.blocks.length,processedBlocks: processed.size,
+        processedPages: [...new Set(capture.blocks.filter(block => processed.has(block.index)).flatMap(block => block.page === null ? [] : [block.page]))].sort((a,b) => a-b),
+        missingTextPages: capture.completeness.missingPages },
       title: review.status === 'unavailable' || !review.material.title ? null : publicText(review.material.title),
       summary: review.status === 'unavailable' ? null : publicText(review.material.summary), groups,
-      statements: review.status !== 'unavailable' && (internalReading || source.config.publicFacts === true)
-        ? review.statements.map(statement => publicText(statement.text)) : [],
+      statements: review.status !== 'unavailable' && (internalReading || source?.config.publicFacts === true)
+        ? review.statements.filter(statement => !shownStatements.has(statement.index)).map(statement => publicText(statement.text)) : [],
     } };
   } catch {
     visible.metadata = { ...visible.metadata, materialReading: { status: 'unavailable', summary: null, groups: [] } };
@@ -434,35 +444,41 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   return result;
 }
 export async function getReport(id: string) { const report=await readReport(id);if(report?.body.projectSnapshot)redactGeometryOriginals(report.body.projectSnapshot);return report; }
-export async function getMaterialsForReport(reportId: string): Promise<Material[]> {
+export async function getMaterialsForReport(reportId: string,actor?: Actor): Promise<Material[]> {
+  if (actor) authorize(actor);
   const report=await readReport(reportId);if(!report)return [];
   const versions=[...new Set([...report.inputVersionIds,...report.body.source_versions])];
   const evidence=report.body.findings.flatMap(f=>f.evidenceIds);
   const sources=await readReferenceRows('sources');
-  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>(`SELECT DISTINCT m.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset=${getActiveDatasetSql()} AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))`,[versions,evidence]);
-  return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});return publicMaterial(row.payload,sources);}));
+  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>(`SELECT DISTINCT m.payload,r.analysis_body FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset=${getActiveDatasetSql()} AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))`,[versions,evidence]);
+  return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);return actor ? structuredClone(row.payload) : publicMaterial(row.payload,sources);}));
 }
 /** Server-only admission descriptor. Never serialize its storage key into a public DTO. */
-export async function getPublicMaterialFileMetadata(id: string, versionId?: string): Promise<{
+export async function getPublicMaterialFileMetadata(id: string, versionId?: string,actor?: Actor): Promise<{
   materialId: string; materialVersionId: string; sourceVersionId: string; sourceId: string | null;
   storageKey: string; sha256: string; contentType: string; filename: string;
 } | null> {
+  if (actor) authorize(actor);
   const material = await readMaterial(id);
-  if (!material || material.rights !== 'public') return null;
+  if (!material || !actor && material.rights !== 'public') return null;
   const version = material.versions.find(v => v.id === (versionId || material.currentVersionId) || v.sourceVersionId === versionId);
-  if (version && (hasNativeAdvertisementQuotationPurpose(version) || hasNativeAdImageQuotationPurpose(version))) return null;
-  const hash = version?.publicStorageKey?.match(/^public\/[a-f0-9]{2}\/([a-f0-9]{64})$/u)?.[1];
-  if (!version?.publicStorageKey || !hash) return null;
-  if ((await publicDocumentRestrictions(material)).has(version.id)) return null;
+  if (!version || !actor && (hasNativeAdvertisementQuotationPurpose(version) || hasNativeAdImageQuotationPurpose(version))) return null;
+  const storageKey = actor ? version.storageKey : version.publicStorageKey;
+  const hash = storageKey?.match(actor ? /^private\/[a-f0-9]{2}\/([a-f0-9]{64})$/u : /^public\/[a-f0-9]{2}\/([a-f0-9]{64})$/u)?.[1];
+  if (!storageKey || !hash || hash !== version.rawHash) return null;
+  if (!actor && (await publicDocumentRestrictions(material)).has(version.id)) return null;
   const capturedName = version.metadata?.filename;
   const filename = typeof capturedName === 'string' && capturedName.trim() && !/[\\/\u0000-\u001f\u007f]/u.test(capturedName)
     ? capturedName : `${material.id}-${version.version}${version.contentType.includes('pdf') ? '.pdf' : '.txt'}`;
   return { materialId: material.id,materialVersionId: version.id,sourceVersionId: version.sourceVersionId,sourceId: material.sourceId,
-    storageKey: version.publicStorageKey,sha256: hash,contentType: version.contentType,filename };
+    storageKey,sha256: hash,contentType: version.contentType,filename };
 }
-export async function getPublicMaterialFile(id: string, versionId?: string): Promise<{bytes:Uint8Array;contentType:string;filename:string}|null> {
-  const file = await getPublicMaterialFileMetadata(id,versionId);
-  return file ? { bytes: await storage.get(file.storageKey),contentType: file.contentType,filename: file.filename } : null;
+export async function getPublicMaterialFile(id: string, versionId?: string,actor?: Actor): Promise<{bytes:Uint8Array;contentType:string;filename:string}|null> {
+  const file = await getPublicMaterialFileMetadata(id,versionId,actor);
+  if (!file) return null;
+  const bytes = await storage.get(file.storageKey);
+  if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new DataError('Сохранённый оригинал не соответствует выбранной версии',409);
+  return { bytes,contentType: file.contentType,filename: file.filename };
 }
 export async function compareProjects(ids: string[]): Promise<Comparison> {
   const unique=[...new Set(ids)];if(unique.length<2||unique.length>4)throw new DataError('Выберите от двух до четырех разных ЖК');

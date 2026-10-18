@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { DelayedError, Worker } from 'bullmq';
 import { APICallError } from 'ai';
 import Redis from 'ioredis';
@@ -16,10 +17,11 @@ import type { CanonicalImageResult } from '../../../packages/db/src/image-reposi
 import { readCurrentNativeGalleryOrigin, readSavedNativeGalleryPolicyReview } from '../../../packages/db/src/image-review-scheduling.js';
 import { createJobInState, IMAGES_QUEUE, setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
-import { emptyState, mutateState } from '../../../packages/db/src/state.js';
+import { emptyState, mutateState, readState } from '../../../packages/db/src/state.js';
 import { storage } from '../../../packages/db/src/storage.js';
 import { isDatabaseConnectionError } from '../../../packages/db/src/client.js';
-import { enqueuePublicDocumentPreview } from '../../../packages/db/src/document-previews.js';
+import { loadProjectLocationWitnesses } from '../../../packages/db/src/project-location-witness.js';
+import { enqueuePublicDocumentPreview, enqueueInternalDocumentPreview } from '../../../packages/db/src/document-previews.js';
 import { prepareImageForReview } from '../../../packages/images/src/index.js';
 import { reviewProjectImage } from '../../analysis/src/image-review.js';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
@@ -73,6 +75,7 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
   if (normalized.identity?.status === 'unrelated') return 0;
   if ((normalized.kind === 'document' || normalized.metadata.publicDocument)) {
     await enqueuePublicDocumentPreview(saved.materialId,saved.sourceVersionId);
+    await enqueueInternalDocumentPreview(saved.materialId,saved.sourceVersionId);
   }
   if ((normalized.sourceId==='meta-ads'||normalized.sourceId==='google-ads')) {
     await enqueueNativeAdImageOcr(saved.materialId,saved.sourceVersionId);
@@ -84,7 +87,29 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
   if (!context) return 0;
   const identityStatus = normalized.identity?.status === 'matched' && normalized.identity.subject?.type === 'project' && normalized.identity.subject.id === projectId
     || !normalized.identity && !!saved.projectId && normalized.kind === 'project' && !!normalized.project ? 'matched' : 'ambiguous';
-  const nativeProjectGallery = identityStatus === 'matched' && normalized.kind === 'project' && !!normalized.project;
+  // Media-only identity deliberately has no facts-bearing project projection.
+  // Trust only the current persisted association and a still-current independent
+  // witness, not a caller-provided scope flag or immutable pre-review source metadata.
+  let mediaOnlyGallery = false;
+  if (identityStatus === 'matched' && normalized.kind === 'project' && !normalized.project
+    && normalized.metadata.projectLocationScope === 'project_media_only') {
+    const state = await readState({ materialIds: [saved.materialId] });
+    const material = state.materials.find(item => item.id === saved.materialId && item.sourceId === normalized.sourceId);
+    const version = material?.versions.find(item => item.id === material.currentVersionId
+      && item.sourceVersionId === saved.sourceVersionId && item.rawHash === normalized.rawHash);
+    const today = new Date().toISOString().slice(0,10);
+    const bound = material?.links.some(link => link.confirmed && link.subject.type === 'project'
+      && link.subject.id === projectId && link.partIds.length === 0 && link.basis.startsWith('auto:source-identity:')
+      && (!link.validFrom || link.validFrom <= today) && (!link.validTo || link.validTo >= today));
+    if (version?.metadata?.projectLocationScope === 'project_media_only' && bound) {
+      const witnesses = await loadProjectLocationWitnesses({ projectId, projectName: context.project.name,
+        projectAliases: context.project.formerNames, city: context.project.city, address: context.project.address });
+      const retained = version.metadata.projectLocationWitnesses;
+      mediaOnlyGallery = Array.isArray(retained) && witnesses.some(witness =>
+        retained.some(proof => isDeepStrictEqual(proof,witness)));
+    }
+  }
+  const nativeProjectGallery = identityStatus === 'matched' && normalized.kind === 'project' && (!!normalized.project || mediaOnlyGallery);
   const aiUsePermitted = mayUseMaterialInAi(context.source,normalized.metadata);
   const publicSource = ['homeportal-search','homeportal-detail','krisha-projects','google-news','gov-publications','public-web-search','project-documents'].includes(context.source.adapterId);
   const credentials = createConnectorContext(context.source).credentials;

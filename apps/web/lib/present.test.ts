@@ -227,7 +227,6 @@ for (const lang of ["ru", "kz"] as const) {
     finding.evidenceIds = [fragment.id];
     finding.evidenceCitations = [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start: prefix.length, end: prefix.length + quote.length }];
     const before = JSON.stringify(material);
-    assert.equal(evidenceViews([material], lang, report.id)[0]!.quote, "");
     const view = await reportView(report, [material], lang);
     const item = view.findings[0]!.evidence[0]!;
     assert.equal(item.quote, quote);
@@ -288,10 +287,10 @@ for (const lang of ["ru", "kz"] as const) {
       { ...citation, quote: "Несуществующая больница" },
     ]) assert.equal(publicMaterialCitation(material, version, invalid), null);
     fragment.public = false;
-    assert.equal(publicMaterialCitation(material, version, citation), null);
+    assert.equal(publicMaterialCitation(material, version, citation)?.quote, citation.quote);
     fragment.public = true;
     material.rights = "metadata_only";
-    assert.equal(publicMaterialCitation(material, version, citation), null);
+    assert.equal(publicMaterialCitation(material, version, citation)?.quote, citation.quote);
   });
 
   test(`structured report quotations stay hidden while readable saved facts and exact historical links remain (${lang})`, async () => {
@@ -375,7 +374,7 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(JSON.stringify(material), before);
   });
 
-  test(`HTML news quotations respect the shared policy boundary and reject empty selections (${lang})`, () => {
+  test(`internal HTML quotations retain exact selections beyond publication caps and reject empty selections (${lang})`, () => {
     const material = createDemoData().materials[0]!;
     material.kind = "news";
     material.rights = "public";
@@ -397,8 +396,8 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(publicMaterialCitation(material, version, citation)?.quote, quote);
     assert.equal(evidenceViews([material], lang)[0]!.quote, quote);
     version.text = fragment.text = "а".repeat(MAX_ARTICLE_QUOTATION_CHARACTERS + 1);
-    assert.equal(publicMaterialCitation(material, version, { ...citation, quote: fragment.text, end: fragment.text.length }), null);
-    assert.equal(evidenceViews([material], lang)[0]!.quote, "");
+    assert.equal(publicMaterialCitation(material, version, { ...citation, quote: fragment.text, end: fragment.text.length })?.quote, fragment.text);
+    assert.equal(evidenceViews([material], lang)[0]!.quote, fragment.text);
     version.text = fragment.text = " ";
     assert.equal(publicMaterialCitation(material, version, { ...citation, quote: " ", end: 1 }), null);
   });
@@ -547,7 +546,7 @@ for (const lang of ["ru", "kz"] as const) {
     assert.equal(new URL(quoted.href, "https://example.test").searchParams.get("version"), published.id);
     material.rights = "metadata_only";
     const absent = projectTimelineSources(event, [material], candidates, lang, "/projects/project-a?tab=history")[0]!;
-    assert.equal(absent.quote, undefined);
+    assert.equal(absent.quote, published.fragments[0]!.text);
     assert.equal(absent.extractionStatus, original.extractionStatus);
     assert.equal(absent.reportStatus, "missing");
     assert.equal(absent.reportHref, undefined);

@@ -40,7 +40,7 @@ export default async function RegionsPage({ searchParams }: { searchParams: Prom
         <div className="inline-controls">
           <label className="check"><input type="checkbox" name="discoveryEnabled" defaultChecked={region.discoveryEnabled} disabled={demo} />{t.monitoring}</label>
           {demo && region.discoveryEnabled && <input type="hidden" name="discoveryEnabled" value="on" />}
-          <label className="check"><input type="checkbox" name="publicEnabled" defaultChecked={region.publicEnabled} />{t.publicDisplay}</label>
+          <label className="check"><input type="checkbox" name="publicEnabled" defaultChecked={region.publicEnabled} />{lang === "kz" ? "Каталогта көрсету" : "Показывать в каталоге"}</label>
           <label className="check"><input type="checkbox" name="schedulesEnabled" defaultChecked={region.schedulesEnabled} disabled={demo} />{t.schedule}</label>
           {demo && region.schedulesEnabled && <input type="hidden" name="schedulesEnabled" value="on" />}
         </div>

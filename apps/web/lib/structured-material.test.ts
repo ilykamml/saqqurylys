@@ -125,7 +125,7 @@ for (const lang of ["ru", "kz"] as const) {
 }
 
 for (const sourceId of ["google-ads", "meta-ads"]) {
-  test(`${sourceId} facts use only the admitted fragment from the selected immutable extraction`, () => {
+  test(`${sourceId} facts use the selected immutable extraction regardless of publication flags`, () => {
     const facts = sourceId === "google-ads"
       ? { creativeId: "CR1234567890123456789", advertiserId: "AR1234567890123456789", country: "KZ" }
       : { creativeId: "1549679196454906", advertiserId: "100088242949424", country: "KZ" };
@@ -141,17 +141,20 @@ for (const sourceId of ["google-ads", "meta-ads"]) {
     assert.ok(groups.flatMap(group => group.rows).some(row => row.value === facts.creativeId));
     assert.doesNotMatch(displayed, /PRIVATE METADATA|Дословная опубликованная цитата/);
     assert.equal(JSON.stringify(source), original);
+    source.fragments = [{ ...fragment, public: false }];
+    assert.deepEqual(mapStructuredMaterialFields({ sourceId }, source, "ru"), groups);
+    source.fragments = [];
+    const savedVersionFallback = mapStructuredMaterialFields({ sourceId }, source, "ru");
     for (const invalid of [
-      { ...fragment, public: false },
       { ...fragment, sourceVersionId: "another-capture" },
       { ...fragment, extractionVersion: "another-extraction" },
       { ...fragment, locator: "public-native-ad-quotation:text:0-10" },
     ]) {
       source.fragments = [invalid];
-      assert.deepEqual(mapStructuredMaterialFields({ sourceId }, source, "ru"), []);
+      assert.deepEqual(mapStructuredMaterialFields({ sourceId }, source, "ru"), savedVersionFallback);
     }
     source.fragments = [];
-    assert.deepEqual(mapStructuredMaterialFields({ sourceId }, source, "ru"), []);
+    assert.deepEqual(mapStructuredMaterialFields({ sourceId }, source, "ru"), savedVersionFallback);
   });
 }
 

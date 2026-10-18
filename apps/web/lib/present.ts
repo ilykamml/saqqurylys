@@ -4,8 +4,8 @@ import type { Geometry, Material, Project, ProjectSummary, ReportVersion, Source
 import type { CatalogueItemView, EvidenceView, FindingView, MapGeometryView, ReportView, TimelineView } from "@saq/ui";
 import { date, dictionary, href, label, type Language } from "./i18n";
 import { isStructuredMaterialFragment } from "./structured-material";
-import { MAX_ARTICLE_QUOTATION_CHARACTERS } from "../../../packages/analysis-contracts/src/types";
 import { documentReturnLocation } from "./catalogue-location";
+import { requireStaff } from "./auth";
 
 export function externalUrl(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -31,21 +31,22 @@ export function mapGeometryView(geometry: Geometry): MapGeometryView {
   return { id: geometry.id, kind: geometry.kind, geojson: { type: geometry.geojson.type, coordinates: geometry.geojson.coordinates }, accuracy: geometry.accuracy, method: geometry.method, sourceId: geometry.sourceId, relation: geometry.relation };
 }
 export async function loadMaterials(ids: string[], reportId?: string): Promise<Material[]> {
+  const actor = await requireStaff();
   const [results, reportMaterials] = await Promise.all([
-    Promise.all([...new Set(ids)].map(id => getMaterial(id))),
-    reportId ? getMaterialsForReport(reportId) : Promise.resolve([] as Material[]),
+    Promise.all([...new Set(ids)].map(id => getMaterial(id, { readingActor: actor }))),
+    reportId ? getMaterialsForReport(reportId, actor) : Promise.resolve([] as Material[]),
   ]);
   const combined = [...results.filter((item): item is Material => item !== null), ...reportMaterials];
   return combined.filter((item, index) => combined.findIndex(other => other.id === item.id) === index);
 }
 export function evidenceViews(materials: Material[], lang: Language, reportId?: string, from?: string): EvidenceView[] {
-  return materials.flatMap(material => material.rights === "public" ? material.versions.flatMap(version => {
+  return materials.flatMap(material => material.versions.flatMap(version => {
     const path = `/materials/${encodeURIComponent(material.id)}`;
     const returnFrom = documentReturnLocation(from ?? "", path);
-    return version.fragments.filter(fragment => fragment.public).map(fragment => {
+    return version.fragments.map(fragment => {
       const structured = isStructuredMaterialFragment(material, version, fragment);
       return {
-        id: fragment.id, quote: structured || fragment.text.length > MAX_ARTICLE_QUOTATION_CHARACTERS ? "" : fragment.text, title: fragment.attribution?.title || version.title || material.title,
+        id: fragment.id, quote: structured ? "" : fragment.text, title: fragment.attribution?.title || version.title || material.title,
         publisher: fragment.attribution?.publisher ?? material.sourceName,
         sourceUrl: externalUrl(fragment.attribution?.sourceUrl ?? material.url) ?? undefined,
         authors: fragment.attribution?.authors,
@@ -54,15 +55,15 @@ export function evidenceViews(materials: Material[], lang: Language, reportId?: 
         href: `${href(path, lang, { version: version.id, ...(reportId ? { report: reportId } : {}), ...(returnFrom ? { from: returnFrom } : {}) })}#fragment-${encodeURIComponent(fragment.id)}`,
       };
     });
-  }) : []);
+  }));
 }
 export interface PublicMaterialCitation { anchor: string; quote: string }
 export function publicMaterialCitation(material: Material, version: Material["versions"][number], citation: NonNullable<ReportVersion["body"]["findings"][number]["evidenceCitations"]>[number]): PublicMaterialCitation | null {
-  const fragment = version.fragments.find(item => item.public && item.id === citation.evidenceId);
-  if (material.rights !== "public" || !fragment || fragment.materialId !== material.id || fragment.extractionVersion !== version.extractionVersion
+  const fragment = version.fragments.find(item => item.id === citation.evidenceId);
+  if (!fragment || fragment.materialId !== material.id || fragment.extractionVersion !== version.extractionVersion
     || citation.sourceVersionId !== version.sourceVersionId || citation.sourceVersionId !== fragment.sourceVersionId
     || !Number.isSafeInteger(citation.start) || !Number.isSafeInteger(citation.end) || citation.start < 0 || citation.end <= citation.start || citation.end > fragment.text.length
-    || !citation.quote.trim() || citation.quote.length > MAX_ARTICLE_QUOTATION_CHARACTERS || fragment.text.slice(citation.start, citation.end) !== citation.quote) return null;
+    || !citation.quote.trim() || fragment.text.slice(citation.start, citation.end) !== citation.quote) return null;
   return { anchor: `citation-${fragment.id}-${citation.start}-${citation.end}`, quote: citation.quote };
 }
 export function timelineViews(events: TimelineEvent[], lang: Language, materials?: Material[], from?: string): TimelineView[] {
@@ -90,15 +91,14 @@ export interface ProjectTimelineSource {
   extractionStatus?: string; reportStatus?: string; reportHref?: string;
 }
 
-/** Reuse only published, literal evidence from the exact capture represented by this event. */
+/** Reuse only literal evidence from the exact capture represented by this event. */
 export function projectTimelineSources(event: TimelineEvent, materials: Material[], evidence: EvidenceView[], lang: Language, from: string): ProjectTimelineSource[] {
   return [...new Set(event.materialIds)].map(id => {
     const material = materials.find(item => item.id === id);
     if (!material) return { href: href(`/materials/${encodeURIComponent(id)}`, lang, { from }), label: dictionary(lang).material };
-    const quotation = material.rights === "public" ? evidence.find(item => item.quote.trim()
-      && item.quote.length <= MAX_ARTICLE_QUOTATION_CHARACTERS
-      && material.versions.some(version => version.fragments.some(fragment => fragment.public && fragment.id === item.id && fragment.text.includes(item.quote)
-          && (event.evidenceIds.includes(fragment.id) || version.sourceVersionId === event.id)))) : undefined;
+    const quotation = evidence.find(item => item.quote.trim()
+      && material.versions.some(version => version.fragments.some(fragment => fragment.id === item.id && fragment.text.includes(item.quote)
+          && (event.evidenceIds.includes(fragment.id) || version.sourceVersionId === event.id))));
     const version = material.versions.find(item => quotation && item.fragments.some(fragment => fragment.id === quotation.id))
       ?? material.versions.find(item => item.fragments.some(fragment => event.evidenceIds.includes(fragment.id)))
       ?? material.versions.find(item => item.sourceVersionId === event.id)
@@ -142,7 +142,7 @@ export async function reportView(report: ReportVersion, materials: Material[], l
     const item = evidence.find(item => item.id === id);
     if (!item) return [];
     const selected = finding.evidenceCitations?.filter(citation => citation.evidenceId === id);
-    if (!selected?.length) return [item];
+    if (!selected?.length) return [{ ...item, quote: "" }];
     const material = materials.find(material => material.versions.some(version => version.fragments.some(fragment => fragment.id === id)));
     const version = material?.versions.find(version => version.fragments.some(fragment => fragment.id === id));
     const fragment = version?.fragments.find(fragment => fragment.id === id);

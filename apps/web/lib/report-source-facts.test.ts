@@ -57,16 +57,16 @@ test("advertised address, price, completion and attributed status survive a repo
   assert.equal(reportSourceFactViews(report, [material], "ru", "building-a").length, 1);
 });
 
-test("old reports are not backfilled from current material and unpublished, missing or altered originals cannot authorize display", () => {
+test("old reports are not backfilled; internal facts ignore publication flags but require exact saved originals", () => {
   const { material, report } = savedReport({ address: "Есенберлина, 94", priceSquareFrom: 550000 }, "krisha");
   const historical = structuredClone(report);
   delete historical.body.sourceFacts;
   assert.deepEqual(reportSourceFactViews(historical, [material], "ru"), []);
-  assert.deepEqual(reportSourceFactViews(report, [{ ...material, rights: "metadata_only" }], "ru"), []);
+  assert.deepEqual(reportSourceFactViews(report, [{ ...material, rights: "metadata_only" }], "ru"), reportSourceFactViews(report, [material], "ru"));
   assert.deepEqual(reportSourceFactViews(report, [{ ...material, versions: material.versions.slice(1) }], "ru"), []);
   const hidden = structuredClone(material);
   hidden.versions[0]!.fragments.forEach(fragment => { fragment.public = false; });
-  assert.deepEqual(reportSourceFactViews(report, [hidden], "ru"), []);
+  assert.deepEqual(reportSourceFactViews(report, [hidden], "ru"), reportSourceFactViews(report, [material], "ru"));
   const altered = structuredClone(material);
   altered.versions[0]!.fragments[0]!.text = "Другая версия содержимого";
   assert.deepEqual(reportSourceFactViews(report, [altered], "ru"), []);

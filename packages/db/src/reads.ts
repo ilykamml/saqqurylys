@@ -6,29 +6,29 @@ import { selectProjectLocations, type ProjectPhaseSource } from './project-locat
 
 /** Production reads use indexed entity queries, never load a national snapshot or create work. */
 export async function readProject(id:string):Promise<(Project & { phaseSources?: ProjectPhaseSource[] })|null>{
-  const result=await getPool().query<{payload:Project;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT e.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM projects e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
+  const result=await getPool().query<{payload:Project;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM projects e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
   const row=result.rows[0];if(!row)return null;
-  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});
+  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
   const location=(await selectProjectLocations([row.payload])).get(row.payload.id)!;
   row.payload.point=location.point;
   if(location.calculatedMarker)row.payload.geometries.push(location.calculatedMarker);
   return {...row.payload,phaseSources:location.phaseSources};
 }
 export async function readCompany(id:string):Promise<Company|null>{
-  const result=await getPool().query<{payload:Company;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT e.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM companies e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
+  const result=await getPool().query<{payload:Company;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM companies e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
   const row=result.rows[0];if(!row)return null;
-  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});
+  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
   return row.payload;
 }
 export async function readMaterial(id:string):Promise<Material|null>{
-  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT e.payload,r.analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM materials e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
+  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM materials e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
   const row=result.rows[0];if(!row)return null;
-  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true});
+  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
   return row.payload;
 }
 export async function readReport(id:string):Promise<ReportVersion|null>{
-  const result=await getPool().query<{payload:ReportVersion;analysis_body:ReportProjectionSource|null;homeportal_public_facts:boolean|null}>("SELECT payload,analysis_body,(SELECT payload#>'{config,publicFacts}'='true'::jsonb FROM sources WHERE id='homeportal-search') AS homeportal_public_facts FROM report_versions WHERE id=$1 AND dataset=$2",[id,getActiveDataset()]);
-  const row=result.rows[0];return row?projectReport(row.payload,row.analysis_body,{homeportalPublicFacts:row.homeportal_public_facts===true}):null;
+  const result=await getPool().query<{payload:ReportVersion;analysis_body:ReportProjectionSource|null}>("SELECT payload,analysis_body FROM report_versions WHERE id=$1 AND dataset=$2",[id,getActiveDataset()]);
+  const row=result.rows[0];return row?projectReport(row.payload,row.analysis_body):null;
 }
 export async function readJob(id:string):Promise<DurableJob|null>{
   const result=await getPool().query<{payload:DurableJob}>('SELECT payload FROM jobs WHERE id=$1 AND dataset=$2',[id,getActiveDataset()]);

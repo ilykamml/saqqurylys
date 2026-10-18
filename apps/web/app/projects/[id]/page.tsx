@@ -134,7 +134,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
           {project.description && <p className="muted">{project.description}</p>}{project.formerNames.length > 0 && <p className="muted">{t.aliases}: {project.formerNames.join(", ")}</p>}
           {confirmedProjectMaterials.flatMap(material => {
             const version = material.versions.find(version => version.id === material.currentVersionId);
-            if (material.rights !== "public" || !version || !isStructuredMaterial(material, version)) return [];
+            if (!version || !isStructuredMaterial(material, version)) return [];
             const groups = mapStructuredMaterialFields(material, version, lang);
             return groups.length ? [<details className="map-geometry-details" key={material.id} open><summary>{version.title || material.title}</summary><p className="muted">{material.sourceName} — {t.version} {version.version}, {date(version.fetchedAt, lang)}. <Link href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, from: `${projectHref}#object-details` })}>{lang === "kz" ? "Дереккөзді ашу" : "Открыть источник"} →</Link></p>{groups.map((group, index) => <div key={index}><h3>{group.title}</h3><Metadata rows={group.rows} />{group.notice && <p className="notice">{group.notice}</p>}</div>)}</details>] : [];
           })}

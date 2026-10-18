@@ -58,3 +58,13 @@ export function Score({ value, zone, unknownCount = 0, lang }: { value: number |
   const insufficient = (value === 0 || value === null) && unknownCount >= 6;
   return <div className={`priority priority-${insufficient ? "unknown" : zone ?? "unknown"}`}><strong>{insufficient ? "—" : value ?? "—"}</strong><span>{insufficient ? (lang === "kz" ? <>Мәлімет<br />жеткіліксіз</> : <>Недостаточно<br />данных</>) : (lang === "kz" ? <>Тексеру<br />басымдығы</> : <>Приоритет<br />проверки</>)}</span></div>;
 }
+
+export function DocumentContents({ groups, statements, lang }: { groups: { label: string; text: string }[]; statements: string[]; lang: Language }) {
+  if (!groups.length && !statements.length) return null;
+  return <section className="document-reading" aria-label={lang === "kz" ? "Сақталған материалдың мазмұны" : "Содержание сохранённого материала"}>
+    {groups.map((group, index) => <section key={index}><h2>{group.label}</h2><p className="preserve-lines">{group.text}</p></section>)}
+    {!!statements.length && (groups.length
+      ? <details><summary>{lang === "kz" ? "Оқудан бөлінген мәліметтер" : "Сведения, выделенные при чтении"}</summary><ul>{statements.map((text, index) => <li key={index}>{text}</li>)}</ul></details>
+      : <section><h2>{lang === "kz" ? "Оқудан бөлінген мәліметтер" : "Сведения, выделенные при чтении"}</h2><ul>{statements.map((text, index) => <li key={index}>{text}</li>)}</ul></section>)}
+  </section>;
+}

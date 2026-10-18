@@ -712,3 +712,24 @@ code, pre { font-family: var(--mono-font); }
   .report-risk-factor > details::details-content { content-visibility: visible; }
   .report-risk-factor summary.report-risk-row::after { content: none; }
 }
+
+.document-preview { min-width: 0; }
+.document-preview-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-block: 20px 12px; }
+.document-preview-controls button { min-width: 44px; min-height: 44px; }
+.document-preview-controls label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.document-preview-controls select { width: auto; min-width: 64px; min-height: 44px; padding: 8px; }
+.document-preview figure { margin: 0; }
+.document-preview-viewport { max-height: 80dvh; overflow: auto; background: var(--input); overscroll-behavior: contain; }
+.document-preview-image { display: block; width: 100%; height: auto; margin-inline: auto; }
+.document-preview-image.is-zoomed { width: 200%; max-width: none; }
+.document-preview figcaption { margin-top: 10px; }
+.document-reading { max-width: 80ch; overflow-wrap: anywhere; line-height: 1.75; }
+.document-reading > section + section { margin-top: 28px; }
+.document-reading details, .document-evidence { margin-block: 24px; }
+.document-evidence > summary { min-height: 44px; padding-block: 12px; }
+.document-evidence[open] > summary { margin-bottom: 16px; }
+@media (max-width: 520px) {
+  .document-preview { padding: 16px; }
+  .document-preview-controls { gap: 8px; }
+  .document-preview-controls label { gap: 4px; }
+}

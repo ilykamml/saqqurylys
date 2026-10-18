@@ -396,6 +396,34 @@ function pageCapture(builder: CaptureBuilder, page: ExtractedPage): void {
   builder.parts.push(page.text);
   builder.length += page.text.length;
   const fragments = [...page.fragments].sort((a, b) => a.start - b.start || a.end - b.end);
+  // PDF font runs are evidence coordinates, not semantic paragraphs. Thousands of
+  // tiny runs otherwise exhaust model batch item limits before the text budget.
+  // Preserve source text/offsets and page boundaries; raw extraction keeps its runs.
+  if (fragments.every(fragment => /^page:\d+:text:\d+-\d+$/u.test(fragment.locator ?? '')
+    && Number.isSafeInteger(fragment.start) && Number.isSafeInteger(fragment.end)
+    && fragment.start >= 0 && fragment.end > fragment.start && fragment.end <= page.text.length
+    && page.text.slice(fragment.start,fragment.end) === fragment.text)) {
+    let start = 0;
+    while (start < page.text.length) {
+      let end = Math.min(start + 4000,page.text.length);
+      if (end < page.text.length) {
+        const line = page.text.lastIndexOf('\n',end);
+        const space = page.text.lastIndexOf(' ',end);
+        if (line > start) end = line + 1;
+        else if (space > start) end = space + 1;
+        else if (/[\uD800-\uDBFF]/u.test(page.text[end - 1]!)) end--;
+      }
+      const paragraph = /\n[^\S\n]*\n/gu;
+      paragraph.lastIndex = start;
+      const boundary = paragraph.exec(page.text);
+      if (boundary && boundary.index < end) end = boundary.index + boundary[0].length;
+      if (page.text.slice(start,end).trim()) builder.blocks.push({ index: builder.blocks.length,
+        start: offset + start,end: offset + end,locator: `page:${page.number}:text:${start}-${end}`,
+        page: page.number,group: `page:${page.number}`,kind: 'paragraph' });
+      start = end;
+    }
+    return;
+  }
   let cursor = 0;
   const append = (start: number, end: number, locator: string) => {
     if (!page.text.slice(start, end).trim()) return;

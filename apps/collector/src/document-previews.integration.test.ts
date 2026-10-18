@@ -73,7 +73,8 @@ test('public document pages preserve the admitted immutable original, resume act
       const { mutateState } = await import('../../../packages/db/src/state.js');
       const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
       const { getMaterial,getPublicMaterialFile,getPublicMaterialFileMetadata } = await import('../../../packages/db/src/service.js');
-      const { getPublicDocumentPreview,readPublicDocumentPreviewPage,enqueuePublicDocumentPreview,enqueueSelectedPublicDocumentPreview,documentPreviewManifestSchema } = await import('../../../packages/db/src/document-previews.js');
+      const { getPublicDocumentPreview,readPublicDocumentPreviewPage,enqueuePublicDocumentPreview,enqueueSelectedPublicDocumentPreview,
+        getDocumentPreview,readDocumentPreviewPage,enqueueSelectedDocumentPreview,documentPreviewManifestSchema } = await import('../../../packages/db/src/document-previews.js');
       const { readJob } = await import('../../../packages/db/src/reads.js');
       const { setJobState,createJobInState,dispatchPendingJobs,getQueue,closeQueues: closeQueueConnections } = await import('../../../packages/db/src/queue.js');
       closeQueues = closeQueueConnections;
@@ -161,14 +162,15 @@ test('public document pages preserve the admitted immutable original, resume act
           assert.equal((await api(versionId,'1')).status,404);
           await setJobState(job.id,{ result: before.result });assert.equal((await api(versionId,'1')).status,200);
         });
-        await t.test('current source permission and public city scope revoke already prepared HTTP bytes',async () => {
+        await t.test('publication and collection switches do not revoke retained authenticated staff reading',async () => {
           for (const revoke of ['documents','source','city'] as const) {
             await mutateState(state => {
               if (revoke === 'documents') state.sources.find(source => source.id === 'gov-publications')!.config.publicDocuments = false;
               if (revoke === 'source') state.sources.find(source => source.id === 'gov-publications')!.enabled = false;
               if (revoke === 'city') state.regions.find(region => region.id === 'oskemen')!.publicEnabled = false;
             },{ scope: { sourceIds: ['gov-publications'],regionIds: ['oskemen'] } });
-            assert.equal((await api(versionId,'1')).status,404,revoke);assert.deepEqual((await getPublicDocumentPreview(material.id,versionId)).pages,[]);
+            assert.equal((await api(versionId,'1')).status,200,revoke);
+            assert.deepEqual((await getPublicDocumentPreview(material.id,versionId)).pages,[]);
             await mutateState(state => {
               state.sources.find(source => source.id === 'gov-publications')!.config.publicDocuments = true;
               state.sources.find(source => source.id === 'gov-publications')!.enabled = true;
@@ -177,13 +179,28 @@ test('public document pages preserve the admitted immutable original, resume act
             assert.equal((await api(versionId,'1')).status,200);
           }
         });
-        await t.test('a private document with the same bytes cannot obtain pages or enqueue preparation',async () => {
+        await t.test('private PDF pages are available only through authenticated internal admission, never a public grant',async () => {
           const privateRecord = { ...normalized,externalId: 'preview-private',url: normalized.url.replace('preview-public','preview-private'),
             metadata: { ...normalized.metadata,private: true,publicDocument: undefined } };
           const privateSaved = await ingestSourceRecord({ normalized: privateRecord,document: { ...fetched,url: privateRecord.url,requestedUrl: privateRecord.url },projectId: project.projectId });
           const privateVersion = (await getMaterial(privateSaved.materialId))!.currentVersionId;
           assert.equal(await enqueuePublicDocumentPreview(privateSaved.materialId,privateSaved.sourceVersionId),false);
           assert.equal((await api(privateVersion,'1',privateSaved.materialId)).status,404);
+          const actor = { id: 'internal-document-reader',role: 'analyst' as const };
+          await assert.rejects(getDocumentPreview(privateSaved.materialId,privateVersion,{ id: '',role: 'analyst' }));
+          const prepared = await enqueueSelectedDocumentPreview(privateSaved.materialId,privateVersion,actor);
+          const privateJob = (await readJob(prepared.jobId))!;
+          assert.equal(privateJob.payload.audience,'internal');
+          await collectImageJob(privateJob);
+          const internal = await getDocumentPreview(privateSaved.materialId,privateVersion,actor);
+          assert.equal(internal.pageCount,2);assert.equal(internal.pages.length,2);assert.equal(internal.limitedToPages,undefined);
+          assert.deepEqual((await getPublicDocumentPreview(privateSaved.materialId,privateVersion)).pages,[]);
+          assert.equal(await readPublicDocumentPreviewPage(privateSaved.materialId,privateVersion,2),null);
+          assert.ok(await readDocumentPreviewPage(privateSaved.materialId,privateVersion,2,actor));
+          assert.equal((await api(privateVersion,'2',privateSaved.materialId)).status,200);
+          await mutateState(state => { state.materials.find(item => item.id === privateSaved.materialId)!.rights = 'restricted'; },
+            { scope: { materialIds: [privateSaved.materialId] } });
+          assert.equal((await api(privateVersion,'2',privateSaved.materialId)).status,200,'Publication rights are not an employee ACL');
         });
         await t.test('new immutable original bytes do not replace old pages and operator cancellation stays terminal',async () => {
           const nextPdf = twoPagePdf('PUBLIC VERSION TWO');

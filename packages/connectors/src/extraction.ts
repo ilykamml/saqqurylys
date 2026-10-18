@@ -6,7 +6,7 @@ import type { DocumentExtraction, ExtractDocumentInput, ExtractedPage, TextFragm
 import { readableHtml } from "./readable-html.js";
 import { isXlsxDocument, readXlsx } from "./xlsx.js";
 
-export const EXTRACTION_VERSION = "deterministic-document-2";
+export const EXTRACTION_VERSION = "deterministic-document-3";
 
 export function detectLanguage(text: string): DocumentExtraction["language"] {
   const kazakh = (text.match(/[әғқңөұүһіӘҒҚҢӨҰҮҺІ]/g) ?? []).length;

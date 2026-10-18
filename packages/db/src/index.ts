@@ -9,7 +9,7 @@ export { listAcceptedProjectImages, readPublicProjectImage, listMaterialAdvertis
 export type { AcceptedProjectImage } from './image-repository.js';
 export { readProjectNeighborhood } from './neighborhood.js';
 export type { NeighborhoodCategory, NeighborhoodPlace, NeighborhoodGroup, ProjectNeighborhood } from './neighborhood.js';
-export { getPublicDocumentPreview, readPublicDocumentPreviewPage } from './document-previews.js';
+export { getPublicDocumentPreview, readPublicDocumentPreviewPage, getDocumentPreview, readDocumentPreviewPage } from './document-previews.js';
 export type { PublicDocumentPreview } from './document-previews.js';
 export { getUnseenProjectUpdates, recordViewedVersion } from './view-receipts.js';
 export type { ViewTarget, UnseenUpdates } from './view-receipts.js';
