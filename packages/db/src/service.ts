@@ -373,8 +373,9 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   const visible = result.versions.find(v => v.id === version?.id);
   const originMediaType = String(version?.metadata?.originContentType ?? '').split(';', 1)[0]!.trim().toLowerCase();
   const nativeMeta = material.sourceId === 'meta-ads' && version?.metadata?.transport === 'meta-ready-collector';
+  const nativeGoogle = material.sourceId === 'google-ads' && version?.metadata?.transport === 'google-native-http';
   if (!version || !visible || version.metadata?.materialReadingApplicable === false
-    || (!nativeMeta && originMediaType !== INSTAGRAM_POST_TYPE && /^(?:application|text)\/(?:[^;]+\+)?json$/iu.test(originMediaType))) return result;
+    || (!nativeMeta && !nativeGoogle && originMediaType !== INSTAGRAM_POST_TYPE && /^(?:application|text)\/(?:[^;]+\+)?json$/iu.test(originMediaType))) return result;
   const source = sources.find(source => source.id === material.sourceId);
   // Collection/model/publication switches do not revoke retained staff reading.
   const internalReading = !!options?.readingActor;
@@ -431,7 +432,8 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
         fields: nativeAdCreativeFields(capture, metadata.id),
       } };
     }
-    if (capture.origin.textOrigin === 'api' || !nativeMeta && isStructuredFactInput({ sourceId: material.sourceId,
+    const nativeGoogleCapture = nativeGoogle && capture.parserVersion.endsWith('/google-native-material-1');
+    if (capture.origin.textOrigin === 'api' || !nativeMeta && !nativeGoogleCapture && isStructuredFactInput({ sourceId: material.sourceId,
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
     if (material.kind !== 'law' && material.kind !== 'observation') {
       const reviewedKind = reviewedMaterialKind(review, material.kind === 'telegram' ? 'telegram_post' : material.kind);

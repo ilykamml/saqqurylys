@@ -4,6 +4,8 @@ import { fullPageReviewScope, validateMaterialCapture } from "../../../apps/anal
 import { buildMaterialCapture } from "./material-capture.js";
 import type { MaterialCapture } from "./page-review.js";
 import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord } from "./types.js";
+import { getAdapter } from "./registry.js";
+import { sha256 } from "./hash.js";
 
 function document(body: string, contentType = "text/html"): FetchedDocument {
   return { body: Buffer.from(body), contentType, url: "https://publisher.example.com/material", requestedUrl: "https://publisher.example.com/material",
@@ -45,6 +47,56 @@ test("Meta reading selects native creative content, never sibling ads or operati
   assert.ok(capture.links.some(link => link.rawUrl === "https://example.org/offer"));
   assertOffsets(capture);
   await assert.rejects(buildMaterialCapture({ document: input, normalized: { ...projection, externalId: "999999" } }), /native ID is missing/);
+});
+
+test("Google reading accepts only the selected native copy and image provenance, never sibling creatives or a mismatched text proof", async () => {
+  const id = "CR123456";
+  const advertiserId = "AR123456";
+  const image = "https://tpc.googlesyndication.com/archive/simgad/123456";
+  const siblingImage = "https://tpc.googlesyndication.com/archive/simgad/654321";
+  const url = `https://adstransparency.google.com/advertiser/${advertiserId}/creative/${id}?region=KZ`;
+  const lookupUrl = "https://adstransparency.google.com/anji/_/rpc/LookupService/GetCreativeById?authuser=0";
+  const ownText = "Продажа квартир выбранного ЖК. Рассрочка от застройщика.";
+  const sibling = { "1": advertiserId, "2": "CR654321", "5": [{ "3": { "2": `<p>SIBLING_HOUSING_OFFER</p><img src="${siblingImage}">` } }], "17": [{ "1": 2398 }] };
+  const body = JSON.stringify({ "1": { "1": advertiserId, "2": id,
+    "5": [{ "3": { "2": `<img src="${image}" width="380" height="260">` } }], "17": [{ "1": 2398 }] }, unrelated: sibling });
+  const original = { ...document(body, "application/json"), url: lookupUrl, requestedUrl: lookupUrl };
+  const locator = `json:1[id=${id}]/native-creative/ocr:tesseract`;
+  const record = { externalId: id, url, kind: "advertisement" as const, document: original, data: {
+    advertisement: { id, advertiserId, url, text: `${body}\n\n${ownText}`, creativeText: ownText, destinationUrls: [],
+      provenance: { sourceUrl: lookupUrl, locator } },
+    verifiedFilters: { country: "KZ" }, transport: "google-native-http",
+    googleNative: { lookupResponseSha256: sha256(original.body), media: [
+      { url: image, responseSha256: "a".repeat(64), contentType: "image/png", ocr: true },
+      { url: siblingImage, responseSha256: "b".repeat(64), contentType: "image/png", ocr: true },
+    ], discovery: [sibling] },
+  } };
+  const adapter = getAdapter("google-ads")!;
+  const context = { permissions: { automatedCollection: true, aiUse: true, publicDisplay: false } };
+  const fetched = await adapter.fetch(record, context);
+  const selected = await adapter.normalize(fetched, context);
+  const capture = validateMaterialCapture(await buildMaterialCapture({ document: original, normalized: selected }));
+  assert.equal(capture.text, ownText);
+  assert.equal(capture.origin.textOrigin, "ocr");
+  assert.equal(capture.origin.rawHash, sha256(original.body));
+  assert.deepEqual(capture.images.flatMap(image => image.candidates.map(candidate => candidate.rawUrl)), [image]);
+  assert.ok(capture.metadata.some(field => field.key === "image:responseSha256" && field.rawValue === "a".repeat(64)));
+  assert.doesNotMatch(JSON.stringify(capture), /SIBLING_HOUSING_OFFER|CR654321|simgad\/654321|bbbbbbbb|unrelated|discovery/);
+  assert.match(capture.blocks[0]!.locator, /CR123456.*ocr:tesseract/);
+  assert.match(capture.images[0]!.locator, new RegExp(`CR123456.*capture-sha256:${selected.rawHash}`));
+  assert.equal(capture.completeness.text, "partial");
+  assertOffsets(capture);
+  await assert.rejects(buildMaterialCapture({ document: original, normalized: { ...selected, externalId: "CR654321" } }), /другой advertiser\/creative ID/);
+  for (const changed of [{ nativeId: "CR654321" }, { captureRawHash: "c".repeat(64) }, { copyTextHash: "d".repeat(64) }, { locator: "json:1[id=CR654321]/native-creative/ocr:tesseract" }]) {
+    const bad = structuredClone(selected);
+    const proof = bad.metadata.nativeCreativeTextProof;
+    assert.ok(proof && typeof proof === "object");
+    bad.metadata.nativeCreativeTextProof = { ...proof, ...changed };
+    await assert.rejects(buildMaterialCapture({ document: original, normalized: bad }), /text proof/);
+  }
+  const wrongMedia = structuredClone(selected);
+  wrongMedia.metadata.googleNative = { ...record.data.googleNative, media: [record.data.googleNative.media[1]!] };
+  await assert.rejects(buildMaterialCapture({ document: original, normalized: wrongMedia }), /text proof/);
 });
 
 test("HTML preserves readable content and independent complete reference inventories", async () => {

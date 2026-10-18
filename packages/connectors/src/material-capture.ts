@@ -11,6 +11,8 @@ import { readableHtml } from "./readable-html.js";
 import { instagramPostExtraction } from "./instagram-post.js";
 import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-facts.js";
 import { readMetaAdMaterial } from "./meta-ad-material.js";
+import { readGoogleCreative } from "./google-ads.js";
+import { extractAdvertisementImageCandidates } from "./image-candidates.js";
 
 export const MATERIAL_CAPTURE_VERSION = "material-capture-4";
 
@@ -551,6 +553,55 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
         record(video) && typeof video.video_preview_image_url === "string" ? [{ image_url: video.video_preview_image_url }] : []) : [];
       await structuredCapture(builder, creative, `json:meta-ad:${nativeId}/snapshot`, document.url);
       if (Array.isArray(snapshot.videos) && snapshot.videos.length) builder.limit("Only native creative copy and preview references were captured; video contents were not read.");
+    } else if (input.normalized?.sourceId === "google-ads" && input.normalized.metadata.transport === "google-native-http") {
+      const normalized = input.normalized;
+      const creative = readGoogleCreative(document, { advertiserId: String(normalized.metadata.advertiserId ?? ""), id: normalized.externalId });
+      const native = normalized.metadata.googleNative;
+      const sourceUrl = `https://adstransparency.google.com/advertiser/${creative.advertiserId}/creative/${creative.id}?region=KZ`;
+      if (normalized.rawHash !== creative.responseSha256 || !record(native) || native.lookupResponseSha256 !== creative.responseSha256
+        || normalized.url !== sourceUrl || normalized.metadata.id !== creative.id) throw new Error("Google material capture does not match its native original");
+      parserVersion += "/google-native-material-1";
+      const locator = `json:1[id=${creative.id}]/native-creative`;
+      const proof = normalized.metadata.nativeCreativeTextProof;
+      const images = extractAdvertisementImageCandidates(creative, document.url, {
+        id: creative.id, advertiserId: creative.advertiserId, url: sourceUrl, text: normalized.text, destinationUrls: [],
+        provenance: { sourceUrl: document.url, locator },
+      });
+      // Only image references inside this creative's Lookup markup can carry retained media evidence.
+      const media = Array.isArray(native.media) ? native.media.filter(item => record(item) && images.some(image => image.url === item.url)
+        && typeof item.responseSha256 === "string" && /^[a-f0-9]{64}$/u.test(item.responseSha256)
+        && ["image/png", "image/jpeg", "image/webp"].includes(String(item.contentType))) : [];
+      if (normalized.text) {
+        if (!record(proof) || proof.version !== "native-creative-text-1" || proof.platform !== "google-ads"
+          || proof.nativeId !== creative.id || proof.advertiserId !== creative.advertiserId || proof.country !== "KZ"
+          || proof.countryProof !== "lookup:1.17[1=2398]" || proof.transport !== "google-native-http"
+          || proof.sourceUrl !== sourceUrl || proof.captureUrl !== document.url || proof.captureRawHash !== creative.responseSha256
+          || proof.copyTextHash !== sha256(normalized.text) || normalized.metadata.text !== normalized.text
+          || proof.mode !== normalized.metadata.creativeTextStatus || !["source_text", "ocr_frame_text"].includes(String(proof.mode))
+          || proof.locator !== `${locator}${proof.mode === "ocr_frame_text" ? "/ocr:tesseract" : ""}`
+          || proof.mode === "ocr_frame_text" && !media.some(item => record(item) && item.ocr === true)) {
+          throw new Error("Google creative text proof does not match its native original");
+        }
+        textOrigin = proof.mode === "ocr_frame_text" ? "ocr" : "publisher_body";
+        builder.block(normalized.text, proof.locator, "paragraph", `google-ad:${creative.id}`);
+      }
+      builder.meta("nativeId", creative.id, "json:1.2");
+      builder.meta("advertiserId", creative.advertiserId, "json:1.1");
+      if (creative.advertiserName) builder.meta("advertiser", creative.advertiserName, "json:1.22.1");
+      for (const image of images) {
+        builder.image(image.provenance.locator, [{ rawUrl: image.url, origin: "src" }], document.url, image);
+        const acquired = media.find(item => record(item) && item.url === image.url);
+        if (record(acquired)) builder.meta("image:responseSha256", String(acquired.responseSha256), image.provenance.locator);
+      }
+      for (const [index, markup] of creative.markup.entries()) {
+        const $ = load(markup);
+        $("script,style,noscript,template").remove();
+        $("a[href]").each((anchorIndex, anchor) => {
+          builder.link($(anchor).attr("href")!, $(anchor).text(), `${locator}/markup:${index}/a:${anchorIndex}`, document.url);
+        });
+        if ($("iframe,video").length) builder.limit("Only the selected native creative copy and image references were acquired; iframe/video contents were not read.", true);
+      }
+      if (textOrigin === "ocr") builder.limit("Creative copy is OCR of the acquired image, not a complete visual or video reading. Image hashes identify acquisition, not permission or project ownership.");
     } else if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
       textOrigin = indexOrigin(document) ? "index_only" : document.headers["x-saq-capture-origin"] === "browser_dom" ? "browser_dom" : "publisher_body";
       await htmlCapture(builder, text, document.url, "html", null, document.body);

@@ -16,6 +16,7 @@ import type { PageReviewInput, PageReviewResult } from '../../../packages/connec
 import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../analysis/src/page-review-contracts.js';
 import { INSTAGRAM_POST_TYPE } from '../../../packages/analysis-contracts/src/structured-facts.js';
 import { publicWebSearchAdapter } from '../../../packages/connectors/src/adapters/public-web.js';
+import { getAdapter } from '../../../packages/connectors/src/registry.js';
 
 const execute = promisify(execFile);
 
@@ -115,6 +116,59 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const archived = await readArchivedMaterialReview(previousVersion.metadata!.pageReview);
     assert.equal(archived.capture.captureHash, first.capture.captureHash);
     assert.deepEqual(await storage.get(previousVersion.storageKey!), original.body);
+
+    await t.test('native Google JSON enters ordinary deferred reading without granting a project or gallery image', async () => {
+      const google = createSources().find(item => item.id === 'google-ads')!;
+      google.config = { ...google.config, automatedCollection: true, aiUse: true, publicDisplay: false };
+      await mutateState(state => { state.sources.push(google); }, { scope: { sourceIds: [google.id] } });
+      const id = 'CR123456';
+      const advertiserId = 'AR123456';
+      const url = `https://adstransparency.google.com/advertiser/${advertiserId}/creative/${id}?region=KZ`;
+      const lookup = 'https://adstransparency.google.com/anji/_/rpc/LookupService/GetCreativeById?authuser=0';
+      const copy = 'Продажа квартир. Рассрочка от застройщика.';
+      const original = { ...document(JSON.stringify({ '1': { '1': advertiserId, '2': id,
+        '5': [{ '3': { '2': `<p>${copy}</p><img src="https://tpc.googlesyndication.com/archive/simgad/123456">` } }],
+        '17': [{ '1': 2398 }] } }), 'google', 'application/json'), url: lookup, requestedUrl: lookup };
+      const record = { externalId: id, url, data: { transport: 'google-native-http', verifiedFilters: { country: 'KZ' },
+        googleNative: { lookupResponseSha256: contentHashes(original.body, {}).rawHash },
+        advertisement: { id, advertiserId, url, text: copy, creativeText: copy, destinationUrls: [],
+          provenance: { sourceUrl: lookup, locator: `json:1[id=${id}]/native-creative` } } }, document: original };
+      const adapter = getAdapter('google-ads')!;
+      const permissions = { automatedCollection: true, aiUse: true, publicDisplay: false };
+      const normalized = await adapter.normalize(await adapter.fetch(record, { permissions }), { permissions });
+      const beforeCalls = calls;
+      const deferred = await processCollectedMaterial({ source: google, context, normalized, document: original, deferSemantics: true,
+        persist: value => ingestSourceRecord({ normalized: value, document: original }) });
+      assert.equal(calls, beforeCalls, 'Deferred reading must not invoke a model');
+      assert.equal(deferred.capture?.text, copy);
+      assert.equal(normalized.metadata.materialReadingApplicable, true);
+      assert.equal(normalized.metadata.materialReadingPending, true);
+      assert.ok(normalized.metadata.materialInputStorageKey);
+      assert.ok(normalized.imageCandidates?.every(image => image.placement === 'advertisement'));
+      const state = await readState({ materialIds: [deferred.saved.materialId] });
+      const material = state.materials.find(item => item.id === deferred.saved.materialId)!;
+      assert.deepEqual(material.links, []);
+      assert.equal(material.versions.find(version => version.id === material.currentVersionId)?.metadata?.materialReadingApplicable, true);
+      const read = await processCollectedMaterial({ source: google, normalized, document: original,
+        context: { extractMaterial: async (input: PageReviewInput) => {
+          const review = await extractMaterial(input);
+          review.material.kind = 'advertisement';
+          review.material.summary = copy;
+          review.contentGroups = [{ label: 'Предложение', role: 'main', blockIndices: [0] }];
+          review.statements = [{ index: 0, kind: 'offer', text: copy, subjectEntityIndices: [], objectEntityIndices: [],
+            attributedToEntityIndex: null, dateIndices: [], evidence: [{ kind: 'block', index: 0, start: 0, end: copy.length, quote: copy }] }];
+          return review;
+        } },
+        persist: value => ingestSourceRecord({ normalized: value, document: original }) });
+      const dto = await getMaterial(read.saved.materialId, { includeReading: true, readingActor: { id: 'google-reader-fixture', role: 'analyst' } });
+      assert.ok(dto);
+      const reading = dto?.versions.find(version => version.id === dto.currentVersionId)?.metadata?.materialReading;
+      assert.ok(reading && typeof reading === 'object' && 'summary' in reading);
+      assert.equal(reading.summary, copy, 'Validated native Google JSON must reach the ordinary reader DTO');
+      assert.ok('groups' in reading && Array.isArray(reading.groups));
+      assert.ok(reading.groups.some(group => group.text === copy));
+      assert.deepEqual(dto.links, [], 'Reading the offer does not confirm a project');
+    });
 
     // Tool JSON is acquired post content, not a native registry response to skip.
     const postUrl = 'https://www.instagram.com/reel/DdjN9IPtfyW/';

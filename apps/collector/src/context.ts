@@ -162,8 +162,9 @@ export async function processCollectedMaterial<T>(input: {
   const { source, context, normalized, document, target } = input;
   normalized.metadata.materialReadingPending = false;
   const mediaType = document?.contentType.split(';', 1)[0]?.trim().toLowerCase();
-  const nativeMeta = normalized.sourceId === 'meta-ads' && normalized.metadata.transport === 'meta-ready-collector';
-  if (!nativeMeta && mediaType !== INSTAGRAM_POST_TYPE && (mediaType === 'application/json' || mediaType === 'text/json' || mediaType?.endsWith('+json'))) {
+  const nativeAd = normalized.sourceId === 'meta-ads' && normalized.metadata.transport === 'meta-ready-collector'
+    || normalized.sourceId === 'google-ads' && normalized.metadata.transport === 'google-native-http';
+  if (!nativeAd && mediaType !== INSTAGRAM_POST_TYPE && (mediaType === 'application/json' || mediaType === 'text/json' || mediaType?.endsWith('+json'))) {
     normalized.metadata.originContentType = document!.contentType;
     normalized.metadata.materialReadingApplicable = false;
     normalized.metadata.pageReview = null;
