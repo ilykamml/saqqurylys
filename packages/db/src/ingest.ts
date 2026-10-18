@@ -20,6 +20,8 @@ import { legalNameKey, selectNamedRegistration } from '../../connectors/src/lega
 import { canonicalJson, canonicalUrl } from '../../connectors/src/hash.js';
 import { publicDocumentPermission } from '../../connectors/src/public-documents.js';
 import { isPdfDocument } from '../../connectors/src/documents.js';
+import { decodeText } from '../../connectors/src/extraction.js';
+import { extractHtmlSourceDates } from '../../connectors/src/source-dates.js';
 import { selectProjectLocations } from './project-location.js';
 import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim, type NamedRegistrationReference } from './named-company-resolution.js';
 import { nativeContactWebsitePresence } from '../../connectors/src/adapters/public-web-links.js';
@@ -872,6 +874,39 @@ function synchronizeMaterialRecordProject(state: StoreState, material: Material)
   for(const record of state.records)if(record.materialId===material.id)record.projectId=projectId;
 }
 
+/** A stronger retained reading must not discard an independently verified publication date. */
+async function saveRetainedSourceDates(material:Material,current:Material['versions'][number],
+  normalized:NormalizedSourceRecord,capture:MaterialCapture):Promise<string|null>{
+  if(current.publishedAt.value||current.rawHash!==normalized.rawHash||capture.origin.rawHash!==current.rawHash||!current.storageKey
+    ||!['text/html','application/xhtml+xml'].includes(current.contentType.split(';')[0]!.trim().toLowerCase())
+    ||normalized.metadata.articleTextAvailable===false
+    ||['news_index','index_only'].includes(String(normalized.metadata.textOrigin)))return null;
+  const kinds=normalized.dates.filter(date=>date.kind==='published_at'&&date.provenance.locator.startsWith('html:source-date:'));
+  if(!kinds.length)return null;
+  const bytes=await storage.get(current.storageKey);
+  if(createHash('sha256').update(bytes).digest('hex')!==current.rawHash)return null;
+  const dates=extractHtmlSourceDates(decodeText(bytes),capture.origin.sourceUrl)
+    .filter(date=>kinds.some(candidate=>canonicalJson(candidate)===canonicalJson(date)));
+  if(!dates.length)return null;
+  const retainedDates=Array.isArray(current.metadata?.sourceDateEvidence)?current.metadata.sourceDateEvidence:[];
+  const evidence=[...retainedDates,...dates];
+  const baseVersion=typeof current.metadata?.sourceDateBaseExtractionVersion==='string'
+    ?current.metadata.sourceDateBaseExtractionVersion:current.extractionVersion;
+  const publicExtractionVersion=`material-source-dates-1:${createHash('sha256').update(canonicalJson({baseVersion,rawHash:current.rawHash,dates:evidence})).digest('hex')}`;
+  const retainedReading=current.metadata?.analysisInput as Parameters<typeof withSourceReadingVersion>[1]|undefined;
+  const analysisInput=retainedReading?{...retainedReading,extractionVersion:publicExtractionVersion}:undefined;
+  const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
+  const existing=material.versions.find(version=>version.sourceVersionId===current.sourceVersionId&&version.extractionVersion===extractionVersion);
+  if(existing)return existing.id;
+  const number=material.versions.length+1,id=`${material.id}-v${number}`;
+  material.versions.push({...current,id,version:number,extractionVersion,createdAt:new Date().toISOString(),
+    fragments:current.fragments.map((fragment,index)=>({...fragment,id:`${id}-date-${index}`,extractionVersion})),
+    publishedAt:sourcedDate(dates,['published_at']),
+    metadata:{...current.metadata,...(analysisInput?{analysisInput}:{}),sourceDateEvidence:evidence,sourceDateBaseExtractionVersion:baseVersion}});
+  material.currentVersionId=id;
+  return id;
+}
+
 export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget;research?:IngestSourceInput['research']}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
   const verifiedReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
   const semanticReview=verifiedReview?.pointer;
@@ -917,7 +952,8 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
         }
         // Keep the failed/incomparable attempt's archive and job diagnostics separate;
         // do not replace current facts or verified links with less source coverage.
-        return {materialVersionId:current.id,analysisJobId:null};
+        const dated=input.normalized?await saveRetainedSourceDates(material,current,input.normalized,attempted.capture):null;
+        return {materialVersionId:dated??current.id,analysisJobId:null};
       }
     }
     const continueCurrent = (version: Material['versions'][number]): void => {
@@ -977,6 +1013,12 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
     const existing=material.versions.find(v=>v.sourceVersionId===input.sourceVersionId&&v.extractionVersion===extractionVersion);
     if(existing){
+      if(current?.sourceVersionId===input.sourceVersionId&&input.normalized&&verifiedReview){
+        const dated=await saveRetainedSourceDates(material,current,input.normalized,verifiedReview.capture);
+        if(dated)return {materialVersionId:dated,analysisJobId:null};
+        // A date-only revision retains this exact extraction; never return its undated ancestor.
+        if(current.metadata?.sourceDateBaseExtractionVersion===existing.extractionVersion)return {materialVersionId:current.id,analysisJobId:null};
+      }
       continueCurrent(existing);
       return {materialVersionId:existing.id,analysisJobId:null};
     }

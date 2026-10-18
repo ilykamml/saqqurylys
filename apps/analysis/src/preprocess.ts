@@ -20,6 +20,54 @@ export interface PreprocessedDocument {
   ocrPendingPages: number[];
   ocrFailureIssue: string | null;
 }
+/** OCR supplements native PDF text; it must not erase source text it failed to recognize. */
+function mergeOcrPage(original: DocumentExtraction["pages"][number] | undefined, page: DocumentExtraction["pages"][number]): DocumentExtraction["pages"][number] {
+  if (!original) return page;
+  if (!page.text.trim() || original.text === page.text) return original;
+  const scaleX = original.width && page.width ? original.width / page.width : 1;
+  const scaleY = original.height && page.height ? original.height / page.height : 1;
+  const fragments = scaleX === 1 && scaleY === 1 ? page.fragments : page.fragments.map(fragment => ({ ...fragment,
+    bounds: fragment.bounds ? [fragment.bounds[0] * scaleX, fragment.bounds[1] * scaleY, fragment.bounds[2] * scaleX, fragment.bounds[3] * scaleY] as [number, number, number, number] : undefined }));
+  let text = page.text;
+  const native = (original.fragments.length ? original.fragments : [{ text: original.text, start: 0, end: original.text.length }])
+    .filter(fragment => fragment.text.trim() && !fragment.text.includes("\ufffd")
+      && original.text.slice(fragment.start, fragment.end) === fragment.text);
+  const retained: typeof original.fragments = [];
+  let cursor = 0;
+  let missing: typeof original.fragments = [];
+  const retain = (fragment: typeof original.fragments[number], start: number) => {
+    const end = start + fragment.text.length;
+    retained.push({ ...fragment, start, end, ...(fragment.locator && /^page:\d+:text:\d+-\d+$/.test(fragment.locator)
+      ? { locator: `page:${page.number}:text:${start}-${end}` } : {}) });
+  };
+  const appendMissing = () => {
+    if (!missing.length) return;
+    const start = missing[0]!.start;
+    const end = missing.at(-1)!.end;
+    if (text && !text.endsWith("\n")) text += "\n";
+    const offset = text.length;
+    text += original.text.slice(start, end);
+    for (const fragment of missing) retain(fragment, offset + fragment.start - start);
+    missing = [];
+  };
+  for (const fragment of native) {
+    const match = page.text.indexOf(fragment.text, cursor);
+    if (match < 0) {
+      if (missing.length && original.text.slice(missing.at(-1)!.end, fragment.start).trim()) appendMissing();
+      missing.push(fragment);
+    } else {
+      appendMissing();
+      retain(fragment, match);
+      cursor = match + fragment.text.length;
+    }
+  }
+  appendMissing();
+  // Native bounds/locators win for exact matches; do not duplicate OCR annotations.
+  const mergedFragments = [...fragments.filter(fragment => !retained.some(source => source.start <= fragment.start && source.end >= fragment.end)), ...retained]
+    .sort((left, right) => left.start - right.start || left.end - right.end);
+  return { ...original, ...page, text, width: original.width ?? page.width, height: original.height ?? page.height, fragments: mergedFragments };
+}
+
 
 export async function preprocessDocument(input: ExtractDocumentInput & {
   materialId: string; sourceVersionId: string;
@@ -53,7 +101,7 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
     for (const page of input.previousExtraction.pages) {
       if (pending.has(page.number) || !page.text.trim()) continue;
       const index = extraction.pages.findIndex(entry => entry.number === page.number);
-      if (index >= 0) extraction.pages[index] = page;
+      if (index >= 0) extraction.pages[index] = initialOcrPages.has(page.number) ? mergeOcrPage(extraction.pages[index], page) : page;
       else extraction.pages.push(page);
     }
     extraction.needsOcrPages = extraction.needsOcrPages.filter(number =>
@@ -73,11 +121,7 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
       attempted.add(page.number);
       failures.delete(page.number);
       const index = extraction.pages.findIndex((entry) => entry.number === page.number);
-      const original = index >= 0 ? extraction.pages[index] : undefined;
-      const scaleX = original?.width && page.width ? original.width / page.width : 1;
-      const scaleY = original?.height && page.height ? original.height / page.height : 1;
-      const fragments = scaleX === 1 && scaleY === 1 ? page.fragments : page.fragments.map((fragment) => ({ ...fragment, bounds: fragment.bounds ? [fragment.bounds[0] * scaleX, fragment.bounds[1] * scaleY, fragment.bounds[2] * scaleX, fragment.bounds[3] * scaleY] as [number, number, number, number] : undefined }));
-      const merged = { ...original, ...page, width: original?.width ?? page.width, height: original?.height ?? page.height, fragments };
+      const merged = mergeOcrPage(index >= 0 ? extraction.pages[index] : undefined, page);
       if (index >= 0) extraction.pages[index] = merged;
       else extraction.pages.push(merged);
     }

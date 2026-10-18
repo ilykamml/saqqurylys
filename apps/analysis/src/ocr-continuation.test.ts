@@ -5,10 +5,12 @@ import type { PreprocessedDocument, PreviousDocumentExtraction } from "./preproc
 import type { OcrEngine, OcrPage } from "./ocr.js";
 
 // Authored blank PDF: exercise real extraction without binaries, providers or storage.
-function blankPdf(count: number): Buffer {
+function blankPdf(count: number, nativeText?: string): Buffer {
+  const content = nativeText === undefined ? null : `BT /F1 12 Tf 20 20 Td (${nativeText}) Tj ET`;
   const objects = ["<< /Type /Catalog /Pages 2 0 R >>",
     `<< /Type /Pages /Kids [${Array.from({ length: count }, (_, index) => `${index + 3} 0 R`).join(" ")}] /Count ${count} >>`,
-    ...Array.from({ length: count }, () => "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> >>")];
+    ...Array.from({ length: count }, () => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources ${content === null ? "<< >>" : `<< /Font << /F1 ${count + 3} 0 R >> >>`} ${content === null ? "" : `/Contents ${count + 4} 0 R`} >>`),
+    ...(content === null ? [] : ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", `<< /Length ${Buffer.byteLength(content)} >>\nstream\n${content}\nendstream`])];
   let pdf = "%PDF-1.4\n";
   const offsets = [0];
   for (const [index, object] of objects.entries()) {
@@ -114,4 +116,33 @@ test("missing configuration consumes no failure budget; a successful image is re
   assert.equal(calls, 1);
   assert.deepEqual(reused.extraction.needsOcrPages, []);
   assert.equal(reused.extraction.text, success.extraction.text);
+});
+
+test("fresh and retained OCR preserve native source text, exact offsets and bounds without duplicates", async () => {
+  const input = { bytes: blankPdf(1, "2026"), mediaType: "application/pdf", materialId: "fixture", sourceVersionId: "fixture-version" };
+  const savedPage: OcrPage = { number: 1, text: "West\n", width: 600, height: 400,
+    fragments: [{ text: "West", start: 0, end: 4, bounds: [40, 60, 80, 20] }] };
+  let calls = 0;
+  const engine: OcrEngine = { id: "fixture", async extract() {
+    calls++;
+    return { status: "ready", pages: [savedPage], parserVersion: this.id, warnings: [] };
+  } };
+  const fresh = await preprocessDocument(input, engine);
+  const retained = await preprocessDocument({ ...input, previousExtraction: {
+    pages: [savedPage], needsOcrPages: [], ocrAttemptedPages: [1],
+  } }, engine);
+  const repeated = await preprocessDocument({ ...input, previousExtraction: continuation(fresh) }, engine);
+  assert.equal(calls, 1);
+  assert.deepEqual(retained.extraction.pages, fresh.extraction.pages);
+  assert.deepEqual(repeated.extraction.pages, fresh.extraction.pages);
+  const page = fresh.extraction.pages[0]!;
+  assert.equal(page.text, "West\n2026");
+  assert.deepEqual([page.width, page.height], [300, 200]);
+  assert.deepEqual(page.fragments.find(fragment => fragment.text === "West")!.bounds, [20, 30, 40, 10]);
+  const native = page.fragments.find(fragment => fragment.text === "2026")!;
+  assert.ok(native.bounds);
+  assert.equal(native.locator, `page:1:text:${native.start}-${native.end}`);
+  assert.equal(page.fragments.filter(fragment => fragment.text === "2026").length, 1);
+  for (const fragment of page.fragments) assert.equal(page.text.slice(fragment.start, fragment.end), fragment.text);
+  assert.equal(fresh.evidence[0]!.text, page.text);
 });
