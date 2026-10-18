@@ -411,16 +411,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     // Public/report projections keep PII masking and source publication limits.
     const publicText = (text: string) => internalReading ? removeMarkdown(text)
       : redactSensitiveText(removeMarkdown(text),companyBins).replace(/https?:\/\/[^\s<>]+/giu,'[ссылка]');
-    // Keep the extractor's whitespace (including page/column breaks), not a paragraph per PDF text item.
-    // Omitted non-whitespace content stays omitted; it must not leak through a selected group's gaps.
-    const blockText = (selected: typeof capture.blocks): string => selected.sort((a, b) => a.start - b.start)
-      .map((block, index, ordered) => {
-        const previous = ordered[index - 1];
-        const gap = previous ? capture.text.slice(previous.end, block.start) : '';
-        return (previous ? /^\s*$/u.test(gap) ? gap : '\n\n' : '') + capture.text.slice(block.start, block.end);
-      }).join('');
     const shown = new Set<number>();
-    const semanticDocument = version.contentType.split(';', 1)[0]!.trim().toLowerCase() === 'application/pdf';
     const shownStatements = new Set<number>();
     const groups: { label: string; text: string }[] = [];
     if (review.status !== 'unavailable') for (const group of review.contentGroups) {
@@ -434,10 +425,10 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
         return [block];
       });
       const indices = new Set(selected.map(block => block.index));
-      const semanticStatements = semanticDocument ? review.statements.filter(statement =>
-        !shownStatements.has(statement.index) && statement.evidence.some(proof => proof.kind === 'block' && indices.has(proof.index))) : [];
+      const semanticStatements = review.statements.filter(statement =>
+        !shownStatements.has(statement.index) && statement.evidence.some(proof => proof.kind === 'block' && indices.has(proof.index)));
       for (const statement of semanticStatements) shownStatements.add(statement.index);
-      const text = semanticDocument ? semanticStatements.map(statement => statement.text).join('\n\n') : blockText(selected);
+      const text = semanticStatements.map(statement => statement.text).join('\n\n');
       if (text) groups.push({ label: publicText(group.label), text: publicText(text) });
     }
     visible.metadata = { ...visible.metadata, materialReading: {

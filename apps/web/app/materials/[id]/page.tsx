@@ -141,7 +141,6 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     return citation ? [{ version: candidate, fragmentId: citation.evidenceId }] : [];
   }) : [];
   const hasPublicPublicationText = Boolean(version && (sourceFragments.some(fragment => fragment.text.trim()) || version.text.trim()));
-  const description = saleListing?.description;
   const images = isListing && !material.synthetic && material.dataset === "production"
     ? await materialImages([...new Set(related.filter(item => item.link.confirmed && item.link.subject.type === "project").map(item => item.link.subject.id))], [original, saleListing?.sourceUrl].filter((url): url is string => Boolean(url)))
     : [];
@@ -211,7 +210,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
       </div>}
       {original && <p><a href={original} target="_blank" rel="noreferrer">{material.sourceName} ↗</a></p>}
     </section>}
-    {reading && <DocumentContents groups={reading.groups} statements={reading.statements} lang={lang} />}
+    {reading && isDocument && <DocumentContents groups={reading.groups} statements={reading.statements} lang={lang} />}
     {internalFragments.length > 0 && !isStructured ? <DocumentEvidence citationOnly fragmentIds={internalFragments.map(fragment => fragment.id)} lang={lang}><section aria-label={lang === "kz" ? "Ішкі оқуға арналған сақталған мәтін" : "Сохранённый текст для внутреннего чтения"}>
       <h2>{lang === "kz" ? "Ішкі оқуға арналған сақталған мәтін" : "Сохранённый текст для внутреннего чтения"}</h2>
       <p className="muted">{lang === "kz" ? "Таңдалған нұсқаның алынған мәтіні. Бұл жаңа талдау немесе жария дәйексөз емес." : "Полученный текст выбранной версии. Это не новый разбор и не публичная цитата."}</p>
@@ -231,10 +230,9 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     </div><aside className="source-aside"><Metadata rows={metadata} />{dateSources.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{lang === "kz" ? "Күн туралы дереккөз" : "Источник сведений о дате"} ↗</a></p>)}{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside></div> : isPublication ? <div className="source-layout">
       <div className="evidence">
         {imageFigures}
-        {description && <p style={{ whiteSpace: "pre-wrap" }}>{description}</p>}
         {hasPublicPublicationText && <DocumentEvidence citationOnly fragmentIds={sourceFragments.map(fragment => fragment.id)} lang={lang}>{sourceFragments.length ? sourceFragments.map(fragment => <blockquote id={`fragment-${fragment.id}`} key={fragment.id}>{fragment.text}</blockquote>) : <blockquote>{version!.text}</blockquote>}</DocumentEvidence>}
-        {(hasPublicPublicationText || description || !!reading?.groups.length) && <p>{original ? <a href={original} target="_blank" rel="noreferrer">{attribution?.publisher ?? material.sourceName} ↗</a> : attribution?.publisher ?? material.sourceName}</p>}
-        {!hasPublicPublicationText && !description && !reading?.groups.length && !reading?.statements.length && reading?.status !== "pending" && images.length === 0 && <p className="muted">{textNotice}</p>}
+        {(hasPublicPublicationText || !!reading?.summary) && <p>{original ? <a href={original} target="_blank" rel="noreferrer">{attribution?.publisher ?? material.sourceName} ↗</a> : attribution?.publisher ?? material.sourceName}</p>}
+        {!hasPublicPublicationText && !reading?.summary && reading?.status !== "pending" && images.length === 0 && <p className="muted">{textNotice}</p>}
       </div>
       <aside className="source-aside"><Metadata rows={metadata} />{dateSources.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{lang === "kz" ? "Күн туралы дереккөз" : "Источник сведений о дате"} ↗</a></p>)}{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside>
     </div> : version && (sourceFragments.length || version.text) ? <DocumentEvidence citationOnly fragmentIds={sourceFragments.map(fragment => fragment.id)} lang={lang}><SourceReader key={version.id} fragments={sourceFragments} fullText={version.text} terms={version.terms} metadata={metadata} reportHref={reportHref} lang={lang} /></DocumentEvidence> : <div className="source-layout"><div className="empty-state"><h2>{t.noText}</h2><p>{textNotice}</p>{fileHref ? <p><a href={fileHref}>{lang === "kz" ? "Сақталған түпнұсқаны жүктеу" : "Скачать сохранённый оригинал"} →</a></p> : original ? <p>{lang === "kz" ? "Сақталған файл қолжетімсіз. Түпнұсқаны дереккөзден ашуға болады." : "Сохранённый файл недоступен. Оригинал можно открыть у источника."}</p> : <p>{t.originalMissing}</p>}</div><aside className="source-aside"><Metadata rows={metadata} />{reportHref && <Link href={reportHref}>{t.report} →</Link>}</aside></div>}
