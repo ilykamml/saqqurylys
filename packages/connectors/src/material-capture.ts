@@ -465,7 +465,7 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
   if (document.filename !== undefined) builder.meta("filename", document.filename, "document:filename");
   if (pdf) {
     parserVersion += `/${extraction?.parserVersion ?? input.normalized?.parserVersion ?? EXTRACTION_VERSION}`;
-    textOrigin = /ocr/iu.test(extraction?.parserVersion ?? input.normalized?.parserVersion ?? "") ? "ocr" : "document_text";
+    textOrigin = /ocr|tesseract/iu.test(extraction?.parserVersion ?? input.normalized?.parserVersion ?? "") ? "ocr" : "document_text";
     documentCapture(builder, input);
   } else {
     const text = decodeText(document.body);
@@ -483,7 +483,7 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
       builder.block(text, "text:0", "paragraph", "document");
     } else if (extraction || input.normalized?.pages.length) {
       parserVersion += `/${extraction?.parserVersion ?? input.normalized?.parserVersion ?? EXTRACTION_VERSION}`;
-      textOrigin = /ocr/iu.test(extraction?.parserVersion ?? input.normalized?.parserVersion ?? "") ? "ocr" : "document_text";
+      textOrigin = /ocr|tesseract/iu.test(extraction?.parserVersion ?? input.normalized?.parserVersion ?? "") ? "ocr" : "document_text";
       documentCapture(builder, input);
     } else builder.limit(`No readable extraction is available for ${mediaType || "unknown content type"}.`, true);
   }

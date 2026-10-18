@@ -925,7 +925,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
       &&canonicalJson(input.normalized?.metadata.publicProjection??null)===canonicalJson(previous.metadata?.publicProjection??null);
     const publicationVersion=retainedPublication&&publication&&input.normalized
       ? publicationExtractionVersion(input.normalized,publication.extractionVersion,websiteAssociationChecked)
-      : projected?`${extraction.parserVersion}:public-projection-1`:extraction.parserVersion;
+      : projected?`${extraction.parserVersion}:public-projection-1`:input.normalized?.parserVersion??extraction.parserVersion;
     const publicExtractionVersion=materialReviewVersion(publicationVersion,semanticReview);
     const analysisInput=projected&&source?.config.aiUse===true&&allowedAi&&extraction.text.trim()
       ? await storeSourceReading({text:extraction.text,sourceVersionId:input.sourceVersionId,rawHash:previous.rawHash,significantHash:previous.significantHash,extractionVersion:publicExtractionVersion})

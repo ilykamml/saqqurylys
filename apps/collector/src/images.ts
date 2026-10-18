@@ -13,7 +13,7 @@ import { claimImageReview, completeImageReview, failImageReview, persistImageCan
   readImageJobOrigins, readImageReferenceAssets, saveCanonicalImage, setImageOriginStatus,
   claimNativeAdPreviewReview, completeNativeAdPreviewReview, failNativeAdPreviewReview, readNativeAdPreviewJobContext, readNativeAdImageOcrContexts } from '../../../packages/db/src/image-repository.js';
 import type { CanonicalImageResult } from '../../../packages/db/src/image-repository.js';
-import { readSavedNativeGalleryPolicyReview } from '../../../packages/db/src/image-review-scheduling.js';
+import { readCurrentNativeGalleryOrigin, readSavedNativeGalleryPolicyReview } from '../../../packages/db/src/image-review-scheduling.js';
 import { createJobInState, IMAGES_QUEUE, setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
 import { emptyState, mutateState } from '../../../packages/db/src/state.js';
@@ -254,9 +254,12 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     const referenceAssets = await readImageReferenceAssets(context.project.id,canonical.asset.id);
     const projectContext = { id: context.project.id, name: context.project.name, city: context.project.city, address: context.project.address,
       developerNames: [...new Set([context.project.companyName,...context.project.participants.filter(item => item.role === 'developer' || item.role === 'authorized_company').map(item => item.legalEntityName)])].filter(name => name && name !== 'Компания не установлена') };
-    const reviewOrigin = permittedOrigins[0]!;
-    const caption = [...new Set(permittedOrigins.flatMap(item => item.caption ? [item.caption] : []))].sort().join('\n');
-    const alt = [...new Set(permittedOrigins.flatMap(item => item.alt ? [item.alt] : []))].sort().join('\n');
+    const nativeOrigin = !savedReview && !permittedOrigins.some(item => item.nativeProjectGallery && item.placement === 'project_gallery' && item.identityStatus === 'matched')
+      ? await readCurrentNativeGalleryOrigin(origin.projectId,canonical.asset.id) : null;
+    const reviewOrigins = nativeOrigin ? [nativeOrigin] : permittedOrigins;
+    const reviewOrigin = reviewOrigins[0]!;
+    const caption = [...new Set(reviewOrigins.flatMap(item => item.caption ? [item.caption] : []))].sort().join('\n');
+    const alt = [...new Set(reviewOrigins.flatMap(item => item.alt ? [item.alt] : []))].sort().join('\n');
     const originEvidence = { sourceId: reviewOrigin.sourceId, sourceUrl: reviewOrigin.sourceUrl, placement: reviewOrigin.placement,
       identityStatus: reviewOrigin.identityStatus, nativeProjectGallery: reviewOrigin.nativeProjectGallery,
       ...(caption ? { caption } : {}), ...(alt ? { alt } : {}) };
@@ -264,7 +267,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     const contextHash = createHash('sha256').update(JSON.stringify({ project: projectContext, origin: originEvidence,
       imageSha256: canonical.asset.sha256, references: referenceAssets.map(asset => asset.sha256) })).digest('hex');
     const claim = await claimImageReview(origin.projectId,canonical.asset.id,reviewOrigin.id,contextHash,
-      savedReview ? { reopenChangedContext: false } : undefined);
+      savedReview ? { reopenChangedContext: job.payload.refreshProvenance === true } : undefined);
     if (claim.status === 'busy') {
       await setJobState(job.id,{ status: 'queued', stage: 'image_review_waiting', nextRunAt: claim.retryAt });
       return { status: 'waiting', retryAt: claim.retryAt, assetId: canonical.asset.id };
@@ -282,14 +285,14 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
         references.push({ bytes: thumbnail.bytes, mediaType: thumbnail.mediaType });
       }
       result = await reviewProjectImage({ image: { bytes: prepared.bytes, mediaType: prepared.mediaType },
-        project: projectContext, origin: { ...originEvidence,imageUrl: origin.imageUrl },
+        project: projectContext, origin: { ...originEvidence,imageUrl: reviewOrigin.imageUrl },
         ...(references.length ? { references } : {}) },signal);
       await completeImageReview(origin.projectId,canonical.asset.id,claim.token,result);
       review = undefined;
     }
     if (!savedReview) await setImageOriginStatus(job.id,'reviewed');
     const completed = { status: 'completed', assetId: canonical.asset.id, duplicate: canonical.duplicate, matchMethod: canonical.method,
-      accepted: result.verdict.relevance === 'project' && result.verdict.displayQuality !== 'low_quality'
+      accepted: result.verdict.relevance === 'project' && result.verdict.category !== 'person' && result.verdict.displayQuality !== 'low_quality'
         && Math.max(canonical.asset.width,canonical.asset.height)>=640 && Math.min(canonical.asset.width,canonical.asset.height)>=320,
       category: result.verdict.category, beautyScore: result.verdict.beautyScore,
       relevance: result.verdict.relevance, reviewCached: claim.status === 'cached', model: result.model, policyVersion: result.policyVersion };

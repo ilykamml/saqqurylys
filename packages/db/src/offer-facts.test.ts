@@ -143,6 +143,25 @@ test('selected R3 honors native Homeportal act validation rather than an isolate
   });
 });
 
+test('selected R3 respects retained act evidence across supported native capture generations', async t => {
+  for (const [parserVersion, retained] of [
+    ['homeportal-json-4', false], ['homeportal-json-5', false],
+    ['homeportal-json-6', false], ['homeportal-json-7', true],
+  ] as const) await t.test(parserVersion, async () => {
+    const fixture = advertisementFixture();
+    const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся');
+    const current = await officialCapture(fixture, { act_number: 'Акт 40', act_date: '2020-01-02' });
+    const metadata = structuredClone(current.version.metadata!);
+    metadata.sourceReported = { ...(metadata.sourceReported as Record<string, unknown>), parser: parserVersion };
+    const retainedCapture = selectedCapture(fixture, 'retained-native-act', {
+      sourceId: current.material.sourceId, url: current.material.url!, text: current.version.text,
+      metadata, parserVersion, fetchedAt: current.version.fetchedAt,
+    });
+    const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, retainedCapture]));
+    assert.equal(factors.some(fact => fact.factor === 'R3'), retained);
+  });
+});
+
 test('selected commissioning must cover the advertisement scope, not merely intersect it', async t => {
   for (const proof of ['native', 'official'] as const) {
     for (const scope of ['whole', 'both', 'A'] as const) await t.test(`${proof} part A against ${scope} advertisement`, async () => {

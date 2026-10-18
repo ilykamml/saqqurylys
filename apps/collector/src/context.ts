@@ -115,7 +115,11 @@ export async function processCollectedMaterial<T>(input: {
     normalized.warnings.push('MATERIAL_ORIGINAL_UNAVAILABLE: сохранено только наблюдение адаптера, не полный захват оригинала.');
     return { saved: await input.persist(normalized), attachments: [] };
   }
-  const capture = await buildMaterialCapture({ document, normalized, extraction: input.extraction });
+  // Bind prepared pages to the provenance retained in the retry snapshot. The
+  // transient extraction's parser/status/warnings omit adapter normalization.
+  const captureExtraction = input.extraction ? { ...input.extraction, parserVersion: normalized.parserVersion,
+    status: normalized.extractionStatus, warnings: normalized.warnings } : undefined;
+  const capture = await buildMaterialCapture({ document, normalized, extraction: captureExtraction });
   if (capture.origin.rawHash !== normalized.rawHash) throw new Error('MATERIAL_CAPTURE_RAW_HASH_MISMATCH');
   const visualDocument = hasPdfSignature(document.body)
     ? { bytes: document.body, pageCount: Math.max(1, (input.extraction?.pages ?? normalized.pages).length) }

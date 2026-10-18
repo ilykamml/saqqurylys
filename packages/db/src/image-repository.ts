@@ -299,7 +299,11 @@ export async function claimImageReview(projectId: string, assetId: string, origi
       ON CONFLICT(project_id,asset_id,model,policy_version) DO UPDATE SET status='reviewing',origin_id=EXCLUDED.origin_id,
         claim_token=EXCLUDED.claim_token,lease_until=EXCLUDED.lease_until,context_hash=EXCLUDED.context_hash,error=NULL,updated_at=now()
       WHERE image_reviews.status='failed' OR (image_reviews.status='reviewing' AND image_reviews.lease_until<=now())
-        OR ($9 AND image_reviews.status='completed' AND image_reviews.relevance<>'project' AND image_reviews.context_hash IS DISTINCT FROM EXCLUDED.context_hash)
+        OR ($9 AND image_reviews.status='completed' AND image_reviews.relevance<>'project' AND image_reviews.context_hash IS DISTINCT FROM EXCLUDED.context_hash
+          AND NOT EXISTS(SELECT 1 FROM image_origins previous WHERE previous.id=image_reviews.origin_id
+            AND previous.project_id=$1 AND previous.native_project_gallery AND previous.placement='project_gallery' AND previous.identity_status='matched'
+            AND NOT EXISTS(SELECT 1 FROM image_origins incoming WHERE incoming.id=EXCLUDED.origin_id
+              AND incoming.project_id=$1 AND incoming.native_project_gallery AND incoming.placement='project_gallery' AND incoming.identity_status='matched')))
       RETURNING claim_token`,
     [projectId,assetId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,originId,token,reviewLeaseMs,contextHash,options?.reopenChangedContext !== false]);
     if (claim.rowCount) return { status: 'claimed', token };
@@ -344,12 +348,15 @@ const projectImageScopeSql = `WITH RECURSIVE project_aliases(id) AS (
   ORDER BY r.asset_id,(r.project_id=$1) DESC,(r.relevance='project') DESC,r.updated_at DESC,r.project_id
 )`;
 
+// Dominant person portraits/promotional presenters are material illustrations, not project gallery subjects.
+const projectGallerySubjectSql = "r.category<>'person'";
+
 
 export async function readImageReferenceAssets(projectId: string, exceptAssetId: string): Promise<ImageAsset[]> {
   const result = await getPool().query<AssetRow>(`${projectImageScopeSql}
     SELECT ${assetColumns.split(',').map(column => column === 'sequence::text' ? 'a.sequence::text' : `a.${column}`).join(',')}
     FROM image_assets a JOIN current_reviews r ON r.asset_id=a.id
-    WHERE a.id<>$4 AND r.relevance='project'
+    WHERE a.id<>$4 AND r.relevance='project' AND ${projectGallerySubjectSql}
       AND EXISTS(SELECT 1 FROM canonical_origins o JOIN sources s ON s.id=o.source_id
         WHERE o.asset_id=a.id AND o.native_project_gallery AND o.identity_status='matched' AND o.ai_use_permitted
           AND COALESCE(s.payload->'config'->>'aiUse','true') <> 'false'
@@ -415,7 +422,7 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
   const publicOnly = options.publicOnly === true;
   const publicFilter = publicOnly ? ' AND public_file.storage_key IS NOT NULL' : '';
   const parameters = [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION];
-  const where = `r.relevance='project' AND p.id=$1
+  const where = `r.relevance='project' AND ${projectGallerySubjectSql} AND p.id=$1
     AND COALESCE(r.result->'verdict'->>'displayQuality','usable')<>'low_quality'
     AND GREATEST(COALESCE(public_file.width,a.width),COALESCE(public_file.height,a.height))>=640
     AND LEAST(COALESCE(public_file.width,a.width),COALESCE(public_file.height,a.height))>=320
@@ -449,7 +456,7 @@ export async function readPublicProjectImage(projectId: string, imageId: string)
      SELECT public_file.storage_key,public_file.media_type,public_file.byte_length,public_file.sha256
      FROM current_reviews r JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
      JOIN LATERAL (${publicImageFileSql}) public_file ON true
-     WHERE a.id=$4 AND r.relevance='project' LIMIT 1`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
+     WHERE a.id=$4 AND r.relevance='project' AND ${projectGallerySubjectSql} LIMIT 1`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
   const row = selected.rows[0];
   if (!row) return null;
   const bytes = await storage.get(row.storage_key);
