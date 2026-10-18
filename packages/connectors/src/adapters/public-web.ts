@@ -16,11 +16,11 @@ import { extractProgressMeasurements } from "../progress-facts.js";
 import { publicFactualProjection } from "./page.js";
 import { searchDuckDuckGoLite } from "./duckduckgo-lite.js";
 import { searchGoogleWeb } from "./google-search.js";
-import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, isDedicatedProjectPage } from "./project-page-facts.js";
+import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, extractProjectPageStatus, isDedicatedProjectPage } from "./project-page-facts.js";
 import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
-const VERSION = "public-web-13";
+const VERSION = "public-web-14";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
 const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: настроенный SearXNG JSON API с готовым резервом DDGS, иначе DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
@@ -822,6 +822,7 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
   const projectPage = target && html !== undefined ? { html, sourceUrl: document.url, target, identity: normalized.identity } : undefined;
   const websitePresence = target ? projectWebsitePresence(document, target, normalized.identity, fetched.record.data?.projectWebsiteOrigin) : undefined;
   const projectFacts = projectPage ? extractProjectPageFacts(projectPage) : [];
+  const projectStatus = projectPage && !publisherIdentificationOnly ? extractProjectPageStatus(projectPage) : undefined;
   const namedParticipants: SourceParticipant[] = projectPage ? extractNamedProjectParticipants(projectPage) :
     target && html === undefined && normalized.identity?.status === "matched" && normalized.identity.subject?.type === "project" ?
       normalized.participants.filter((participant): participant is SourceParticipant & { name: string } => Boolean(participant.name))
@@ -851,16 +852,18 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     sourceUrl: document.url, pages: progressPages, role: sourceOwnProjectPage ? "developer_statement" : "unattributed_statement",
   }).filter(measurement => !target || progressNames.includes(projectSearchName(measurement.objectLabel).toLowerCase()));
   let publication = publicFactualProjection({ sourceUrl: document.url, text: projectionText, dates: normalized.dates, participants: normalized.participants, progressMeasurements,
-    ...(projectFacts.length ? { fields: { projectFacts } } : {}) });
+    ...((projectFacts.length || projectStatus) ? { fields: { ...(projectFacts.length ? { projectFacts } : {}), ...(projectStatus ? { stateText: projectStatus.value } : {}) } } : {}) });
   const factualProjection = publication.publicProjection;
   if (object(factualProjection) && Array.isArray(factualProjection.provenance)) {
     factualProjection.provenance.push(...projectFacts.flatMap(fact => [fact.provenance, ...(fact.contextProvenance ?? [])]));
+    if (projectStatus) factualProjection.provenance.push(projectStatus.provenance, ...projectStatus.contextProvenance);
   }
   if (id === "public-web-search" && target && normalized.identity?.status === "matched" && document.contentType.includes("html") && authors.length) {
     const projection = publication.publicProjection;
     const fields: unknown = object(projection) && typeof projection.text === "string" ? JSON.parse(projection.text) : null;
     // A modification timestamp alone must not hide an otherwise useful authored project article.
-    if (!object(fields) || ![fields.participants, fields.commercial, fields.projectFacts, fields.progressMeasurements].some(values => Array.isArray(values) && values.length)) {
+    if (!object(fields) || !(typeof fields.stateText === "string" && fields.stateText.trim()) &&
+      ![fields.participants, fields.commercial, fields.projectFacts, fields.progressMeasurements].some(values => Array.isArray(values) && values.length)) {
       const quotation = publicAttributedQuotation({ text: normalized.text, target, sourceUrl: document.url, title: normalized.title, authors,
         evidence: normalized.identity.subject?.type === "project" ? normalized.identity.evidence : undefined });
       if (quotation) publication = { publicFactsPermitted: false, rawPublicDisplay: false, publicProjection: quotation };

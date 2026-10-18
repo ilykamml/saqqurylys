@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants } from "./adapters/project-page-facts.js";
+import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, extractProjectPageStatus } from "./adapters/project-page-facts.js";
 import type { SourceIdentityMatch, SourceTarget } from "./types.js";
 
 const sourceUrl = "https://example.test/projects/riverside";
@@ -14,6 +14,35 @@ function page(body: string, options: { title?: string; meta?: string } = {}): st
 }
 
 function input(html: string) { return { html, sourceUrl, target, identity }; }
+
+test("a named project card keeps its literal house status, not neighbouring completion claims", () => {
+  const html = `<title>Riverside в Оскемене</title><div id="app">
+    <section><h1>ЖК Riverside</h1><div>Оскемен</div><div>ул. Сауран, 17</div><div>1 дом сдан в&nbsp;2024 </div></section>
+    <section><h2>ЖК Other</h2><div>5 домов сданы в 2025</div></section></div>`;
+  const result = extractProjectPageStatus(input(html));
+  assert.equal(result?.value, "1 дом сдан в 2024");
+  assert.equal(result?.provenance.quote, result?.value);
+  assert.deepEqual(result?.contextProvenance.map(item => item.quote), ["ЖК Riverside", "ул. Сауран, 17"]);
+});
+
+test("project status is withheld for future, negated, ambiguous and editorial claims", () => {
+  const card = (body: string) => `<section><h1>ЖК Riverside</h1><p>Оскемен</p><p>ул. Сауран, 17</p>${body}</section>`;
+  for (const html of [
+    card("<p>Будет сдан в 2027</p>"),
+    card("<p>Не введён в эксплуатацию</p>"),
+    card("<p>1 дом сдан в 2024</p><p>Строится</p>"),
+    card("<h2>Вторая очередь</h2><p>1 дом сдан в 2024</p>"),
+    card("<section><h2>Дом 2</h2><p>Сдан в 2024</p></section>"),
+    card("<p>Плановый статус</p><p>Сдан</p>"),
+    card("<p>Не</p><p>Сдан</p>"),
+    card("<h2>Строится?</h2><p>Строится</p>"),
+    `<div>${card("")}<section><h2>Other</h2><p>Сдан в 2024</p></section></div>`,
+    `<article>${card("<p>1 дом сдан в 2024</p>")}</article>`,
+    `<meta property="og:type" content="article">${card("<p>1 дом сдан в 2024</p>")}`,
+    card("<p>1 дом сдан в 2024</p>").replace("Оскемен", "Алматы"),
+    card("<p>1 дом сдан в 2024</p>").replace("ЖК Riverside", "ЖК Other"),
+  ]) assert.equal(extractProjectPageStatus(input(html)), undefined, html);
+});
 
 test("dedicated address values and provenance stop before contacts in a location paragraph", () => {
   const astanaTarget: SourceTarget = { ...target, city: "Astana" };

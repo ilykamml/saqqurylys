@@ -177,6 +177,40 @@ export function extractNamedProjectParticipants(input: PageInput): SourcePartici
 /** A query match alone never opens body-wide inheritance or a developer traversal. */
 export function isDedicatedProjectPage(input: PageInput): boolean { return dedicatedRoot(input) !== undefined; }
 
+/** A source-reported status belongs to its own small named card, never to the whole page. */
+export function extractProjectPageStatus(input: PageInput): { value: string; provenance: Provenance; contextProvenance: Provenance[] } | undefined {
+  if (input.identity?.status !== "matched" || input.identity.subject?.type !== "project" || input.identity.subject.id !== input.target.projectId) return undefined;
+  const $ = load(input.html);
+  $("script,style,noscript,template,svg,nav,header,footer,aside,form,[hidden],[aria-hidden='true']").remove();
+  const headings = $("h1").filter((_index, node) => namesTarget(normalizeText($(node).text()), input.target));
+  if (headings.length !== 1) return undefined;
+  const heading = headings.first();
+  if (heading.parents("article,[role='article'],[itemprop='articleBody']").length ||
+    $("meta[property='og:type']").toArray().some(node => /article|news/iu.test($(node).attr("content") ?? ""))) return undefined;
+  const status = /^(?:\d{1,3}\s+дом(?:а|ов)?\s+сдан(?:о|ы)?(?:\s+в\s+(?:19|20)\d{2})?|(?:жилой\s+комплекс|объект|дом)\s+введ[её]н\s+в\s+эксплуатацию|сдан(?:\s+в\s+(?:19|20)\d{2})?|строится|строящийся|строительство\s+приостановлено)$/iu;
+  for (const node of heading.parents().toArray()) {
+    const group = $(node);
+    if (group.is("body,html,article,[role='article'],[itemprop='articleBody']")) break;
+    const blocks = pageBlocks($, group);
+    const text = blocks.map(block => block.text).join("\n");
+    if (text.length > 1_200 || group.find("h1").length !== 1) break;
+    const addresses = blocks.filter(block => addressSpan(block.text, input.target));
+    if (addresses.length !== 1 || !cityAliases(input.target.city).some(city => text.toLowerCase().includes(city.toLowerCase()))) continue;
+    // The first identity-owning card is the boundary, even when it has no status.
+    // Never climb into siblings or borrow a house/phase section's unqualified status.
+    if (group.find("h2,h3,h4,h5,h6").length || EXCLUDED.test(text) || foreignProject(text, input.target) ||
+      blocks.some(block => /(?:^не$|\bnot\b|планов|планиру|ожида|будет|предполага|прогноз|рекоменду|\?)/iu.test(block.text))) return undefined;
+    const candidates = blocks.filter(block => status.test(block.text));
+    if (candidates.length !== 1) return undefined;
+    const localIdentity = matchSourceTarget(text, input.target, input.sourceUrl);
+    if (localIdentity.status !== "matched" || localIdentity.subject?.type !== "project" || localIdentity.subject.id !== input.target.projectId) return undefined;
+    const provenance = pageProvenance($, group, input.sourceUrl);
+    return { value: candidates[0]!.text, provenance: provenance(candidates[0]!),
+      contextProvenance: [provenance({ element: heading[0]!, text: normalizeText(heading.text()) }), provenance(addresses[0]!)] };
+  }
+  return undefined;
+}
+
 /** Small, source-backed claim collection; DOM completion claims deliberately never become deadline revisions. */
 export function extractProjectPageFacts(input: PageInput): ProjectPageFact[] {
   const page = dedicatedRoot(input);
