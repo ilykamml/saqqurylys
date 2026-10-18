@@ -484,14 +484,15 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
           guid:`saved-retry-${transport}`,title:indexTitle,link:articleUrl,publisher:'Городское издание',publisherUrl:'https://example.org',
           authors:[],publishedRaw:'Tue, 21 Oct 2025 07:00:00 GMT',dateKind:'published_at',description:'Краткая индексная аннотация.',
           copyright:null,storyId:null,language:'ru',sourceCountry:null};
-        const publisherAccess={status:transport==='publisher'?'available' as const:'forbidden' as const,
-          message:transport==='publisher'?'Original publisher response received':'Original publisher HTTP 403',checkedAt:capturedAt,httpStatus:transport==='publisher'?200:403};
+        const publisherAccess={status:transport==='publisher'?'unsupported' as const:'forbidden' as const,
+          message:transport==='publisher'?'Publisher response exposed no readable article body; index metadata is not an updated publisher article.':'Original publisher HTTP 403',
+          checkedAt:capturedAt,httpStatus:transport==='publisher'?200:403};
         const document={body:Buffer.from(transport==='publisher'?html:JSON.stringify(item)),
           url:transport==='publisher'?articleUrl:indexUrl,requestedUrl:transport==='publisher'?articleUrl:indexUrl,
           contentType:transport==='publisher'?'text/html':'application/json',fetchedAt:capturedAt,status:200,headers:{}};
         const record:SourceRecord={externalId:`saved-retry-${transport}-${suffix}`,url:articleUrl,kind:'news',data:{news:item,target}};
         // Seed the historical parser failure with real index normalization on the original bytes.
-        // The publisher URL/access are the retained transport witnesses, not proof of readable text.
+        // A retained publisher URL/HTTP 200 can coexist with the old parser's derived unsupported status.
         const legacy=await news.normalize({access:{status:'available',message:'Retained original',checkedAt:capturedAt},record,document,
           payload:{transport:'index',publisherAccess,resolutionMethod:'direct'}});
         legacy.parserVersion='programmatic-news-4';
