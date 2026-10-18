@@ -1,4 +1,5 @@
 import Link from "next/link";
+import type { Evidence } from "@saq/domain";
 import { notFound } from "next/navigation";
 import { DataError, getCompany, getMaterial, getProject, getPublicDocumentPreview, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, type AcceptedProjectImage } from "@saq/db";
 import { Badge, EvidenceList, Metadata, Panel, Timeline } from "@saq/ui";
@@ -79,6 +80,9 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const version = material.versions.find(item => item.id === (versionId || material.currentVersionId) || (versionId && item.sourceVersionId === versionId));
   if (versionId && !version) notFound();
   const reading = materialReadingMetadata(version?.metadata?.materialReading);
+  const internalDescriptor = version?.metadata?.internalSourceReading as { versionId?: unknown; fragments?: Evidence[] } | undefined;
+  const internalFragments = internalDescriptor?.versionId === version?.id && Array.isArray(internalDescriptor?.fragments)
+    ? internalDescriptor.fragments : [];
   const selectedReport = version ? await materialReport(material, version.id) : null;
   const linkedReport = one(query.report) ? await getReport(one(query.report)) : null;
   const contextReport = linkedReport && version && linkedReport.inputVersionIds.includes(version.sourceVersionId) ? linkedReport : selectedReport;
@@ -197,7 +201,11 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     </section>}
     {!!reading?.statements.length && <section><h2>{lang === "kz" ? "Дереккөздегі мәліметтер" : "Сведения из источника"}</h2><ul>{reading.statements.map((text, index) => <li key={index}>{text}</li>)}</ul></section>}
     {!!reading?.groups.length && <section aria-label={lang === "kz" ? "Сақталған материалдың мазмұны" : "Содержание сохранённого материала"}>{publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}{reading.groups.map((group, index) => <section key={index}><h2>{group.label}</h2><p style={{ whiteSpace: "pre-wrap" }}>{group.text}</p></section>)}</section>}
-    {isStructured ? <div className="source-layout"><div>
+    {internalFragments.length > 0 && !isStructured ? <section aria-label={lang === "kz" ? "Ішкі оқуға арналған сақталған мәтін" : "Сохранённый текст для внутреннего чтения"}>
+      <h2>{lang === "kz" ? "Ішкі оқуға арналған сақталған мәтін" : "Сохранённый текст для внутреннего чтения"}</h2>
+      <p className="muted">{lang === "kz" ? "Таңдалған нұсқаның алынған мәтіні. Бұл жаңа талдау немесе жария дәйексөз емес." : "Полученный текст выбранной версии. Это не новый разбор и не публичная цитата."}</p>
+      <SourceReader key={version!.id} fragments={internalFragments} fullText={internalFragments.map(fragment => fragment.text).join("\n\n")} terms={[]} metadata={metadata} reportHref={reportHref} lang={lang} />
+    </section> : isStructured ? <div className="source-layout"><div>
       {publicFragments.map(fragment => <span id={`fragment-${fragment.id}`} key={fragment.id} />)}
       {structuredCitationAnchors && Array.from(structuredCitationAnchors, anchor => <span id={anchor} key={anchor} />)}
       {advertisementQuotations.length > 0 && <section><h2>{lang === "kz" ? "Жарнамадан жарияланған үзінділер" : "Опубликованные цитаты из рекламы"}</h2><EvidenceList title={t.evidence} items={advertisementQuotations.map(fragment => ({

@@ -153,6 +153,7 @@ async function publicMaterial(material: Material, sources: StoreState['sources']
   const nativeQuotations = await publicAdvertisementQuotations(result);
   const nativeImageQuotations = await readPublicNativeAdImageQuotations(result);
   for (const version of result.versions) {
+    if (version.metadata) delete version.metadata.internalSourceReading;
     const hasNativeQuotation = hasNativeAdvertisementQuotationPurpose(version);
     const nativeQuotation = nativeQuotations.get(version.id);
     const hasNativeImageQuotation = hasNativeAdImageQuotationPurpose(version);
@@ -300,8 +301,8 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   if (!options?.includeReading) return result;
   const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
   const visible = result.versions.find(v => v.id === version?.id);
-  if (!version?.metadata?.pageReview || !visible || version.metadata.materialReadingApplicable === false
-    || /^(?:application|text)\/(?:[^;]+\+)?json(?:;|$)/iu.test(String(version.metadata.originContentType ?? ''))) return result;
+  if (!version || !visible || version.metadata?.materialReadingApplicable === false
+    || /^(?:application|text)\/(?:[^;]+\+)?json(?:;|$)/iu.test(String(version.metadata?.originContentType ?? ''))) return result;
   const source = sources.find(source => source.id === material.sourceId);
   // Publication flags govern redistribution, not an authenticated employee's saved reading.
   // Keep explicit source/capture AI revocation effective for the saved semantic review.
@@ -310,6 +311,30 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata });
   if (!source?.enabled || (options?.readingActor ? !internalReading
     : result.rights !== 'public' || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
+  if (!version.metadata?.pageReview) {
+    const metadata = version.metadata ?? {};
+    const publication = metadata.publication && typeof metadata.publication === 'object' && !Array.isArray(metadata.publication)
+      ? metadata.publication as Record<string, unknown> : null;
+    const article = material.sourceId === 'google-news' && material.kind === 'news' && /^programmatic-news-\d+$/u.test(version.extractionVersion)
+      && metadata.textOrigin === 'publisher_article';
+    const official = material.sourceId === 'gov-publications' && (material.kind === 'news' || material.kind === 'official_notice')
+      && /^deterministic-document-\d+\/gov-publications-\d+(?::|$)/u.test(version.extractionVersion)
+      && publication?.representation === 'html-from-publication-body' && publication.bodyAvailable === true
+      && publication.externallyAttributed === false;
+    if (!internalReading || !options?.readingActor || version.extractionStatus !== 'ready'
+      || version.contentType.split(';')[0].trim().toLowerCase() !== 'text/html' || !(article || official)
+      || isStructuredFactInput({ sourceId: material.sourceId, contentType: version.contentType,
+        extractionVersion: version.extractionVersion, text: version.text, metadata })
+      || !version.fragments.length || !version.fragments.every(fragment => fragment.materialId === material.id
+        && fragment.sourceVersionId === version.sourceVersionId && fragment.extractionVersion === version.extractionVersion
+        && /^html:block:\d+$/u.test(fragment.locator) && version.text.includes(fragment.text))) return result;
+    visible.metadata = { ...visible.metadata, internalSourceReading: { versionId: version.id,
+      fragments: version.fragments.map(fragment => ({ id: fragment.id, materialId: fragment.materialId,
+        sourceVersionId: fragment.sourceVersionId, extractionVersion: fragment.extractionVersion,
+        page: fragment.page, bbox: fragment.bbox, locator: fragment.locator, public: fragment.public,
+        text: redactSensitiveText(fragment.text, []) })) } };
+    return result;
+  }
   try {
     const { readArchivedMaterialReview } = await import('./ingest.js');
     const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
