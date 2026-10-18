@@ -1330,9 +1330,11 @@ test('same-day image reconfirmation requires a fresh anonymous observation',
         assert.ok(await readPublicProjectImage(saved.projectId,canonical.asset.id));
         assert.equal(await enqueueImageCandidates({ normalized: { ...normalized,
           identity: { status: 'ambiguous',subject: null,method: 'programmatic',evidence: [],reasons: ['Identity reconsidered'] } },saved }),1);
-        assert.equal(await readPublicProjectImage(saved.projectId,canonical.asset.id),null);
+        const retained = await readPublicProjectImage(saved.projectId,canonical.asset.id);
+        assert.equal(retained ? createHash('sha256').update(retained.bytes).digest('hex') : null,canonical.asset.sha256,
+          'A separate ambiguous observation does not revoke retained confirmed bytes');
         assert.equal(await enqueueImageCandidates({ normalized,saved }),1);
-        assert.equal(await readPublicProjectImage(saved.projectId,canonical.asset.id),null,'Confirmation alone cannot publish cached bytes');
+        assert.equal((await readPublicProjectImage(saved.projectId,canonical.asset.id)) === null,true,'Confirmation alone cannot publish cached bytes');
         const pending = (await getPool().query('SELECT observed_sha256,status FROM image_origins WHERE job_id=$1',[job.id])).rows;
         assert.ok(pending.every(origin => origin.observed_sha256 === null && origin.status === 'queued'));
         assert.equal((await collectImageJob(job) as { reviewCached: boolean }).reviewCached,true);
