@@ -52,6 +52,25 @@ test("single-post capture is readable caption, truthful tool metadata and unacce
   }
 });
 
+test("gallery-dl carousel keeps ordered media and tool provenance without automatic identity", async () => {
+  const media = [1, 2].map(order => ({ url: `https://cdn.example.org/photo-${order}.jpg`,
+    previewUrl: null, order, id: String(order), kind: "image", width: 1080, height: 1350 }));
+  const captured = { ...document(), body: Buffer.from(JSON.stringify({ ...snapshot, tool: "gallery-dl",
+    toolVersion: "1.32.17", media })), headers: { "x-saq-capture-origin": "gallery-dl",
+    "x-saq-status-origin": "tool-success-not-publisher-http" } };
+  const normalized = await normalizeFetchedDocument("public-web-search", {
+    record, access: { status: "available", message: "tool", checkedAt: "now" }, document: captured,
+  }, "official_notice");
+  assert.deepEqual(normalized.imageCandidates?.map(image => image.url), media.map(image => image.url));
+  assert.ok(normalized.imageCandidates?.every(image => image.placement === "unknown" &&
+    image.provenance.locator.startsWith("tool:gallery-dl:media:")));
+  assert.equal(normalized.dates[0]?.provenance?.locator, "tool:gallery-dl:timestamp");
+  const capture = await buildMaterialCapture({ document: captured, normalized });
+  assert.equal(capture.text, caption);
+  assert.ok(capture.metadata.some(item => item.key === "post:channel" && item.locator === "tool:gallery-dl:channel"));
+  assert.notEqual(normalized.identity?.status, "matched");
+});
+
 test("ordinary consumers reject foreign, unmarked and source-mismatched Instagram tool snapshots", async () => {
   const foreign = "https://publisher.example.org/post/123";
   for (const forged of [

@@ -4,21 +4,25 @@ import { z } from "zod";
 import { decodeText, extractDocument } from "./extraction.js";
 import { resolvePublicAddresses } from "./http.js";
 import type { FetchedDocument, HttpResult } from "./types.js";
+import { acquireInstagramInventory, instagramMediaSchema, type InstagramInventory } from "./instagram-gallery.js";
 
 import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-facts.js";
 const snapshotSchema = z.object({
-  schema: z.literal("instagram-post-1"), tool: z.literal("yt-dlp"), toolVersion: z.string(),
+  schema: z.literal("instagram-post-1"), tool: z.enum(["yt-dlp", "gallery-dl"]), toolVersion: z.string(),
   sourceUrl: z.string().url(), id: z.string(), title: z.string(), caption: z.string(),
   channel: z.string().nullable(), uploader: z.string().nullable(), uploaderId: z.string().nullable(),
   timestamp: z.number().nullable(),
   cover: z.object({ url: z.string().url().nullable(), width: z.number().nullable(), height: z.number().nullable() }),
+  media: z.array(instagramMediaSchema).max(100).optional(),
+}).superRefine((snapshot, context) => {
+  if (snapshot.tool === "gallery-dl" && !snapshot.media) context.addIssue({ code: "custom", message: "gallery-dl snapshot requires ordered media" });
 });
 const resultSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("available"), snapshot: snapshotSchema }),
   z.object({ status: z.enum(["error", "needs_configuration"]), message: z.string().max(500) }),
 ]);
 
-/** Only source-discovered explicit posts; profiles/history never enter this transport. */
+/** Only source-discovered explicit posts enter this readable material transport. */
 export function isInstagramPost(url: string): boolean {
   const parsed = new URL(url);
   return parsed.protocol === "https:" && ["instagram.com", "www.instagram.com"].includes(parsed.hostname) &&
@@ -27,6 +31,26 @@ export function isInstagramPost(url: string): boolean {
 
 export async function acquireInstagramPost(url: string, signal?: AbortSignal): Promise<HttpResult> {
   if (!isInstagramPost(url)) throw new Error("Not a single Instagram post URL");
+  if (process.env.INSTAGRAM_COOKIES_FILE) {
+    const acquired = await acquireInstagramInventory(url, { signal });
+    if (!acquired.inventory) return { access: acquired.access };
+    if (acquired.inventory.posts.length !== 1) return { access: { status: "error", checkedAt: new Date().toISOString(), message: "gallery-dl did not return exactly one requested post" } };
+    const post = acquired.inventory.posts[0]!;
+    if (new URL(post.sourceUrl).pathname.split("/").filter(Boolean).at(-1) !== new URL(url).pathname.split("/").filter(Boolean).at(-1)) {
+      return { access: { status: "error", checkedAt: acquired.access.checkedAt, message: "gallery-dl returned a different post" } };
+    }
+    const first = post.media[0];
+    const snapshot = snapshotSchema.parse({
+      schema: "instagram-post-1", tool: "gallery-dl", toolVersion: acquired.inventory.toolVersion,
+      sourceUrl: url, id: post.id, title: "", caption: post.caption, channel: post.uploader,
+      uploader: post.uploader, uploaderId: null, timestamp: post.date ? Date.parse(post.date) / 1000 : null,
+      cover: { url: first ? first.kind === "image" ? first.url : first.previewUrl : null,
+        width: first?.width ?? null, height: first?.height ?? null }, media: post.media,
+    });
+    return { access: acquired.access, document: { body: Buffer.from(JSON.stringify(snapshot)), contentType: INSTAGRAM_POST_TYPE,
+      url, requestedUrl: url, fetchedAt: acquired.access.checkedAt, status: 200,
+      headers: { "x-saq-capture-origin": "gallery-dl", "x-saq-status-origin": "tool-success-not-publisher-http" } } };
+  }
   const admissionSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000);
   const publicAddresses = Object.fromEntries(await Promise.all(["instagram.com", "www.instagram.com", "i.instagram.com"].map(async host =>
     [host, (await resolvePublicAddresses(host, admissionSignal))[0]!.address])));
@@ -65,17 +89,40 @@ export async function acquireInstagramPost(url: string, signal?: AbortSignal): P
       fetchedAt, status: 200, headers: { "x-saq-capture-origin": "yt-dlp", "x-saq-status-origin": "tool-success-not-publisher-http" } } };
 }
 
+/** Native inventory posts retain tool-provided source URLs and ordering, never inferred project identity. */
+export function instagramInventoryDocuments(inventory: InstagramInventory, fetchedAt: string): FetchedDocument[] {
+  return inventory.posts.map(post => {
+    const first = post.media[0];
+    const snapshot = snapshotSchema.parse({
+      schema: "instagram-post-1", tool: "gallery-dl", toolVersion: inventory.toolVersion,
+      sourceUrl: post.sourceUrl, id: post.id, title: "", caption: post.caption, channel: post.uploader,
+      uploader: post.uploader, uploaderId: null, timestamp: post.date ? Date.parse(post.date) / 1000 : null,
+      cover: { url: first ? first.kind === "image" ? first.url : first.previewUrl : null,
+        width: first?.width ?? null, height: first?.height ?? null }, media: post.media,
+    });
+    return { body: Buffer.from(JSON.stringify(snapshot)), contentType: INSTAGRAM_POST_TYPE, url: post.sourceUrl,
+      requestedUrl: inventory.sourceUrl, fetchedAt, status: 200,
+      headers: { "x-saq-capture-origin": "gallery-dl", "x-saq-status-origin": "tool-success-not-publisher-http" } };
+  });
+}
+
 export async function instagramPostExtraction(document: FetchedDocument) {
   if (document.contentType !== INSTAGRAM_POST_TYPE) return undefined;
-  if (!isInstagramPost(document.url) || document.headers["x-saq-capture-origin"] !== "yt-dlp" ||
+  const source = new URL(document.url);
+  const story = source.protocol === "https:" && ["instagram.com", "www.instagram.com"].includes(source.host)
+    && !source.username && !source.password && /^\/stories\/[A-Za-z0-9_.]+\/(?:\d+\/)?$/u.test(source.pathname);
+  if ((!isInstagramPost(document.url) && !story) || !["yt-dlp", "gallery-dl"].includes(document.headers["x-saq-capture-origin"] ?? "") ||
     document.headers["x-saq-status-origin"] !== "tool-success-not-publisher-http") {
     throw new Error("Instagram tool snapshot provenance mismatch");
   }
   const snapshot = snapshotSchema.parse(JSON.parse(decodeText(document.body)));
-  if (snapshot.sourceUrl !== document.url) throw new Error("Instagram tool snapshot provenance mismatch");
+  if (story && snapshot.tool !== "gallery-dl") throw new Error("Stories require native gallery-dl provenance");
+  if (snapshot.sourceUrl !== document.url || snapshot.tool !== document.headers["x-saq-capture-origin"]) throw new Error("Instagram tool snapshot provenance mismatch");
   const extraction = await extractDocument({ bytes: Buffer.from(snapshot.caption || " "), mediaType: "text/plain", sourceUrl: document.url });
-  extraction.parserVersion = "instagram-post-1/yt-dlp";
-  extraction.warnings.push("Single-post caption and cover only; no video, carousel, profile or full gallery collected. Tool projection, not publisher HTML/API response.");
-  for (const page of extraction.pages) for (const fragment of page.fragments) fragment.locator = "tool:yt-dlp:description";
+  extraction.parserVersion = `instagram-post-1/${snapshot.tool}`;
+  extraction.warnings.push(snapshot.tool === "gallery-dl"
+    ? "Single-post caption and ordered tool-reported media only; no video bytes or full profile completeness established."
+    : "Single-post caption and cover only; no video, carousel, profile or full gallery collected. Tool projection, not publisher HTML/API response.");
+  for (const page of extraction.pages) for (const fragment of page.fragments) fragment.locator = `tool:${snapshot.tool}:description`;
   return { snapshot, extraction };
 }

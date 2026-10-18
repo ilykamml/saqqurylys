@@ -19,7 +19,8 @@ import { searchDuckDuckGoLite } from "./duckduckgo-lite.js";
 import { searchGoogleWeb } from "./google-search.js";
 import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, extractProjectPageStatus, isDedicatedProjectPage } from "./project-page-facts.js";
 import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
-import { acquireInstagramPost, isInstagramPost } from "../instagram-post.js";
+import { acquireInstagramPost, instagramInventoryDocuments, isInstagramPost } from "../instagram-post.js";
+import { acquireInstagramInventory, isInstagramInventoryUrl } from "../instagram-gallery.js";
 import { INSTAGRAM_POST_TYPE } from "../../../analysis-contracts/src/structured-facts.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
@@ -382,6 +383,31 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     const maxLinkDepth = boundedSetting(context, "maxLinkDepth", 3, 4, 0);
     const limit = Math.min(40, Math.max(1, Number.isFinite(input.limit) ? Math.floor(input.limit!) : 15));
     const scope = sha256(JSON.stringify({ id, target, url: input.url, query: input.query, domain }));
+    if (input.url && isInstagramInventoryUrl(input.url) && !isInstagramPost(input.url) &&
+      (process.env.INSTAGRAM_COOKIES_FILE || /\/(?:posts\/|stories\/)/u.test(new URL(input.url).pathname))) {
+      if (!context?.permissions?.automatedCollection) return failedDiscovery(sourceAccess("permission_required", "Instagram collection is not permitted."), coverage);
+      let nativeCursor: string | undefined;
+      if (input.cursor) {
+        if (!input.cursor.startsWith("instagram-gallery-1.") || input.cursor.length > 16384) throw new Error("Invalid Instagram native continuation");
+        const saved: unknown = JSON.parse(Buffer.from(input.cursor.slice("instagram-gallery-1.".length), "base64url").toString("utf8"));
+        if (!object(saved) || saved.scope !== scope || typeof saved.nativeCursor !== "string") throw new Error("Instagram continuation belongs to another source/target");
+        nativeCursor = saved.nativeCursor;
+      }
+      const acquired = await acquireInstagramInventory(input.url, { cursor: nativeCursor, signal: context.signal });
+      if (!acquired.inventory) return failedDiscovery(acquired.access, coverage);
+      const inventory = acquired.inventory;
+      const documents = instagramInventoryDocuments(inventory, acquired.access.checkedAt);
+      return { access: acquired.access, coverage, records: documents.map((document, index) => ({
+        ...recordFor(document.url, target, "document", [], {
+          discoveredOn: inventory.sourceUrl, linkRelation: "instagram_post",
+          profileInventory: { sourceUrl: inventory.sourceUrl, tool: inventory.tool, toolVersion: inventory.toolVersion,
+            complete: false, pagination: inventory.nextCursor ? "native_cursor" : "not_confirmed", sourceOrder: index },
+          discoveryChain: [{ sourceUrl: inventory.sourceUrl, locator: `tool:gallery-dl:posts:${index}`,
+            quote: inventory.posts[index]!.caption, url: document.url, relation: "instagram_post", status: "candidate" }],
+        }), document,
+      })), ...(inventory.nextCursor ? { nextCursor: `instagram-gallery-1.${Buffer.from(JSON.stringify({
+        scope, nativeCursor: inventory.nextCursor })).toString("base64url")}` } : {}) };
+    }
     const records = new Map<string, SourceRecord>();
     let attempts: SearchAttempt[] = [];
     const visited = new Set<string>();

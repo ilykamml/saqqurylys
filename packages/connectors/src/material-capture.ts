@@ -515,15 +515,18 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
       for (const header of ["x-saq-capture-origin", "x-saq-status-origin"] as const) {
         builder.meta(`http:${header}`, document.headers[header]!, `http:header:${header}`);
       }
-      builder.meta("acquisition", `${post.snapshot.tool} ${post.snapshot.toolVersion}; tool projection, not publisher HTML/API`, "tool:yt-dlp");
+      const tool = `tool:${post.snapshot.tool}`;
+      builder.meta("acquisition", `${post.snapshot.tool} ${post.snapshot.toolVersion}; tool projection, not publisher HTML/API`, tool);
       for (const field of ["title", "channel", "uploader", "uploaderId", "timestamp"] as const) {
         const value = post.snapshot[field];
-        if (value !== null) builder.meta(`post:${field}`, String(value), `tool:yt-dlp:${field === "uploaderId" ? "uploader_id" : field}`);
+        if (value !== null) builder.meta(`post:${field}`, String(value), `${tool}:${field === "uploaderId" ? "uploader_id" : field}`);
       }
-      builder.meta("cover:dimensions", "Tool-reported dimensions only; ordinary image download/decoding determines actual pixel dimensions.", "tool:yt-dlp:thumbnails");
-      builder.block(post.snapshot.caption, "tool:yt-dlp:description", "paragraph", "post");
-      await structuredCapture(builder, { cover: post.snapshot.cover }, "tool:yt-dlp", document.url, false);
-      builder.limit("Only this post caption and cover were obtained. Video, carousel and profile/gallery completeness are not established.");
+      builder.meta("cover:dimensions", "Tool-reported dimensions only; ordinary image download/decoding determines actual pixel dimensions.", `${tool}:thumbnails`);
+      builder.block(post.snapshot.caption, `${tool}:description`, "paragraph", "post");
+      await structuredCapture(builder, post.snapshot.media ? { media: post.snapshot.media } : { cover: post.snapshot.cover }, tool, document.url, false);
+      builder.limit(post.snapshot.media
+        ? "Caption and ordered tool-reported media obtained; video bytes and full profile/gallery completeness are not established."
+        : "Only this post caption and cover were obtained. Video, carousel and profile/gallery completeness are not established.");
     } else if (input.normalized?.sourceId === "meta-ads" && input.normalized.metadata.transport === "meta-ready-collector") {
       textOrigin = "publisher_body";
       parserVersion += "/meta-native-material-1";

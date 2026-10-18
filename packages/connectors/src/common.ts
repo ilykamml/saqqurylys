@@ -57,7 +57,7 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     const publishedAt = new Date(instagram.snapshot.timestamp * 1_000);
     if (Number.isFinite(publishedAt.valueOf())) {
       facts.dates.unshift({ kind: "published_at", value: publishedAt.toISOString(), precision: "instant", timeZone: "UTC",
-        provenance: { sourceUrl: document.url, locator: "tool:yt-dlp:timestamp", quote: String(instagram.snapshot.timestamp) } });
+        provenance: { sourceUrl: document.url, locator: `tool:${instagram.snapshot.tool}:timestamp`, quote: String(instagram.snapshot.timestamp) } });
     }
   }
   let urlFilename: string | undefined;
@@ -79,12 +79,17 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     fetchedAt: document.fetchedAt, ...contentHashes(document.body, { text: extraction.text, dates: facts.dates, participants: facts.participants, ...socialFacts }, significant),
     parserVersion: `${extraction.parserVersion}${html ? "/source-dates-1" : ""}${!html && headerFilename ? "/source-filename-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
     dates: facts.dates, participants: facts.participants, geometries: [],
-    imageCandidates: instagram?.snapshot.cover.url ? [{ url: instagram.snapshot.cover.url, placement: "unknown",
-      provenance: { sourceUrl: document.url, locator: "tool:yt-dlp:thumbnail" },
+    imageCandidates: instagram?.snapshot.media ? instagram.snapshot.media.flatMap(media => {
+      const url = media.kind === "image" ? media.url : media.previewUrl;
+      return url ? [{ url, placement: "unknown" as const,
+        provenance: { sourceUrl: document.url, locator: `tool:gallery-dl:media:${media.order}:${media.id}:${media.kind === "image" ? "url" : "previewUrl"}` },
+        ...(media.width ? { width: media.width } : {}), ...(media.height ? { height: media.height } : {}) }] : [];
+    }) : instagram?.snapshot.cover.url ? [{ url: instagram.snapshot.cover.url, placement: "unknown",
+      provenance: { sourceUrl: document.url, locator: `tool:${instagram.snapshot.tool}:thumbnail` },
       ...(instagram.snapshot.cover.width ? { width: instagram.snapshot.cover.width } : {}),
       ...(instagram.snapshot.cover.height ? { height: instagram.snapshot.cover.height } : {}) }] :
       htmlSource !== undefined ? extractHtmlImageCandidates(htmlSource, document.url, { placement: kind === "project" ? "project_gallery" : kind === "advertisement" ? "advertisement" : kind === "news" ? "article" : "unknown" }) : [],
-    provenance: [{ sourceUrl: document.url, locator: instagram ? "tool:yt-dlp:description" : archive ? "archive" : document.contentType.includes("html") ? "html:main" : "document" },
+    provenance: [{ sourceUrl: document.url, locator: instagram ? `tool:${instagram.snapshot.tool}:description` : archive ? "archive" : document.contentType.includes("html") ? "html:main" : "document" },
       ...(archive?.provenance ?? [])],
     metadata: { contentType: document.contentType, filename: filename ?? null,
       ...(archive ? { archive: archive.archive } : {}),

@@ -308,6 +308,22 @@ export async function getCompany(id: string): Promise<Company | null> {
   company.projectIds=company.projects.map(p=>p.id);
   return company;
 }
+/** Retained document labels are derived from the same exact-version reading as the material page. */
+async function staffMaterial(material: Material): Promise<Material> {
+  const result = structuredClone(material);
+  await Promise.all(result.versions.map(async version => {
+    if (version.contentType.split(';')[0].trim().toLowerCase() !== 'application/pdf' || !version.metadata?.pageReview) return;
+    try {
+      const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
+      if (capture.origin.rawHash !== version.rawHash || review.status === 'unavailable') return;
+      const title = removeMarkdown(review.material.title ?? '').trim();
+      if (title) version.title = title;
+    } catch { /* An unreadable archive must not invent a document label. */ }
+  }));
+  result.title = result.versions.find(version => version.id === result.currentVersionId)?.title ?? result.title;
+  return result;
+}
+
 export async function getMaterial(id: string, options?: {versionId?:string; includeReading?:boolean; readingActor?:Actor}): Promise<Material | null> {
   if (options?.readingActor) authorize(options.readingActor);
   const material = await readMaterial(id);
@@ -315,7 +331,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   if (options?.versionId && !material.versions.some(v => v.id === options.versionId || v.sourceVersionId === options.versionId)) throw new DataError('Версия материала не найдена',404);
   if (options?.versionId) material.selectedVersionId = material.versions.find(v => v.id === options.versionId || v.sourceVersionId === options.versionId)!.id;
   const sources=await readReferenceRows('sources');
-  const result = options?.readingActor ? structuredClone(material) : await publicMaterial(material,sources);
+  const result = options?.readingActor ? await staffMaterial(material) : await publicMaterial(material,sources);
   if (!options?.includeReading) return result;
   const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
   const visible = result.versions.find(v => v.id === version?.id);
@@ -452,7 +468,7 @@ export async function getMaterialsForReport(reportId: string,actor?: Actor): Pro
   const evidence=report.body.findings.flatMap(f=>f.evidenceIds);
   const sources=await readReferenceRows('sources');
   const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>(`SELECT DISTINCT m.payload,r.analysis_body FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset=${getActiveDatasetSql()} AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))`,[versions,evidence]);
-  return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);return actor ? structuredClone(row.payload) : publicMaterial(row.payload,sources);}));
+  return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);return actor ? staffMaterial(row.payload) : publicMaterial(row.payload,sources);}));
 }
 /** Server-only admission descriptor. Never serialize its storage key into a public DTO. */
 export async function getPublicMaterialFileMetadata(id: string, versionId?: string,actor?: Actor): Promise<{
