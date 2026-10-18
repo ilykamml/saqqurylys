@@ -10,7 +10,7 @@ import { redactSensitiveText } from "../../../packages/analysis-contracts/src/va
 // Per-page failures, not document continuations: later batches keep their own budget.
 const OCR_MAX_FAILURES = 3;
 type OcrPageFailure = { page: number; attempts: number; message: string };
-export type PreviousDocumentExtraction = Pick<DocumentExtraction, "pages" | "needsOcrPages"> & { ocrAttemptedPages?: number[]; ocrFailures?: unknown };
+export type PreviousDocumentExtraction = Pick<DocumentExtraction, "pages" | "needsOcrPages"> & { warnings?: string[]; ocrAttemptedPages?: number[]; ocrFailures?: unknown };
 export interface PreprocessedDocument {
   extraction: DocumentExtraction;
   evidence: EvidenceFragment[];
@@ -31,6 +31,12 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
   const mediaType = isPdf ? "application/pdf" : input.mediaType.split(";")[0]!.trim().toLowerCase();
   let configurationIssue: string | null = null;
   let extractionVersion = extraction.parserVersion;
+  const initialOcrPages = new Set(extraction.needsOcrPages);
+  const initialOcrWarning = /^Page (\d+) (?:has missing or damaged text; OCR is required before absence claims|text extraction failed: .*)$/u;
+  // A page/character limit is independent of OCR; resolving missing text cannot clear it.
+  const partialWithoutOcr = extraction.status === "partial" && (!initialOcrPages.size
+    || extraction.warnings.some(warning => !initialOcrWarning.test(warning)));
+  let ocrPartial = false;
   const attempted = new Set(input.previousExtraction?.ocrAttemptedPages ?? []);
   const failures = new Map<number, OcrPageFailure>();
   const storedFailures = input.previousExtraction?.ocrFailures;
@@ -41,6 +47,8 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
   }
   // Reuse successful pages from this immutable original; never OCR the same early pages on every continuation.
   if (input.previousExtraction) {
+    extraction.warnings.push(...(input.previousExtraction.warnings ?? [])
+      .filter(warning => /^OCR: страница \d+, низкая уверенность распознавания текста;/u.test(warning)));
     const pending = new Set(input.previousExtraction.needsOcrPages);
     for (const page of input.previousExtraction.pages) {
       if (pending.has(page.number) || !page.text.trim()) continue;
@@ -51,7 +59,6 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
     extraction.needsOcrPages = extraction.needsOcrPages.filter(number =>
       !input.previousExtraction!.pages.some(page => page.number === number && !pending.has(number) && page.text.trim()));
   }
-  const wasPartial = extraction.status === "partial";
   if (["image/png", "image/jpeg", "image/tiff"].includes(mediaType) && !extraction.needsOcrPages.length
     && !extraction.pages.some(page => page.text.trim())) extraction.needsOcrPages = [1];
   const canRetry = (number: number) => !attempted.has(number) && (failures.get(number)?.attempts ?? 0) < OCR_MAX_FAILURES;
@@ -60,6 +67,7 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
     const maxPages = Math.max(1, Math.min(20, Math.floor(input.ocrMaxPages ?? 20)));
     const batch = requested.slice(0, maxPages);
     const result = await ocr.extract({ bytes: input.bytes, mediaType, pageNumbers: batch, signal: input.signal });
+    ocrPartial = result.status !== "ready";
     input.signal?.throwIfAborted();
     for (const page of result.pages) {
       attempted.add(page.number);
@@ -76,7 +84,6 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
     extraction.pages.sort((a, b) => a.number - b.number);
     extraction.text = extraction.pages.map((page) => page.text).join("\n\n");
     extraction.needsOcrPages = extraction.needsOcrPages.filter((number) => !result.pages.some((page) => page.number === number && page.text.trim()));
-    extraction.status = extraction.needsOcrPages.length || wasPartial ? "partial" : "ready";
     extraction.warnings.push(...result.warnings);
     if (result.status === "needs_configuration") configurationIssue = result.message;
     else if (result.status === "failed") {
@@ -94,9 +101,16 @@ export async function preprocessDocument(input: ExtractDocumentInput & {
     extractionVersion += `+${ocr.id}`;
     extraction.parserVersion = extractionVersion;
   }
+  extraction.warnings = extraction.warnings.filter(warning => {
+    const match = initialOcrWarning.exec(warning);
+    if (!match) return true;
+    const number = Number(match[1]);
+    return !initialOcrPages.has(number) || extraction.needsOcrPages.includes(number)
+      || !extraction.pages.some(page => page.number === number && page.text.trim());
+  });
   if (input.previousExtraction || requested.length) {
     extraction.text = extraction.pages.map(page => page.text).join("\n\n");
-    extraction.status = extraction.needsOcrPages.length || wasPartial ? "partial" : "ready";
+    extraction.status = extraction.needsOcrPages.length || partialWithoutOcr || ocrPartial || extraction.warnings.length ? "partial" : "ready";
   }
   const ocrFailures = [...failures.values()].filter(entry => extraction.needsOcrPages.includes(entry.page)).sort((a, b) => a.page - b.page);
   const failureMessages = ocrFailures.map(entry => `OCR: страница ${entry.page}, неудачных попыток ${entry.attempts}/${OCR_MAX_FAILURES}${entry.attempts >= OCR_MAX_FAILURES ? " (лимит исчерпан)" : ""}: ${entry.message}`);

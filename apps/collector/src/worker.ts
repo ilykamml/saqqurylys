@@ -62,6 +62,12 @@ function applyPreprocessedDocument(normalized:NormalizedSourceRecord,extraction:
   normalized.text=extraction.text;normalized.pages=extraction.pages;
   normalized.parserVersion=genericParser?extraction.parserVersion:normalized.parserVersion===extraction.parserVersion||normalized.parserVersion.endsWith(`+${extraction.parserVersion}`)?normalized.parserVersion:`${normalized.parserVersion}+${extraction.parserVersion}`;
   normalized.extractionStatus=genericParser?extraction.status:extraction.status==='needs_ocr'?'needs_ocr':'partial';
+  normalized.warnings=normalized.warnings.filter(warning=>{
+    const match=/^Page (\d+) (?:has missing or damaged text; OCR is required before absence claims|text extraction failed: .*)$/u.exec(warning);
+    if(!match)return true;
+    const page=Number(match[1]);
+    return extraction.needsOcrPages.includes(page)||!extraction.pages.some(value=>value.number===page&&value.text.trim());
+  });
   normalized.warnings.push(...extraction.warnings,...(configurationIssue?[configurationIssue]:[]));
   normalized.metadata.needsOcrPages=extraction.needsOcrPages;
   const capture=normalized.metadata.documentCapture;
@@ -441,7 +447,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       &&!(Array.isArray(normalized.metadata.needsOcrPages)&&normalized.metadata.needsOcrPages.length);
     const processed=semanticOnly?undefined:await preprocessDocument({bytes,mediaType:document.contentType,filename:document.filename,materialId,sourceVersionId,signal,
       ...(isPdfDocument(document)?{documentMaxBytes:MAX_DOCUMENT_BYTES}:{}),
-      ocrMaxPages:2,previousExtraction:{pages:normalized.pages,
+      ocrMaxPages:2,previousExtraction:{pages:normalized.pages,warnings:normalized.warnings,
         needsOcrPages:Array.isArray(normalized.metadata.needsOcrPages)?normalized.metadata.needsOcrPages.filter((page):page is number=>typeof page==='number'):[],
         ocrAttemptedPages:Array.isArray(normalized.metadata.ocrAttemptedPages)?normalized.metadata.ocrAttemptedPages.filter((page):page is number=>typeof page==='number'):[],
         ocrFailures:normalized.metadata.ocrFailures}});

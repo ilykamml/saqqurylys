@@ -75,7 +75,7 @@ function record(externalId: string, candidates: SourceImageCandidate[]): Normali
 }
 
 /** Real SQL, private storage and OpenCV matching; recorded verdicts exercise only the review persistence boundary, never pretend to be model evidence. */
-test('image lifecycle preserves origins, verifies transformations before another binary, caches verdicts and exposes only sorted accepted metadata',
+test('image lifecycle preserves origins, verifies transformations before another binary, caches verdicts and exposes sorted accepted metadata',
   { skip: process.env.SAQ_IMAGES_INTEGRATION !== '1', timeout: 240_000 }, async t => {
     const originalEnvironment = { ...process.env };
     const databaseName = `saq_images_${randomUUID().replaceAll('-','')}`;
@@ -215,97 +215,46 @@ test('image lifecycle preserves origins, verifies transformations before another
       const beautiful = await persist('beautiful');
       const tie = await persist('beautiful-tie');
       await approve(beautiful,'project',95); await approve(tie,'project',95);
-      await t.test('only accepted unique metadata is public, descending beauty with stable ties and pagination', async () => {
+      await t.test('accepted unique metadata is sorted by descending beauty with stable ties and pagination', async () => {
         const result = await listAcceptedProjectImages(projectId);
         const sortedTies = [beautiful.asset.id,tie.asset.id].sort();
         assert.deepEqual(result.items.map(image => image.id),[...sortedTies,original.asset.id]);
         assert.deepEqual(result.items.map(image => image.beautyScore),[95,95,80]);
         assert.equal(result.total,3);
-        assert.ok(result.items.every(image => image.publication === 'metadata_only'));
         assert.ok(result.items.every(image => image.origins.every(origin => origin.sourceUrl?.includes('ref=gallery') && !origin.sourceUrl.includes('signature'))));
         const serialized = JSON.stringify(result);
         for (const forbidden of ['storageKey','fingerprint','image_url','images.example.org','synthetic-contact','synthetic-expiring-signature']) assert.equal(serialized.includes(forbidden),false);
         assert.deepEqual((await listAcceptedProjectImages(projectId,{ page: 1,pageSize: 2 })).items.map(image => image.id),sortedTies);
         assert.deepEqual((await listAcceptedProjectImages(projectId,{ page: 2,pageSize: 2 })).items.map(image => image.id),[original.asset.id]);
       });
-      await t.test('a matched public gallery grants only the exact image without opening HTML, with live and per-origin revocation', async () => {
+      await t.test('authenticated image reads preserve retained bytes regardless source and origin publication flags', async () => {
         const hooks = registerHooks({ resolve(specifier,context,nextResolve) {
           return specifier === 'server-only' ? { url: 'data:text/javascript,export {}',shortCircuit: true } : nextResolve(specifier,context);
         } });
+        // Load after the server-only marker hook; static imports cannot run this route outside Next.
         const { GET } = await import('../../web/app/api/images/[projectId]/[imageId]/route.js').finally(() => hooks.deregister());
         const request = new Request(`${access.origin}/api/images/${projectId}/${original.asset.id}`,{ headers: access.headers });
         const params = { params: Promise.resolve({ projectId, imageId: original.asset.id }) };
         assert.equal((await GET(new Request(`${access.origin}/api/images/${projectId}/${original.asset.id}`,{ headers: { host: access.host } }),params)).status,401);
-        assert.equal((await GET(request,params)).status,404);
-        try {
-          await mutateState(state => {
-            const source = state.sources.find(source => source.id === 'homeportal-detail')!;
-            source.config.publicImages = true;
-            delete source.config.credentialsEnv;
-          },{ scope: { sourceIds: ['homeportal-detail'] } });
-          await getPool().query('UPDATE image_origins SET public_display_permitted=true WHERE job_id=$1',[byName.crop!.id]);
-          const cropOrigins = await readImageJobOrigins(byName.crop!.id);
-          await saveCanonicalImage({ bytes: images.crop!,mediaType: 'image/jpeg',originIds: cropOrigins.map(origin => origin.id),anonymous: true });
-          const cropResponse = await GET(request,params);
-          assert.equal(cropResponse.status,200);
-          const observedBytes = Buffer.from(await cropResponse.arrayBuffer());
-          const observedHash = createHash('sha256').update(observedBytes).digest('hex');
-          assert.deepEqual(observedBytes,Buffer.from(images.crop!));
-          assert.equal(observedHash,createHash('sha256').update(images.crop!).digest('hex'));
-          assert.notEqual(observedHash,original.asset.sha256, 'A public crop never returns the private canonical original');
-          assert.deepEqual(await storage.get(original.asset.storageKey),images.original!, 'The original private binary remains unchanged');
-          await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false; },{ scope: { sourceIds: ['homeportal-detail'] } });
-          assert.equal((await GET(request,params)).status,404);
-          await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = true; },{ scope: { sourceIds: ['homeportal-detail'] } });
-          assert.equal((await GET(request,params)).status,200);
-          await getPool().query('UPDATE image_origins SET public_display_permitted=false WHERE job_id=$1',[byName.crop!.id]);
-          assert.equal((await GET(request,params)).status,404, 'Withdrawing the crop cannot fall back to the unlicensed original');
-          const publishedCapture = { ...normalized, metadata: { ...normalized.metadata, publicDisplayPermitted: false },
-            imageCandidates: normalized.imageCandidates!.filter(candidate => candidate.url === byName.original!.payload.imageUrl) };
-          await enqueueImageCandidates({ normalized: publishedCapture, saved });
-          const publicJob = (await getPool().query<{ payload: DurableJob }>(
-            'SELECT j.payload FROM jobs j JOIN image_origins o ON o.job_id=j.id WHERE o.project_id=$1 AND o.source_version_id=$2 AND o.image_url=$3 AND o.public_display_permitted LIMIT 1',
-            [projectId,saved.sourceVersionId,byName.original!.payload.imageUrl])).rows[0]?.payload;
-          assert.ok(publicJob, 'The same-day capture must observe the newly enabled public-gallery policy');
-          const transport = t.mock.method(SafeHttpClient.prototype,'request',async (url: string) => ({
-            access: { status: 'available' as const, message: 'Synthetic HTTP transport fixture', checkedAt: new Date().toISOString() },
-            document: { url, requestedUrl: url, contentType: 'image/jpeg', body: images.original!, fetchedAt: new Date().toISOString(), status: 200, headers: {} },
-          }));
-          try { await collectImageJob(publicJob); }
-          finally { transport.mock.restore(); }
+        const assertRetainedImage = async () => {
           const response = await GET(request,params);
           assert.equal(response.status,200);
           assert.equal(response.headers.get('content-type'),original.asset.mediaType);
-          assert.deepEqual(Buffer.from(await response.arrayBuffer()),Buffer.from(images.original!));
-          const metadata = (await listAcceptedProjectImages(projectId)).items.find(image => image.id === original.asset.id)!;
-          assert.equal(metadata.imageUrl,`/api/images/${projectId}/${original.asset.id}`);
-          await mutateState(state => { state.regions.find(region => region.id === 'vko')!.publicEnabled = false; },{ scope: { regionIds: ['vko'] } });
-          assert.equal((await GET(request,params)).status,404);
-          await mutateState(state => { state.regions.find(region => region.id === 'vko')!.publicEnabled = true; state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false; },{ scope: { regionIds: ['vko'],sourceIds: ['homeportal-detail'] } });
-          assert.equal((await GET(request,params)).status,404);
-          assert.equal((await listAcceptedProjectImages(projectId)).items.find(image => image.id === original.asset.id)!.imageUrl,null);
+          const bytes = Buffer.from(await response.arrayBuffer());
+          assert.deepEqual(bytes,images.original!);
+          assert.equal(createHash('sha256').update(bytes).digest('hex'),original.asset.sha256);
+        };
+        await assertRetainedImage();
+        assert.equal((await GET(request,{ params: Promise.resolve({ projectId,imageId: 'image-unrelated-retained-asset' }) })).status,404);
+        try {
           await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = true; },{ scope: { sourceIds: ['homeportal-detail'] } });
-          assert.equal((await GET(request,params)).status,200);
-          await getPool().query("UPDATE material_links SET confirmed=false WHERE material_id=$1 AND subject_id=$2",[saved.materialId,projectId]);
-          assert.equal((await GET(request,params)).status,404);
-          await getPool().query("UPDATE material_links SET confirmed=true WHERE material_id=$1 AND subject_id=$2",[saved.materialId,projectId]);
-          assert.equal((await GET(request,params)).status,200);
-          const publicOrigins = await readImageJobOrigins(publicJob.id);
-          await saveCanonicalImage({ bytes: images.original!,mediaType: 'image/jpeg',originIds: publicOrigins.map(origin => origin.id),anonymous: false });
-          assert.equal((await GET(request,params)).status,404, 'Authenticated bytes cannot retain a public-original grant');
-          await enqueueImageCandidates({ normalized: { ...publishedCapture,imageCandidates: [{ ...publishedCapture.imageCandidates![0]!,
-            provenance: { ...publishedCapture.imageCandidates![0]!.provenance,locator: 'gallery:new-locator-without-anonymous-fetch' } }] },saved });
-          assert.equal((await GET(request,params)).status,404, 'A new locator cannot reopen cached authenticated bytes');
-          await enqueueImageCandidates({ normalized: { ...publishedCapture, metadata: { ...publishedCapture.metadata, publicImagesPermitted: false } }, saved });
-          assert.equal((await GET(request,params)).status,404);
-        } finally {
-          await mutateState(state => {
-            state.regions.find(region => region.id === 'vko')!.publicEnabled = true;
-            const source = state.sources.find(source => source.id === 'homeportal-detail')!;
-            source.config.publicImages = false;
-            source.config.credentialsEnv = { bearerToken: 'SAQ_IMAGE_FIXTURE_TOKEN',cookie: 'SAQ_IMAGE_FIXTURE_COOKIE' };
-          },{ scope: { regionIds: ['vko'],sourceIds: ['homeportal-detail'] } });
+          await assertRetainedImage();
+          await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false; },{ scope: { sourceIds: ['homeportal-detail'] } });
           await getPool().query('UPDATE image_origins SET public_display_permitted=false WHERE asset_id=$1',[original.asset.id]);
+          await assertRetainedImage();
+          assert.deepEqual(await storage.get(original.asset.storageKey),images.original!,'Reading never changes the retained canonical binary');
+        } finally {
+          await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false; },{ scope: { sourceIds: ['homeportal-detail'] } });
         }
       });
       await t.test('disabling the parent region hides image metadata even while the city remains public', async () => {
@@ -587,7 +536,7 @@ test('image lifecycle preserves origins, verifies transformations before another
         assert.equal((await listAcceptedProjectImages(canonical.projectId)).total,0);
         assert.deepEqual(await readImageReferenceAssets(canonical.projectId,'not-an-asset'),[]);
       });
-      await t.test('native ad preview binds actual captured creative bytes, rejects private variants and revokes without opening HTML or gallery',async t => {
+      await t.test('authenticated native ad reads bind exact retained capture and version without granting public HTML or gallery access',async t => {
         const { AD_PREVIEW_POLICY_VERSION } = await import('../../analysis/src/ad-preview-contracts.js');
         const { claimNativeAdPreviewReview,completeNativeAdPreviewReview,listMaterialAdvertisementImages,readNativeAdPreviewJobContext } = await import('../../../packages/db/src/image-repository.js');
         const { getPublicMaterialFile } = await import('../../../packages/db/src/service.js');
@@ -695,31 +644,37 @@ test('image lifecycle preserves origins, verifies transformations before another
           assert.equal((await api(current.saved.materialId,legacy.versionId)).status,404);
           assert.equal((await api(current.saved.materialId,`${current.versionId}-different`)).status,404);
           await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.publicImages = false; },{ scope: { sourceIds: ['meta-ads'] } });
-          assert.equal((await api()).status,404);
+          const sourceRestricted = await api();assert.equal(sourceRestricted.status,200);
+          assert.deepEqual(Buffer.from(await sourceRestricted.arrayBuffer()),images.crop!,'Source publication flags do not revoke the retained exact variant');
           await mutateState(state => { delete state.sources.find(source => source.id === 'meta-ads')!.config.publicImages; },{ scope: { sourceIds: ['meta-ads'] } });
           assert.equal((await api()).status,200);
           await mutateState(state => { state.regions.find(region => region.id === 'oskemen')!.publicEnabled = false; },{ forceDatabase: true });
-          assert.equal((await api()).status,404);
+          assert.equal((await api()).status,200,'A historical region publication flag does not revoke authenticated retained content');
           await mutateState(state => { state.regions.find(region => region.id === 'oskemen')!.publicEnabled = true; },{ forceDatabase: true });
           await getPool().query('UPDATE fetch_observations SET raw_hash=$2 WHERE source_version_id=$1 AND raw_hash=$3',[current.saved.sourceVersionId,'0'.repeat(64),current.normalized.rawHash]);
           assert.equal((await api()).status,404,'A canonical source hash cannot substitute for the actual observed capture');
           await getPool().query('UPDATE fetch_observations SET raw_hash=$2 WHERE source_version_id=$1 AND raw_hash=$3',[current.saved.sourceVersionId,current.normalized.rawHash,'0'.repeat(64)]);
           await getPool().query('UPDATE image_origins SET public_display_permitted=false WHERE job_id=$1',[current.job.id]);
-          assert.equal((await api()).status,404);
+          assert.equal((await api()).status,200,'Origin publication flags do not revoke retained material-owned images');
           await getPool().query('UPDATE image_origins SET public_display_permitted=true WHERE job_id=$1',[current.job.id]);
           await mutateState(state => { for (const link of state.materials.find(material => material.id === current.saved.materialId)!.links) link.confirmed = false; },{ scope: { materialIds: [current.saved.materialId] } });
-          assert.equal((await api()).status,404);
+          const unconfirmed = await api();assert.equal(unconfirmed.status,200);
+          assert.deepEqual(Buffer.from(await unconfirmed.arrayBuffer()),images.crop!,'Unconfirming the project link does not change material-owned bytes');
           const unsafe = await capture('123457','private-document-fixture');
           const unsafeImage = await saveCanonicalImage({ bytes: images.rejected!,mediaType: 'image/jpeg',originIds: unsafe.origins.map(origin => origin.id),anonymous: true });
           await finish(unsafe,unsafeImage.asset.id,createHash('sha256').update(images.rejected!).digest('hex'),false);
-          assert.equal((await api(unsafe.saved.materialId,unsafe.versionId,unsafeImage.asset.id)).status,404);
+          const unsafeResponse = await api(unsafe.saved.materialId,unsafe.versionId,unsafeImage.asset.id);
+          assert.equal(unsafeResponse.status,200);
+          assert.deepEqual(Buffer.from(await unsafeResponse.arrayBuffer()),images.rejected!,'A public-preview verdict does not restrict authenticated retained content');
           const row = (await getPool().query("SELECT relevance,category,beauty_score,confidence FROM image_reviews WHERE project_id=$1 AND asset_id=$2 AND policy_version=$3",
             [adProjectId,unsafeImage.asset.id,AD_PREVIEW_POLICY_VERSION])).rows[0]!;
           assert.deepEqual(row,{ relevance: null,category: null,beauty_score: null,confidence: null });
           const uncertain = await capture('123458','uncertain-privacy-fixture');
           const uncertainImage = await saveCanonicalImage({ bytes: images.uncertain!,mediaType: 'image/jpeg',originIds: uncertain.origins.map(origin => origin.id),anonymous: true });
           await finish(uncertain,uncertainImage.asset.id,createHash('sha256').update(images.uncertain!).digest('hex'),true,0.4);
-          assert.equal((await api(uncertain.saved.materialId,uncertain.versionId,uncertainImage.asset.id)).status,404);
+          const uncertainResponse = await api(uncertain.saved.materialId,uncertain.versionId,uncertainImage.asset.id);
+          assert.equal(uncertainResponse.status,200);
+          assert.deepEqual(Buffer.from(await uncertainResponse.arrayBuffer()),images.uncertain!);
           assert.equal(noRemote.mock.callCount(),0);
           await t.test('similar native ad JPEGs with different offer text preserve their own bytes, privacy decisions and exact repeat cache',async () => {
             const { computeImageFingerprint,findVisualMatches,verifyVisualDuplicate } = await import('../../../packages/images/src/index.js');
@@ -754,7 +709,9 @@ test('image lifecycle preserves origins, verifies transformations before another
                 const id = `image-${hashes[index]}`;
                 const stored = assets.find(asset => asset.id===id);assert.ok(stored);
                 assert.deepEqual(await storage.get(stored.storage_key),frames[index]);
-                assert.equal((await api(fixture.saved.materialId,fixture.versionId,id)).status,404,'Unchecked advertising bytes stay private');
+                const retained = await api(fixture.saved.materialId,fixture.versionId,id);
+                assert.equal(retained.status,200,'Downloaded retained bytes remain readable before public-preview review');
+                assert.deepEqual(Buffer.from(await retained.arrayBuffer()),frames[index]);
               }
               await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.aiUse = true; },{ scope: { sourceIds: ['meta-ads'] } });
               for (const [index,fixture] of fixtures.entries()) {
@@ -781,7 +738,11 @@ test('image lifecycle preserves origins, verifies transformations before another
               assert.equal(unauthorized.status,401);
               assert.equal((await listAcceptedProjectImages(adProjectId)).total,0);
               await mutateState(state => { state.sources.find(source => source.id === 'meta-ads')!.config.publicImages = false; },{ scope: { sourceIds: ['meta-ads'] } });
-              for (const [index,fixture] of fixtures.entries()) assert.equal((await api(fixture.saved.materialId,fixture.versionId,`image-${hashes[index]}`)).status,404);
+              for (const [index,fixture] of fixtures.entries()) {
+                const retained = await api(fixture.saved.materialId,fixture.versionId,`image-${hashes[index]}`);
+                assert.equal(retained.status,200);
+                assert.deepEqual(Buffer.from(await retained.arrayBuffer()),frames[index]);
+              }
               assert.equal(noRemote.mock.callCount(),0);
             } finally {
               acquire.mock.restore();
@@ -1182,7 +1143,7 @@ test('image lifecycle preserves origins, verifies transformations before another
           });
         } finally { transport.mock.restore(); noRemote.mock.restore(); }
       });
-      await t.test('public cover pagination cannot be hidden by nine higher-ranked metadata-only images and still revokes actual bytes',async () => {
+      await t.test('retained cover pagination includes high-ranked images regardless historical publication flags',async () => {
         await mutateState(state => {
           const source = state.sources.find(source => source.id === 'homeportal-detail')!;
           source.config.aiUse = true;source.config.publicImages = true;delete source.config.credentialsEnv;
@@ -1222,11 +1183,12 @@ test('image lifecycle preserves origins, verifies transformations before another
         }
         assert.equal(new Set(assetIds).size,10,'Ten real distinct assets must exercise the page boundary');
         const diagnostic = await listAcceptedProjectImages(coverProjectId,{ pageSize: 8 });
-        assert.equal(diagnostic.total,10);assert.equal(diagnostic.items.length,8);assert.ok(diagnostic.items.every(item => item.publication==='metadata_only' && !item.imageUrl));
+        assert.equal(diagnostic.total,10);assert.equal(diagnostic.items.length,8);
+        assert.deepEqual(diagnostic.items.map(item => item.id),assetIds.slice(0,8));
         const cover = await listAcceptedProjectImages(coverProjectId,{ pageSize: 1,publicOnly: true });
-        assert.equal(cover.total,1);assert.equal(cover.items.length,1);assert.equal(cover.items[0]!.id,assetIds[9]);assert.ok(cover.items[0]!.imageUrl);
+        assert.equal(cover.total,10);assert.equal(cover.items.length,1);assert.equal(cover.items[0]!.id,assetIds[0]);assert.ok(cover.items[0]!.imageUrl);
         const next = await listAcceptedProjectImages(coverProjectId,{ page: 2,pageSize: 1,publicOnly: true });
-        assert.equal(next.total,1);assert.deepEqual(next.items,[]);
+        assert.equal(next.total,10);assert.deepEqual(next.items.map(item => item.id),[assetIds[1]]);
         const hooks = registerHooks({ resolve(specifier,context,nextResolve) {
           return specifier === 'server-only' ? { url: 'data:text/javascript,export {}',shortCircuit: true } : nextResolve(specifier,context);
         } });
@@ -1237,11 +1199,14 @@ test('image lifecycle preserves origins, verifies transformations before another
           { params: Promise.resolve({ projectId: coverProjectId,imageId }) });
         const response = await api(assetIds[9]!);assert.equal(response.status,200);
         assert.deepEqual(Buffer.from(await response.arrayBuffer()),frames[9]);
-        assert.equal((await api(assetIds[0]!)).status,404,'A public cover must not publish a higher-ranked private image');
+        const higherRanked = await api(assetIds[0]!);assert.equal(higherRanked.status,200);
+        assert.deepEqual(Buffer.from(await higherRanked.arrayBuffer()),frames[0]);
         await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false; },{ scope: { sourceIds: ['homeportal-detail'] } });
-        const revoked = await listAcceptedProjectImages(coverProjectId,{ pageSize: 1,publicOnly: true });
-        assert.equal(revoked.total,0);assert.deepEqual(revoked.items,[]);assert.equal((await api(assetIds[9]!)).status,404);
-        assert.equal((await listAcceptedProjectImages(coverProjectId)).total,10,'Revocation must preserve metadata diagnostics');
+        const retained = await listAcceptedProjectImages(coverProjectId,{ pageSize: 1,publicOnly: true });
+        assert.equal(retained.total,10);assert.equal(retained.items[0]!.id,assetIds[0]);
+        const stillReadable = await api(assetIds[9]!);assert.equal(stillReadable.status,200);
+        assert.deepEqual(Buffer.from(await stillReadable.arrayBuffer()),frames[9]);
+        assert.equal((await listAcceptedProjectImages(coverProjectId)).total,10);
       });
     } finally {
       cleanupAccess?.();

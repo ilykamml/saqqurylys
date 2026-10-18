@@ -44,7 +44,7 @@ export async function runBinary(binary: string, args: string[], options: { cwd: 
 
 /** Fixed binaries and fixed arguments only. The model cannot run processes or select paths. */
 export class TesseractOcrEngine implements OcrEngine {
-  readonly id = "tesseract-rus-kaz-1";
+  readonly id = "tesseract-rus-kaz-eng-300dpi-2";
   async extract(input: { bytes: Uint8Array; mediaType: string; pageNumbers: number[]; signal?: AbortSignal; maxDurationMs?: number }): Promise<OcrResult> {
     const pdf = input.mediaType === "application/pdf" && hasPdfSignature(input.bytes);
     if (input.bytes.byteLength > (pdf ? MAX_DOCUMENT_BYTES : 25 * 1024 * 1024)) return {
@@ -54,6 +54,7 @@ export class TesseractOcrEngine implements OcrEngine {
     if (pages.length > 20 || pages.some((page) => !Number.isInteger(page) || page < 1 || page > 500)) return { status: "failed", pages: [], parserVersion: this.id, warnings: [], message: "OCR accepts at most 20 requested pages numbered 1 through 500" };
     const directory = await mkdtemp(join(tmpdir(), "saq-ocr-"));
     const results: OcrPage[] = [];
+    const lowConfidencePages: number[] = [];
     let failedPageNumber: number | undefined;
     const deadline = Date.now() + Math.min(180_000, Math.max(1_000, input.maxDurationMs ?? 120_000));
     try {
@@ -67,13 +68,15 @@ export class TesseractOcrEngine implements OcrEngine {
         let image = original;
         if (input.mediaType === "application/pdf") {
           const prefix = join(directory, `page-${number}`);
-          await runBinary("pdftoppm", ["-f", String(number), "-l", String(number), "-singlefile", "-scale-to", "2400", "-png", original, prefix], { cwd: directory, signal: input.signal, timeoutMs: Math.min(30_000, deadline - Date.now()), maxBytes: 20_000 });
+          await runBinary("pdftoppm", ["-f", String(number), "-l", String(number), "-singlefile", "-r", "300", "-scale-to", "3508", "-png", original, prefix], { cwd: directory, signal: input.signal, timeoutMs: Math.min(30_000, deadline - Date.now()), maxBytes: 20_000 });
           image = `${prefix}.png`;
         }
-        const tsv = await runBinary("tesseract", [image, "stdout", "-l", "rus+kaz", "--psm", "3", "tsv"], { cwd: directory, signal: input.signal, timeoutMs: Math.min(45_000, deadline - Date.now()) });
+        const tsv = await runBinary("tesseract", [image, "stdout", "-l", "rus+kaz+eng", "--psm", "3", "tsv"], { cwd: directory, signal: input.signal, timeoutMs: Math.min(45_000, deadline - Date.now()) });
         const lines: { key: string; words: string[]; left: number; top: number; right: number; bottom: number }[] = [];
         let pageWidth: number | undefined;
         let pageHeight: number | undefined;
+        let confidenceTotal = 0;
+        let confidenceWords = 0;
         for (const row of tsv.split("\n").slice(1)) {
           const columns = row.split("\t");
           if (columns[0] === "1") {
@@ -84,6 +87,8 @@ export class TesseractOcrEngine implements OcrEngine {
           if (columns[0] !== "5") continue;
           const word = columns.slice(11).join("\t").trim();
           if (!word) continue;
+          const confidence = Number(columns[10]);
+          if (Number.isFinite(confidence) && confidence >= 0) { confidenceTotal += confidence; confidenceWords++; }
           const left = Number(columns[6]); const top = Number(columns[7]); const width = Number(columns[8]); const height = Number(columns[9]);
           if (![left, top, width, height].every(Number.isFinite)) continue;
           const key = columns.slice(1, 5).join(":");
@@ -100,13 +105,20 @@ export class TesseractOcrEngine implements OcrEngine {
           text += "\n";
         }
         results.push({ number, text, width: pageWidth, height: pageHeight, fragments });
+        // Confidence is a recognition-quality warning, never proof that all page text was found.
+        if (text.trim() && (!confidenceWords || confidenceTotal / confidenceWords < 70)) lowConfidencePages.push(number);
       }
       const empty = results.filter((page) => !page.text.trim()).map((page) => page.number);
-      return { status: empty.length ? "partial" : "ready", pages: results, parserVersion: this.id, warnings: empty.length ? [`OCR не прочитал страницы: ${empty.join(", ")}. Отсутствие текста не доказывает отсутствие условия.`] : [] };
+      return { status: empty.length || lowConfidencePages.length ? "partial" : "ready", pages: results, parserVersion: this.id,
+        warnings: [...(empty.length ? [`OCR не прочитал страницы: ${empty.join(", ")}. Отсутствие текста не доказывает отсутствие условия.`] : []),
+          ...lowConfidencePages.map(page => `OCR: страница ${page}, низкая уверенность распознавания текста; отдельные фрагменты могут быть нечитаемы, отсутствие условий не установлено.`)] };
     } catch (error) {
       const message = error instanceof Error ? error.message : "OCR failed";
       const needsConfiguration = /ENOENT|Error opening data file|Failed loading language|couldn.t load any languages/i.test(message);
-      return { status: needsConfiguration ? "needs_configuration" : "failed", pages: results, parserVersion: this.id, warnings: ["Недоступные страницы нельзя считать проверенными."], message: needsConfiguration ? "Нужны poppler-utils, tesseract-ocr, tesseract-ocr-rus и tesseract-ocr-kaz." : message, failedPageNumber };
+      return { status: needsConfiguration ? "needs_configuration" : "failed", pages: results, parserVersion: this.id,
+        warnings: ["Недоступные страницы нельзя считать проверенными.",
+          ...lowConfidencePages.map(page => `OCR: страница ${page}, низкая уверенность распознавания текста; отдельные фрагменты могут быть нечитаемы, отсутствие условий не установлено.`)],
+        message: needsConfiguration ? "Нужны poppler-utils, tesseract-ocr, tesseract-ocr-rus, tesseract-ocr-kaz и tesseract-ocr-eng." : message, failedPageNumber };
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 }
