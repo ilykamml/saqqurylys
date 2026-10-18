@@ -1,6 +1,9 @@
 import type { AnalysisScope, EvidenceCitation, EvidenceFragment, SourceFact, SourceFactGroup } from "./types.js";
 import { redactSensitiveText } from "./validation.js";
 
+/** Tool-extracted web post, not a native structured registry response. Shared with browser readers. */
+export const INSTAGRAM_POST_TYPE = "application/vnd.saq.instagram-post+json";
+
 type Language = "ru" | "kk";
 type FieldLabel = readonly [string, string];
 const fields: Record<string, FieldLabel> = {
@@ -130,6 +133,7 @@ export function isDocumentContentType(contentType: string): boolean {
 export function isStructuredFactInput(input: StructuredFactInput): boolean {
   if (isDocumentContentType(input.contentType)) return false;
   const media = input.contentType.split(";")[0]!.trim().toLowerCase();
+  if (media === INSTAGRAM_POST_TYPE) return false;
   return /(?:json|csv|xml)(?:$|\+)/.test(media) || /^(?:homeportal-json|data-egov-gbd-ul|equrylys-organization|kazreestr-mio-csv)-/.test(input.extractionVersion)
     || ["homeportal-search", "homeportal-detail", "homeportal-flagged", "data-egov", "equrylys", "ashyq-mio", "qazreestr"].includes(input.sourceId)
     || input.metadata?.publicTextOnly === true && /(?:^|\n)\s*(?:\{\s*"|\[\s*(?:\{|"))/.test(input.text);

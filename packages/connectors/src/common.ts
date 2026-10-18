@@ -8,6 +8,7 @@ import { MAX_DOCUMENT_BYTES } from "./documents.js";
 import { capturePublicDocumentPermission } from "./public-documents.js";
 import { extractSocialProfiles } from "./social-profiles.js";
 import { extractArchiveDocument, isArchiveDocument } from "./archive-documents.js";
+import { instagramPostExtraction } from "./instagram-post.js";
 import type { AdapterCapabilities, ConnectorContext, DiscoveryResult, FetchResult, MaterialKind, NormalizedSourceRecord, SourceAccess, SourceCoverage } from "./types.js";
 
 export function sourceAccess(status: SourceAccess["status"], message: string, extra: Partial<SourceAccess> = {}): SourceAccess {
@@ -38,18 +39,26 @@ export function parseJsonDocument(fetched: FetchResult): Record<string, unknown>
 export async function normalizeFetchedDocument(sourceId: string, fetched: FetchResult, kind: MaterialKind, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
   if (fetched.access.status !== "available" || !fetched.document) throw new Error(`Cannot normalize source access state ${fetched.access.status}`);
   const document = fetched.document;
+  const instagram = await instagramPostExtraction(document);
   const headerFilename = responseFilename(document.headers["content-disposition"]);
   const archive = isArchiveDocument(document) ? await extractArchiveDocument(document, context?.signal) : undefined;
   const htmlSource = !archive && document.contentType.includes("html") ? decodeText(document.body) : undefined;
   const html = htmlSource !== undefined ? await extractReadableHtml(document.body, document.url) : undefined;
   const socialProfiles = html ? extractSocialProfiles(html.links, document.url) : [];
   const socialFacts = socialProfiles.length ? { socialProfiles } : {};
-  const extraction = archive?.extraction ?? html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: headerFilename ?? document.filename,
+  const extraction = instagram?.extraction ?? archive?.extraction ?? html ?? await extractDocument({ bytes: document.body, mediaType: document.contentType, filename: headerFilename ?? document.filename,
     sourceUrl: document.url, signal: context?.signal, ...(kind === "document" ? { documentMaxBytes: MAX_DOCUMENT_BYTES } : {}) });
   const facts = extractStructuredFacts({ text: extraction.text, sourceUrl: document.url, pages: extraction.pages });
   if (htmlSource !== undefined) {
     facts.dates = [...extractHtmlSourceDates(htmlSource, document.url),
       ...facts.dates.map(date => date.kind === "published_at" ? { ...date, kind: "mentioned_at" } : date)];
+  }
+  if (instagram?.snapshot.timestamp !== null && instagram?.snapshot.timestamp !== undefined) {
+    const publishedAt = new Date(instagram.snapshot.timestamp * 1_000);
+    if (Number.isFinite(publishedAt.valueOf())) {
+      facts.dates.unshift({ kind: "published_at", value: publishedAt.toISOString(), precision: "instant", timeZone: "UTC",
+        provenance: { sourceUrl: document.url, locator: "tool:yt-dlp:timestamp", quote: String(instagram.snapshot.timestamp) } });
+    }
   }
   let urlFilename: string | undefined;
   if (!html) {
@@ -59,7 +68,7 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     } catch { /* A malformed URL escape is not a human-readable file name. */ }
   }
   const filename = headerFilename ?? document.filename ?? urlFilename;
-  const title = html?.title || filename || fetched.record.title || fetched.record.externalId;
+  const title = instagram?.snapshot.title || html?.title || filename || fetched.record.title || fetched.record.externalId;
   const paragraphs = extraction.pages.flatMap((page) => page.fragments.map((fragment) => normalizeText(fragment.text)));
   const significant = html ? { title, blocks: paragraphs.sort(), publishedDates: facts.dates.filter((date) => date.kind === "published_at").map(({ value, precision }) => ({ value, precision })),
     ...(socialProfiles.length ? { socialProfiles: socialProfiles.map(({ platform, url }) => ({ platform, url })).sort((a, b) => a.url.localeCompare(b.url)) } : {}),
@@ -70,11 +79,17 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     fetchedAt: document.fetchedAt, ...contentHashes(document.body, { text: extraction.text, dates: facts.dates, participants: facts.participants, ...socialFacts }, significant),
     parserVersion: `${extraction.parserVersion}${html ? "/source-dates-1" : ""}${!html && headerFilename ? "/source-filename-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
     dates: facts.dates, participants: facts.participants, geometries: [],
-    imageCandidates: htmlSource !== undefined ? extractHtmlImageCandidates(htmlSource, document.url, { placement: kind === "project" ? "project_gallery" : kind === "advertisement" ? "advertisement" : kind === "news" ? "article" : "unknown" }) : [],
-    provenance: [{ sourceUrl: document.url, locator: archive ? "archive" : document.contentType.includes("html") ? "html:main" : "document" },
+    imageCandidates: instagram?.snapshot.cover.url ? [{ url: instagram.snapshot.cover.url, placement: "unknown",
+      provenance: { sourceUrl: document.url, locator: "tool:yt-dlp:thumbnail" },
+      ...(instagram.snapshot.cover.width ? { width: instagram.snapshot.cover.width } : {}),
+      ...(instagram.snapshot.cover.height ? { height: instagram.snapshot.cover.height } : {}) }] :
+      htmlSource !== undefined ? extractHtmlImageCandidates(htmlSource, document.url, { placement: kind === "project" ? "project_gallery" : kind === "advertisement" ? "advertisement" : kind === "news" ? "article" : "unknown" }) : [],
+    provenance: [{ sourceUrl: document.url, locator: instagram ? "tool:yt-dlp:description" : archive ? "archive" : document.contentType.includes("html") ? "html:main" : "document" },
       ...(archive?.provenance ?? [])],
     metadata: { contentType: document.contentType, filename: filename ?? null,
       ...(archive ? { archive: archive.archive } : {}),
+      ...(instagram ? { acquisition: { tool: instagram.snapshot.tool, version: instagram.snapshot.toolVersion, format: instagram.snapshot.schema,
+        publisherHtmlObtained: false, videoDownloaded: false }, instagramPost: instagram.snapshot } : {}),
       ...(filename ? { filenameProvenance: { sourceUrl: document.url, locator: headerFilename || document.filename ? "http:header:content-disposition" : "url:pathname",
         quote: headerFilename || document.filename ? document.headers["content-disposition"] ?? document.filename : new URL(document.url).pathname } } : {}),
       finalUrl: document.url, requestedUrl: document.requestedUrl,

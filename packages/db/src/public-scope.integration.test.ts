@@ -9,7 +9,7 @@ import { ANALYSIS_VERSION, RULES_VERSION } from '../../analysis-contracts/src/ty
 import type { AnalysisRequest, AnalysisRunner } from '../../analysis-contracts/src/types.js';
 import { requireDatabaseUrl } from '../../config/src/index.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
-import type { DurableJob, Project } from '../../domain/src/index.js';
+import type { DurableJob, Material, Project } from '../../domain/src/index.js';
 import { createRegions } from '../../domain/src/demo.js';
 import { createSources } from '../../domain/src/sources.js';
 import { recordedResult, recoveryLimits } from './test-support/recovery-fixture.js';
@@ -85,6 +85,48 @@ test('public aggregate analysis excludes private captures without changing sourc
     // A separate, explicitly permitted synthetic derivative, never a rights upgrade of the original.
     const publicDocument = document('official-page', 'authorized-public-derivative', 'Разрешенная публичная фактическая выдержка искусственного документа.', { publicDisplayPermitted: true, aiUsePermitted: true });
     const derivative = await ingestSourceRecord({ normalized: publicDocument, projectId: project.id, immediateAnalysis: true });
+    await t.test('project acquisition lists hide only a fresh rejection for this project', async () => {
+      const before = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [original.materialId])).rows[0]!.payload;
+      const projectMaterialIds = [...(await getProject(project.id))!.materialIds];
+      const acquisition = await mutateState(state => {
+        // This branch tests unconfirmed request acquisitions, not the confirmed evidence list.
+        const material = state.materials.find(item => item.id === original.materialId)!;
+        material.links = material.links.filter(link => link.subject.type !== 'project' || link.subject.id !== project.id);
+        const owner = state.projects.find(item => item.id === project.id)!;
+        owner.materialIds = owner.materialIds.filter(id => id !== original.materialId);
+        const job = createJobInState(state, { kind: 'discovery', key: `acquisition-visibility-${project.id}`,
+          subject: projectSubject, payload: { operation: 'research-request', projectId: project.id } });
+        job.result = { materialIds: [original.materialId] };
+        return job.id;
+      }, { forceDatabase: true });
+      for (const scenario of [
+        { name: 'fresh unrelated', status: 'unrelated', fresh: true, target: project.id, visible: false },
+        { name: 'ambiguous candidate', status: 'ambiguous', fresh: true, target: project.id, visible: true },
+        { name: 'stale rejection', status: 'unrelated', fresh: false, target: project.id, visible: true },
+        { name: 'other target rejection', status: 'unrelated', fresh: true, target: 'another-project', visible: true },
+      ]) {
+        await mutateState(state => {
+          const material = state.materials.find(item => item.id === original.materialId)!;
+          const version = material.versions.find(item => item.id === material.currentVersionId)!;
+          material.metadata.identityContentHash = scenario.fresh ? version.significantHash : 'old-content';
+          material.metadata.identityChecks = { [`project:${scenario.target}`]: {
+            status: scenario.status, subject: null, method: 'programmatic', evidence: [], reasons: ['Synthetic visibility regression'],
+          } };
+        }, { scope: { materialIds: [original.materialId] } });
+        const first = (await getProject(project.id))!.acquiredMaterialIds!;
+        const repeated = (await getProject(project.id))!.acquiredMaterialIds!;
+        assert.equal(first.includes(original.materialId), scenario.visible, scenario.name);
+        assert.deepEqual(repeated, first, 'Read repetition does not add duplicate acquisitions');
+        assert.ok(await getMaterial(original.materialId), 'Rejection never deletes the saved original');
+      }
+      await mutateState(state => {
+        const material = state.materials.find(item => item.id === original.materialId)!;
+        material.links = before.links;
+        material.metadata = before.metadata;
+        state.projects.find(item => item.id === project.id)!.materialIds = projectMaterialIds;
+      }, { scope: { materialIds: [original.materialId], projectIds: [project.id] } });
+      await getPool().query('DELETE FROM jobs WHERE id=$1', [acquisition]);
+    });
     const privateRowsBefore = await getPool().query('SELECT payload FROM materials WHERE id=$1', [original.materialId]);
     const linksBefore = await getPool().query('SELECT payload FROM material_links WHERE material_id=ANY($1::text[]) ORDER BY id', [[original.materialId, derivative.materialId]]);
     const sourcesBefore = await getPool().query('SELECT payload FROM sources ORDER BY id');

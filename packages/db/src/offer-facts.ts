@@ -8,6 +8,7 @@ import type { StoreState } from './state.js';
 export function recordOfferFactsInState(state:StoreState,material:Material):void{
   const prefix=`offer-${material.id}-`;
   state.riskFacts=state.riskFacts.filter(row=>!row.id.startsWith(prefix));
+  if(material.metadata.projectLocationScope==='project_media_only'||material.versions.find(version=>version.id===material.currentVersionId)?.metadata?.projectLocationScope==='project_media_only')return;
   const links=material.links.filter(link=>link.confirmed&&link.subject.type==='project');if(links.length!==1)return;
   const link=links[0]!;const project=state.projects.find(p=>p.id===link.subject.id);const version=material.versions.find(v=>v.id===material.currentVersionId);if(!project||!version)return;
   const parts=project.parts.filter(part=>link.partIds.includes(part.id));

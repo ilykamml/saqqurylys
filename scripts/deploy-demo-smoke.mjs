@@ -15,12 +15,12 @@ if (endpoint === 'auth') {
   const db = new DatabaseSync(process.env.INTERNAL_DB_PATH, { readOnly: true });
   try {
     const version = db.prepare('PRAGMA user_version').get().user_version;
-    assert.equal(version, 3, `Auth SQLite schema ${version} is incompatible: back up the existing store and explicitly run the accepted auth migration to schema 3 before deployment; do not bootstrap or replace existing accounts`);
+    assert.equal(version, 4, `Auth SQLite schema ${version} is incompatible: back up the existing store and explicitly run the accepted auth migration to schema 4 before deployment; do not bootstrap or replace existing accounts`);
     assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal', 'Auth SQLite must already use WAL; deployment does not modify it');
     const account = db.prepare("SELECT 1 FROM users u JOIN credentials c ON c.user_id=u.id WHERE u.role='admin' AND u.disabled_at IS NULL AND c.revoked_at IS NULL LIMIT 1").get();
     if (!account) console.log('Auth enrollment pending: operator must issue the domain registration link and enroll a real administrator after private deployment; authenticated routes remain fail-closed');
   } finally { db.close(); }
-  console.log('Auth prerequisite: existing schema 3 WAL store; read-only, no migration or account creation');
+  console.log('Auth prerequisite: existing schema 4 WAL store; read-only, no migration or account creation');
   process.exit(0);
 }
 if (endpoint === 'extractor') {

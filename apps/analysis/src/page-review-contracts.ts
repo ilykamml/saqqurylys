@@ -375,14 +375,13 @@ function validatePageReviewEnvelope(input: PageReviewInput, stored: z.infer<type
   return { ...validatePageReview(input, semantic), ...(visual ? { visual } : {}), contractVersion, captureHash, modelRequested, modelObserved, parsedAt, usage, instructionFingerprint };
 }
 
-/** Transport-partial captures are immutable; model-unprocessed coverage must be retryable. */
+/** Retry captured omissions, not open questions about unavailable or separately processed resources. */
 export function canReusePageReview(result: PageReviewResult): boolean {
   return result.status !== 'unavailable'
     && result.coverage.blocks.every(block => block.status !== 'unprocessed')
     && result.coverage.unprocessedLinkIndices.length === 0
     && result.coverage.unprocessedImageIndices.length === 0
     && result.coverage.unprocessedAttachmentIndices.length === 0
-    && !result.unknowns.some(item => item.status === 'unprocessed')
     && !result.coverage.limitations.includes('Some captured metadata remains unprocessed.');
 }
 

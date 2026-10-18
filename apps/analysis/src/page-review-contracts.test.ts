@@ -239,4 +239,6 @@ test('cache never makes transient unavailable or model-unprocessed coverage perm
   const immutablePartial = validateStoredPageReview(input, { ...complete, ...semantic(input) });
   assert.equal(immutablePartial.status, 'partial');
   assert.equal(canReusePageReview(immutablePartial), true);
+  immutablePartial.unknowns.push({ question: 'Что показано в нескачанном видео?', status: 'unprocessed', entityIndices: [], blockIndices: [] });
+  assert.equal(canReusePageReview(immutablePartial), true, 'An open question outside captured coverage cannot advance by rereading identical caption bytes');
 });

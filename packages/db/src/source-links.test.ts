@@ -87,6 +87,32 @@ test('a reviewed literal namesake without the existing subject location stays am
   assert.equal(Object.values(resolved.checks).some(check => check.status === 'matched'), false);
 });
 
+test('a partial peripheral inventory does not obscure a processed but inconclusive project mention', async () => {
+  const f = await fixture();
+  const text = `В Восточно-Казахстанской области ЖК «${f.first.name}» привлекает средства с участием банков второго уровня.`;
+  const capture = await buildMaterialCapture({ document: { body: Buffer.from(`<main><p>${text}</p></main>`),
+    url: f.normalized.url, requestedUrl: f.normalized.url, contentType: 'text/html', fetchedAt: f.normalized.fetchedAt, status: 200, headers: {} } });
+  const block = capture.blocks[0]!;
+  const proof: CaptureEvidence = { kind: 'block', index: block.index, start: 0, end: block.end - block.start, quote: capture.text.slice(block.start, block.end) };
+  const review: PageReviewResult = { ...f.review, status: 'partial', reason: 'Empty link labels cannot be classified.',
+    entities: [{ ...f.review.entities[0]!, evidence: [proof] }], mentions: [], statements: [],
+    coverage: { ...f.review.coverage, blocks: [{ index: block.index, status: 'processed', reason: null }] } };
+  const input = { capture, review, normalized: f.normalized, projects: [f.first], companies: [],
+    target: { projectId: f.first.id } };
+  const result = resolveMaterialIdentities(input);
+  assert.equal(result.identity.status, 'ambiguous');
+  assert.equal(result.identity.subject, null, 'A region and name do not identify the target city/project');
+  assert.deepEqual(result.identity.evidence.map(item => item.quote), [text]);
+  assert.match(result.identity.reasons.join(' '), /Название упомянуто в разобранном тексте/u);
+  assert.doesNotMatch(result.identity.reasons.join(' '), /Неполный\/недоступный/u);
+  assert.deepEqual(Object.keys(result.checks), [`project:${f.first.id}`], 'No corporate or neighboring-project attribution');
+  review.coverage.blocks[0]!.status = 'unprocessed';
+  const pending = resolveMaterialIdentities(input);
+  assert.equal(pending.identity.status, 'ambiguous');
+  assert.deepEqual(pending.identity.evidence, []);
+  assert.match(pending.identity.reasons.join(' '), /Неполный\/недоступный/u);
+});
+
 test('changed capture revokes obsolete automatic subjects while preserving manual links and immutable old checks', async () => {
   const f = await fixture();
   const state = emptyState('production');
@@ -146,4 +172,58 @@ test('an existing exact institutional BIN check survives unavailable semantics b
   f.normalized.sourceId = 'public-web-search';
   f.capture.text = `${f.capture.text}\n${f.company.name}`;
   assert.equal(resolve().identity.status, 'ambiguous', 'Generic source prose cannot claim the institutional exact-query protocol');
+});
+
+test('current corroborated location binds only project media and revocation restores candidate status', async () => {
+  const f = await fixture();
+  const canonical = 'ул. Другая, 99';
+  const alternate = f.first.address;
+  f.first.address = canonical;
+  const text = `ЖК «${f.first.name}» в Оскемене, ${alternate}, застройщик Elit Stroy Group. Очередь 2.`;
+  const capture = await buildMaterialCapture({ document: { body: Buffer.from(`<main><p>${text}</p></main>`),
+    url: f.normalized.url, requestedUrl: f.normalized.url, contentType: 'text/html', fetchedAt: f.normalized.fetchedAt, status: 200, headers: {} } });
+  const block = capture.blocks.find(block => capture.text.slice(block.start, block.end).includes(f.first.name))!;
+  const proof: CaptureEvidence = { kind: 'block', index: block.index, start: 0, end: block.end - block.start,
+    quote: capture.text.slice(block.start, block.end) };
+  const review = { ...f.review, material: { ...f.review.material, kind: 'advertisement' },
+    entities: [{ ...f.review.entities[0]!, address: alternate, evidence: [proof] }],
+    coverage: { ...f.review.coverage, blocks: capture.blocks.map(block => ({ index: block.index, status: 'processed' as const, reason: null })) } };
+  const witness = { projectId: f.first.id, address: alternate, documentIdentifier: 'KZ25PDD00004205', scope: 'project_media_only' as const,
+    sources: [{ materialId: 'independent', sourceId: 'krisha-projects', sourceVersionId: 'independent-version', rawHash: 'a'.repeat(64),
+      evidence: [{ sourceUrl: 'https://krisha.kz/complex/show/test/', locator: 'html:permit', quote: 'KZ25PDD00004205' }] }] };
+  const input = { capture, review, normalized: f.normalized, projects: [f.first], companies: [],
+    target: { projectId: f.first.id, developerNames: ['Elit Stroy Group'] } };
+  const matched = resolveMaterialIdentities({ ...input, projectLocationWitnesses: [witness] });
+  assert.equal(matched.identity.subject?.id, f.first.id);
+  assert.equal(f.normalized.metadata.projectLocationScope, 'project_media_only');
+  assert.ok(matched.identity.evidence.some(proof => proof.sourceUrl.startsWith('https://krisha.kz/')));
+  assert.equal(f.first.address, canonical);
+  assert.deepEqual(f.normalized.dates, []);
+  assert.deepEqual(f.normalized.participants, []);
+  assert.equal(resolveMaterialIdentities({ ...input, projectLocationWitnesses: [] }).identity.subject, null);
+  assert.equal(f.normalized.metadata.projectLocationScope, undefined);
+});
+
+test('validated news name and city remain sufficient when no project location is claimed', async () => {
+  const f = await fixture();
+  for (const city of ['Оскемене', 'Алматы']) {
+    const text = `Жители ЖК «${f.first.name}» в ${city} направили коллективное обращение.`;
+    const capture = await buildMaterialCapture({ document: { body: Buffer.from(`<main><p>${text}</p></main>`),
+      url: f.normalized.url, requestedUrl: f.normalized.url, contentType: 'text/html', fetchedAt: f.normalized.fetchedAt, status: 200, headers: {} } });
+    const block = capture.blocks.find(block => capture.text.slice(block.start, block.end).includes(f.first.name))!;
+    const proof: CaptureEvidence = { kind: 'block', index: block.index, start: 0, end: block.end - block.start,
+      quote: capture.text.slice(block.start, block.end) };
+    const review = { ...f.review, material: { ...f.review.material, kind: 'news' },
+      entities: [{ ...f.review.entities[0]!, evidence: [proof] }],
+      coverage: { ...f.review.coverage, blocks: capture.blocks.map(block => ({ index: block.index, status: 'processed' as const, reason: null })) } };
+    const input = { capture, review, normalized: f.normalized, projects: [f.first], companies: [],
+      target: { projectId: f.first.id } };
+    const result = resolveMaterialIdentities(input);
+    assert.equal(result.identity.subject?.id ?? null, city === 'Оскемене' ? f.first.id : null);
+    assert.equal(f.normalized.metadata.projectLocationScope, undefined, 'Independent semantic news proof is not a media-only location match');
+    review.material.kind = 'project_card';
+    f.normalized.kind = 'project';
+    assert.equal(resolveMaterialIdentities(input).identity.subject, null, 'A project card without corroborated location remains a candidate');
+    f.normalized.kind = 'news';
+  }
 });

@@ -94,6 +94,7 @@ test("private auth executes real registration/login, atomic invitations, managem
   process.env.INTERNAL_DB_PATH = join(directory, "auth", "internal.sqlite");
   process.env.APP_ORIGIN = appOrigin;
   process.env.ADMIN_ORIGIN = origin;
+  delete process.env.ADMIN_ADDITIONAL_ORIGINS;
   delete process.env.DATABASE_URL;
   delete process.env.REDIS_URL;
   t.after(() => { process.env = saved; hook.deregister(); rmSync(directory, { recursive: true, force: true }); });
@@ -439,6 +440,65 @@ test("private auth executes real registration/login, atomic invitations, managem
     assert.equal(loggedOut.headers.getSetCookie().filter(cookie => cookie.includes("Max-Age=0")).length, 2);
     assert.equal((await sessionRoute.GET(get("/api/auth/session", appCookie, appHeaders))).status, 401);
     assert.equal((await auth.readRequestSession(get("/", ownerCookie)))?.role, "admin");
+  });
+
+  await t.test("operator additional-key enrollment uses an approved HTTPS RP and preserves the existing administrator", async () => {
+    const phoneOrigin = "https://phone.tail.example";
+    const phoneHeaders = { host: "phone.tail.example", origin: phoneOrigin };
+    process.env.ADMIN_ADDITIONAL_ORIGINS = phoneOrigin;
+    try {
+      const output = join(directory, "additional-admin-key.txt");
+      const denied = await runCli(["add-key", "--id", "owner-existing-actor", "--origin", "https://unapproved.example", "--output", output]);
+      assert.notEqual(denied.code, 0);
+      assert.equal(existsSync(output), false);
+      const originalUser = withInternalStore(store => store.getUser("owner-existing-actor"));
+      const originalKeys = withInternalStore(store => store.listCredentials("owner-existing-actor"));
+      const issued = await runCli(["add-key", "--id", "owner-existing-actor", "--origin", phoneOrigin, "--output", output]);
+      assert.equal(issued.code, 0, issued.stderr);
+      const url = new URL(readFileSync(output, "utf8").trim());
+      assert.equal(url.origin, phoneOrigin);
+      const token = new URLSearchParams(url.hash.slice(1)).get("token")!;
+      assert.equal(`${issued.stdout}${issued.stderr}`.includes(token), false);
+      assert.equal(statSync(output).mode & 0o777, 0o600);
+      assert.equal((await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }))).status, 403);
+      const optionsResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }, "", phoneHeaders));
+      assert.equal(optionsResponse.status, 200);
+      const options = await optionsResponse.json() as RegistrationOptions;
+      assert.equal(options.options.rp.id, phoneHeaders.host);
+      assert.equal(options.options.user.id, ownerKey!.handle);
+      const key = testKey(options.options.user.id);
+      const binding = cookiePair(optionsResponse, "challenge");
+      const body = { challengeId: options.challengeId, response: registrationResponse(key, options.options.challenge, phoneOrigin), label: "Phone Bitwarden", role: "analyst", userId: devId };
+      const invalid = await registrationVerifyRoute.POST(post("/api/auth/registration/verify", { ...body, response: registrationResponse(key, options.options.challenge, phoneOrigin, 0x5d, hostname) }, binding, phoneHeaders));
+      assert.equal(invalid.status, 400);
+      assert.equal(withInternalStore(store => store.invitationByToken(hashAccessToken(token))).consumedAt, null);
+      const competingOptionsResponse = await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }, binding, phoneHeaders));
+      const competingOptions = await competingOptionsResponse.json() as RegistrationOptions;
+      const competingBody = { ...body, challengeId: competingOptions.challengeId, response: registrationResponse(key, competingOptions.options.challenge, phoneOrigin) };
+      const competing = await Promise.all([
+        registrationVerifyRoute.POST(post("/api/auth/registration/verify", body, binding, phoneHeaders)),
+        registrationVerifyRoute.POST(post("/api/auth/registration/verify", competingBody, binding, phoneHeaders)),
+      ]);
+      assert.deepEqual(competing.map(response => response.status).sort(), [200, 400]);
+      const registered = competing.find(response => response.status === 200)!;
+      assert.equal(withInternalStore(store => store.listCredentials("owner-existing-actor")).length, originalKeys.length + 1);
+      const phoneCookie = cookiePair(registered, "session");
+      assert.match(registered.headers.getSetCookie().join(";"), /Secure/);
+      assert.deepEqual(withInternalStore(store => store.getUser("owner-existing-actor")), originalUser);
+      for (const credential of originalKeys) assert.equal(withInternalStore(store => store.getCredential(credential.id))?.revokedAt, null);
+      assert.equal((await auth.readRequestSession(get("/", ownerCookie)))?.id, "owner-existing-actor");
+      assert.equal((await auth.readRequestSession(get("/", phoneCookie, phoneHeaders)))?.role, "admin");
+      assert.equal(await auth.readRequestSession(get("/", phoneCookie)), null);
+      assert.equal((await usersRoute.GET(get("/api/admin/access/users", phoneCookie, phoneHeaders))).status, 200);
+      assert.equal((await registrationVerifyRoute.POST(post("/api/auth/registration/verify", body, binding, phoneHeaders))).status, 400);
+      assert.equal((await registrationOptionsRoute.POST(post("/api/auth/registration/options", { token }, binding, phoneHeaders))).status, 400);
+      const analystOptionsResponse = await authenticationOptionsRoute.POST(post("/api/auth/authentication/options", {}, "", phoneHeaders));
+      const analystOptions = await analystOptionsResponse.json() as AuthenticationOptions;
+      assert.equal((await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", { challengeId: analystOptions.challengeId, response: authenticationResponse(devKey!, analystOptions.options.challenge, phoneOrigin) }, cookiePair(analystOptionsResponse, "challenge"), phoneHeaders))).status, 403);
+      const loginOptionsResponse = await authenticationOptionsRoute.POST(post("/api/auth/authentication/options", {}, binding, phoneHeaders));
+      const loginOptions = await loginOptionsResponse.json() as AuthenticationOptions;
+      assert.equal((await authenticationVerifyRoute.POST(post("/api/auth/authentication/verify", { challengeId: loginOptions.challengeId, response: authenticationResponse(key, loginOptions.options.challenge, phoneOrigin) }, binding, phoneHeaders))).status, 200);
+    } finally { delete process.env.ADMIN_ADDITIONAL_ORIGINS; }
   });
 
   await t.test("profile and own passkey APIs work; adding a key needs its original session and revocation invalidates only that identity", async () => {

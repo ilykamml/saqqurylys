@@ -11,6 +11,7 @@ import { buildMaterialCapture } from "../material-capture.js";
 import { unavailablePageReview, validateStoredPageReview } from "../../../../apps/analysis/src/page-review-contracts.js";
 import { isDedicatedProjectPage } from "./project-page-facts.js";
 import { projectContactHash, type NativeProjectContact } from "../project-contact.js";
+import { INSTAGRAM_POST_TYPE } from "../../../analysis-contracts/src/structured-facts.js";
 
 const DOCUMENT_HINTS = /(разреш|декларац|лиценз|экспертиз|заключен|документ|презентац|скачат|сертификат|договор|смета|сараптама|рұқсат|permit|licen[cs]e|declaration|expertise|document|download|attachment|presentation|brochure|certificate|contract)/iu;
 const DEVELOPER_HINTS = /^(?:о\s+(?:застройщике|девелопере)|(?:сайт|веб-сайт)\s+(?:застройщика|девелопера)|(?:застройщик|девелопер)|about\s+(?:the\s+)?developer|developer(?:\s+(?:website|site))?|құрылыс\s+салушы\s+туралы)(?![\p{L}\p{N}])/iu;
@@ -222,7 +223,7 @@ export interface PageReviewCapture extends PageReviewResult {
 export async function reviewedPageLinks(input: { document: FetchedDocument; target?: SourceTarget; identity?: SourceIdentityMatch; context?: ConnectorContext; linkedProjectPage?: boolean; previous?: unknown }): Promise<{ links: PageLink[]; review?: PageReviewCapture }> {
   const { document, context } = input;
   const candidates = pageLinks(document);
-  if (!document.contentType.includes("html") || !context?.extractMaterial || context.permissions?.automatedCollection !== true ||
+  if ((!document.contentType.includes("html") && document.contentType !== INSTAGRAM_POST_TYPE) || !context?.extractMaterial || context.permissions?.automatedCollection !== true ||
     context.permissions.aiUse !== true) return { links: candidates };
   const capture = await buildMaterialCapture({ document });
   let result: PageReviewResult | undefined;

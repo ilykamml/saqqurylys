@@ -5,10 +5,13 @@ import { validatePublicUrl } from '../../connectors/src/http.js';
 import { extractSocialProfiles, type SocialProfile } from '../../connectors/src/social-profiles.js';
 import type { Provenance, SourceTarget } from '../../connectors/src/types.js';
 import type { NativeProjectContact } from '../../connectors/src/project-contact.js';
+import { loadProjectLocationWitnesses } from './project-location-witness.js';
+import type { ProjectLocationWitness } from '../../connectors/src/project-location.js';
 
 export interface TargetWebPresence {
   domains: string[]; socialProfiles: SocialProfile[]; websiteUrls: string[]; documentIdentifiers: string[]; nativeProjectContacts?: NativeProjectContact[];
   websiteCandidates?: { url: string; provenance: Provenance; sourceId: string; sourceVersionId: string; rawHash: string }[];
+  projectLocationWitnesses?: ProjectLocationWitness[];
 }
 
 /** Reuse current, confirmed website sources for this subject; an article about it is not website ownership. */
@@ -125,6 +128,8 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
       for (const profile of extractSocialProfiles(links, row.url)) if (profiles.size < 32 && !profiles.has(profile.url)) profiles.set(profile.url, profile);
     } catch { /* Invalid or retired website metadata grants no domain or account trust. */ }
   }
+  const projectLocationWitnesses = await loadProjectLocationWitnesses(target);
   return { domains: [...domains].sort(), socialProfiles: [...profiles.values()], websiteUrls: [...websites].sort(), documentIdentifiers: [...documentIdentifiers].sort(),
+    ...(projectLocationWitnesses.length ? { projectLocationWitnesses } : {}),
     ...(nativeProjectContacts.length ? { nativeProjectContacts } : {}), ...(websiteCandidates.length ? { websiteCandidates } : {}) };
 }

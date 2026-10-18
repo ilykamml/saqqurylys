@@ -1,0 +1,78 @@
+"""Offline checks for the real yt-dlp native transport admission boundary."""
+import importlib.util
+import os
+from pathlib import Path
+import socket
+import unittest
+import urllib.request
+
+import yt_dlp
+from yt_dlp.networking import _urllib
+
+spec = importlib.util.spec_from_file_location("instagram_post", Path(__file__).with_name("instagram_post.py"))
+assert spec and spec.loader
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class TransportAdmissionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.native_dns = staticmethod(socket.getaddrinfo)
+        cls.native_handler = _urllib.HTTPHandler
+        cls.pins = {host: "1.1.1.1" for host in ("instagram.com", "www.instagram.com", "i.instagram.com")}
+        cls.downloader = module.protected_downloader(yt_dlp, cls.pins)
+
+    @classmethod
+    def tearDownClass(cls):
+        socket.getaddrinfo = cls.native_dns
+        _urllib.HTTPHandler = cls.native_handler
+
+    def test_dns_is_pinned_without_resolving_source_hostname(self):
+        addresses = socket.getaddrinfo("www.instagram.com", 443, type=socket.SOCK_STREAM)
+        self.assertTrue(addresses)
+        self.assertTrue(all(address[4][0] == "1.1.1.1" for address in addresses))
+        for host, port in (("127.0.0.1", 443), ("unknown.example", 443), ("www.instagram.com", 80)):
+            with self.assertRaises(ValueError):
+                socket.getaddrinfo(host, port)
+
+    def test_private_pins_are_rejected(self):
+        for address in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"):
+            with self.assertRaises(ValueError):
+                module.protected_downloader(yt_dlp, {**self.pins, "www.instagram.com": address})
+
+    def test_request_and_redirect_destinations_reject_non_https_other_hosts_and_ports(self):
+        handler = _urllib.HTTPHandler()
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(handler)
+        for url in ("http://www.instagram.com/reel/abcdef/", "https://127.0.0.1/",
+                    "https://cdn.example.org/", "https://www.instagram.com:444/",
+                    "https://user@www.instagram.com/"):
+            with self.assertRaises(ValueError):
+                handler.http_request(urllib.request.Request(url))
+        request = handler.http_request(urllib.request.Request("https://www.instagram.com/p/abcdef/"))
+        self.assertEqual(request.get_header("Accept-encoding"), "identity")
+
+    def test_only_native_https_handler_is_installed(self):
+        with self.downloader({"quiet": True, "proxy": ""}) as downloader:
+            handlers = list(downloader._request_director.handlers.values())
+            self.assertEqual(len(handlers), 1)
+            self.assertIsInstance(handlers[0], _urllib.UrllibRH)
+            self.assertEqual(handlers[0]._SUPPORTED_URL_SCHEMES, ("https",))
+            self.assertEqual(handlers[0]._SUPPORTED_PROXY_SCHEMES, ())
+
+    def test_proxy_configuration_is_rejected(self):
+        previous = os.environ.get("HTTPS_PROXY")
+        try:
+            os.environ["HTTPS_PROXY"] = "http://127.0.0.1:8080"
+            with self.assertRaises(ValueError):
+                module.protected_downloader(yt_dlp, self.pins)
+        finally:
+            if previous is None:
+                os.environ.pop("HTTPS_PROXY", None)
+            else:
+                os.environ["HTTPS_PROXY"] = previous
+
+
+if __name__ == "__main__":
+    unittest.main()

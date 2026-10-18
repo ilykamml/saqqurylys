@@ -86,3 +86,12 @@ test("post-login destination stays on a real local page and excludes auth loops 
     assert.equal(safeAccessDestination(value), "/");
   }
 });
+
+test("approved extra admin hosts retain the same private perimeter", () => {
+  const phone = new URL("https://phone.tail.example");
+  const expanded = { ...origins, additionalAdmins: [phone] };
+  assert.equal(perimeterPolicy(request("GET", phone.host), "/login", expanded), "public");
+  assert.equal(perimeterPolicy(request("GET", phone.host), "/admin/access", expanded), "private-page");
+  assert.equal(perimeterPolicy(request("POST", phone.host), "/api/admin/access/invitations", expanded), "private-resource");
+  assert.equal(perimeterPolicy(request("GET", "100.82.145.40:3300"), "/login", expanded), "not-found");
+});

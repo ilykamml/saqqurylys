@@ -8,6 +8,8 @@ import { validatePublicUrl } from "./http.js";
 import type { MaterialCapture } from "./page-review.js";
 import type { DocumentExtraction, ExtractedPage, FetchedDocument, NormalizedSourceRecord } from "./types.js";
 import { readableHtml } from "./readable-html.js";
+import { instagramPostExtraction } from "./instagram-post.js";
+import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-facts.js";
 
 export const MATERIAL_CAPTURE_VERSION = "material-capture-3";
 
@@ -226,6 +228,13 @@ async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: str
     const sourceNodes = current.is("img") ? current.closest("picture").find("source").toArray().concat([node]) : [node];
     for (const source of sourceNodes.length ? sourceNodes : [node]) {
       const item = $(source);
+      for (const attribute of ["data-fullscreen-img", "data-lazy-load-url"] as const) {
+        const raw = item.attr(attribute);
+        if (raw !== undefined) {
+          builder.meta(`image:${attribute}`, raw, `${locator(source)}@${attribute}`);
+          candidates.push({ rawUrl: raw, origin: "lazy" });
+        }
+      }
       for (const attribute of ["src", "poster", "href", "xlink:href", "data"] as const) {
         const raw = item.attr(attribute);
         if (raw !== undefined) candidates.push({ rawUrl: raw, origin: "src" });
@@ -421,7 +430,9 @@ function documentCapture(builder: CaptureBuilder, input: BuildMaterialCaptureInp
   for (const warning of warnings) {
     const total = /^PDF has (\d+) pages; only the first \d+ were extracted$/u.exec(warning)?.[1];
     if (total) totalPages = Math.max(totalPages, Number(total));
-    builder.limit(warning);
+    // Source/rights/identity cautions do not mean that extracted text is missing.
+    // Text completeness follows parser status, page inventory and offset checks.
+    if (!builder.completeness.limitations.includes(warning)) builder.completeness.limitations.push(warning);
   }
   const present = new Set(pages.map(page => page.number));
   // A hostile PDF page count must not allocate an unbounded missing-page array.
@@ -469,7 +480,22 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
     documentCapture(builder, input);
   } else {
     const text = decodeText(document.body);
-    if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
+    if (mediaType === INSTAGRAM_POST_TYPE) {
+      const post = await instagramPostExtraction(document);
+      if (!post) throw new Error("Instagram tool snapshot could not be decoded");
+      for (const header of ["x-saq-capture-origin", "x-saq-status-origin"] as const) {
+        builder.meta(`http:${header}`, document.headers[header]!, `http:header:${header}`);
+      }
+      builder.meta("acquisition", `${post.snapshot.tool} ${post.snapshot.toolVersion}; tool projection, not publisher HTML/API`, "tool:yt-dlp");
+      for (const field of ["title", "channel", "uploader", "uploaderId", "timestamp"] as const) {
+        const value = post.snapshot[field];
+        if (value !== null) builder.meta(`post:${field}`, String(value), `tool:yt-dlp:${field === "uploaderId" ? "uploader_id" : field}`);
+      }
+      builder.meta("cover:dimensions", "Tool-reported dimensions only; ordinary image download/decoding determines actual pixel dimensions.", "tool:yt-dlp:thumbnails");
+      builder.block(post.snapshot.caption, "tool:yt-dlp:description", "paragraph", "post");
+      await structuredCapture(builder, { cover: post.snapshot.cover }, "tool:yt-dlp", document.url, false);
+      builder.limit("Only this post caption and cover were obtained. Video, carousel and profile/gallery completeness are not established.");
+    } else if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
       textOrigin = indexOrigin(document) ? "index_only" : document.headers["x-saq-capture-origin"] === "browser_dom" ? "browser_dom" : "publisher_body";
       await htmlCapture(builder, text, document.url, "html", null, document.body);
     } else if (mediaType === "application/json" || mediaType.endsWith("+json") || /^\)\]\}'/u.test(text)) {

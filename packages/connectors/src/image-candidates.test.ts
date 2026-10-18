@@ -99,6 +99,22 @@ test("a slide's own image or lazy background is retained with the same exclusion
   assert.deepEqual(images.map(image => image.url), ["https://publisher.example.com/facade.jpg", "https://publisher.example.com/courtyard.jpg"]);
 });
 
+test("numbered gallery photos retain fullscreen originals instead of shared placeholders", () => {
+  const html = `<img data-fullscreen-img="/unscoped-banner.jpg" src="/placeholder.jpg">
+    <div data-photo-id="one"><img src="/placeholder.jpg" data-lazy-load-url="/facade-small.jpg" data-fullscreen-img="/facade-original.jpg" width="200" height="120"></div>
+    <div data-photo-id="two"><img src="/placeholder.jpg" data-lazy-load-url="/courtyard.jpg"></div>
+    <div class="related-news" data-photo-id="three"><img src="/placeholder.jpg" data-fullscreen-img="/neighbor.jpg"></div>
+    <div data-photo-id="four"><img src="/placeholder.jpg" data-fullscreen-img="http://127.0.0.1/private.jpg"></div>`;
+  const images = extractHtmlImageCandidates(html, sourceUrl, { includeMetadata: false });
+  assert.deepEqual(images.map(image => image.url), [
+    "https://publisher.example.com/facade-original.jpg", "https://publisher.example.com/courtyard.jpg",
+  ]);
+  assert.equal(images[0]!.provenance.quote, "/facade-original.jpg");
+  assert.equal(images[1]!.provenance.quote, "/courtyard.jpg");
+  assert.equal(images[0]!.width, undefined, "Placeholder dimensions must not label the original");
+  assert.equal(images[0]!.height, undefined);
+});
+
 test("structured article image is retained, publisher logo/ImageObject outside an article is not swept", () => {
   const html = `<script type="application/ld+json">${JSON.stringify({ "@graph": [
     { "@type": "Organization", logo: "https://cdn.example.com/logo.jpg" },

@@ -7,7 +7,7 @@ import { cityAliases, projectSearchName } from '../../connectors/src/entity-matc
 import { isServiceNavigationLink } from '../../connectors/src/adapters/public-web-links.js';
 import type { Actor, Company, DurableJob, Material, Project, Source } from '../../domain/src/index.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
-import { isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
+import { INSTAGRAM_POST_TYPE, isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
 import { getPool, transaction } from './client.js';
 import { mayAnalyzeMaterialVersion, refreshProjectRisk, relevantMaterials } from './analysis-repository.js';
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
@@ -223,7 +223,7 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
       const confirmed = materialSupportsResearchProject(material, project, state.companies);
       const reading = materialReadingStatusSchema.safeParse(version.metadata?.pageReview);
       const mediaType = String(version.metadata?.originContentType ?? version.contentType).split(';', 1)[0]!.trim().toLowerCase();
-      const jsonResponse = mediaType === 'application/json' || mediaType === 'text/json' || mediaType.endsWith('+json');
+      const jsonResponse = mediaType !== INSTAGRAM_POST_TYPE && (mediaType === 'application/json' || mediaType === 'text/json' || mediaType.endsWith('+json'));
       const readingApplicable = version.metadata?.materialReadingApplicable !== false && !jsonResponse && !isStructuredFactInput({ ...version, sourceId: material.sourceId });
       const readingStatus = !readingApplicable ? undefined : reading.success && reading.data.rawHash === version.rawHash ? reading.data.status : version.metadata?.materialCaptureStatus === 'unavailable' ? 'unavailable' as const : undefined;
       return { id: material.id, title: publicText(material.title, hidden, 500), url: publicUrl(material.url, hidden), sourceName: material.sourceName,

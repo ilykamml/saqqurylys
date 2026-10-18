@@ -23,13 +23,14 @@ import { publicDocumentPermission } from '../../connectors/src/public-documents.
 import { loadTargetWebPresence } from './web-presence.js';
 import { hasNativeAdvertisementQuotationPurpose, type NativeAdvertisementQuotation } from './advertisement-text-publication.js';
 import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, readPublicNativeAdImageQuotations } from './image-repository.js';
-import { isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
+import { INSTAGRAM_POST_TYPE, isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
 import { redactSensitiveText } from '../../analysis-contracts/src/validation.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { isHomeportalRegistryMaterial } from './homeportal-registry.js';
 import { HOMEPORTAL_REGISTRY_URL } from '../../connectors/src/homeportal-registry.js';
 import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
 import { materialEvidence } from './source-links.js';
+import { readArchivedMaterialReview } from './ingest.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -73,6 +74,7 @@ function safeMetadata(value:unknown):unknown{
 }
 function publicMetadata(metadata:Record<string,unknown>,publishedText=''):Record<string,unknown>{
   const result=safeMetadata(Object.fromEntries(Object.entries(metadata).filter(([key])=>['court','procedure','publication','filename','filenameProvenance','publicDocument','publicOriginalRestriction','warnings','extractionWarnings','sourceExternalId'].includes(key)))) as Record<string,unknown>;
+  if(metadata.materialCaptureStatus==='unavailable')result.materialCaptureStatus='unavailable';
   if(metadata.publicTextOnly===true)result.publicTextOnly=true;
   const listing=metadata.saleListing;
   if(listing&&typeof listing==='object'&&!Array.isArray(listing)&&(metadata.publicFactsPermitted===true||metadata.publicDisplayPermitted===true&&metadata.rawPublicDisplay!==false)){
@@ -188,6 +190,18 @@ async function publicMaterial(material: Material, sources: StoreState['sources']
       }
       if(hasPrivateFragments||!version.fragments.length||hasNativeQuotation||hasNativeImageQuotation){version.text=version.fragments.map(fragment=>fragment.text).join(hasNativeQuotation||hasNativeImageQuotation?'\n\n':'\n');version.terms=[];}
     }
+    const source = sources.find(source => source.id === material.sourceId);
+    if (version.contentType.split(';')[0].trim().toLowerCase() === 'application/pdf'
+      && version.metadata?.pageReview && source?.enabled && material.rights !== 'restricted' && version.extractionStatus !== 'restricted'
+      && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata })) {
+      try {
+        const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
+        if (capture.origin.rawHash === version.rawHash && review.status !== 'unavailable' && review.material.title?.trim()) {
+          version.title = redactSensitiveText(removeMarkdown(review.material.title.trim()), []);
+          if (version.id === result.currentVersionId) result.title = version.title;
+        }
+      } catch { /* A broken archive cannot supply a document title. */ }
+    }
     version.title = publicMaterialTitle(result.sourceId, version.title, version.text);
     if(version.metadata)version.metadata=publicMetadata(version.metadata,version.text);
   }
@@ -252,6 +266,10 @@ export async function getProject(id: string): Promise<(Project & { phaseSources?
       SELECT DISTINCT m.id,m.payload->>'url' AS url,m.payload->>'title' AS title FROM requests request
       CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(request.payload#>'{result,materialIds}','[]'::jsonb)) acquired(id)
       JOIN materials m ON m.id=acquired.id AND m.dataset=request.dataset
+      JOIN material_versions current_version ON current_version.id=m.current_version_id AND current_version.material_id=m.id
+      WHERE NOT COALESCE(
+        m.payload#>>'{metadata,identityContentHash}'=current_version.payload->>'significantHash'
+        AND m.payload#>>ARRAY['metadata','identityChecks','project:'||$1,'status']='unrelated',false)
     ) item),'[]'::jsonb) AS materials,EXISTS(SELECT 1 FROM requests WHERE NOT cancel_requested
       AND status IN ('queued','running','waiting') AND payload#>>'{result,finishedAt}' IS NULL) AS active`,[id]);
   const current=acquired.rows[0]!;
@@ -301,8 +319,9 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   if (!options?.includeReading) return result;
   const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
   const visible = result.versions.find(v => v.id === version?.id);
+  const originMediaType = String(version?.metadata?.originContentType ?? '').split(';', 1)[0]!.trim().toLowerCase();
   if (!version || !visible || version.metadata?.materialReadingApplicable === false
-    || /^(?:application|text)\/(?:[^;]+\+)?json(?:;|$)/iu.test(String(version.metadata?.originContentType ?? ''))) return result;
+    || (originMediaType !== INSTAGRAM_POST_TYPE && /^(?:application|text)\/(?:[^;]+\+)?json$/iu.test(originMediaType))) return result;
   const source = sources.find(source => source.id === material.sourceId);
   // Publication flags govern redistribution, not an authenticated employee's saved reading.
   // Keep explicit source/capture AI revocation effective for the saved semantic review.
@@ -312,6 +331,10 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   if (!source?.enabled || (options?.readingActor ? !internalReading
     : result.rights !== 'public' || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
   const metadata = version.metadata ?? {};
+  if (metadata.materialCaptureStatus === 'unavailable') {
+    visible.metadata = { ...visible.metadata, materialReading: { status: 'fetch_failed', summary: null, groups: [] } };
+    return result;
+  }
   const legacyReview = metadata.pageReview && typeof metadata.pageReview === 'object' && !Array.isArray(metadata.pageReview)
     ? metadata.pageReview as Record<string, unknown> : null;
   // Inline legacy reviews are not archive pointers; never reinterpret a broken archive as saved HTML.
@@ -346,7 +369,6 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     return result;
   }
   try {
-    const { readArchivedMaterialReview } = await import('./ingest.js');
     const { capture, review } = await readArchivedMaterialReview(metadata.pageReview);
     if (capture.origin.rawHash !== version.rawHash) throw new Error('MATERIAL_REVIEW_VERSION_MISMATCH');
     if (capture.origin.textOrigin === 'api' || isStructuredFactInput({ sourceId: material.sourceId,

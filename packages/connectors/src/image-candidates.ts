@@ -6,6 +6,7 @@ import type { GoogleCreative } from "./google-ads.js";
 
 const MAX_IMAGES = 100;
 const ARTICLE_REGIONS = ["[itemprop='articleBody']", ".article__body", ".article-body", ".article-text", ".article-content", ".news-text", ".news-content", ".newscont .text", ".entry-content", ".post-content", ".content_text", "article", "main"];
+const ORIGINAL_IMAGE_ATTRIBUTES = ["data-fullscreen-img", "data-original", "data-full", "data-large", "data-lazy-load-url"];
 const EXCLUDED = "nav, header, footer, aside, [role='navigation'], [hidden], [aria-hidden='true'], .related, .related-news, .recommendations, .read-more, .read-also, .comments, .share, .author, .avatar, .logo, .icon";
 const DECORATION = /(?:^|[\s/_-])(?:logo|avatar|icon|sprite|emoji|tracking|pixel)(?:[\s/_.-]|$)/i;
 
@@ -136,9 +137,10 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
     });
   }
   $(EXCLUDED).remove();
-  // Some publisher landing pages expose only semantic slides, without article/main.
-  // Keep this fallback scoped to actual slides, not every background/banner on the page.
-  const selector = options.regionSelector ?? ARTICLE_REGIONS.find((selector) => $(selector).length) ?? "[aria-roledescription='slide']";
+  // Some publisher landing pages expose only semantic slides or numbered gallery
+  // photos, without article/main. Do not scan unrelated page images as a fallback.
+  const selector = options.regionSelector ?? ARTICLE_REGIONS.find((selector) => $(selector).length) ??
+    "[aria-roledescription='slide'], [data-photo-id]:has(img[data-fullscreen-img], img[data-lazy-load-url])";
   $(selector).each((regionIndex, region) => {
     const imageSelector = "img, video[poster], [data-original][style]";
     $(region).find(imageSelector).add($(region).filter(imageSelector)).each((index, node) => {
@@ -159,10 +161,12 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
       const best = variants.sort((a, b) => (b.width ?? 0) - (a.width ?? 0))[0];
       // Explicit lazy-loader originals are media attributes. An enclosing link is
       // navigation, even when its HTML description-page URL ends in .jpg.
-      const original = image.attr("data-original") ?? image.attr("data-full") ?? image.attr("data-large");
+      const originalAttribute = ORIGINAL_IMAGE_ATTRIBUTES.find(attribute => image.attr(attribute));
+      const original = originalAttribute ? image.attr(originalAttribute) : undefined;
       const raw = original ?? best?.url ?? image.attr("poster") ?? image.attr("data-src") ?? image.attr("src");
       const caption = text(image.closest("figure").find("figcaption").first().text());
-      add(raw, `${prefix}:${selector}:${regionIndex}:${background ? "background" : image.is("video") ? "video" : "img"}:${index}${original ? ":original" : best ? ":srcset" : ""}`, { alt: text(image.attr("alt")), caption, width: original ? undefined : best?.width ?? width, height: original || best ? undefined : height,
+      const originalLocator = originalAttribute === "data-fullscreen-img" || originalAttribute === "data-lazy-load-url" ? `:${originalAttribute}` : original ? ":original" : best ? ":srcset" : "";
+      add(raw, `${prefix}:${selector}:${regionIndex}:${background ? "background" : image.is("video") ? "video" : "img"}:${index}${originalLocator}`, { alt: text(image.attr("alt")), caption, width: original ? undefined : best?.width ?? width, height: original || best ? undefined : height,
         author: text(image.attr("data-author")) });
     });
   });

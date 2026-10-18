@@ -56,6 +56,7 @@ export function relevantMaterials(state: StoreState, subject: Subject): Material
 /** Aggregate admission and automatic leaf scheduling must use the same capture-specific rights. */
 export function mayAnalyzeMaterialVersion(state: StoreState, material: Material, version: Material['versions'][number]): boolean {
   const source = state.sources.find(source => source.id === material.sourceId);
+  if (material.metadata.projectLocationScope === 'project_media_only' || version.metadata?.projectLocationScope === 'project_media_only') return false;
   return material.rights === 'public' && version.fragments.some(fragment => fragment.public) && !!source
     && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata })
     && (!version.metadata?.analysisInput || source.config.aiUse === true);
@@ -90,7 +91,8 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     const source=state.sources.find(item=>item.id===m.sourceId);
     if(!source||m.metadata.aiUsePermitted===false||!mayUseMaterialInAi(source,{...m.metadata,...v.metadata})||(v.metadata?.analysisInput&&source.config.aiUse!==true))throw new Error(`Передача материала ${m.id} в ИИ не разрешена условиями источника.`);
   }
-  const projectIds=project?[project.id]:company?state.projects.filter(project=>!project.redirectedTo&&(project.companyId===company.id||companyParticipates(project,company))).map(project=>project.id):material!.links.filter(link=>link.confirmed&&link.subject.type==='project').map(link=>link.subject.id);
+  const projectIds=project?[project.id]:company?state.projects.filter(project=>!project.redirectedTo&&(project.companyId===company.id||companyParticipates(project,company))).map(project=>project.id):
+    material!.metadata.projectLocationScope==='project_media_only'?[]:material!.links.filter(link=>link.confirmed&&link.subject.type==='project').map(link=>link.subject.id);
   const involved=state.projects.filter(p=>projectIds.includes(p.id));
   const projects=involved.filter(p=>p.identityStatus==='confirmed'&&!p.redirectedTo).map(({id,name,city,formerNames,parts})=>({id,name,city,formerNames:[...formerNames].sort(),parts:parts.map(part=>({id:part.id,name:part.name})).sort((a,b)=>a.id.localeCompare(b.id))})).sort((a,b)=>a.id.localeCompare(b.id));
   const legalIds=company?company.relations.filter(relation=>relation.confirmed).map(relation=>relation.legalEntityId):[
@@ -101,7 +103,8 @@ export async function contextFromState(state: StoreState,subject:Subject,request
   const scope={projectId:project?.id||(projectIds.length===1?projectIds[0]!:null),partIds:material?[...new Set(material.links.filter(l=>l.confirmed).flatMap(l=>l.partIds))]:involved.flatMap(p=>p.parts.map(part=>part.id)),companyBins:[...new Set(bins)]};
   const sourceVersions:SourceVersionInput[]=selected.map(({m,v})=>{
     const record=state.sourceVersions.find(s=>s.id===v.sourceVersionId);
-    const links=m.links.filter(l=>l.confirmed);
+    const mediaOnly=m.metadata.projectLocationScope==='project_media_only'||v.metadata?.projectLocationScope==='project_media_only';
+    const links=m.links.filter(l=>l.confirmed&&!mediaOnly);
     const linkedProjects=links.filter(l=>l.subject.type==='project').map(l=>l.subject.id);
     const linkedCompanyIds=state.companies.filter(company=>state.projects.some(project=>linkedProjects.includes(project.id)&&(project.companyId===company.id||companyParticipates(project,company)))).map(company=>company.id);
     const subjects:Subject[]=[{type:'material',id:m.id},...links.map(link=>link.subject),...linkedCompanyIds.map(id=>({type:'company' as const,id})),...(project&&links.some(link=>companyLinkSupportsProject(state,project,link))?[{type:'project' as const,id:project.id}]:[])];

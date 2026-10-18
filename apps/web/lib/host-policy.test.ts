@@ -66,3 +66,17 @@ test("origins must be explicit and use different cookie hostnames", () => {
     assert.throws(() => webOrigins({ APP_ORIGIN: production.public.origin, ADMIN_ORIGIN: admin }), /HTTPS or a localhost secure context/);
   }
 });
+
+test("extra admin origins are explicit HTTPS hosts with independent origin checks", () => {
+  const phone = "https://home-pc.tail.example";
+  const origins = webOrigins({ APP_ORIGIN: production.public.origin, ADMIN_ORIGIN: production.admin.origin, ADMIN_ADDITIONAL_ORIGINS: phone });
+  assert.equal(origins.admin.origin, production.admin.origin);
+  assert.equal(requestWebOrigin(new Headers({ host: "home-pc.tail.example" }), origins)?.origin, phone);
+  assert.equal(isAdminHost(new Headers({ host: "home-pc.tail.example" }), origins), true);
+  assert.equal(isWebMutation(new Headers({ host: "home-pc.tail.example", origin: phone }), origins), true);
+  assert.equal(isWebMutation(new Headers({ host: "home-pc.tail.example", origin: production.admin.origin }), origins), false);
+  assert.equal(requestWebOrigin(new Headers({ host: "100.82.145.40:3300", "x-forwarded-host": "home-pc.tail.example" }), origins), null);
+  for (const value of ["http://home-pc.tail.example", "https://*.tail.example", `${phone}/login`, `${phone}?x=1`, "https://user:password@home-pc.tail.example", production.public.origin, production.admin.origin, `${phone},${phone}`]) {
+    assert.throws(() => webOrigins({ APP_ORIGIN: production.public.origin, ADMIN_ORIGIN: production.admin.origin, ADMIN_ADDITIONAL_ORIGINS: value }));
+  }
+});

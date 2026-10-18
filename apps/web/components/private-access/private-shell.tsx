@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Suspense, useEffect, useRef, type ReactNode } from "react";
 import { Navigation } from "../navigation";
@@ -63,10 +62,8 @@ export function PrivateShell({ children, identity, adminHost, demo }: { children
   if (authPage) return children;
   return <div ref={shell} className={styles.privateShell}><ComparisonProvider>
     <a className="skip-link" href="#main">К содержимому — Мазмұнға өту</a>
-    <header className="site-header"><div className="shell header-inner"><Suspense fallback={<a className="brand" href="/">saq qurylys</a>}><Navigation adminHost={adminHost} staff={{ name: identity.name, csrf: identity.csrf }} /></Suspense></div>
-      <nav className={`shell ${styles.accessLinks}`} aria-label="Управление доступом"><Link href="/account/passkeys">Мои ключи доступа</Link>{adminHost && identity.role === "admin" && <Link href="/admin/access">Пользователи и приглашения</Link>}</nav>
-    </header>
+    <header className="site-header"><div className="shell header-inner"><Suspense fallback={<a className="brand" href="/">saq qurylys</a>}><Navigation adminHost={adminHost} staff={identity} /></Suspense></div></header>
     <div className="shell content-shell"><Suspense fallback={null}><DemoNotice demo={demo} /></Suspense><MotionRegion>{children}</MotionRegion></div>
-    <Suspense fallback={null}><Footer adminHost={adminHost} /></Suspense>
+    <Suspense fallback={null}><Footer /></Suspense>
   </ComparisonProvider></div>;
 }

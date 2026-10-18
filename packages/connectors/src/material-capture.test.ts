@@ -241,3 +241,16 @@ test("full-page inventory never borrows article claims for nearby or excluded re
   assert.equal(capture.images.length, 5);
   assert.equal(capture.links.length, 5);
 });
+
+test("literal fullscreen and lazy-load image references precede a placeholder with exact attribute provenance", async () => {
+  const capture = await buildMaterialCapture({ document: document(`<main><p>Project gallery</p><img
+    data-fullscreen-img="https://cdn.example.com/original.jpg"
+    data-lazy-load-url="https://cdn.example.com/display.jpg" src="/placeholder.svg"></main>`) });
+  assert.equal(capture.images.length, 1);
+  assert.deepEqual(capture.images[0]!.candidates.map(candidate => candidate.rawUrl),
+    ["https://cdn.example.com/original.jpg", "https://cdn.example.com/display.jpg", "/placeholder.svg"]);
+  for (const attribute of ["data-fullscreen-img", "data-lazy-load-url"]) {
+    const observation = capture.metadata.find(item => item.key === `image:${attribute}`);
+    assert.ok(observation?.locator.endsWith(`@${attribute}`));
+  }
+});

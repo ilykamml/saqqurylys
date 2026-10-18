@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { load } from "cheerio";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, normalizeFetchedDocument, sourceAccess, sourceCoverage } from "../common.js";
 import { cityAliases, matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
+import { isProjectMediaOnly, matchProjectLocation, type ProjectLocationWitness } from '../project-location.js';
 import { decodeText, extractHtml } from "../extraction.js";
 import { extractStructuredFacts } from "../facts.js";
 import { canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
@@ -18,9 +19,11 @@ import { searchDuckDuckGoLite } from "./duckduckgo-lite.js";
 import { searchGoogleWeb } from "./google-search.js";
 import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, extractProjectPageStatus, isDedicatedProjectPage } from "./project-page-facts.js";
 import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
+import { acquireInstagramPost, isInstagramPost } from "../instagram-post.js";
+import { INSTAGRAM_POST_TYPE } from "../../../analysis-contracts/src/structured-facts.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
-const VERSION = "public-web-14";
+const VERSION = "public-web-16";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
 const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: настроенный SearXNG JSON API с готовым резервом DDGS, иначе DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
@@ -342,6 +345,7 @@ function recordFor(url: string, target: SourceTarget | undefined, kind: "project
 }
 export async function acquire(url: string, context?: ConnectorContext, documentCapture = false): Promise<HttpResult> {
   const checked = validatePublicUrl(url, undefined, LIMITS.maxUrlLength).toString();
+  if (isInstagramPost(checked)) return acquireInstagramPost(checked, context?.signal);
   const download = googleDriveDownloadUrl(checked);
   const requiresPdf = Boolean(download || /\.pdf(?:$|[?#])/iu.test(checked));
   const result = await (context?.http ?? defaultHttpClient).request(download ?? checked, { acceptedMediaTypes: PUBLIC_WEB_DOCUMENT_TYPES,
@@ -559,7 +563,8 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         record.data!.serviceNavigation = true;
         continue;
       }
-      const identity = target && extracted ? documentIdentity(extracted.text, target, document.url, extracted.title) : undefined;
+      const identity = target && extracted ? documentIdentity(extracted.text, target, document.url, extracted.title,
+        context?.settings?.targetProjectLocationWitnesses as ProjectLocationWitness[] | undefined, extracted.metadata.description) : undefined;
       const dedicated = !!(target && html !== undefined && isDedicatedProjectPage({ html, sourceUrl: document.url, target, identity }));
       const reviewed = await reviewedPageLinks({ document, target, identity, context, linkedProjectPage: record.data?.projectTraversal === true, previous: record.data?.pageReview });
       const links = reviewed.links;
@@ -706,8 +711,28 @@ function phase(text: string): string | undefined {
   const before = /(\d+|[IVX]+)(?:\s*[-–]?\s*(?:я|й))?\s+(?:очеред[ьи]|этап)(?!\p{L})/iu.exec(text);
   return (after?.[1] ?? before?.[1])?.toUpperCase();
 }
-function documentIdentity(value: string, target: SourceTarget, url: string, sourceTitle = ""): SourceIdentityMatch {
-  const identity = matchSourceTarget(value, target, url, "publication");
+function documentIdentity(value: string, target: SourceTarget, url: string, sourceTitle = "", witnesses: ProjectLocationWitness[] = [], sourceDescription = ""): SourceIdentityMatch {
+  let identity = matchProjectLocation(value, target, url, witnesses);
+  // Main-content extraction can omit the card's own name/developer description.
+  // Keep acquired fields paragraph-separated: SEO title prose is not a developer declaration.
+  if (identity.status === "ambiguous" && witnesses.length && sourceDescription) {
+    const prefix = `${sourceDescription}\n\n`;
+    const contextual = matchProjectLocation(`${prefix}${value}`, target, url, witnesses);
+    if (isProjectMediaOnly(contextual)) {
+      let grounded = true;
+      const evidence = contextual.evidence.map(proof => {
+        const span = proof.sourceUrl === url && /^text:offset:(\d+)-(\d+)$/u.exec(proof.locator);
+        if (!span) return proof;
+        const start = Number(span[1]), end = Number(span[2]);
+        if (end <= sourceDescription.length) return { ...proof, locator: 'html:meta[name="description"]' };
+        if (start >= prefix.length) return { ...proof, locator: `text:offset:${start - prefix.length}-${end - prefix.length}` };
+        grounded = false;
+        return proof;
+      });
+      if (grounded) identity = { ...contextual, evidence: [...evidence,
+        { sourceUrl: url, locator: 'html:meta[name="description"]', quote: sourceDescription }] };
+    }
+  }
   if (identity.status === "unrelated" || identity.status === "matched" && identity.subject?.type !== "project") return identity;
   const relation = String.raw`(?:near(?:by)?|next\s+to|close\s+to|beside|opposite|возле|около|вблизи|напротив|рядом\s+с|недалеко\s+от|поблизости\s+от)`;
   let qualifiedTitle = false;
@@ -733,9 +758,8 @@ function documentIdentity(value: string, target: SourceTarget, url: string, sour
       evidence: qualifiedTitle ? [...identity.evidence, { sourceUrl: url, locator: "document:title", quote: sourceTitle }] : identity.evidence,
       reasons: [...identity.reasons, "Source qualifies the target as a nearby landmark/reference, not as the subject of this project material."] };
   }
-  const exactAddress = target.address ? matchSourceTarget(value, { ...target, projectName: undefined, projectAliases: [] }, url, "publication") : undefined;
   const expectedPhase = phase(target.projectName ?? "");
-  if (exactAddress && (exactAddress.status !== "matched" || exactAddress.subject?.type !== "project") || expectedPhase && phase(value) !== expectedPhase) {
+  if (expectedPhase && phase(value) !== expectedPhase) {
     return { ...identity, status: "ambiguous", subject: null, reasons: [...identity.reasons,
       "A known target street/house or named construction phase is not independently corroborated; a same-name/other-address/other-phase page remains a candidate."] };
   }
@@ -780,8 +804,10 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
   normalized.kind = capturedDocument(document) ? "document" : "project";
   const authors: string[] = [];
   const authorProvenance: Provenance[] = [];
+  let sourceDescription = "";
   if (html !== undefined) {
     const $ = load(html);
+    sourceDescription = normalizeText($("meta[name='description']").first().attr("content") ?? "");
     $("meta[name='author'], meta[property='article:author'], [rel='author'], [itemprop='author']").slice(0, 10).each((index, node) => {
       const element = $(node);
       const name = normalizeText(element.attr("content") ?? element.text()).slice(0, 200);
@@ -793,7 +819,13 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
   const target = publisherIdentificationOnly ? undefined : sourceTargetFromRecord(fetched.record);
   if (target) normalized.identity = !normalized.text.trim() && capturedDocument(document) && ["unsupported", "needs_ocr", "partial"].includes(normalized.extractionStatus) ?
     { status: "ambiguous", method: "programmatic", subject: null, evidence: [], reasons: ["Получен оригинал вложения, но текст пока не извлечён; принадлежность цели требует извлечения или OCR."] } :
-    documentIdentity(normalized.text, target, document.url, normalized.title);
+    documentIdentity(normalized.text, target, document.url, normalized.title,
+      context?.settings?.targetProjectLocationWitnesses as ProjectLocationWitness[] | undefined, sourceDescription);
+  const projectMediaOnly = isProjectMediaOnly(normalized.identity);
+  if (projectMediaOnly) {
+    normalized.metadata.projectLocationScope = 'project_media_only';
+    normalized.metadata.projectLocationWitnesses = context?.settings?.targetProjectLocationWitnesses ?? [];
+  }
   const allDates = normalized.dates;
   const allParticipants = normalized.participants;
   let projectionText = target ? "" : normalized.text;
@@ -832,8 +864,8 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
   const pageReview = reviewed.review ?? (publisherIdentificationOnly && object(retainedReview) && retainedReview.sourceUrl === document.url &&
     retainedReview.rawHash === normalized.rawHash ? retainedReview : undefined);
   const refs = references(fetched.record);
-  const projectPage = target && html !== undefined ? { html, sourceUrl: document.url, target, identity: normalized.identity } : undefined;
-  const websitePresence = target ? projectWebsitePresence(document, target, normalized.identity, fetched.record.data?.projectWebsiteOrigin) : undefined;
+  const projectPage = target && html !== undefined && !projectMediaOnly ? { html, sourceUrl: document.url, target, identity: normalized.identity } : undefined;
+  const websitePresence = target && !projectMediaOnly ? projectWebsitePresence(document, target, normalized.identity, fetched.record.data?.projectWebsiteOrigin) : undefined;
   const projectFacts = projectPage ? extractProjectPageFacts(projectPage) : [];
   const projectStatus = projectPage && !publisherIdentificationOnly ? extractProjectPageStatus(projectPage) : undefined;
   const namedParticipants: SourceParticipant[] = projectPage ? extractNamedProjectParticipants(projectPage) :
@@ -858,7 +890,7 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     }
   }
   // A complete, bounded statement must name just this project; do not feed the factual mask to the literal extractor.
-  const progressPages = !publisherIdentificationOnly && (!target || normalized.identity?.status === "matched" && normalized.identity.subject?.type === "project") ? normalized.pages : [];
+  const progressPages = !projectMediaOnly && !publisherIdentificationOnly && (!target || normalized.identity?.status === "matched" && normalized.identity.subject?.type === "project") ? normalized.pages : [];
   const sourceOwnProjectPage = Boolean(websitePresence || fetched.record.data?.knownTargetWebsite === true && projectPage && isDedicatedProjectPage(projectPage));
   const progressNames = target ? [target.projectName ?? "", ...(target.projectAliases ?? [])].map(name => projectSearchName(name).toLowerCase()).filter(Boolean) : [];
   const progressMeasurements = extractProgressMeasurements({
@@ -871,7 +903,7 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     factualProjection.provenance.push(...projectFacts.flatMap(fact => [fact.provenance, ...(fact.contextProvenance ?? [])]));
     if (projectStatus) factualProjection.provenance.push(projectStatus.provenance, ...projectStatus.contextProvenance);
   }
-  if (id === "public-web-search" && target && normalized.identity?.status === "matched" && document.contentType.includes("html") && authors.length) {
+  if (!projectMediaOnly && id === "public-web-search" && target && normalized.identity?.status === "matched" && document.contentType.includes("html") && authors.length) {
     const projection = publication.publicProjection;
     const fields: unknown = object(projection) && typeof projection.text === "string" ? JSON.parse(projection.text) : null;
     // A modification timestamp alone must not hide an otherwise useful authored project article.
@@ -883,7 +915,7 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     }
   }
   normalized.parserVersion = `${normalized.parserVersion}/${VERSION}`;
-  normalized.metadata = { ...normalized.metadata, target: target ?? null, textOrigin: "fetched_document", searchReferences: refs,
+  normalized.metadata = { ...normalized.metadata, target: target ?? null, textOrigin: document.contentType === INSTAGRAM_POST_TYPE ? "tool_extracted_post_caption" : "fetched_document", searchReferences: refs,
     indexUrl: refs[0]?.indexUrl ?? null, indexTitle: refs[0]?.title ?? null, indexSnippetsAreEvidence: false,
     searchAttempts: fetched.record.data?.searchAttempts ?? [], discoveredOn: fetched.record.data?.discoveredOn ?? null,
     linkLocator: fetched.record.data?.linkLocator ?? null, linkText: fetched.record.data?.linkText ?? null,

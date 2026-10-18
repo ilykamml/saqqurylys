@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { publicWebSearchAdapter } from "./adapters/public-web.js";
+import { buildMaterialCapture } from "./material-capture.js";
+import { isInstagramPost } from "./instagram-post.js";
+import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-facts.js";
+import { sha256 } from "./hash.js";
+import type { FetchedDocument } from "./types.js";
+import { normalizeFetchedDocument } from "./common.js";
+
+const url = "https://www.instagram.com/reel/DdjN9IPtfyW/";
+const target = { projectId: "not-associated", projectName: "PARK LINE", city: "Оскемен", address: "Есенберлина, 56" };
+const record = { externalId: sha256(url), url, data: { target } };
+const caption = "Дословная подпись издателя\nНесколько объектов, без подтверждения принадлежности.";
+const snapshot = { schema: "instagram-post-1", tool: "yt-dlp", toolVersion: "2026.8.19", sourceUrl: url,
+  id: "DdjN9IPtfyW", title: "Video by elitstroy.uka", caption, channel: "elitstroy.uka", uploader: "Publisher",
+  uploaderId: "49752591044", timestamp: 1789995607,
+  cover: { url: "https://cdn.example.org/cover.jpg?token=one", width: 1080, height: 1920 } };
+function document(value = snapshot): FetchedDocument {
+  return { url, requestedUrl: url, body: Buffer.from(JSON.stringify(value)), contentType: INSTAGRAM_POST_TYPE,
+    fetchedAt: "2026-10-18T00:00:00.000Z", status: 200,
+    headers: { "x-saq-capture-origin": "yt-dlp", "x-saq-status-origin": "tool-success-not-publisher-http" } };
+}
+
+test("single-post capture is readable caption, truthful tool metadata and unaccepted cover", async () => {
+  assert.equal(isInstagramPost(url), true);
+  for (const value of ["https://instagram.com/elitstroy.uka/", "https://instagram.com/reel/", "https://instagram.com.evil.org/p/abcdef/", "http://instagram.com/p/abcdef/"]) assert.equal(isInstagramPost(value), false);
+  const first = await publicWebSearchAdapter.normalize({ record, access: { status: "available", message: "tool", checkedAt: "now" }, document: document() });
+  const second = await publicWebSearchAdapter.normalize({ record, access: { status: "available", message: "tool", checkedAt: "later" },
+    document: document({ ...snapshot, cover: { ...snapshot.cover, url: "https://cdn.example.org/cover.jpg?token=two" } }) });
+  assert.equal(first.text, caption);
+  assert.equal(first.significantHash, second.significantHash);
+  assert.equal(first.normalizedHash, second.normalizedHash);
+  assert.notEqual(first.rawHash, second.rawHash);
+  assert.notEqual(first.identity?.status, "matched");
+  assert.equal(first.metadata.rawPublicDisplay, false);
+  assert.equal(first.imageCandidates?.[0]?.placement, "unknown");
+  assert.equal(first.imageCandidates?.[0]?.provenance.sourceUrl, url);
+  const capture = await buildMaterialCapture({ document: document(), normalized: first });
+  assert.equal(capture.text, caption);
+  assert.equal(capture.images.length, 1);
+  assert.equal(capture.images[0]?.width, 1080);
+  assert.equal(capture.origin.contentType, INSTAGRAM_POST_TYPE);
+  assert.ok(capture.metadata.some(item => JSON.stringify(item).includes("not publisher HTML")));
+  for (const [key, rawValue, locator] of [
+    ["post:title", snapshot.title, "tool:yt-dlp:title"],
+    ["post:channel", snapshot.channel, "tool:yt-dlp:channel"],
+    ["post:uploader", snapshot.uploader, "tool:yt-dlp:uploader"],
+    ["post:timestamp", String(snapshot.timestamp), "tool:yt-dlp:timestamp"],
+  ]) {
+    assert.ok(capture.metadata.some(item => item.key === key && item.rawValue === rawValue && item.locator === locator));
+  }
+});
+
+test("ordinary consumers reject foreign, unmarked and source-mismatched Instagram tool snapshots", async () => {
+  const foreign = "https://publisher.example.org/post/123";
+  for (const forged of [
+    { ...document({ ...snapshot, sourceUrl: foreign }), url: foreign, requestedUrl: foreign },
+    document({ ...snapshot, sourceUrl: "https://www.instagram.com/reel/AnotherPost/" }),
+    { ...document(), headers: {} },
+  ]) {
+    await assert.rejects(publicWebSearchAdapter.normalize({ record: { ...record, url: forged.url },
+      access: { status: "available", message: "Untrusted acquired bytes", checkedAt: "now" }, document: forged }),
+    /Instagram tool snapshot provenance mismatch/u);
+    await assert.rejects(buildMaterialCapture({ document: forged }), /Instagram tool snapshot provenance mismatch/u);
+  }
+});
+
+test("common post normalization retains the known Unix publication instant with literal provenance", async () => {
+  const normalized = await normalizeFetchedDocument("public-web-search", {
+    record, document: document(), access: { status: "available", message: "Retained tool snapshot", checkedAt: "now" },
+  }, "project");
+  assert.deepEqual(normalized.dates.find(date => date.kind === "published_at"), {
+    kind: "published_at", value: new Date(snapshot.timestamp * 1_000).toISOString(), precision: "instant", timeZone: "UTC",
+    provenance: { sourceUrl: url, locator: "tool:yt-dlp:timestamp", quote: String(snapshot.timestamp) },
+  });
+  const unknownDocument = { ...document(), body: Buffer.from(JSON.stringify({ ...snapshot, timestamp: null })) };
+  const unknown = await normalizeFetchedDocument("public-web-search", {
+    record, document: unknownDocument, access: { status: "available", message: "Unknown timestamp", checkedAt: "now" },
+  }, "project");
+  assert.equal(unknown.dates.some(date => date.kind === "published_at"), false);
+});

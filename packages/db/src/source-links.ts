@@ -4,7 +4,9 @@ import type pg from 'pg';
 import { z } from 'zod';
 import type { NormalizedSourceRecord, Provenance, SourceIdentityMatch, SourceTarget } from '../../connectors/src/types.js';
 import type { CaptureEvidence, MaterialCapture, PageReviewResult } from '../../connectors/src/page-review.js';
+import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
 import { matchSourceTarget, projectSearchName } from '../../connectors/src/entity-match.js';
+import { isProjectMediaOnly, matchProjectLocation, type ProjectLocationWitness } from '../../connectors/src/project-location.js';
 import { legalNameKey } from '../../connectors/src/legal-identity.js';
 import type { Company, Material, Project, Subject } from '../../domain/src/index.js';
 import { getPool } from './client.js';
@@ -166,8 +168,11 @@ export async function loadMaterialIdentityCandidates(capture: MaterialCapture, r
 export function resolveMaterialIdentities(input: {
   capture: MaterialCapture; review: PageReviewResult; normalized: NormalizedSourceRecord; target?: SourceTarget;
   projects: Project[]; companies: Company[];
+  projectLocationWitnesses?: ProjectLocationWitness[];
 }): { identity: SourceIdentityMatch; checks: Record<string, SourceIdentityMatch> } {
   const { capture, review, normalized, target } = input;
+  normalized.metadata.projectLocationScope = undefined;
+  normalized.metadata.projectLocationWitnesses = undefined;
   const checks: Record<string, SourceIdentityMatch> = {};
   const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
   const excluded = new Set(review.contentGroups.filter(group => excludedRole.test(group.role)).flatMap(group => group.blockIndices));
@@ -213,15 +218,31 @@ export function resolveMaterialIdentities(input: {
       [project.name, ...project.formerNames].some(name => identityName(name) === identityName(entity.name)))) {
       const localTarget: SourceTarget = { projectId: project.id, projectName: project.name,
         projectAliases: project.formerNames.filter(name => name.trim()),
-        ...(project.city.trim() ? { city: project.city } : {}), ...(project.address.trim() ? { address: project.address } : {}) };
+        ...(project.city.trim() ? { city: project.city } : {}), ...(project.address.trim() ? { address: project.address } : {}),
+        ...(target?.projectId === project.id ? { developerNames: target.developerNames, bins: target.bins } : {}) };
       // Only explicit entity evidence can join adjacent source blocks. Navigation from another city is never included.
       const scopes = [literal, ...blocks.map(index => { const block = capture.blocks.find(block => block.index === index)!; return capture.text.slice(block.start, block.end); })];
-      if (scopes.some(text => {
-        const scoped = { text, title: '', url: capture.origin.sourceUrl, identity: matchSourceTarget(text, localTarget, capture.origin.sourceUrl, 'publication') };
-        guardResearchPhase(scoped, localTarget);
-        return scoped.identity.status === 'matched';
-      }))
-        add({ type: 'project', id: project.id }, evidence, 'Название/алиас и местоположение подтверждены собственным локальным упоминанием ЖК; прочие проекты проверены отдельно.');
+      // Validated news can identify its own named subject without claiming any street/house.
+      // Only project cards, entity-scoped galleries or a literal own location need the location bridge.
+      const locationContext = ['project', 'advertisement'].includes(reviewedMaterialKind(review, normalized.kind))
+        || review.images.some(image => image.entityIndices.includes(entity.index) && /gallery/iu.test(image.role))
+        || Boolean(entity.address && evidence.some(proof => proof.quote.includes(entity.address!)));
+      for (const text of scopes) {
+        const scoped = { text, title: '', url: capture.origin.sourceUrl,
+          identity: locationContext && ['public-web-search', 'project-documents'].includes(normalized.sourceId)
+            ? matchProjectLocation(text, localTarget, capture.origin.sourceUrl, input.projectLocationWitnesses)
+            : matchSourceTarget(text, localTarget, capture.origin.sourceUrl, 'publication') };
+        if (!isProjectMediaOnly(scoped.identity)) guardResearchPhase(scoped, localTarget);
+        if (scoped.identity.status !== 'matched') continue;
+        add({ type: 'project', id: project.id }, evidence, scoped.identity.reasons.join('; '));
+        const checked = checks[`project:${project.id}`];
+        if (checked && isProjectMediaOnly(scoped.identity)) {
+          checked.evidence.push(...scoped.identity.evidence.filter(proof => proof.sourceUrl !== capture.origin.sourceUrl));
+          normalized.metadata.projectLocationScope = 'project_media_only';
+          normalized.metadata.projectLocationWitnesses = input.projectLocationWitnesses?.filter(witness => witness.projectId === project.id) ?? [];
+        }
+        break;
+      }
     }
   }
   const nativeCard = ['krisha-projects', 'homeportal-search', 'homeportal-detail'].includes(normalized.sourceId);
@@ -240,11 +261,22 @@ export function resolveMaterialIdentities(input: {
       checks[`${normalized.identity.subject.type}:${normalized.identity.subject.id}`] = { ...normalized.identity, evidence: proof };
   }
   const key = target?.projectId ? `project:${target.projectId}` : target?.companyId ? `company:${target.companyId}` : undefined;
-  const unresolvedMention = target?.projectId && input.projects.some(project => project.id === target.projectId &&
-    review.entities.some(entity => ['project', 'project_part'].includes(entity.kind) &&
-      [project.name, ...project.formerNames].some(name => identityName(name) === identityName(entity.name))));
-  const fallback: SourceIdentityMatch = { status: review.status === 'reviewed' && !unresolvedMention && !nativeCard ? 'unrelated' : 'ambiguous', subject: null, method: 'programmatic', evidence: [],
-    reasons: [review.status === 'reviewed' ? unresolvedMention ? 'Название упомянуто, но собственное местоположение/конкретный объект не подтверждены источником.' : 'Полный разбор не установил отдельного источникового доказательства для предмета запроса.' : 'Неполный/недоступный семантический разбор сохранён; принадлежность не установлена.'] };
+  const targetProject = target?.projectId ? input.projects.find(project => project.id === target.projectId) : undefined;
+  const unresolvedEntities = targetProject ? review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind)
+    && [targetProject.name, ...targetProject.formerNames].some(name => identityName(name) === identityName(entity.name))) : [];
+  const unresolvedMention = unresolvedEntities.length > 0;
+  const unresolvedEvidence = (review.status !== 'unavailable' && capture.origin.textOrigin !== 'index_only' ? unresolvedEntities : []).flatMap(entity => [
+    ...entity.evidence, ...review.mentions.filter(mention => mention.entityIndex === entity.index).flatMap(mention => mention.evidence),
+  ]).filter(evidenceAllowed).flatMap(proof => {
+    const checked = materialEvidence(capture, proof);
+    return checked ? [checked] : [];
+  });
+  const fallback: SourceIdentityMatch = { status: review.status === 'reviewed' && !unresolvedMention && !nativeCard ? 'unrelated' : 'ambiguous', subject: null, method: 'programmatic',
+    evidence: [...new Map(unresolvedEvidence.map(proof => [`${proof.locator}:${proof.quote}`, proof])).values()],
+    // An already processed namesake is a source-identity uncertainty, not a failed reading of unrelated page inventory.
+    reasons: [unresolvedEvidence.length
+      ? 'Название упомянуто в разобранном тексте, но собственный город/адрес или конкретный объект не подтверждены источником; совпадение названия не устанавливает связь с ЖК.'
+      : review.status === 'reviewed' ? unresolvedMention ? 'Название упомянуто, но собственное местоположение/конкретный объект не подтверждены источником.' : 'Полный разбор не установил отдельного источникового доказательства для предмета запроса.' : 'Неполный/недоступный семантический разбор сохранён; принадлежность не установлена.'] };
   if (key && !checks[key]) checks[key] = fallback;
   const identity = key ? checks[key]! : Object.values(checks).length === 1 ? Object.values(checks)[0]! : { ...fallback, status: 'ambiguous' as const };
   return { identity, checks };
@@ -252,6 +284,7 @@ export function resolveMaterialIdentities(input: {
 
 export interface MaterialIdentityInput {
   capture: MaterialCapture; review: PageReviewResult; normalized: NormalizedSourceRecord; target?: SourceTarget;
+  projectLocationWitnesses?: ProjectLocationWitness[];
 }
 
 /** Recheck current bindings as candidates, never retain their old verdicts without source evidence. */

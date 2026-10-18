@@ -14,6 +14,8 @@ import { contentHashes } from '../../../packages/connectors/src/hash.js';
 import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord } from '../../../packages/connectors/src/types.js';
 import type { PageReviewInput, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
 import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../analysis/src/page-review-contracts.js';
+import { INSTAGRAM_POST_TYPE } from '../../../packages/analysis-contracts/src/structured-facts.js';
+import { publicWebSearchAdapter } from '../../../packages/connectors/src/adapters/public-web.js';
 
 const execute = promisify(execFile);
 
@@ -112,6 +114,83 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const archived = await readArchivedMaterialReview(previousVersion.metadata!.pageReview);
     assert.equal(archived.capture.captureHash, first.capture.captureHash);
     assert.deepEqual(await storage.get(previousVersion.storageKey!), original.body);
+
+    // Tool JSON is acquired post content, not a native registry response to skip.
+    const postUrl = 'https://www.instagram.com/reel/DdjN9IPtfyW/';
+    const postCaption = 'Концепт наших проектов. Несколько объектов без установленной принадлежности.';
+    const postDocument: FetchedDocument = { ...document(JSON.stringify({
+      schema: 'instagram-post-1', tool: 'yt-dlp', toolVersion: '2026.8.19', sourceUrl: postUrl,
+      id: 'DdjN9IPtfyW', title: 'Video by publisher', caption: postCaption,
+      channel: 'publisher', uploader: 'Publisher', uploaderId: '123456', timestamp: 1789995607,
+      cover: { url: 'https://cdn.example.org/cover.jpg?signature=retained', width: 1080, height: 1920 },
+    }), 'instagram', INSTAGRAM_POST_TYPE), url: postUrl, requestedUrl: postUrl,
+      headers: { 'x-saq-capture-origin': 'yt-dlp', 'x-saq-status-origin': 'tool-success-not-publisher-http' } };
+    const postRecord = { externalId: 'DdjN9IPtfyW', url: postUrl };
+    const savePost = async () => {
+      const postNormalized = await publicWebSearchAdapter.normalize({ record: postRecord, document: postDocument,
+        access: { status: 'available', message: 'Retained tool snapshot fixture', checkedAt: postDocument.fetchedAt } },
+        { permissions: { aiUse: true } });
+      return processCollectedMaterial({ source, context, normalized: postNormalized,
+        document: postDocument, persist: value => ingestSourceRecord({ normalized: value, document: postDocument }) });
+    };
+    const postSaved = await savePost();
+    assert.equal(postSaved.capture?.text, postCaption);
+    assert.equal(postSaved.capture?.images.length, 1);
+    assert.equal(postSaved.review?.status, 'partial', 'A caption/cover capture cannot claim complete video or gallery content');
+    assert.match(postSaved.review?.reason ?? '', /Only this post caption and cover were obtained/u);
+    const savedPostState = await readState({ materialIds: [postSaved.saved.materialId] });
+    const savedPost = savedPostState.materials.find(item => item.id === postSaved.saved.materialId)!;
+    const savedPostVersion = savedPost.versions.find(item => item.id === savedPost.currentVersionId)!;
+    assert.equal(savedPostVersion.metadata?.materialReadingApplicable, true);
+    assert.ok(savedPostVersion.metadata?.materialInputStorageKey);
+    assert.deepEqual(savedPost.links, []);
+    const postArchive = await readArchivedMaterialReview(savedPostVersion.metadata!.pageReview);
+    assert.equal(postArchive.capture.text, postCaption);
+    assert.equal(postArchive.capture.origin.contentType, INSTAGRAM_POST_TYPE);
+    const postRepeated = await savePost();
+    assert.equal(postRepeated.saved.materialId, postSaved.saved.materialId);
+    const repeatedPostState = await readState({ materialIds: [postRepeated.saved.materialId] });
+    const repeatedPost = repeatedPostState.materials.find(item => item.id === postRepeated.saved.materialId)!;
+    assert.equal(repeatedPost.currentVersionId, savedPost.currentVersionId);
+    assert.equal(repeatedPost.versions.length, savedPost.versions.length);
+
+    await t.test('retained Instagram worker extraction restores verified tool headers from the immutable capture', async () => {
+      const retainedUrl = 'https://www.instagram.com/reel/RetainedWorker/';
+      const retainedBody = { ...JSON.parse(Buffer.from(postDocument.body).toString('utf8')), sourceUrl: retainedUrl, id: 'RetainedWorker' };
+      const retainedDocument = { ...postDocument, url: retainedUrl, requestedUrl: retainedUrl, body: Buffer.from(JSON.stringify(retainedBody)) };
+      const retainedNormalized = await publicWebSearchAdapter.normalize({
+        record: { externalId: 'RetainedWorker', url: retainedUrl }, document: retainedDocument,
+        access: { status: 'available', message: 'Retained post worker fixture', checkedAt: retainedDocument.fetchedAt },
+      }, { permissions: { aiUse: true } });
+      const deferred = await processCollectedMaterial({ source, context, normalized: retainedNormalized,
+        document: retainedDocument, deferSemantics: true,
+        persist: value => ingestSourceRecord({ normalized: value, document: retainedDocument }) });
+      const beforeRetry = await readState({ materialIds: [deferred.saved.materialId] });
+      const continuation = beforeRetry.jobs.find(job => job.kind === 'extract' && job.payload.purpose === 'material_semantics'
+        && job.payload.materialId === deferred.saved.materialId)!;
+      assert.ok(continuation, 'Deferred post uses the existing retained-material extract job');
+      await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = false; }, { scope: { sourceIds: [source.id] } });
+      try {
+        // Ordinary worker reloads original bytes, capture headers and normalized input.
+        // AI is explicitly unavailable; this exercises reconstruction without a network/model substitute.
+        await runCollectionJob(continuation.id);
+        const afterRetry = await readState({ materialIds: [deferred.saved.materialId], jobIds: [continuation.id] });
+        const workerJob = afterRetry.jobs.find(job => job.id === continuation.id)!;
+        assert.equal(workerJob.stage, 'material_semantics_pending');
+        assert.equal(workerJob.status, 'queued');
+        const retainedMaterial = afterRetry.materials.find(item => item.id === deferred.saved.materialId)!;
+        const retainedVersion = retainedMaterial.versions.find(item => item.id === retainedMaterial.currentVersionId)!;
+        const retainedArchive = await readArchivedMaterialReview(retainedVersion.metadata!.pageReview);
+        assert.equal(retainedArchive.capture.text, postCaption);
+        assert.equal(retainedArchive.capture.origin.rawHash, retainedNormalized.rawHash);
+        for (const header of ['x-saq-capture-origin', 'x-saq-status-origin']) {
+          const marker = retainedArchive.capture.metadata.find(item => item.locator === `http:header:${header}`);
+          assert.equal(marker?.rawValue, retainedDocument.headers[header]);
+        }
+      } finally {
+        await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = true; }, { scope: { sourceIds: [source.id] } });
+      }
+    });
 
     const unlinkedDocument = document('<main><p>Независимый материал без установленного субъекта.</p></main>', 'unlinked');
     const unlinked = normalize(unlinkedDocument, 'Независимый материал без установленного субъекта.');

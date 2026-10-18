@@ -10,7 +10,7 @@ import { deriveSelectedOfferFactors, recordOfferFactsInState } from './offer-fac
 import type { SelectedOfferSource } from './offer-facts.js';
 import { demoState } from './state.js';
 import type { StoreState } from './state.js';
-import { contextFromState } from './analysis-repository.js';
+import { contextFromState, mayAnalyzeMaterialVersion } from './analysis-repository.js';
 
 type AdvertisementFixture = { state: StoreState; project: Project; material: Material; link: MaterialLink };
 
@@ -318,4 +318,26 @@ test('a verified manual advertisement without an original URL can prove payment,
       assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
     }
   }
+});
+
+test('project-media-only binding cannot produce cached or aggregate risk facts but remains readable as a material', async () => {
+  const { state, project, material } = advertisementFixture();
+  const version = material.versions.find(value => value.id === material.currentVersionId)!;
+  version.text = JSON.stringify({ sourceUrl: 'https://example.test/projects/arly', name: project.name, stateText: 'Строящийся' });
+  version.fragments[0]!.text = version.text;
+  recordOfferFactsInState(state, material);
+  assert.equal(state.riskFacts.length, 1);
+  material.metadata.projectLocationScope = 'project_media_only';
+  version.metadata = { ...version.metadata, projectLocationScope: 'project_media_only' };
+  recordOfferFactsInState(state, material);
+  assert.deepEqual(state.riskFacts, []);
+  assert.equal(mayAnalyzeMaterialVersion(state, material, version), false);
+  state.materials = [material]; state.projects = [project];
+  const aggregate = await contextFromState(state, { type: 'project', id: project.id });
+  assert.deepEqual(aggregate.materials, []);
+  assert.deepEqual(aggregate.sourceFacts, []);
+  const leaf = await contextFromState(state, { type: 'material', id: material.id });
+  assert.equal(leaf.materials.length, 1);
+  assert.equal(leaf.sourceVersions[0]!.scope.projectId, null);
+  assert.deepEqual(leaf.riskFacts, []);
 });

@@ -21,7 +21,7 @@ import { openedVersionToken } from "../../../lib/view-receipts";
 function materialReadingMetadata(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const reading = value as Record<string, unknown>;
-  if (!["pending", "reviewed", "partial", "unavailable"].includes(String(reading.status))) return null;
+  if (!["pending", "reviewed", "partial", "unavailable", "fetch_failed"].includes(String(reading.status))) return null;
   const groups = Array.isArray(reading.groups) ? reading.groups.filter((group): group is { label: string; text: string } =>
     !!group && typeof group === "object" && typeof group.label === "string" && typeof group.text === "string" && !!group.text.trim()) : [];
   const statements = Array.isArray(reading.statements) ? reading.statements.filter((text): text is string => typeof text === "string" && !!text.trim()) : [];
@@ -156,6 +156,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const author = authors.length ? authors.join(", ") : fallbackAuthor && redactSensitiveText(fallbackAuthor, []) === fallbackAuthor && !/https?:\/\/|[<>█]/iu.test(fallbackAuthor) ? fallbackAuthor : null;
   const metadata = [
     ...(saleListing?.price ? [{ label: lang === "kz" ? "Бағасы" : "Цена", value: `${new Intl.NumberFormat(lang === "kz" ? "kk-KZ" : "ru-KZ").format(saleListing.price.amount)} ${saleListing.price.currency}` }] : []),
+    ...(isDocument && typeof version?.metadata?.filename === "string" && version.metadata.filename.trim() ? [{ label: lang === "kz" ? "Түпнұсқа файл атауы" : "Исходное имя файла", value: version.metadata.filename }] : []),
     ...(author ? [{ label: t.actor, value: author }] : []),
     ...(version && (version.publishedAt.value || isPublication) ? [{ label: t.publicationDate, value: sourcedDate(version.publishedAt, lang) }] : []),
     ...(version?.sourceCreatedAt.value ? [{ label: t.issuedDate, value: sourcedDate(version.sourceCreatedAt, lang) }] : []),
@@ -181,7 +182,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
       <p>{lang === "kz" ? "Бұл есепте дереккөздің басқа нұсқасы пайдаланылған. Оның жарияланған негіздерін дәл сол нұсқадан ашыңыз." : "В этом отчёте использована другая версия источника. Опубликованные основания отчёта доступны в той версии."}</p>
       {citedVersions.map(item => <p key={item.version.id}><Link href={`${href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: item.version.id, report: contextReport.id, ...(from ? { from } : {}) })}#fragment-${encodeURIComponent(item.fragmentId)}`}>{t.version} {item.version.version} — {lang === "kz" ? "есепте пайдаланылған фрагмент" : "фрагмент, использованный в отчёте"} →</Link></p>)}
     </aside>}
-    {documentPreview && version && <DocumentPreview key={version.id} preview={documentPreview} title={version.title || material.title} lang={lang} />}
+    {documentPreview && version && <DocumentPreview key={version.id} preview={documentPreview} title={reading?.title ?? version.title ?? material.title} lang={lang} />}
     {demoBanner && <section aria-label={lang === "kz" ? "Оқу жарнамасының макеті" : "Макет учебной рекламы"}>
       <h2>{lang === "kz" ? "Оқу жарнамасының макеті" : "Макет учебной рекламы"}</h2>
       <figure><img src={`/demo-assets/${demoBanner.file}`} alt={demoBanner.text.replaceAll("\n", " ")} width={demoBanner.width} height={demoBanner.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} />
@@ -194,7 +195,8 @@ export default async function MaterialPage({ params, searchParams }: { params: P
       {reading.summary && <p style={{ whiteSpace: "pre-wrap" }}>{reading.summary}</p>}
       {!!reading.visualPages.length && <p className="muted">{lang === "kz" ? `Көрнекі сипаттама ${reading.visualPageCount ?? "?"} беттің ${reading.visualPages.join(", ")} беттеріне негізделген. Бұл мәтіннің дәйексөзі емес.` : `Визуальное описание основано на страницах ${reading.visualPages.join(", ")} из ${reading.visualPageCount ?? "?"}. Это не дословная цитата текста.`}</p>}
       {reading.status === "pending" ? <p className="muted" role="status">{lang === "kz" ? "Материал алынды. Қысқаша сипаттама дайындалуда; бет автоматты түрде жаңартылады." : "Материал получен. Готовим краткое описание; страница обновится автоматически."}</p>
-        : reading.status === "unavailable" ? <p className="muted" role="status">{lang === "kz" ? "Сақталған материалдың мазмұндық сипаттамасы қолжетімсіз." : "Содержательное описание сохранённого материала недоступно."}</p>
+        : reading.status === "fetch_failed" ? <p className="muted" role="status">{lang === "kz" ? "Түпнұсқа алынбады; материал оқылмады. Сақталған іздеу үзіндісі толық мәтін емес." : "Оригинал не получен; материал не прочитан. Сохранённый поисковый фрагмент не является полным текстом."}</p>
+        : reading.status === "unavailable" ? <p className="muted" role="status">{lang === "kz" ? "Материалдың мазмұндық оқылуы аяқталмады; оны оқылған деп санауға болмайды." : "Содержательное чтение материала не завершено; считать его прочитанным нельзя."}</p>
         : reading.textOrigin === "index_only" ? <p className="muted" role="status">{lang === "kz" ? "Тек іздеу үзіндісі оқылды; жарияланымның толық мәтіні алынбаған." : "Прочитан только поисковый фрагмент; полный текст публикации не получен."}</p>
           : reading.status === "partial" && <p className="muted" role="status">{lang === "kz" ? "Материал ішінара оқылды; сипаттама тек алынған мазмұнға негізделген." : "Материал прочитан частично; описание относится только к полученному содержимому."}</p>}
       {original && <p><a href={original} target="_blank" rel="noreferrer">{material.sourceName} ↗</a></p>}

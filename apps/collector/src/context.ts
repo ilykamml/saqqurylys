@@ -15,8 +15,11 @@ import type { Source } from '../../../packages/domain/src/index.js';
 import { sourceCredentials } from './targets.js';
 import { searchNativeWebUrls } from './native-web-search.js';
 import { loadTargetWebPresence } from '../../../packages/db/src/web-presence.js';
+import { loadProjectLocationWitnesses } from '../../../packages/db/src/project-location-witness.js';
 import { runEvePageReview } from '../../analysis/src/page-review-eve.js';
 import { hasPdfSignature } from '../../../packages/connectors/src/documents.js';
+import { INSTAGRAM_POST_TYPE } from '../../../packages/analysis-contracts/src/structured-facts.js';
+import { redactSensitiveText } from '../../../packages/analysis-contracts/src/validation.js';
 
 const httpClient = new SafeHttpClient();
 
@@ -86,7 +89,7 @@ export async function withTargetWebPresence(context: ConnectorContext, source: S
   return { ...context, confirmedDomains: [...new Set([...(context.confirmedDomains ?? []), ...presence.domains])],
     ...(refreshBrowser ? { browser: targetBrowser } : {}),
     settings: { ...context.settings, targetDomains: presence.domains, targetWebsiteUrls: presence.websiteUrls, targetWebsiteCandidates: presence.websiteCandidates ?? [],
-      targetDocumentIdentifiers: presence.documentIdentifiers, linkedSocialProfiles: presence.socialProfiles } };
+      targetDocumentIdentifiers: presence.documentIdentifiers, targetProjectLocationWitnesses: presence.projectLocationWitnesses ?? [], linkedSocialProfiles: presence.socialProfiles } };
 }
 
 /** Capture and persist a baseline first; durable extract jobs perform deferred semantics against the same acquired bytes. */
@@ -97,7 +100,7 @@ export async function processCollectedMaterial<T>(input: {
   const { source, context, normalized, document, target } = input;
   normalized.metadata.materialReadingPending = false;
   const mediaType = document?.contentType.split(';', 1)[0]?.trim().toLowerCase();
-  if (mediaType === 'application/json' || mediaType === 'text/json' || mediaType?.endsWith('+json')) {
+  if (mediaType !== INSTAGRAM_POST_TYPE && (mediaType === 'application/json' || mediaType === 'text/json' || mediaType?.endsWith('+json'))) {
     normalized.metadata.originContentType = document!.contentType;
     normalized.metadata.materialReadingApplicable = false;
     normalized.metadata.pageReview = null;
@@ -156,10 +159,15 @@ export async function processCollectedMaterial<T>(input: {
   }
   context.signal?.throwIfAborted();
   const candidates = await loadMaterialIdentityCandidates(capture, review, normalized, target);
-  const resolved = resolveMaterialIdentities({ capture, review, normalized, target, ...candidates });
+  const projectLocationWitnesses = await loadProjectLocationWitnesses(target);
+  const resolved = resolveMaterialIdentities({ capture, review, normalized, target, projectLocationWitnesses, ...candidates });
   normalized.identity = resolved.identity;
   normalized.identityChecks = resolved.checks;
   normalized.kind = reviewedMaterialKind(review, normalized.kind);
+  // Reuse the mandatory reading's title; the source filename and original bytes stay unchanged.
+  if (visualDocument && review.status !== 'unavailable' && review.material.title?.trim()) {
+    normalized.title = redactSensitiveText(review.material.title.trim(), []);
+  }
   projectMaterialDates(normalized, capture, review);
   projectMaterialImages(normalized, capture, review, target);
   normalized.metadata.pageReview = await archiveMaterialReview(capture, review);
@@ -174,7 +182,8 @@ export async function processCollectedMaterial<T>(input: {
 
 /** The model selects observed resources; existing image jobs still download and visually verify them. */
 function projectMaterialImages(normalized: NormalizedSourceRecord, capture: MaterialCapture, review: PageReviewResult, target?: SourceTarget): void {
-  if (!target?.projectName || review.status === 'unavailable' || !capture.origin.contentType.includes('html')) return;
+  if (!target?.projectName || review.status === 'unavailable' ||
+    !capture.origin.contentType.includes('html') && capture.origin.contentType !== INSTAGRAM_POST_TYPE) return;
   const nameKey = (name: string) => projectSearchName(name).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
   const names = new Set([target.projectName, ...(target.projectAliases ?? [])].map(nameKey));
   const entities = new Set(review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind) && names.has(nameKey(entity.name))).map(entity => entity.index));

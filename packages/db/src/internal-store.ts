@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getInternalDbPath } from '../../config/src/index.js';
 
 export type AccessRole = 'admin' | 'analyst';
-export type InvitationPurpose = 'bootstrap' | 'signup' | 're-enrolment';
+export type InvitationPurpose = 'bootstrap' | 'signup' | 're-enrolment' | 'additional-key';
 export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const INVITATION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -26,7 +26,7 @@ export interface AccessCredential {
 }
 export interface AccessInvitation {
   id: string; tokenHash: string; userId: string; email: string; name: string; role: AccessRole;
-  userHandle: string; purpose: InvitationPurpose; issuedBy: string | null;
+  userHandle: string; purpose: InvitationPurpose; issuedBy: string | null; enrollmentOrigin: string | null;
   createdAt: number; expiresAt: number; consumedAt: number | null; revokedAt: number | null;
 }
 export interface AccessChallenge {
@@ -68,8 +68,19 @@ function canonicalAccessOrigin(value: string): URL {
   return origin;
 }
 
+/** Existing and explicitly approved extra admin RPs; never infer authority from a request. */
+function adminAccessOrigins(): URL[] {
+  const primary = canonicalAccessOrigin(new URL(process.env.ADMIN_ORIGIN ?? '').origin);
+  const additional = (process.env.ADMIN_ADDITIONAL_ORIGINS?.trim() ? process.env.ADMIN_ADDITIONAL_ORIGINS.split(',') : []).map(value => {
+    const origin = new URL(value.trim());
+    if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash || origin.hostname.includes('*')) throw new AccessError('Дополнительный адрес администратора требует точный HTTPS origin');
+    return origin;
+  });
+  return [primary, ...additional];
+}
+
 const userColumns = `id, email, name, role, user_handle AS userHandle, disabled_at AS disabledAt, created_at AS createdAt, updated_at AS updatedAt`;
-const invitationColumns = `id, token_hash AS tokenHash, user_id AS userId, email, name, role, user_handle AS userHandle, purpose, issued_by AS issuedBy, created_at AS createdAt, expires_at AS expiresAt, consumed_at AS consumedAt, revoked_at AS revokedAt`;
+const invitationColumns = `id, token_hash AS tokenHash, user_id AS userId, email, name, role, user_handle AS userHandle, purpose, issued_by AS issuedBy, enrollment_origin AS enrollmentOrigin, created_at AS createdAt, expires_at AS expiresAt, consumed_at AS consumedAt, revoked_at AS revokedAt`;
 const challengeColumns = `id, purpose, challenge, browser_hash AS browserHash, user_id AS userId, invitation_id AS invitationId, session_hash AS sessionHash, created_at AS createdAt, expires_at AS expiresAt, consumed_at AS consumedAt`;
 const credentialColumns = `id, user_id AS userId, rp_id AS rpId, public_key AS publicKey, counter, transports, device_type AS deviceType, backed_up AS backedUp, label, created_at AS createdAt, last_used_at AS lastUsedAt, revoked_at AS revokedAt`;
 
@@ -90,8 +101,8 @@ CREATE INDEX credentials_user ON credentials(user_id);
 CREATE TABLE invitations (
   id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL,
   email TEXT NOT NULL COLLATE NOCASE, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','analyst')),
-  user_handle TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('bootstrap','signup','re-enrolment')),
-  issued_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  user_handle TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('bootstrap','signup','re-enrolment','additional-key')),
+  enrollment_origin TEXT, issued_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
   consumed_at INTEGER, revoked_at INTEGER
 ) STRICT;
 CREATE INDEX invitations_user ON invitations(user_id);
@@ -113,7 +124,7 @@ CREATE INDEX challenges_expiry ON challenges(expires_at);
 CREATE TABLE access_audit (
   id INTEGER PRIMARY KEY, actor_id TEXT, action TEXT NOT NULL, target_id TEXT NOT NULL, at INTEGER NOT NULL
 ) STRICT;
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 `;
 
 /** Explicit operator action only. Runtime constructors never create or migrate a store. */
@@ -127,7 +138,8 @@ export function initializeInternalStore(path = getInternalDbPath(), options: { l
   chmodSync(path, 0o600);
   const db = new DatabaseSync(path, { timeout: 3000, enableForeignKeyConstraints: true });
   try {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+    // Rebuilding invitations changes its CHECK constraint; dependent challenge references stay intact.
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = OFF;');
     db.exec('BEGIN IMMEDIATE');
     try {
       const version = db.prepare('PRAGMA user_version').get()?.user_version;
@@ -149,7 +161,22 @@ export function initializeInternalStore(path = getInternalDbPath(), options: { l
         db.prepare('UPDATE credentials SET rp_id=?').run(legacyOrigin.hostname);
         db.prepare('UPDATE sessions SET origin=?').run(legacyOrigin.origin);
         db.exec('PRAGMA user_version = 3;');
-      } else if (version !== 3) throw new InternalStoreUnavailable();
+      } else if (version !== 3 && version !== 4) throw new InternalStoreUnavailable();
+      if (version === 1 || version === 2 || version === 3) {
+        db.exec(`CREATE TABLE invitations_next (
+          id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL,
+          email TEXT NOT NULL COLLATE NOCASE, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','analyst')),
+          user_handle TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('bootstrap','signup','re-enrolment','additional-key')),
+          enrollment_origin TEXT, issued_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+          consumed_at INTEGER, revoked_at INTEGER
+        ) STRICT;
+        INSERT INTO invitations_next SELECT id,token_hash,user_id,email,name,role,user_handle,purpose,NULL,issued_by,created_at,expires_at,consumed_at,revoked_at FROM invitations;
+        DROP TABLE invitations;
+        ALTER TABLE invitations_next RENAME TO invitations;
+        CREATE INDEX invitations_user ON invitations(user_id);
+        PRAGMA user_version = 4;`);
+      }
+      if (db.prepare('PRAGMA foreign_key_check').get()) throw new InternalStoreUnavailable();
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   } finally { db.close(); }
@@ -164,7 +191,7 @@ export class InternalAccessStore {
       if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) throw new InternalStoreUnavailable();
       db = new DatabaseSync(path, { timeout: 3000, enableForeignKeyConstraints: true });
       db.exec('PRAGMA synchronous = FULL;');
-      if (db.prepare('PRAGMA user_version').get()?.user_version !== 3 || db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') throw new InternalStoreUnavailable();
+      if (db.prepare('PRAGMA user_version').get()?.user_version !== 4 || db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') throw new InternalStoreUnavailable();
       // Validate the complete auth schema without scanning data or running domain migrations.
       db.prepare(`SELECT ${userColumns} FROM users LIMIT 0`);
       db.prepare(`SELECT ${credentialColumns} FROM credentials LIMIT 0`);
@@ -223,6 +250,10 @@ export class InternalAccessStore {
   private activeInvitation(id: string, now: number): AccessInvitation {
     const invitation = this.db.prepare(`SELECT ${invitationColumns} FROM invitations WHERE id=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>?`).get(id, now) as unknown as AccessInvitation | undefined;
     if (!invitation) throw new AccessError('Приглашение недействительно или истекло');
+    if (invitation.purpose === 'additional-key') {
+      const user = this.getUser(invitation.userId);
+      if (!user || user.disabledAt !== null || user.role !== 'admin' || user.userHandle !== invitation.userHandle) throw new AccessError('Администратор недоступен', 403);
+    }
     return invitation;
   }
 
@@ -274,10 +305,15 @@ export class InternalAccessStore {
       if (input.credential.rpId !== origin.hostname) throw new AccessError('RP ключа не соответствует origin');
       const challenge = this.getChallenge(input.challengeId, input.browserHash, 'registration', now);
       let user: AccessUser;
+      let preserveSessions = false;
       if (challenge.invitationId) {
         const invitation = this.activeInvitation(challenge.invitationId, now);
         if (invitation.userId !== challenge.userId) throw new AccessError('Приглашение недействительно');
-        if (invitation.purpose === 're-enrolment') {
+        if (invitation.purpose === 'additional-key') {
+          if (invitation.enrollmentOrigin !== origin.origin || !adminAccessOrigins().some(approved => approved.origin === origin.origin)) throw new AccessError('Приглашение выдано для другого адреса', 403);
+          user = this.getUser(invitation.userId)!;
+          preserveSessions = true;
+        } else if (invitation.purpose === 're-enrolment') {
           const existing = this.getUser(invitation.userId);
           if (!existing || existing.userHandle !== invitation.userHandle) throw new AccessError('Пользователь недоступен', 409);
           this.db.prepare('UPDATE users SET disabled_at=NULL,updated_at=? WHERE id=?').run(now, existing.id);
@@ -301,7 +337,7 @@ export class InternalAccessStore {
       this.db.prepare('INSERT INTO credentials(id,user_id,rp_id,public_key,counter,transports,device_type,backed_up,label,created_at,last_used_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
         .run(credential.id, user.id, credential.rpId, credential.publicKey, credential.counter, JSON.stringify(credential.transports), credential.deviceType, Number(credential.backedUp), credential.label, now, now);
       this.consumeChallenge(challenge, now);
-      const issued = this.issueSession(user, credential.id, origin.origin, now, input.sessionHash);
+      const issued = this.issueSession(user, credential.id, origin.origin, now, preserveSessions ? null : input.sessionHash);
       this.audit(user.id, challenge.invitationId ? 'invitation.accepted' : 'passkey.added', credential.id, now);
       return issued;
     });
@@ -332,19 +368,26 @@ export class InternalAccessStore {
     });
   }
 
-  private createInvitation(profile: AccessProfile, purpose: InvitationPurpose, actorId: string | null, now: number, userHandle = randomBytes(32).toString('base64url')): { token: string; invitation: AccessInvitation } {
-    if (purpose !== 're-enrolment' && this.db.prepare('SELECT id FROM users WHERE id=? OR email=?').get(profile.id, profile.email)) throw new AccessError('Пользователь уже существует', 409);
+  private createInvitation(profile: AccessProfile, purpose: InvitationPurpose, actorId: string | null, now: number, userHandle = randomBytes(32).toString('base64url'), enrollmentOrigin: string | null = null): { token: string; invitation: AccessInvitation } {
+    if (purpose !== 're-enrolment' && purpose !== 'additional-key' && this.db.prepare('SELECT id FROM users WHERE id=? OR email=?').get(profile.id, profile.email)) throw new AccessError('Пользователь уже существует', 409);
     if (this.db.prepare('SELECT id FROM invitations WHERE (user_id=? OR email=?) AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>?').get(profile.id, profile.email, now)) throw new AccessError('Действующее приглашение уже существует', 409);
     const token = randomBytes(32).toString('base64url');
-    const invitation: AccessInvitation = { ...profile, id: randomUUID(), tokenHash: hashAccessToken(token), userId: profile.id, userHandle, purpose, issuedBy: actorId, createdAt: now, expiresAt: now + INVITATION_TTL_MS, consumedAt: null, revokedAt: null };
-    this.db.prepare('INSERT INTO invitations(id,token_hash,user_id,email,name,role,user_handle,purpose,issued_by,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
-      .run(invitation.id, invitation.tokenHash, invitation.userId, invitation.email, invitation.name, invitation.role, userHandle, purpose, actorId, now, invitation.expiresAt);
+    const invitation: AccessInvitation = { ...profile, id: randomUUID(), tokenHash: hashAccessToken(token), userId: profile.id, userHandle, purpose, issuedBy: actorId, enrollmentOrigin, createdAt: now, expiresAt: now + INVITATION_TTL_MS, consumedAt: null, revokedAt: null };
+    this.db.prepare('INSERT INTO invitations(id,token_hash,user_id,email,name,role,user_handle,purpose,issued_by,enrollment_origin,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(invitation.id, invitation.tokenHash, invitation.userId, invitation.email, invitation.name, invitation.role, userHandle, purpose, actorId, enrollmentOrigin, now, invitation.expiresAt);
     this.audit(actorId, `invitation.${purpose}`, invitation.id, now);
     return { token, invitation };
   }
 
-  createOperatorInvitation(input: { purpose: InvitationPurpose; id: string; name?: string; email?: string; role?: AccessRole }, now = Date.now()): { token: string; invitation: AccessInvitation } {
+  createOperatorInvitation(input: { purpose: InvitationPurpose; id: string; name?: string; email?: string; role?: AccessRole; origin?: string }, now = Date.now()): { token: string; invitation: AccessInvitation } {
     return this.transaction(() => {
+      if (input.purpose === 'additional-key') {
+        const user = this.getUser(input.id);
+        if (!user || user.disabledAt !== null || user.role !== 'admin') throw new AccessError('Требуется действующий администратор', 403);
+        const origin = canonicalAccessOrigin(input.origin ?? '');
+        if (!adminAccessOrigins().some(approved => approved.origin === origin.origin)) throw new AccessError('Адрес администратора не разрешён', 403);
+        return this.createInvitation(validateAccessProfile(user), 'additional-key', null, now, user.userHandle, origin.origin);
+      }
       if (input.purpose === 're-enrolment') {
         const user = this.getUser(input.id);
         if (!user) throw new AccessError('Пользователь не найден', 404);
@@ -391,11 +434,13 @@ export class InternalAccessStore {
   private protectLastAdmin(userId: string, credential?: AccessCredential): void {
     const user = this.getUser(userId);
     if (!user || user.role !== 'admin' || user.disabledAt !== null) return;
-    const adminRpId = canonicalAccessOrigin(process.env.ADMIN_ORIGIN ?? '').hostname;
-    if (credential ? credential.rpId !== adminRpId : !this.db.prepare('SELECT id FROM credentials WHERE user_id=? AND rp_id=? AND revoked_at IS NULL LIMIT 1').get(userId, adminRpId)) return;
-    const other = this.db.prepare(`SELECT u.id FROM users u JOIN credentials c ON c.user_id=u.id
-      WHERE u.role='admin' AND u.disabled_at IS NULL AND c.rp_id=? AND c.revoked_at IS NULL AND (u.id<>? OR (? IS NOT NULL AND c.id<>?)) LIMIT 1`).get(adminRpId, userId, credential?.id ?? null, credential?.id ?? null);
-    if (!other) throw new AccessError('Нельзя отозвать последний действующий ключ последнего администратора', 409);
+    // Preserve the last working administrator credential separately on every approved RP.
+    for (const adminRpId of new Set(adminAccessOrigins().map(origin => origin.hostname))) {
+      if (credential ? credential.rpId !== adminRpId : !this.db.prepare('SELECT id FROM credentials WHERE user_id=? AND rp_id=? AND revoked_at IS NULL LIMIT 1').get(userId, adminRpId)) continue;
+      const other = this.db.prepare(`SELECT u.id FROM users u JOIN credentials c ON c.user_id=u.id
+        WHERE u.role='admin' AND u.disabled_at IS NULL AND c.rp_id=? AND c.revoked_at IS NULL AND (u.id<>? OR (? IS NOT NULL AND c.id<>?)) LIMIT 1`).get(adminRpId, userId, credential?.id ?? null, credential?.id ?? null);
+      if (!other) throw new AccessError('Нельзя отозвать последний действующий ключ последнего администратора', 409);
+    }
   }
 
   revokeCredential(sessionHash: string, credentialId: string, now = Date.now()): void {

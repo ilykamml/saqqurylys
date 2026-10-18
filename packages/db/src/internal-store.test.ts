@@ -22,6 +22,9 @@ function register(store: InternalAccessStore, invitation: AccessInvitation, cred
 
 function fixture(t: { after: (callback: () => void) => void }) {
   const previousOrigin = process.env.ADMIN_ORIGIN;
+  const previousAdditionalOrigins = process.env.ADMIN_ADDITIONAL_ORIGINS;
+  delete process.env.ADMIN_ADDITIONAL_ORIGINS;
+  t.after(() => { if (previousAdditionalOrigins === undefined) delete process.env.ADMIN_ADDITIONAL_ORIGINS; else process.env.ADMIN_ADDITIONAL_ORIGINS = previousAdditionalOrigins; });
   process.env.ADMIN_ORIGIN = origin;
   t.after(() => { if (previousOrigin === undefined) delete process.env.ADMIN_ORIGIN; else process.env.ADMIN_ORIGIN = previousOrigin; });
   const directory = mkdtempSync(join(tmpdir(), 'saq-access-store-'));
@@ -189,5 +192,101 @@ test('explicit legacy migration preserves keys and live sessions without revivin
     assert.equal(migrated.getCredential('owner-key')?.userId, 'owner');
     assert.equal(migrated.getCredential('owner-key')?.rpId, rpId);
     assert.equal(migrated.listUsers()[0]?.role, 'admin');
+  } finally { migrated.close(); }
+});
+
+test('one-use additional admin key grants preserve identity, old credentials and sessions on separate RPs', t => {
+  const { store, bootstrap } = fixture(t);
+  const owner = register(store, bootstrap.invitation, 'owner-key');
+  const phoneOrigin = 'https://phone.tail.example';
+  const saved = process.env.ADMIN_ADDITIONAL_ORIGINS;
+  process.env.ADMIN_ADDITIONAL_ORIGINS = phoneOrigin;
+  t.after(() => { if (saved === undefined) delete process.env.ADMIN_ADDITIONAL_ORIGINS; else process.env.ADMIN_ADDITIONAL_ORIGINS = saved; });
+  const before = store.getUser(owner.session.id);
+  const grant = store.createOperatorInvitation({ purpose: 'additional-key', id: owner.session.id, origin: phoneOrigin }, now);
+  assert.equal(store.readSession(owner.session.tokenHash)?.id, owner.session.id);
+  assert.equal(store.getCredential('owner-key')?.revokedAt, null);
+  const challenge = store.createChallenge({ purpose: 'registration', challenge: 'phone', browserHash, userId: owner.session.id, invitationId: grant.invitation.id, sessionHash: null }, now);
+  const credential = { id: 'phone-key', rpId: new URL(phoneOrigin).hostname, publicKey: new Uint8Array([4]), counter: 0, transports: [], deviceType: 'multiDevice' as const, backedUp: true, label: 'Bitwarden phone' };
+  assert.throws(() => store.completeRegistration({ challengeId: challenge.id, browserHash, origin, credential: { ...credential, rpId } }, now), AccessError);
+  assert.equal(store.invitationByToken(hashAccessToken(grant.token), now).consumedAt, null);
+  const phone = store.completeRegistration({ challengeId: challenge.id, browserHash, origin: phoneOrigin, credential, sessionHash: owner.session.tokenHash }, now);
+  assert.equal(phone.session.id, owner.session.id);
+  assert.equal(phone.session.role, 'admin');
+  assert.deepEqual(store.getUser(owner.session.id), before);
+  assert.equal(store.readSession(owner.session.tokenHash)?.id, owner.session.id);
+  assert.equal(store.getCredential('owner-key')?.revokedAt, null);
+  assert.equal(store.listCredentials(owner.session.id).length, 2);
+  assert.throws(() => store.completeRegistration({ challengeId: challenge.id, browserHash, origin: phoneOrigin, credential: { ...credential, id: 'replayed-key' } }, now), AccessError);
+  assert.throws(() => store.invitationByToken(hashAccessToken(grant.token), now), AccessError);
+  assert.throws(() => store.revokeCredential(phone.session.tokenHash, 'phone-key', now), /последн/u);
+  assert.throws(() => store.revokeCredential(phone.session.tokenHash, 'owner-key', now), /последн/u);
+});
+
+test('additional-key grants reject unapproved origins, analysts, expiration, revocation and disabled or demoted admins', t => {
+  const { store, bootstrap } = fixture(t);
+  const owner = register(store, bootstrap.invitation, 'owner-key');
+  assert.throws(() => store.createOperatorInvitation({ purpose: 'additional-key', id: owner.session.id, origin: 'https://unapproved.example' }, now), AccessError);
+  const analyst = store.createOperatorInvitation({ purpose: 'signup', id: 'analyst', name: 'Analyst', email: 'analyst@example.test' }, now);
+  register(store, analyst.invitation, 'analyst-key');
+  assert.throws(() => store.createOperatorInvitation({ purpose: 'additional-key', id: 'analyst', origin }, now), AccessError);
+  const expired = store.createOperatorInvitation({ purpose: 'additional-key', id: owner.session.id, origin }, now);
+  assert.throws(() => store.invitationByToken(hashAccessToken(expired.token), now + INVITATION_TTL_MS), AccessError);
+  store.revokeInvitation(expired.invitation.id, null, now);
+  assert.throws(() => store.invitationByToken(hashAccessToken(expired.token), now), AccessError);
+  const second = store.createAdminInvitation(owner.session.tokenHash, { name: 'Second', email: 'second@example.test', role: 'admin' }, now);
+  const admin = register(store, second.invitation, 'second-key');
+  const grant = store.createOperatorInvitation({ purpose: 'additional-key', id: admin.session.id, origin }, now);
+  const challenge = store.createChallenge({ purpose: 'registration', challenge: 'pending', browserHash, userId: admin.session.id, invitationId: grant.invitation.id, sessionHash: null }, now);
+  store.updateUser(owner.session.tokenHash, { userId: admin.session.id, role: 'analyst' }, true, now);
+  const credential = { id: 'forbidden-key', rpId, publicKey: new Uint8Array([4]), counter: 0, transports: [], deviceType: 'multiDevice' as const, backedUp: true, label: 'Denied' };
+  assert.throws(() => store.completeRegistration({ challengeId: challenge.id, browserHash, origin, credential }, now), AccessError);
+  assert.equal(store.getUser(admin.session.id)?.role, 'analyst');
+  store.updateUser(owner.session.tokenHash, { userId: admin.session.id, role: 'admin' }, true, now);
+  store.revokeUser(owner.session.tokenHash, admin.session.id, now);
+  assert.throws(() => store.invitationByToken(hashAccessToken(grant.token), now), AccessError);
+  assert.throws(() => store.completeRegistration({ challengeId: challenge.id, browserHash, origin, credential }, now), AccessError);
+  assert.throws(() => store.createOperatorInvitation({ purpose: 'additional-key', id: admin.session.id, origin }, now), AccessError);
+  assert.equal(store.getUser(admin.session.id)?.disabledAt, now);
+  assert.equal(store.getCredential('forbidden-key'), null);
+});
+
+test('explicit v3 migration preserves pending invitations, challenges, credentials and live sessions', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'saq-access-v3-'));
+  const path = join(directory, 'internal.sqlite');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  initializeInternalStore(path);
+  const previous = new InternalAccessStore(path);
+  const bootstrap = previous.createOperatorInvitation({ purpose: 'bootstrap', id: 'migration-owner', name: 'Owner', email: 'migration@example.test' }, now);
+  const owner = register(previous, bootstrap.invitation, 'migration-owner-key');
+  const pending = previous.createAdminInvitation(owner.session.tokenHash, { name: 'Pending', email: 'pending@example.test', role: 'analyst' }, now);
+  const challenge = previous.createChallenge({ purpose: 'registration', challenge: 'pending-v3', browserHash, userId: pending.invitation.userId, invitationId: pending.invitation.id, sessionHash: null }, now);
+  previous.close();
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.exec(`PRAGMA foreign_keys=OFF;
+      CREATE TABLE invitations_v3 (
+        id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL,
+        email TEXT NOT NULL COLLATE NOCASE, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','analyst')),
+        user_handle TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('bootstrap','signup','re-enrolment')),
+        issued_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+        consumed_at INTEGER, revoked_at INTEGER
+      ) STRICT;
+      INSERT INTO invitations_v3 SELECT id,token_hash,user_id,email,name,role,user_handle,purpose,issued_by,created_at,expires_at,consumed_at,revoked_at FROM invitations;
+      DROP TABLE invitations;
+      ALTER TABLE invitations_v3 RENAME TO invitations;
+      CREATE INDEX invitations_user ON invitations(user_id);
+      PRAGMA user_version=3;`);
+  } finally { legacy.close(); }
+  assert.throws(() => new InternalAccessStore(path), InternalStoreUnavailable);
+  initializeInternalStore(path);
+  initializeInternalStore(path);
+  const migrated = new InternalAccessStore(path);
+  try {
+    assert.equal(migrated.readSession(owner.session.tokenHash)?.id, owner.session.id);
+    assert.equal(migrated.getCredential('migration-owner-key')?.revokedAt, null);
+    assert.equal(migrated.invitationByToken(hashAccessToken(pending.token), now).enrollmentOrigin, null);
+    assert.equal(migrated.getChallenge(challenge.id, browserHash, 'registration', now).invitationId, pending.invitation.id);
+    assert.equal(register(migrated, pending.invitation, 'pending-key').session.id, pending.invitation.userId);
   } finally { migrated.close(); }
 });

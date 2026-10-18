@@ -214,8 +214,9 @@ export async function registrationOptions(request: Request): Promise<Response> {
       if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) throw new AccessError("Приглашение недействительно");
       const invitation = store.invitationByToken(hashAccessToken(token));
       assertHostRole(request, invitation.role);
+      if (invitation.enrollmentOrigin && invitation.enrollmentOrigin !== origin.origin) throw new AccessError("Приглашение выдано для другого адреса", 403);
       // Name/email/role are invitation authority, never caller-controlled identity fields.
-      return { user: { id: invitation.userId, name: invitation.name, email: invitation.email, userHandle: invitation.userHandle }, invitationId: invitation.id, sessionHash: null, credentials: [] };
+      return { user: { id: invitation.userId, name: invitation.name, email: invitation.email, userHandle: invitation.userHandle }, invitationId: invitation.id, sessionHash: null, credentials: invitation.purpose === "additional-key" ? store.listCredentials(invitation.userId).filter(credential => credential.rpId === origin.hostname) : [] };
     }
     const tokenHash = requestSessionHash(request);
     const session = tokenHash ? store.readSession(tokenHash) : null;

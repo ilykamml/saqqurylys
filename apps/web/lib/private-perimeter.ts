@@ -1,4 +1,6 @@
-type Origins = { public: URL; admin: URL };
+import { requestWebOrigin } from "./host-policy";
+
+type Origins = { public: URL; admin: URL; additionalAdmins?: readonly URL[] };
 export type PerimeterPolicy = "not-found" | "public" | "private-page" | "private-resource";
 
 // Add new browser pages here for private login redirects and safe post-login return URLs.
@@ -37,7 +39,7 @@ function isLoginAsset(pathname: string): boolean {
 
 export function perimeterPolicy(request: Pick<Request, "headers" | "method">, pathname: string, origins: Origins): PerimeterPolicy {
   const host = request.headers.get("host")?.toLowerCase();
-  if (host !== origins.admin.host && host !== origins.public.host) return "not-found";
+  if (!requestWebOrigin(request.headers, origins)) return "not-found";
   const read = request.method === "GET" || request.method === "HEAD";
   if (read && pathname === "/robots.txt") return "public";
   if (host === origins.public.host && /^\/(?:admin(?:\/|$)|api\/admin(?:\/|$))/.test(pathname)) return "not-found";
