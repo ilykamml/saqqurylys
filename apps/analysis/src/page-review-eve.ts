@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile, unlink } from 'n
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, Output, type UserContent } from 'ai';
+import { generateText, streamText, Output, type UserContent } from 'ai';
 import { z } from 'zod';
 import { hasPdfSignature, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/src/documents.js';
 import { runBinary } from './ocr.js';
@@ -11,7 +11,9 @@ import { stopExhaustedProviderRetries } from './provider-errors.js';
 import { visualPageReviewSchema } from './page-review-contracts.js';
 import { Client, type ClientSession } from 'eve/client';
 import { checkAnalysisReadiness, getAnalysisConfiguration } from './config.js';
-import { buildPageReviewBatches, canReusePageReview, mergePageReviewBatches, pageReviewCacheKey, pageReviewFailureReason, pageReviewPrompt, PAGE_REVIEW_INSTRUCTION_FINGERPRINT, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, pageReviewModelSchema, unavailablePageReview, validateMaterialCapture, validateModelPageReview, validatePageReview, validateStoredPageReview, type PageReviewInput, type PageReviewResult, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+import { buildPageReviewBatches, canReusePageReview, mergePageReviewBatches, pageReviewCacheKey, pageReviewFailureReason, pageReviewPrompt, PAGE_REVIEW_INSTRUCTION_FINGERPRINT, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, scopedPageReviewModelSchema, unavailablePageReview, validateMaterialCapture, validateModelPageReview, validatePageReview, validateStoredPageReview, type PageReviewInput, type PageReviewResult, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+import { PAGE_REVIEW_SUMMARY_INSTRUCTIONS, pageReviewSummarySchema } from './page-review-contracts.js';
+import { assertProviderReservationFits, prepareProviderRequest } from './request-tokens.js';
 import { storeSnapshot } from './snapshot.js';
 
 const scopedBatchCacheSchema = z.object({
@@ -105,7 +107,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
       let result: unknown;
       failedStreamUpperBound = { inputTokens: config.limits.maxInputTokens, outputTokens: config.limits.maxOutputTokens, costUsd: config.limits.maxCostUsd };
       phase = 'model_stream';
-      const stream = await session.send(prompt, { outputSchema: pageReviewModelSchema, signal });
+      const stream = await session.send(prompt, { outputSchema: scopedPageReviewModelSchema(scope), signal });
       for await (const event of stream) {
         if (event.type === 'step.started') {
           if (event.data.modelId !== `saq-codex-proxy/${PAGE_REVIEW_MODEL}`) throw new Error('PAGE_REVIEW_MODEL_MISMATCH');
@@ -151,6 +153,78 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     phase = 'merge';
     activeBatch = null;
     const semantic = mergePageReviewBatches(input, batches, failureReason);
+    // A complete multi-part document needs one overview, not a concatenation of local
+    // descriptions. Incomplete attempts retain their scoped descriptions for continuation.
+    if (!failureReason && scopes.length > 1 && batches.length === scopes.length
+      && batches.every(batch => canReuseScopedBatch(batch.result))
+      && (input.capture.origin.textOrigin === 'document_text' || input.capture.origin.textOrigin === 'ocr')) {
+      phase = 'document_summary';
+      const prompt = JSON.stringify({
+        captureHash: input.capture.captureHash, rawHash: input.capture.origin.rawHash,
+        material: semantic.material, contentGroups: semantic.contentGroups,
+        blocks: input.capture.blocks.map(block => ({ index: block.index, page: block.page, text: input.capture.text.slice(block.start, block.end) })),
+        metadata: input.capture.metadata.map(item => ({ index: item.index, key: item.key, rawValue: item.rawValue })),
+        coverage: semantic.coverage, unknowns: semantic.unknowns,
+        entities: semantic.entities.map(({ evidence: _evidence, identifiers, ...entity }) => ({
+          ...entity, identifiers: identifiers.map(({ kind, value }) => ({ kind, value })),
+        })),
+        statements: semantic.statements.map(({ evidence: _evidence, ...statement }) => statement),
+        dates: semantic.dates.map(({ evidence: _evidence, ...date }) => date),
+      });
+      const summaryKey = createHash('sha256').update(PAGE_REVIEW_INSTRUCTION_FINGERPRINT).update(prompt).digest('hex');
+      const summaryFile = join(directory, `${summaryKey}.summary.json`);
+      let summary: z.infer<typeof pageReviewSummarySchema> | undefined;
+      try { summary = pageReviewSummarySchema.parse(JSON.parse(await readFile(summaryFile, 'utf8'))); }
+      catch { /* Only an exact complete-content summary is reusable. */ }
+      if (!summary) {
+        signal.throwIfAborted();
+        if (!config.apiKey || config.model !== PAGE_REVIEW_MODEL) throw new Error('PAGE_REVIEW_MODEL_MISMATCH');
+        const maxOutputTokens = Math.min(2400, config.limits.maxOutputTokens - usage.outputTokens);
+        if (maxOutputTokens < 256 || Date.now() >= expiresAt) throw new Error('ANALYSIS_LIMIT: document summary budget exhausted');
+        const provider = createOpenAICompatible({
+          name: 'saq-codex-proxy', baseURL: config.baseUrl, apiKey: config.apiKey, includeUsage: true, supportsStructuredOutputs: true,
+          fetch: async (url, init) => {
+            if (typeof init?.body !== 'string') throw new Error('Page review summary provider body missing');
+            const reservation = prepareProviderRequest(JSON.parse(init.body));
+            const reservedCost = (reservation.inputTokenReservation * config.limits.inputUsdPerMillion + maxOutputTokens * config.limits.outputUsdPerMillion) / 1_000_000;
+            assertProviderReservationFits(usage, config.limits, reservation.inputTokenReservation, reservedCost, reservation.encoding);
+            failedStreamUpperBound = {
+              inputTokens: usage.inputTokens + reservation.inputTokenReservation,
+              outputTokens: usage.outputTokens + maxOutputTokens, costUsd: usage.costUsd + reservedCost,
+            };
+            return stopExhaustedProviderRetries(await fetch(url, { ...init, redirect: 'error' }), String(url));
+          },
+        });
+        let streamError: unknown;
+        const result = streamText({
+          model: provider(PAGE_REVIEW_MODEL), system: PAGE_REVIEW_SUMMARY_INSTRUCTIONS,
+          prompt, output: Output.object({ schema: pageReviewSummarySchema, name: 'document_summary' }),
+          maxOutputTokens, maxRetries: 0, abortSignal: signal,
+          onError: ({ error }) => { streamError = error; },
+        });
+        await result.consumeStream({ onError: error => { streamError = error; } });
+        if (streamError !== undefined) throw streamError;
+        const [observedUsage, finishReason, toolCalls] = await Promise.all([result.totalUsage, result.finishReason, result.toolCalls]);
+        const inputTokens = observedUsage.inputTokens;
+        const outputTokens = observedUsage.outputTokens;
+        if (inputTokens === undefined || outputTokens === undefined || !Number.isSafeInteger(inputTokens)
+          || !Number.isSafeInteger(outputTokens) || inputTokens < 0 || outputTokens < 0) throw new Error('Material parsing token usage missing');
+        usage.inputTokens += inputTokens;
+        usage.outputTokens += outputTokens;
+        usage.costUsd += (inputTokens * config.limits.inputUsdPerMillion + outputTokens * config.limits.outputUsdPerMillion) / 1_000_000;
+        failedStreamUpperBound = undefined;
+        if (finishReason !== 'stop' || toolCalls.length || usage.inputTokens > config.limits.maxInputTokens
+          || usage.outputTokens > config.limits.maxOutputTokens || usage.costUsd > config.limits.maxCostUsd) throw new Error('Material parsing did not complete within the total configured budget');
+        summary = pageReviewSummarySchema.parse(await result.output);
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        const temporary = `${summaryFile}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(temporary, JSON.stringify(summary), { flag: 'wx', mode: 0o600 });
+          await rename(temporary, summaryFile);
+        } finally { await unlink(temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+      }
+      semantic.material.summary = summary.summary;
+    }
     usage.durationMs = Date.now() - startedAt;
     phase = 'envelope_validation';
     const verified = validateStoredPageReview(input, { ...semantic, contractVersion: PAGE_REVIEW_VERSION, captureHash: input.capture.captureHash, modelRequested: PAGE_REVIEW_MODEL, modelObserved, parsedAt: new Date().toISOString(), usage, instructionFingerprint: PAGE_REVIEW_INSTRUCTION_FINGERPRINT });

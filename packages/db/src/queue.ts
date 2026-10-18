@@ -116,7 +116,8 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
     SELECT j.id,j.next_run_at,j.payload,
       EXISTS(SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id
         WHERE dependency.status IS DISTINCT FROM 'completed') AS blocked,
-      CASE WHEN j.kind='fetch' AND j.payload#>>'{payload,operation}'='image' AND j.payload#>>'{payload,purpose}'='document_preview' THEN 1
+      CASE WHEN j.kind='project_overview' THEN 5
+        WHEN j.kind='fetch' AND j.payload#>>'{payload,operation}'='image' AND j.payload#>>'{payload,purpose}'='document_preview' THEN 1
         WHEN j.kind='extract' AND j.payload#>>'{payload,purpose}'='material_semantics' THEN 1
         WHEN j.payload#>'{payload,critical}'='true'::jsonb THEN CASE WHEN j.payload#>>'{payload,operation}'='research-source' THEN
           CASE WHEN j.payload->>'sourceId' IN ('homeportal-search','public-web-search') THEN 1
