@@ -12,7 +12,7 @@ import { instagramPostExtraction } from "./instagram-post.js";
 import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-facts.js";
 import { readMetaAdMaterial } from "./meta-ad-material.js";
 
-export const MATERIAL_CAPTURE_VERSION = "material-capture-3";
+export const MATERIAL_CAPTURE_VERSION = "material-capture-4";
 
 export interface BuildMaterialCaptureInput {
   document: FetchedDocument;
@@ -171,7 +171,7 @@ async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: str
   for (const [key, value] of Object.entries(extracted.metadata)) builder.meta(`trafilatura:${key}`, String(value), "trafilatura:metadata");
   for (const warning of extracted.warnings) builder.limit(warning);
   if (!extracted.blocks.length) builder.limit("Trafilatura did not extract main content; original HTML and observed references are retained.");
-  builder.meta("capture:main_text_extractor", `trafilatura-${extracted.version}/readable-html-5`, "trafilatura:version");
+  builder.meta("capture:main_text_extractor", `trafilatura-${extracted.version}/readable-html-6`, "trafilatura:version");
   builder.meta("capture:selection_policy", "Library-selected main content; full-page reference observations have no inferred article-block bindings.", "trafilatura:policy");
   const $ = load(html, { scriptingEnabled: false });
   const locations = new Map<AnyNode, string>();
@@ -216,6 +216,13 @@ async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: str
     const at = `${locator(node)}@${attribute}`;
     const index = builder.link(raw, text, at, base);
     const type = current.attr("type") ?? null;
+    // A publisher's alternate JSON representation is the current article, not
+    // a separate document attachment. Keep its observation without scheduling
+    // redundant collection; ordinary article/API anchors remain fetchable.
+    if (current.is("link") && /\balternate\b/iu.test(current.attr("rel") ?? "") &&
+      type?.split(";")[0]!.trim().toLowerCase() === "application/json") {
+      builder.links[index]!.fetchAllowed = false;
+    }
     if (DOCUMENT_EXTENSION.test(raw) || type && DOCUMENT_TYPE.test(type.split(";")[0]!.trim()) || current.attr("download") !== undefined) {
       builder.attachment(index, at, type, text || null);
     }

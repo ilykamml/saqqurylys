@@ -1,8 +1,10 @@
 """Extract already-fetched HTML with Trafilatura; never perform network requests."""
 import json
+import re
 import sys
 
 import trafilatura
+from lxml.html import HTMLParser, fromstring
 from trafilatura.settings import MANUALLY_CLEANED, MANUALLY_STRIPPED
 from trafilatura.xml import xmltotxt
 
@@ -58,9 +60,41 @@ def readable_blocks(body):
     return blocks
 
 
+def reveal_streamed_content(tree, source):
+    """Expose only completed React Suspense segments declared by the source.
+
+    Streaming HTML initially parks rendered content in a hidden div. Its terminal
+    $RC call reveals that segment in a browser; pruning hidden nodes beforehand
+    discards real article text. Do not execute scripts or expose other hidden UI.
+    The acquired original and the independent reference inventory stay unchanged.
+    """
+    boundary_tree = None
+    for script in tree.xpath("//script[not(@src)]"):
+        call = re.search(
+            r'(?:^|[;}])\s*\$RC\("(B:\d+)","(S:\d+)"\)\s*;?\s*$',
+            script.text or "",
+        )
+        if call is None:
+            continue
+        # Trafilatura's parser removes comments. Preserve them in a separate
+        # verification tree only when a completed stream call is present.
+        if boundary_tree is None:
+            boundary_tree = fromstring(source, parser=HTMLParser(remove_comments=False))
+        boundaries = boundary_tree.xpath("//template[@id=$id]", id=call[1])
+        segments = tree.xpath("//div[@hidden and @id=$id]", id=call[2])
+        if len(boundaries) != 1 or len(segments) != 1:
+            continue
+        marker = boundaries[0].getprevious()
+        if marker is None or isinstance(marker.tag, str) or marker.text != "$?":
+            continue
+        del segments[0].attrib["hidden"]
+
+
 def main():
-    tree = trafilatura.load_html(sys.stdin.buffer.read().decode("utf-8"))
+    source = sys.stdin.buffer.read().decode("utf-8")
+    tree = trafilatura.load_html(source)
     if tree is not None:
+        reveal_streamed_content(tree, source)
         # Decorative punctuation must not outrank a short factual card as prose.
         # Remove only non-content leaves; drop_tree preserves their following text.
         for node in list(tree.iter()):

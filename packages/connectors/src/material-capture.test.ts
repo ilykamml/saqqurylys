@@ -63,6 +63,33 @@ test("HTML preserves readable content and independent complete reference invento
   assertOffsets(capture);
 });
 
+test("publisher alternate JSON stays observable without becoming a document continuation", async () => {
+  const articleUrl = "https://hronika.kz/kaiteyk-endy/zastrojshhiki-v-vko-prodolzhayut-narushat-zakony/";
+  const apiUrl = "https://hronika.kz/wp-json/wp/v2/posts/1005";
+  const html = `<html><head><title>Застройщики в ВКО продолжают нарушать законы</title>
+    <link rel="alternate" type="application/json" title="JSON" href="${apiUrl}">
+    <link rel="canonical" href="${articleUrl}"></head><body><article>
+    <h1>Застройщики в ВКО продолжают нарушать законы</h1>
+    <p>ТОО “Baiterek Invest”, ЖК “Tumar Towers”.</p>
+    <p>Разрешение местного исполнительного органа имеется только у ЖК “Tumar Towers Oskemen”.</p>
+    <a href="/permit.pdf">Разрешение</a><a href="${apiUrl}">Publisher API article</a>
+    </article></body></html>`;
+  const capture = await buildMaterialCapture({ document: { ...document(html), url: articleUrl, requestedUrl: articleUrl } });
+  const alternate = capture.links.find(link => link.text === "JSON")!;
+  assert.equal(alternate.rawUrl, apiUrl);
+  assert.equal(alternate.resolvedUrl, apiUrl);
+  assert.match(alternate.locator, /head:nth-child\(1\).*link:nth-child/);
+  assert.equal(alternate.fetchAllowed, false);
+  assert.ok(!capture.attachments.some(attachment => attachment.linkIndices.includes(alternate.index)));
+  assert.equal(capture.links.find(link => link.text === "Publisher API article")?.fetchAllowed, true);
+  assert.equal(capture.links.find(link => link.rawUrl === "/permit.pdf")?.fetchAllowed, true);
+  assert.equal(capture.attachments.length, 1);
+  assert.match(capture.text, /Baiterek Invest/);
+  assert.match(capture.text, /Tumar Towers Oskemen/);
+  assert.ok(capture.text.trim());
+  assertOffsets(capture);
+});
+
 test("HTML keeps long main content and every duplicate URL observation without invented block binding", async () => {
   const long = "Readable source material. ".repeat(2500);
   const links = Array.from({ length: 325 }, (_, index) => `<p><a href="/same">Location ${index}</a></p>`).join("");
