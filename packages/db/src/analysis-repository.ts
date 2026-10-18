@@ -25,12 +25,13 @@ import { deriveSelectedProgressFactors } from './progress-risk-facts.js';
 import { deriveSelectedOfferFactors } from './offer-facts.js';
 import { isHomeportalRegistryMaterial, snapshotHomeportalRegistryChecks } from './homeportal-registry.js';
 import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, readPublicNativeAdImageQuotations, type NativeAdImageOcrReading } from './image-repository.js';
+import { enqueueProjectOverviewInState } from './project-overview.js';
 
 function companyParticipates(project: Project, company: Company | undefined): boolean {
   return !!company && project.participants.some(participant => participant.confirmed && company.relations.some(relation => relation.confirmed && relation.legalEntityId === participant.legalEntityId));
 }
 
-function companyLinkSupportsProject(state: StoreState, project: Project, link: Material['links'][number]): boolean {
+export function companyLinkSupportsProject(state: StoreState, project: Project, link: Material['links'][number]): boolean {
   if (!link.confirmed || link.subject.type !== 'company') return false;
   const company = state.companies.find(company => company.id === link.subject.id);
   if (!company) return false;
@@ -405,6 +406,7 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
         links:material.links,rights:material.rights,metadata:material.metadata})).sort((a,b)=>a.id.localeCompare(b.id)),
     })).digest('hex');
     const analysisVersion=`${PROJECT_RISK_CHECKPOINT_VERSION}:${checkpointFingerprint}`;
+    await enqueueProjectOverviewInState(state, projectId);
     const current=project.report.report;
     if(current?.runnerVersion===PROJECT_RISK_CHECKPOINT_VERSION&&state.analysisBodies[current.id]?.analysis_version===analysisVersion)
       return {changed:false,checkpointId:current.id};
@@ -451,9 +453,9 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
     if(signal){signal.versions.push(signalVersion);signal.currentVersionId=signalVersion.id;signal.status='new';}
     else state.signals.push({id:randomUUID(),projectId,projectName:project.name,partIds:context.scope.partIds,status:'new',
       currentVersionId:signalVersion.id,versions:[signalVersion],decisions:[],synthetic:false});
-    const {report:_report,...snapshot}=project;report.body.projectSnapshot=structuredClone(snapshot);
+    const {report:_report,overview:_overview,...snapshot}=project;report.body.projectSnapshot=structuredClone(snapshot);
     return {changed:true,checkpointId:report.id};
-  },{scope:{subjects:[subject],expandSubjects:true,legalFor:subject}});
+  },{scope:{subjects:[subject],projectIds:[projectId],expandSubjects:true,projectOverview:true,legalFor:subject}});
 }
 
 async function refreshMaterialProjects(subject:Subject):Promise<void>{

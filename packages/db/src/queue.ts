@@ -132,8 +132,8 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
     const job=row.payload;
     if(job.kind==='analysis'&&job.subject?.type==='project')continue;
     if(row.blocked){waiting++;continue;}
-    const queue = getQueue(job.kind === 'analysis' ? 'analysis' : job.payload.operation === 'image' ? 'images' : job.kind === 'extract' && job.payload.purpose === 'material_semantics' ? 'readings' : 'collector');
-    const data = job.kind === 'analysis' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: job.payload.rulesVersion || getConfig().analysisRulesVersion, analysisVersion: job.payload.analysisVersion || getConfig().analysisVersion } : { jobId: job.id };
+    const queue = getQueue(job.kind === 'analysis' || job.kind === 'project_overview' ? 'analysis' : job.payload.operation === 'image' ? 'images' : job.kind === 'extract' && job.payload.purpose === 'material_semantics' ? 'readings' : 'collector');
+    const data = job.kind === 'project_overview' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: 'project-overview', analysisVersion: 'project-overview' } : job.kind === 'analysis' ? { jobId: job.id, subject: job.subject, sourceVersionIds: job.inputVersionIds, rulesVersion: job.payload.rulesVersion || getConfig().analysisRulesVersion, analysisVersion: job.payload.analysisVersion || getConfig().analysisVersion } : { jobId: job.id };
     const priority = row.priority;
     const existing = await queue.getJob(job.id);
     if (!existing) {

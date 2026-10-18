@@ -1,6 +1,6 @@
 import { Worker } from "bullmq";
 import Redis from "ioredis";
-import { ANALYSIS_QUEUE, analysisRepository, closeDatabase, closeQueues, dispatchPendingJobs, getJob, setJobState } from "../../../packages/db/src/index.js";
+import { ANALYSIS_QUEUE, analysisRepository, closeDatabase, closeQueues, dispatchPendingJobs, getJob, setJobState, readProjectOverviewInput, publishProjectOverview } from "../../../packages/db/src/index.js";
 import { requireRedisUrl } from "../../../packages/config/src/index.js";
 import { subjectSchema } from "../../../packages/analysis-contracts/src/index.js";
 import type { AnalysisRequest, AnalysisRunner } from "../../../packages/analysis-contracts/src/index.js";
@@ -8,6 +8,7 @@ import { isDatabaseConnectionError } from "../../../packages/db/src/client.js";
 import { getAnalysisConfiguration } from "./config.js";
 import { EveAnalysisRunner } from "./eve-runner.js";
 import { processAnalysisJob } from "./pipeline.js";
+import { runProjectOverview } from "./project-overview.js";
 
 export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Worker<AnalysisRequest> | undefined> {
   const config = await getAnalysisConfiguration();
@@ -17,7 +18,8 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
     const input = job.data;
     subjectSchema.parse(input.subject);
     if (typeof input.jobId !== "string" || !Array.isArray(input.sourceVersionIds) || !input.sourceVersionIds.every((value) => typeof value === "string") || typeof input.rulesVersion !== "string" || typeof input.analysisVersion !== "string") throw new Error("Invalid analysis job payload");
-    if (input.subject.type === "project") {
+    const overviewJob = (await getJob(input.jobId))?.kind === "project_overview";
+    if (input.subject.type === "project" && !overviewJob) {
       const durable = await getJob(input.jobId);
       if (durable) await setJobState(input.jobId, { status: "cancelled", stage: "project_analysis_retired", error: "Project model analysis has been retired", result: { status: "cancelled", reason: "project_analysis_retired" } });
       return { status: "cancelled", reason: "project_analysis_retired" };
@@ -42,6 +44,19 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
         })().finally(() => { checking = undefined; });
       }, 2_000);
       monitor.unref();
+      if (overviewJob) {
+        const overviewInput = await readProjectOverviewInput(input.subject.id);
+        if (overviewInput.fingerprint !== durable.payload.fingerprint) {
+          const result = { status: "superseded" };
+          await setJobState(input.jobId, { status: "completed", stage: result.status, progress: 100, result });
+          return result;
+        }
+        const overview = await runProjectOverview(overviewInput, signal);
+        signal.throwIfAborted();
+        const result = await publishProjectOverview(input.jobId, overview);
+        await setJobState(input.jobId, { status: result.status === "cancelled" ? "cancelled" : "completed", stage: result.status, progress: 100, result: { ...result, usage: overview.usage }, error: null, costUsd: overview.usage.costUsd });
+        return result;
+      }
       const result = await processAnalysisJob(input, { repository: analysisRepository, runner: runner ?? new EveAnalysisRunner(cancellation.signal), model: config.model, limits: config.limits, signal });
       const current = await getJob(input.jobId);
       if (current?.cancelRequested) await setJobState(input.jobId, { status: "cancelled", stage: "cancelled", result });
@@ -61,6 +76,11 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
       const current = await getJob(input.jobId);
       if (current?.cancelRequested || current?.status === "cancelled") return { status: "cancelled" };
       if (current?.status === "completed") return current.result;
+      if (overviewJob && error instanceof Error && (error.message.startsWith("PROJECT_OVERVIEW_NEEDS_CONFIGURATION:") || error.message.startsWith("PROJECT_OVERVIEW_MODEL_MISMATCH:"))) {
+        const result = { status: "needs_configuration", message: error.message };
+        await setJobState(input.jobId, { status: "needs_configuration", stage: "overview_configuration", error: error.message, result });
+        return result;
+      }
       await setJobState(input.jobId, { status: "failed", stage: "worker_error", error: error instanceof Error ? error.message : "Analysis worker failed" });
       throw error;
     } finally {

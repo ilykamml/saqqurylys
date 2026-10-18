@@ -8,3 +8,4 @@ export * from "./legal-basis-factors.js";
 export * from "./collective-appeal-factors.js";
 export * from "./progress-factors.js";
 export * from "./overdue-factors.js";
+export * from "./project-overview.js";

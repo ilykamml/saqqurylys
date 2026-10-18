@@ -17,6 +17,7 @@ import { projectGallery } from "../../../lib/gallery";
 import { currentStaff } from "../../../lib/auth";
 import { CollectionRefresh } from "../../../components/collection-refresh";
 import { PrintButton } from "../../../components/print-button";
+import { ProjectOverview } from "../../../components/project-overview";
 import { isStructuredMaterial, mapStructuredMaterialFields } from "../../../lib/structured-material";
 import { OpenedVersion } from "../../../components/opened-version";
 import { openedVersionToken } from "../../../lib/view-receipts";
@@ -24,9 +25,9 @@ import { openedVersionToken } from "../../../lib/view-receipts";
 export default async function ProjectPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const lang = language(query.lang); const t = dictionary(lang);
-  const project = await getProject(id);
-  if (!project) notFound();
   const staff = await currentStaff();
+  const project = await getProject(id, staff ? { readingActor: staff } : undefined);
+  if (!project) notFound();
   if (project.identityStatus !== "confirmed" && !staff) notFound();
   const reportId = one(query.report);
   if (project.redirectedTo && !reportId) redirect(href(`/projects/${encodeURIComponent(project.redirectedTo)}`, lang, { from: one(query.from), tab: one(query.tab), part: one(query.part) }));
@@ -129,10 +130,11 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
     </aside></div>
     <ProjectContentTabs initialTab={one(query.tab)} parts={parts} scopeLabel={t.scope} lang={lang} projectHref={projectHref} tabs={[
       { id: "overview", label: lang === "kz" ? "Шолу" : "Обзор", content: <>
+        {project.overview && <>{project.overviewInputFingerprint !== project.overview.fingerprint && <p className="notice">{lang === "kz" ? "Материалдар жиыны өзгерді. Төменде алдыңғы жиын бойынша жинақталған мәлімет берілген." : "Набор материалов изменился. Ниже — сводные сведения по предыдущему набору."}</p>}<ProjectOverview overview={project.overview} lang={lang} projectHref={projectHref} partId={partId} parts={project.parts} /></>}
         <section id="object-details" className="panel"><h2>{lang === "kz" ? "Жоба туралы не белгілі" : "Что известно о проекте"}</h2>
           <Metadata rows={[{ label: t.stage, value: label(selectedPart?.stage ?? project.stage, lang) }, ...(project.parts.length ? [{ label: t.blocks, value: selectedPart?.name ?? project.parts.map(part => part.name).join(", ") }] : []), { label: t.company, value: project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName}</Link> : project.companyName || t.notEstablished }, { label: lang === "kz" ? "Алынған материалдар" : "Полученные материалы", value: `${scopedMaterials.length}. ${lang === "kz" ? "Материалдар жинағының толықтығы анықталмаған" : "Полнота сбора материалов не установлена"}` }]} />
-          {project.description && <p className="muted">{project.description}</p>}{project.formerNames.length > 0 && <p className="muted">{t.aliases}: {project.formerNames.join(", ")}</p>}
-          {confirmedProjectMaterials.flatMap(material => {
+          {!project.overview && project.description && <p className="muted">{project.description}</p>}{project.formerNames.length > 0 && <p className="muted">{t.aliases}: {project.formerNames.join(", ")}</p>}
+          {!project.overview && confirmedProjectMaterials.flatMap(material => {
             const version = material.versions.find(version => version.id === material.currentVersionId);
             if (!version || !isStructuredMaterial(material, version)) return [];
             const groups = mapStructuredMaterialFields(material, version, lang);

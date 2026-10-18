@@ -8,6 +8,7 @@ import { projectStateReports } from './report-projection.js';
 import { namedCompanyClaims } from './named-company-resolution.js';
 import { canonicalUrl } from '../../connectors/src/hash.js';
 import { loadMaterialIdentityCandidates, sourceIdentityChecksSchema, type MaterialIdentityInput } from './source-links.js';
+import { isServiceNavigationLink } from '../../connectors/src/adapters/public-web-links.js';
 
 export interface StateScope {
   collectionSubject?: Subject;
@@ -23,6 +24,7 @@ export interface StateScope {
   expandSubjects?:boolean;
   lawChunkIds?:string[];
   analysisDependents?: boolean;
+  projectOverview?: boolean;
   bins?: string[];
   record?: { sourceId:string;externalId?:string;recordId?:string;projectId?:string|null;materialId?:string|null };
   namedCompanyProofs?: boolean;
@@ -146,6 +148,24 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
         AND l.subject_type='project' AND l.subject_id=ANY($1::text[])
         AND jsonb_typeof(m.payload->'metadata'->'homeportalRegistryLookup')='object'`,[rootProjectIds]);
     for(const row of receipts.rows)materialIds.add(row.id);
+  }
+  if(scope.projectOverview){
+    const overviewProjectIds=[...new Set([...rootProjectIds,...(scope.projectIds??[])])];
+    if(overviewProjectIds.length){
+      const requests=await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs
+        WHERE dataset=${getActiveDatasetSql()} AND payload#>>'{payload,operation}'='research-request'
+          AND payload#>>'{payload,projectId}'=ANY($1::text[])`,[overviewProjectIds]);
+      state.jobs=[...new Map([...state.jobs,...requests.rows.map(row=>row.payload)].map(job=>[job.id,job])).values()];
+      const acquired=await client.query<{id:string;url:string|null;title:string}>(`SELECT DISTINCT m.id,m.payload->>'url' AS url,m.payload->>'title' AS title
+        FROM jobs request CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(request.payload#>'{result,materialIds}','[]'::jsonb)) item(id)
+        JOIN materials m ON m.id=item.id AND m.dataset=request.dataset
+        JOIN material_versions v ON v.id=m.current_version_id AND v.material_id=m.id
+        WHERE request.dataset=${getActiveDatasetSql()} AND request.payload#>>'{payload,operation}'='research-request'
+          AND request.payload#>>'{payload,projectId}'=ANY($1::text[])
+          AND NOT COALESCE(m.payload#>>'{metadata,identityContentHash}'=v.payload->>'significantHash'
+            AND m.payload#>>ARRAY['metadata','identityChecks','project:'||(request.payload#>>'{payload,projectId}'),'status']='unrelated',false)`,[overviewProjectIds]);
+      for(const row of acquired.rows)if(!isServiceNavigationLink(row.url??'',row.title))materialIds.add(row.id);
+    }
   }
   const linkedProjectIds=[...new Set([...(scope.projectIds?.length?[...projectIds]:[]),...(scope.identityIds?.length?state.identityQueue.flatMap(candidate=>candidate.projectId?[candidate.projectId]:[]):[])])];
   if(linkedProjectIds.length){const linked=await client.query<{id:string}>("SELECT DISTINCT material_id AS id FROM material_links WHERE subject_type='project' AND subject_id=ANY($1::text[])",[linkedProjectIds]);for(const row of linked.rows)materialIds.add(row.id);}

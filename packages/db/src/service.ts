@@ -93,7 +93,12 @@ function redactGeometryOriginals(project:Omit<Project,'report'>):void{
   for(const geometry of [...project.geometries,...project.parts.flatMap(part=>part.geometries)])delete geometry.original;
 }
 function publicProject(project:Project):Project{
-  const result=structuredClone(project);redactGeometryOriginals(result);const snapshot=result.report.report?.body.projectSnapshot;if(snapshot)redactGeometryOriginals(snapshot);return result;
+  const result=structuredClone(project);
+  delete result.overview;delete result.overviewInputFingerprint;
+  redactGeometryOriginals(result);
+  const snapshot=result.report.report?.body.projectSnapshot;
+  if(snapshot){delete snapshot.overview;delete snapshot.overviewInputFingerprint;redactGeometryOriginals(snapshot);}
+  return result;
 }
 
 /** Re-evaluate only file-specific grants; old quotations and page text keep their separate publication policy. */
@@ -253,9 +258,11 @@ export async function getCatalog(filters: CatalogFilters = {}, options: { includ
 }
 
 /** Request acquisitions are a display-only list, not confirmed project evidence or report input. */
-export async function getProject(id: string): Promise<(Project & { phaseSources?: ProjectPhaseSource[]; acquiredMaterialIds?: string[]; collectionActive?: boolean; materialProcessingStatuses?: Record<string, 'active' | 'failed' | 'completed'> }) | null> {
+export async function getProject(id: string, options?: {readingActor?:Actor}): Promise<(Project & { phaseSources?: ProjectPhaseSource[]; acquiredMaterialIds?: string[]; collectionActive?: boolean; materialProcessingStatuses?: Record<string, 'active' | 'failed' | 'completed'> }) | null> {
+  if(options?.readingActor)authorize(options.readingActor);
   const project=await readProject(id);if(!project)return null;
   const visible=publicProject(project);
+  if(options?.readingActor){visible.overview=project.overview;visible.overviewInputFingerprint=project.overviewInputFingerprint;}
   const acquired=await getPool().query<{materials:{id:string;url:string|null;title:string}[];active:boolean}>(`
     WITH requests AS (
       SELECT dataset,payload,status,cancel_requested FROM jobs
@@ -270,8 +277,10 @@ export async function getProject(id: string): Promise<(Project & { phaseSources?
       WHERE NOT COALESCE(
         m.payload#>>'{metadata,identityContentHash}'=current_version.payload->>'significantHash'
         AND m.payload#>>ARRAY['metadata','identityChecks','project:'||$1,'status']='unrelated',false)
-    ) item),'[]'::jsonb) AS materials,EXISTS(SELECT 1 FROM requests WHERE NOT cancel_requested
-      AND status IN ('queued','running','waiting') AND payload#>>'{result,finishedAt}' IS NULL) AS active`,[id]);
+    ) item),'[]'::jsonb) AS materials,(EXISTS(SELECT 1 FROM requests WHERE NOT cancel_requested
+      AND status IN ('queued','running','waiting') AND payload#>>'{result,finishedAt}' IS NULL)
+      OR EXISTS(SELECT 1 FROM jobs WHERE dataset=${getActiveDatasetSql()} AND kind='project_overview'
+        AND payload#>>'{subject,id}'=$1 AND NOT cancel_requested AND status IN ('queued','running','waiting'))) AS active`,[id]);
   const current=acquired.rows[0]!;
   const acquiredMaterialIds=current.materials.filter(material=>!visible.materialIds.includes(material.id)
     &&!isServiceNavigationLink(material.url??'',material.title)).map(material=>material.id);
