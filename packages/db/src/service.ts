@@ -311,8 +311,15 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata });
   if (!source?.enabled || (options?.readingActor ? !internalReading
     : result.rights !== 'public' || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
-  if (!version.metadata?.pageReview) {
-    const metadata = version.metadata ?? {};
+  const metadata = version.metadata ?? {};
+  const legacyReview = metadata.pageReview && typeof metadata.pageReview === 'object' && !Array.isArray(metadata.pageReview)
+    ? metadata.pageReview as Record<string, unknown> : null;
+  // Inline legacy reviews are not archive pointers; never reinterpret a broken archive as saved HTML.
+  const inlineReview = !!legacyReview && !['storageKey', 'sha256', 'fingerprint', 'captureHash'].some(key => key in legacyReview)
+    && ['reviewed', 'partial', 'unavailable'].includes(String(legacyReview.status))
+    && legacyReview.rawHash === version.rawHash && typeof legacyReview.sourceUrl === 'string'
+    && typeof legacyReview.summary === 'string' && Array.isArray(legacyReview.facts) && Array.isArray(legacyReview.provenance);
+  if (!metadata.pageReview || inlineReview && material.sourceId === 'public-web-search') {
     const publication = metadata.publication && typeof metadata.publication === 'object' && !Array.isArray(metadata.publication)
       ? metadata.publication as Record<string, unknown> : null;
     const article = material.sourceId === 'google-news' && material.kind === 'news' && /^programmatic-news-\d+$/u.test(version.extractionVersion)
@@ -321,13 +328,16 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       && /^deterministic-document-\d+\/gov-publications-\d+(?::|$)/u.test(version.extractionVersion)
       && publication?.representation === 'html-from-publication-body' && publication.bodyAvailable === true
       && publication.externallyAttributed === false;
+    const savedWeb = inlineReview && material.sourceId === 'public-web-search' && metadata.textOrigin === 'fetched_document'
+      && /^deterministic-document-\d+\/(?:source-dates-\d+\/)?social-profiles-\d+\/public-web-\d+(?::|$)/u.test(version.extractionVersion);
     if (!internalReading || !options?.readingActor || version.extractionStatus !== 'ready'
-      || version.contentType.split(';')[0].trim().toLowerCase() !== 'text/html' || !(article || official)
+      || version.contentType.split(';')[0].trim().toLowerCase() !== 'text/html' || !(article || official || savedWeb)
       || isStructuredFactInput({ sourceId: material.sourceId, contentType: version.contentType,
         extractionVersion: version.extractionVersion, text: version.text, metadata })
       || !version.fragments.length || !version.fragments.every(fragment => fragment.materialId === material.id
         && fragment.sourceVersionId === version.sourceVersionId && fragment.extractionVersion === version.extractionVersion
-        && /^html:block:\d+$/u.test(fragment.locator) && version.text.includes(fragment.text))) return result;
+        && (/^html:block:\d+$/u.test(fragment.locator) || savedWeb && /^html:id:[^\s<>]+$/u.test(fragment.locator))
+        && version.text.includes(fragment.text))) return result;
     visible.metadata = { ...visible.metadata, internalSourceReading: { versionId: version.id,
       fragments: version.fragments.map(fragment => ({ id: fragment.id, materialId: fragment.materialId,
         sourceVersionId: fragment.sourceVersionId, extractionVersion: fragment.extractionVersion,
@@ -337,7 +347,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   }
   try {
     const { readArchivedMaterialReview } = await import('./ingest.js');
-    const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
+    const { capture, review } = await readArchivedMaterialReview(metadata.pageReview);
     if (capture.origin.rawHash !== version.rawHash) throw new Error('MATERIAL_REVIEW_VERSION_MISMATCH');
     if (capture.origin.textOrigin === 'api' || isStructuredFactInput({ sourceId: material.sourceId,
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
@@ -381,12 +391,12 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       const text = blockText(selected);
       if (text) groups.push({ label: publicText(group.label), text: publicText(text) });
     }
-    if (internalReading && !groups.length && version.metadata.materialReadingPending === true) {
+    if (internalReading && !groups.length && metadata.materialReadingPending === true) {
       const acquired = blockText(capture.blocks.filter(block => block.kind !== 'structured_field')).trim();
       if (acquired) groups.push({ label: 'Полученный текст источника', text: publicText(acquired) });
     }
     visible.metadata = { ...visible.metadata, materialReading: {
-      status: version.metadata.materialReadingPending === true ? 'pending' : review.status === 'unavailable' ? 'unavailable'
+      status: metadata.materialReadingPending === true ? 'pending' : review.status === 'unavailable' ? 'unavailable'
         : review.status === 'partial' || capture.origin.textOrigin === 'index_only' || capture.completeness.text !== 'complete' || capture.completeness.missingPages.length ? 'partial' : 'reviewed',
       textOrigin: capture.origin.textOrigin,
       visualPages: review.visual?.pages.map(page => page.page) ?? [],
