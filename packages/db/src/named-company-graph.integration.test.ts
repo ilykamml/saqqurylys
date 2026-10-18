@@ -286,18 +286,18 @@ test('named-company graph follows current source assertions without erasing manu
         await mutateState(state => {
           const project = state.projects.find(project => project.id === item.project.id)!;
           const { report: _report, ...snapshot } = structuredClone(project);
-          const report: ReportVersion = { id: `named-graph-report-${project.id}`, subject: { type: 'project', id: project.id }, version: 1,
+          const report: ReportVersion = { id: `named-graph-report-${project.id}`, subject: { type: 'project', id: project.id }, version: Math.max(0,...project.report.history.map(item=>item.version))+1,
             inputVersionIds: [item.proof.saved.sourceVersionId], rulesVersion: 'named-graph-fixture', runnerVersion: 'authored-fixture', generatedAt: now, publishedAt: now,
             observationCutoffAt: now, authoredFixture: true, dataset: 'production', body: { subject: { type: 'project', id: project.id }, scope: { partIds: [], legalEntityIds: project.participants.map(participant => participant.legalEntityId) },
               summary: 'Историческое подтверждение источником', findings: [], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
               coverage: { checkedSources: ['public-web-search'], earliestEventAt: null, checkedAt: now, gaps: [], period: 'Тест', complete: false }, source_versions: [item.proof.saved.sourceVersionId],
               generated_at: now, observation_cutoff_at: now, language: 'ru', availableLanguages: ['ru'], projectSnapshot: snapshot } };
           state.reportArchive.push(report);
-          project.report = { status: 'ready', lastError: null, report, history: [{ id: report.id, version: 1, publishedAt: now }] };
+          project.report = { status: 'ready', lastError: null, report, history: [...project.report.history,{ id: report.id, version: report.version, publishedAt: now }] };
         }, { scope: { projectIds: [item.project.id] } });
         const capturesBefore = await getPool().query('SELECT id,payload FROM source_versions WHERE id=$1', [item.proof.saved.sourceVersionId]);
         const versionsBefore = await getPool().query('SELECT id,payload FROM material_versions WHERE material_id=$1 ORDER BY version', [item.proof.saved.materialId]);
-        const reportsBefore = await getPool().query('SELECT id,payload FROM report_versions WHERE subject_id=$1', [item.project.id]);
+        const reportsBefore = await getPool().query('SELECT id,payload FROM report_versions WHERE subject_id=$1 ORDER BY id', [item.project.id]);
         const historyBefore = (await loadProject(item.project.id)).project.report.history;
         await withdraw(item);
         const { state, project } = await loadProject(item.project.id);
@@ -318,8 +318,8 @@ test('named-company graph follows current source assertions without erasing manu
         assert.equal((await getPool().query<{ confirmed: boolean }>('SELECT confirmed FROM participations WHERE project_id=$1', [project.id])).rows[0]!.confirmed, false);
         assert.deepEqual((await getPool().query('SELECT id,payload FROM source_versions WHERE id=$1', [item.proof.saved.sourceVersionId])).rows, capturesBefore.rows);
         assert.deepEqual((await getPool().query('SELECT id,payload FROM material_versions WHERE id=ANY($1::text[]) ORDER BY version', [versionsBefore.rows.map(row => row.id)])).rows, versionsBefore.rows);
-        assert.deepEqual((await getPool().query('SELECT id,payload FROM report_versions WHERE subject_id=$1', [project.id])).rows, reportsBefore.rows);
-        assert.deepEqual(project.report.history, historyBefore);
+        assert.deepEqual((await getPool().query('SELECT id,payload FROM report_versions WHERE id=ANY($1::text[]) ORDER BY id', [reportsBefore.rows.map(row=>row.id)])).rows, reportsBefore.rows);
+        assert.deepEqual(project.report.history.filter(item=>historyBefore.some(previous=>previous.id===item.id)), historyBefore);
         assert.deepEqual(namedCompanyClaims(state.jobs.find(job => job.id === item.jobs.sourceJobId)!), item.proof.claims);
         assert.equal(item.proof.claims[0]!.bin, null);
       });

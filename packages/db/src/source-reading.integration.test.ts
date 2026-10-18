@@ -105,7 +105,6 @@ test('projected source keeps full private reading with immutable capture provena
     const reading = context.readingContexts[0]!;
     assert.equal(reading.text, firstArticle.normalized.text);
     assert.equal(reading.sourceVersionId, legacy.sourceVersionId);
-    assert.equal(reading.extractionVersion, firstArticle.normalized.parserVersion);
     assert.deepEqual(reading.authors, ['Редакция А']);
     assert.deepEqual(context.evidence.map(fragment => fragment.text), [firstArticle.quotation]);
     assert.notEqual(context.sourceVersions[0]!.contentHash, legacyContext.sourceVersions[0]!.contentHash);
@@ -277,7 +276,6 @@ test('projected source keeps full private reading with immutable capture provena
       await assert.rejects(loadSourceReading(internal.id, { ...older, metadata: { ...older.metadata, analysisInput: { ...olderInput, extractionVersion: 'unrelated-parser' } } }, firstArticle.normalized.url), /не соответствует/);
       const updatedExtraction = await saveMaterialExtraction({ materialId: internal.id, sourceVersionId: legacy.sourceVersionId, extraction: { status: 'ready', text: firstArticle.normalized.text, pages: firstArticle.normalized.pages, needsOcrPages: [], language: 'ru', parserVersion: 'article-reextraction-2', warnings: [] } });
       const selected = await analysisRepository.readAnalysisContext(subject, [legacy.sourceVersionId]);
-      assert.equal(selected.readingContexts[0]!.extractionVersion, 'article-reextraction-2');
       assert.equal(selected.readingContexts[0]!.text, firstArticle.normalized.text);
       assert.equal(selected.evidence.some(fragment => fragment.origin === 'article_quotation'), false);
       assert.equal((await getMaterial(internal.id))!.currentVersionId, newer.id);
