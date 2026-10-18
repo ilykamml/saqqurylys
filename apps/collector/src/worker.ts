@@ -417,8 +417,9 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     // Keep the same scope as acquisition: a separately captured corporate
     // self-name is not a candidate project page merely because its job has a parent request.
     if(normalized.metadata.publisherIdentificationOnly===true)target=undefined;
-    if(typeof snapshotKey==='string'&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
-      &&['public-web-search','project-documents'].includes(source.adapterId)){
+    const reparsedHtml=typeof snapshotKey==='string'&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
+      &&['public-web-search','project-documents'].includes(source.adapterId);
+    if(reparsedHtml){
       // Retry the parser against the immutable original, not its obsolete normalized text.
       // Keep acquisition witnesses, but never copy stale extracted facts into the new input.
       // Developer-link witnesses include a separately acquired corporate self-name;
@@ -460,15 +461,30 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     }
     const extraction:DocumentExtraction=processed?.extraction??{text:normalized.text,pages:normalized.pages,status:normalized.extractionStatus,
       parserVersion:normalized.parserVersion,needsOcrPages:[],language:'unknown',warnings:normalized.warnings};
+    const assertActive=async()=>{
+      signal?.throwIfAborted();
+      const current=await readJob(job.id);
+      if(current?.cancelRequested||current?.status==='cancelled')throw new Error('Задание остановлено оператором');
+      if(typeof job.payload.researchRequestId==='string'){
+        const root=await readJob(job.payload.researchRequestId);
+        if(!root||root.cancelRequested||root.status==='cancelled')throw new Error('Исследование остановлено оператором');
+      }
+    };
+    if(reparsedHtml&&normalized.imageCandidates?.length){
+      // Fresh deterministic inventory belongs to the already retained exact source.
+      // Ordinary image ownership/policy checks and durable keys still apply; do
+      // not make these photos wait for the potentially long semantic reading.
+      await assertActive();
+      await enqueueImageCandidates({normalized,saved:{
+        materialId,sourceVersionId,
+        projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
+        changed:false,extractionChanged:false,analysisJobId:null,
+      },target});
+      await dispatchPendingJobs();
+    }
     const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,
       persist:async value=>{
-        signal?.throwIfAborted();
-        const current=await readJob(job.id);
-        if(current?.cancelRequested||current?.status==='cancelled')throw new Error('Задание остановлено оператором');
-        if(typeof job.payload.researchRequestId==='string'){
-          const root=await readJob(job.payload.researchRequestId);
-          if(!root||root.cancelRequested||root.status==='cancelled')throw new Error('Исследование остановлено оператором');
-        }
+        await assertActive();
         const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target,research});
         if(research){
           const state=await readState({materialIds:[materialId]});
@@ -484,7 +500,8 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         }
         return saved;
       }});
-    if((await readJob(job.id))?.cancelRequested)throw new Error('Задание остановлено оператором');
+    // Reconcile semantic additions through the same idempotent policy-aware enqueue.
+    await assertActive();
     await enqueueImageCandidates({normalized,saved:{
       materialId,sourceVersionId,
       projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
