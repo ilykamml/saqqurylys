@@ -69,6 +69,37 @@ test("a compact dateline immediately before the article heading is not confused 
   assert.equal(siteClock.some(date => date.kind === "published_at"), false);
 });
 
+test("wrapped page headers cannot publish an undated article through shared consumers", async () => {
+  const adapter = createPageAdapter({ id: "synthetic-page", name: "Synthetic page", domains: ["publisher.example.com"], kind: "news" });
+  for (const chrome of [
+    '<header><time datetime="2026-10-18">18 октября 2026</time></header>',
+    '<div><header><time datetime="2026-10-18">18 октября 2026</time></header></div>',
+    '<nav><time datetime="2026-10-18">18 октября 2026</time></nav>',
+    '<div role="navigation"><div class="date">18 октября 2026</div></div>',
+  ]) {
+    const input = fetched(`<body><div id="page">${chrome}<h1>Старая статья</h1><article><p>Текст статьи.</p></article></div></body>`);
+    assert.equal(extractHtmlSourceDates(new TextDecoder().decode(input.document.body), sourceUrl).some(date => date.kind === "published_at"), false);
+    assert.equal((await normalizeFetchedDocument("synthetic", input, "news")).dates.some(date => date.kind === "published_at"), false);
+    assert.equal((await adapter.normalize(input)).dates.some(date => date.kind === "published_at"), false);
+  }
+});
+
+test("an article-page compact dateline retains day precision and separates modification and event dates", async () => {
+  const html = `<body><header><time datetime="2026-10-18">Today</time></header><div class="article_page">
+    <div class="info"><div class="date">07 Июля 2026 11:01:55</div></div><h1 class="article_title">Article</h1>
+    <time itemprop="dateModified" datetime="2026-07-08">Обновлено 8 июля 2026</time>
+    <p>Событие произошло 01.01.2020.</p></div></body>`;
+  const normalized = await normalizeFetchedDocument("synthetic", fetched(html), "news");
+  const published = normalized.dates.filter(date => date.kind === "published_at");
+  assert.equal(published.length, 1);
+  assert.equal(published[0]!.value, "2026-07-07");
+  assert.equal(published[0]!.precision, "day");
+  assert.equal(published[0]!.timeZone, null);
+  assert.equal(published[0]!.provenance.quote, "07 Июля 2026 11:01:55");
+  assert.ok(normalized.dates.some(date => date.kind === "source_modified_at" && date.value === "2026-07-08"));
+  assert.ok(normalized.dates.some(date => date.kind === "mentioned_at" && date.value === "2020-01-01"));
+});
+
 test("narrative, related cards and invalid clocks cannot become a publication timestamp or fetch-time fallback", async () => {
   const html = `<body><aside><time pubdate datetime="2026-10-16">Today</time></aside><h1>Project</h1>
     <div class="article-date">31 февраля 2024, 10:00</div><div class="post-date">16.10.2024 25:53</div>

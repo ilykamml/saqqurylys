@@ -4,7 +4,8 @@ import Redis from 'ioredis';
 import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
 import { getAdapter } from '../../../packages/connectors/src/index.js';
 import type { ConnectorContext, DiscoveryInput, DocumentExtraction, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
-import { EXTRACTION_VERSION } from '../../../packages/connectors/src/extraction.js';
+import { decodeText, EXTRACTION_VERSION } from '../../../packages/connectors/src/extraction.js';
+import { extractHtmlSourceDates } from '../../../packages/connectors/src/source-dates.js';
 import { isPdfDocument, MAX_DOCUMENT_BYTES } from '../../../packages/connectors/src/documents.js';
 import type { DurableJob, Source, Subject } from '../../../packages/domain/src/index.js';
 import { preprocessDocument } from '../../analysis/src/preprocess.js';
@@ -441,6 +442,9 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       },{...context,extractMaterial:undefined});
       if(normalized.rawHash!==snapshot.rawHash||normalized.sourceId!==snapshot.sourceId
         ||normalized.externalId!==snapshot.externalId||normalized.url!==snapshot.url)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+      // Reparse the retained acquisition without creating a new source-version identity.
+      normalized.normalizedHash=snapshot.normalizedHash;
+      normalized.significantHash=snapshot.significantHash;
       if(snapshot.metadata.pageReview)normalized.metadata.pageReview=snapshot.metadata.pageReview;
       if(snapshot.metadata.materialContinuation===true)normalized.metadata.materialContinuation=true;
     }
@@ -466,7 +470,22 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       },{...context,extractMaterial:undefined});
       if(normalized.rawHash!==snapshot.rawHash||normalized.sourceId!==snapshot.sourceId
         ||normalized.externalId!==snapshot.externalId||normalized.url!==snapshot.url)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+      // Parser upgrades rebuild extraction, not the acquired source version's identity.
+      normalized.normalizedHash=snapshot.normalizedHash;
+      normalized.significantHash=snapshot.significantHash;
       normalized.metadata={...normalized.metadata,...witnesses,...(target?{target}:{})};
+    }
+    if(typeof snapshotKey==='string'&&!reparsedHtml
+      &&['text/html','application/xhtml+xml'].includes(document.contentType.split(';')[0]!.trim().toLowerCase())
+      &&normalized.metadata.articleTextAvailable!==false
+      &&!['news_index','index_only'].includes(String(normalized.metadata.textOrigin))){
+      // Refresh publisher date evidence, not news-index provenance or acquired identity.
+      const sourceDates=extractHtmlSourceDates(decodeText(document.body),document.url)
+        .filter(date=>date.kind==='published_at'||date.kind==='source_modified_at');
+      if(sourceDates.length){
+        const refreshedKinds=new Set(sourceDates.map(date=>date.kind));
+        normalized.dates=[...sourceDates,...normalized.dates.filter(date=>!refreshedKinds.has(date.kind))];
+      }
     }
     const scannedImage=['image/png','image/jpeg','image/tiff'].includes(document.contentType.split(';')[0]!.trim().toLowerCase());
     const pendingDocument=scannedImage||isPdfDocument(document)&&['needs_ocr','partial'].includes(normalized.extractionStatus)

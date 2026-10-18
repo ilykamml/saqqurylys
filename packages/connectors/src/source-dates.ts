@@ -84,7 +84,9 @@ export function extractHtmlSourceDates(html: string | CheerioAPI, sourceUrl: str
   const heading = $("h1").filter((_index, node) => !$(node).closest(EXCLUDED).length).first().get(0);
   const headingAt = heading ? order.get(heading) ?? -1 : -1;
   const precedingHeading = heading ? $(heading).prev() : null;
+  // A short preceding block can be an article dateline, but never page chrome.
   const precedingDatelineNodes = precedingHeading && heading && !$(heading).parent().is("body")
+    && !precedingHeading.closest(`header, ${EXCLUDED}`).length && !precedingHeading.find(`header, ${EXCLUDED}`).length
     && precedingHeading.text().trim().length <= 160 && !precedingHeading.find("a, p, blockquote, h1, h2").length
     ? new Set([...precedingHeading.toArray(), ...precedingHeading.find("*").toArray()]) : null;
   const firstParagraph = nodes.findIndex((node, index) => index > headingAt && $(node).is("p, blockquote, [itemprop='articleBody']") && !$(node).closest(EXCLUDED).length);
