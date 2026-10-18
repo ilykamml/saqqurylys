@@ -1,0 +1,29 @@
+.overview { max-width: 1100px; }
+.contents { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 18px 0; border-block: 1px solid var(--line); }
+.contents a { font-size: 14px; }
+.referenceHelp { font-size: 13px; max-width: 75ch; }
+.section { padding-block: 20px; border-bottom: 1px solid var(--line); scroll-margin-top: 24px; }
+.section h3 { margin-top: 0; }
+.claims { list-style: none; padding: 0; margin: 0; display: grid; gap: 20px; }
+.claims > li { padding-left: 18px; border-left: 2px solid var(--line); }
+.claims p { max-width: 85ch; margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.references { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 7px; font-size: 13px; }
+.references > span { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.references a { font-weight: 600; }
+.references small { color: var(--muted); }
+.sourceRegister { padding-block: 18px; border-bottom: 1px solid var(--line); scroll-margin-top: 24px; }
+.sourceRegister summary { cursor: pointer; font-weight: 600; }
+.sourceRegister li { padding: 10px 0 10px 6px; overflow-wrap: anywhere; }
+.sourceRegister p { margin: 4px 0; font-size: 13px; }
+.sourceRegister small { font-size: 11px; }
+.timelineNote { max-width: 85ch; font-size: 13px; }
+.timelineSource { margin-top: 12px; }
+.timelineSource summary { cursor: pointer; font-size: 13px; }
+@media (max-width: 760px) {
+  .contents { gap: 10px 14px; }
+  .claims > li { padding-left: 12px; }
+}
+@media print {
+  .contents, .referenceHelp { display: none; }
+  .sourceRegister { break-inside: auto; }
+}

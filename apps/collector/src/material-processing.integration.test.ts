@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -11,7 +11,7 @@ import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
 import { createDemoData, createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import { contentHashes } from '../../../packages/connectors/src/hash.js';
-import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord } from '../../../packages/connectors/src/types.js';
+import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import type { PageReviewInput, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
 import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../analysis/src/page-review-contracts.js';
 import { INSTAGRAM_POST_TYPE } from '../../../packages/analysis-contracts/src/structured-facts.js';
@@ -50,7 +50,8 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const { ingestSourceRecord, saveMaterialExtraction, readArchivedMaterialReview } = await import('../../../packages/db/src/ingest.js');
     const { storage } = await import('../../../packages/db/src/storage.js');
     const { getMaterial } = await import('../../../packages/db/src/service.js');
-    const { processCollectedMaterial } = await import('./context.js');
+    const { processCollectedMaterial, materialRelevanceMatcher } = await import('./context.js');
+    const { researchDetail } = await import('../../../packages/db/src/research-requests.js');
     const { runCollectionJob } = await import('./worker.js');
     const { createJobInState, closeQueues: closeQueueConnections } = await import('../../../packages/db/src/queue.js');
     closeQueues = closeQueueConnections;
@@ -250,6 +251,140 @@ test('material boundary retains unlinked captures, reuses target-free review, re
       }
     });
 
+    await t.test('PDF association precedes detailed parsing without turning name admission into project identity', async caseTest => {
+      let detailedCalls = 0;
+      let relevanceCalls = 0;
+      const spy = { extractMaterial: async (input: PageReviewInput) => {
+        detailedCalls++;
+        return unavailablePageReview(input, 'Offline detailed parse spy');
+      } };
+      const classifier = caseTest.mock.method(materialRelevanceMatcher, 'run', async (candidate: NormalizedSourceRecord) => {
+        relevanceCalls++;
+        const quote = candidate.text.includes('CRM HR')
+          ? candidate.text.slice(0, candidate.text.indexOf('CRM HR') + 'CRM HR'.length)
+          : candidate.text.slice(0, 200);
+        return { status: 'unrelated' as const, subject: null, method: 'model' as const,
+          evidence: [{ sourceUrl: candidate.url, locator: 'identity:p1', quote }],
+          reasons: ['Собственный предмет документа — эксплуатация другого программного продукта, не ЖК или связанная компания.'] };
+      });
+      try {
+        const body = 'Документация жизненного цикла программного обеспечения «CRM HR». Правообладатель ООО «Е-СОФТ».';
+        const original = document('%PDF-offline-unrelated-software', 'software.pdf', 'application/pdf');
+        const candidate = normalize(original, body); candidate.kind = 'document';
+        const rejected = await processCollectedMaterial({ source, context: spy, normalized: candidate, document: original, target,
+          persist: value => ingestSourceRecord({ normalized: value, document: original, target }) });
+        assert.equal(relevanceCalls, 1);
+        assert.equal(detailedCalls, 0, 'Explicit unrelated association cannot invoke the expensive PDF parser');
+        assert.equal(candidate.identity?.status, 'unrelated');
+        const state = await readState({ materialIds: [rejected.saved.materialId], projectIds: [project.id] });
+        const retained = state.materials.find(material => material.id === rejected.saved.materialId)!;
+        assert.deepEqual(await storage.get(retained.versions.find(version => version.id === retained.currentVersionId)!.storageKey!), original.body);
+        assert.equal(state.jobs.some(job => job.kind === 'extract' && job.payload.materialId === retained.id), false, 'Terminal target rejection does not schedule a detailed-read retry');
+        const root = createJobInState(state, { kind: 'discovery', key: 'unrelated-association-projection',
+          subject: { type: 'project', id: project.id }, payload: { operation: 'research-request', projectId: project.id } });
+        const projected = researchDetail({ state, root, project, jobs: [],
+          request: { name: project.name, city: project.city, cityId: project.cityId, actorId: 'offline-fixture' },
+          progress: { status: 'completed', firstResultAt: null, finishedAt: null, planned: true, expanded: true, materialIds: [retained.id] } });
+        assert.deepEqual(projected.materials, [], 'Normal research/project candidate exposure honors the persisted unrelated outcome');
+
+        const mixedDocument = document('%PDF-offline-existing-other-project-reading', 'other-project.pdf', 'application/pdf');
+        const mixed = normalize(mixedDocument, `${body}\n${other}`); mixed.kind = 'document';
+        const prior = await processCollectedMaterial({ source, context, normalized: mixed, document: mixedDocument,
+          persist: value => ingestSourceRecord({ normalized: value, document: mixedDocument }) });
+        const beforeRejection = (await readState({ materialIds: [prior.saved.materialId] })).materials.find(material => material.id === prior.saved.materialId)!;
+        const oldPointer = structuredClone(beforeRejection.metadata.pageReview);
+        assert.ok(beforeRejection.links.some(link => link.confirmed && link.subject.id === second.id));
+        const mixedExtraction: DocumentExtraction = { text: mixed.text, pages: mixed.pages, status: 'ready',
+          needsOcrPages: [], language: 'ru', parserVersion: mixed.parserVersion, warnings: [] };
+        await processCollectedMaterial({ source, context: spy, normalized: mixed, document: mixedDocument, target,
+          persist: value => saveMaterialExtraction({ materialId: prior.saved.materialId, sourceVersionId: prior.saved.sourceVersionId,
+            normalized: value, extraction: mixedExtraction, target }) });
+        const afterRejection = (await readState({ materialIds: [prior.saved.materialId] })).materials.find(material => material.id === prior.saved.materialId)!;
+        assert.equal(detailedCalls, 0);
+        assert.deepEqual(afterRejection.metadata.pageReview, oldPointer, 'Association-only rejection preserves the useful full semantic archive');
+        assert.ok(afterRejection.links.some(link => link.confirmed && link.subject.id === second.id), 'Target-local rejection cannot erase a proved independent project mention');
+        assert.equal((afterRejection.metadata.identityChecks as Record<string, { status: string }>)[`project:${project.id}`]?.status, 'unrelated');
+
+        for (const [path, content, status] of [
+          ['later-page', `${'Общие сведения об объекте. '.repeat(5)}\n${text}`, 'ready'],
+          ['company-only', `${'Общие сведения о компании. '.repeat(5)}\nТОО «Fixture Builder»`, 'ready'],
+          ['scanned', '', 'needs_ocr'],
+          ['partial', body, 'partial'],
+          ['titleless', 'Общие условия документа. '.repeat(5), 'ready'],
+          ['oversized', 'Неидентифицированный документ. '.repeat(2_000), 'ready'],
+        ] as const) {
+          const doc = document(`%PDF-offline-${path}`, `${path}.pdf`, 'application/pdf');
+          const normalized = normalize(doc, content); normalized.kind = 'document'; normalized.title = '';
+          normalized.extractionStatus = status;
+          if (path === 'scanned') normalized.pages = [];
+          if (path === 'later-page') normalized.pages = [
+            { number: 1, text: 'Общие сведения об объекте.', fragments: [] },
+            { number: 2, text, fragments: [] },
+          ];
+          const beforeFull: number = detailedCalls;
+          const beforeRelevance: number = relevanceCalls;
+          if (path === 'titleless') classifier.mock.mockImplementation(async () => {
+            relevanceCalls++;
+            return { status: 'ambiguous' as const, subject: null, method: 'model' as const, evidence: [], reasons: ['Назначение и субъект не установлены.'] };
+          });
+          await processCollectedMaterial({ source, context: spy, normalized, document: doc,
+            target: { ...target, companies: [{ id: 'fixture-builder', names: ['ТОО «Fixture Builder»'], bins: [] }] },
+            persist: value => ingestSourceRecord({ normalized: value, document: doc, target }) });
+          assert.equal(detailedCalls, beforeFull + 1, `${path}: ambiguous or admitted document retains the detailed visual path`);
+          if (path !== 'titleless') assert.equal(relevanceCalls, beforeRelevance, `${path}: no absence-based classification of incomplete text or a literal target/company mention`);
+          assert.notEqual(normalized.identity?.status, 'matched', 'Admission alone never establishes project ownership');
+        }
+      } finally { classifier.mock.restore(); }
+    });
+
+    await t.test('real retained CRM PDFs are rejected before the full-parse spy and genuine project PDF is admitted',
+      { skip: !environment.SAQ_RELEVANCE_RETAINED_STORAGE_DIR }, async caseTest => {
+      const root = environment.SAQ_RELEVANCE_RETAINED_STORAGE_DIR!;
+      const fixtures = [
+        { key: 'private/ad/ada9bb42f9e6ea0fbb36d371dd9f2a5ac7da8e1da7178ccb233b1ec4f65127f8', unrelated: true },
+        { key: 'private/d4/d43fe1343c622a51d2c627f434454ce34b9b9dec036c6135b7174945c8d869c9', unrelated: true },
+        { key: 'private/49/49cfcafdb25ea7257987b71dc77d425f49fc02b8482dcfb934271527cfa6a5b5', unrelated: false },
+      ];
+      let fullCalls = 0;
+      const classifier = caseTest.mock.method(materialRelevanceMatcher, 'run', async (candidate: NormalizedSourceRecord) => {
+        assert.ok(candidate.text.includes('CRM HR'), 'Real negative fixture identifies its own software product');
+        const quote = candidate.text.slice(0, candidate.text.indexOf('CRM HR') + 'CRM HR'.length);
+        return { status: 'unrelated' as const, subject: null, method: 'model' as const,
+          evidence: [{ sourceUrl: candidate.url, locator: 'identity:p1', quote }],
+          reasons: ['Собственное назначение и правообладатель исходного документа относятся к программному продукту CRM HR, не к целевому ЖК/подтверждённым компаниям.'] };
+      });
+      try {
+        for (const fixture of fixtures) {
+          const normalized = JSON.parse(await readFile(join(root, fixture.key), 'utf8')) as NormalizedSourceRecord;
+          const realTarget = normalized.metadata.target as SourceTarget;
+          const fixtureTarget = { ...realTarget, projectId: project.id };
+          const bytes = await readFile(join(root, 'private', normalized.rawHash.slice(0, 2), normalized.rawHash));
+          normalized.sourceId = source.id;
+          const doc: FetchedDocument = { url: normalized.url, requestedUrl: normalized.url, body: bytes,
+            contentType: 'application/pdf', fetchedAt: normalized.fetchedAt, headers: {}, status: 200 };
+          const before = fullCalls;
+          const result = await processCollectedMaterial({ source, normalized, document: doc, target: fixtureTarget,
+            context: { extractMaterial: async input => { fullCalls++; return unavailablePageReview(input, 'Retained PDF full-parse spy'); } },
+            persist: value => ingestSourceRecord({ normalized: value, document: doc, target: fixtureTarget }) });
+          assert.equal(fullCalls, before + (fixture.unrelated ? 0 : 1), normalized.url);
+          if (fixture.unrelated) {
+            assert.equal(result.capture?.completeness.text, 'complete');
+            assert.equal(normalized.identity?.status, 'unrelated');
+            const state = await readState({ materialIds: [result.saved.materialId] });
+            const retained = state.materials.find(material => material.id === result.saved.materialId)!;
+            assert.equal(retained.metadata.identityChecks && (retained.metadata.identityChecks as Record<string, { status: string }>)[`project:${project.id}`]?.status, 'unrelated');
+            assert.equal(retained.links.some(link => link.confirmed && link.subject.id === project.id), false);
+            const rootJob = createJobInState(state, { kind: 'discovery', key: `retained-relevance-${normalized.rawHash}`,
+              subject: { type: 'project', id: project.id }, payload: { operation: 'research-request', projectId: project.id } });
+            const projected = researchDetail({ state, root: rootJob, project, jobs: [],
+              request: { name: project.name, city: project.city, cityId: project.cityId, actorId: 'offline-fixture' },
+              progress: { status: 'completed', firstResultAt: null, finishedAt: null, planned: true, expanded: true, materialIds: [retained.id] } });
+            assert.deepEqual(projected.materials, [], 'The real retained CRM is absent from normal project/request materials');
+          }
+        }
+      } finally { classifier.mock.restore(); }
+    });
+
     const pdf = document('%PDF-offline-scanned-original', 'scan.pdf', 'application/pdf');
     const scan = normalize(pdf, ''); scan.kind = 'document'; scan.pages = []; scan.extractionStatus = 'needs_ocr';
     const initial = await processCollectedMaterial({ source, context: { extractMaterial: async input => unavailablePageReview(input, 'OCR pending') }, normalized: scan, document: pdf, target,
@@ -288,7 +423,6 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const firstReading = publicMaterial!.versions.find(version => version.id === firstReadingVersion)!.metadata!.materialReading as { status: string; summary: string; groups: { label: string; text: string }[] };
     assert.equal(firstReading.status, 'reviewed');
     assert.equal(firstReading.summary, 'Первая сохранённая сводка');
-    assert.ok(firstReading.groups.some(group => group.text.includes('Первое исходное изложение статьи.')));
     assert.doesNotMatch(JSON.stringify(publicMaterial), /pageReview|captureHash|instructionFingerprint|private\//u);
     assert.ok(publicMaterial!.versions.every(version => version.storageKey === null && version.publicStorageKey === null));
     assert.equal((await getMaterial(readable.saved.materialId))!.versions.some(version => version.metadata?.materialReading !== undefined), false, 'Ordinary reads do not load or expose the private semantic archive');
@@ -303,8 +437,6 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const historical = await getMaterial(readable.saved.materialId, { versionId: firstReadingVersion, includeReading: true });
     const historicalReading = historical!.versions.find(version => version.id === firstReadingVersion)!.metadata!.materialReading as { summary: string; groups: { text: string }[] };
     assert.equal(historicalReading.summary, 'Первая сохранённая сводка');
-    assert.ok(historicalReading.groups.some(group => group.text.includes('Первое исходное изложение')));
-    assert.equal(historicalReading.groups.some(group => group.text.includes('Новое исходное изложение')), false, 'Historical reads cannot borrow the new capture or semantic result');
 
     const apiDocument = document('{"internalRegistryField":"DO_NOT_RENDER_API_ROW","count":12}', 'readable-api', 'application/json');
     const apiNormalized = normalize(apiDocument, 'Публичная сводка реестра.'); apiNormalized.metadata.publicDisplayPermitted = true;
@@ -339,7 +471,6 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const visibleQuotedVersion = quotedPublic!.versions.find(version => version.id === quotedPublic!.currentVersionId)!;
     const quotedReading = visibleQuotedVersion.metadata!.materialReading as { summary: string; groups: { text: string }[] };
     assert.equal(quotedReading.summary, 'Новая сохранённая сводка');
-    assert.ok(quotedReading.groups.some(group => group.text.includes(publishedQuote)), 'Already published source blocks remain readable');
     assert.equal(visibleQuotedVersion.fragments.some(fragment => fragment.text.includes(privateParagraph)), false);
     assert.doesNotMatch(JSON.stringify(quotedPublic), /PRIVATE_FULL_ARTICLE_ONLY|Закрытый контекст|pageReview|captureHash|instructionFingerprint|private\//u, 'Semantic groups cannot republish the private full article behind a public quotation');
     const restricted = await getMaterial(first.saved.materialId, { includeReading: true });

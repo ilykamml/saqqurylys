@@ -7,6 +7,7 @@ import { catalogueLayout } from "../lib/catalogue-layout";
 import { catalogueCardLocation, documentReturnLocation } from "../lib/catalogue-location";
 import { CatalogueCard } from "./catalogue-card";
 import type { UnseenUpdates } from "@saq/db";
+import { trackProjectEntry } from "./project-return-link";
 
 type FeedItem = ProjectSummary & { unseen?: UnseenUpdates; coverImage?: string | null; coverWidth?: number; coverHeight?: number };
 type FeedPage = Omit<CatalogResult, "items"> & { items: FeedItem[] };
@@ -27,10 +28,15 @@ export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang
   loadedItems.current = items;
   useEffect(() => {
     const controller = new AbortController();
-    const firstPage = new Map(initial.items.map(item => [item.id, item.unseen]));
-    setItems(previous => previous.map(item => firstPage.has(item.id) ? { ...item, unseen: firstPage.get(item.id) } : item));
+    const firstPage = new Map(initial.items.map(item => [item.id, item]));
+    initial.items.forEach(item => seen.current.add(item.id));
+    setHasMore(page * initial.pageSize < initial.total);
+    setItems(previous => {
+      const ids = new Set(previous.map(item => item.id));
+      return [...previous.map(item => firstPage.get(item.id) ?? item), ...initial.items.filter(item => !ids.has(item.id))];
+    });
     const remaining = loadedItems.current.filter(item => !firstPage.has(item.id)).map(item => item.id);
-    // Refresh only personal overlays; keep loaded cards, continuation cursor and scroll position intact.
+    // Merge fresh cards in place; keep loaded order, continuation cursor and scroll position intact.
     const refresh = async () => {
       for (let offset = 0; offset < remaining.length; offset += 100) {
         const url = new URL("/api/public/catalogue", window.location.origin);
@@ -90,14 +96,14 @@ export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang
     const restore = () => {
       const location = new URL(window.location.href);
       const requested = Number(location.searchParams.get("page"));
-      const target = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, Math.max(1, Math.ceil(initial.total / initial.pageSize))) : 1;
+      const target = Number.isSafeInteger(requested) && requested > 0 ? requested : 1;
       restoring.current = location.hash.startsWith("#catalogue-") ? { page: target, hash: location.hash } : null;
       setRestorePage(target);
     };
     restore();
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
-  }, [initial.total, initial.pageSize]);
+  }, []);
 
   useLayoutEffect(() => {
     const host = grid.current;
@@ -155,6 +161,7 @@ export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang
     const card = anchor.closest<HTMLElement>(".catalogue-card");
     if (!card?.dataset.projectId || destination.origin !== window.location.origin || !documentReturnLocation(destination.pathname)) return;
     window.history.replaceState(window.history.state, "", catalogueCardLocation(from, card.dataset.projectId, page));
+    trackProjectEntry(event);
   }
 
   useEffect(() => () => { request.current?.abort(); }, []);

@@ -48,7 +48,10 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, 
   const indicatorAnimation = useRef<Animation | undefined>(undefined);
   const previous = useRef<ProjectTabId>(fallback);
   const content = useRef<HTMLDivElement>(null);
+  const firstLocationSync = useRef(true);
+  const restoreBrowserScroll = useRef(false);
   const partHref = parts.find(part => part.current)?.href;
+  const tabIds = tabs.map(tab => tab.id).join(",");
   const queryJoin = projectHref.includes("?") ? "&" : "?";
 
   useEffect(() => {
@@ -118,7 +121,12 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, 
   useEffect(() => {
     const sync = () => {
       const url = new URL(window.location.href);
-      const next = targetTab(url.hash) ?? tabs.find(tab => tab.id === url.searchParams.get("tab"))?.id ?? "overview";
+      if (firstLocationSync.current) {
+        const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+        restoreBrowserScroll.current = !!url.hash && (navigation?.type === "reload" || navigation?.type === "back_forward");
+        firstLocationSync.current = false;
+      }
+      const next = targetTab(url.hash) ?? (tabIds.split(",").find(id => id === url.searchParams.get("tab")) as ProjectTabId | undefined) ?? "overview";
       if (next !== previous.current) reserveViewport();
       setActive(next);
       setTargetHash(url.hash);
@@ -130,7 +138,8 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, 
       window.removeEventListener("popstate", sync);
       window.removeEventListener("hashchange", sync);
     };
-  }, [fallback, partHref, tabs]);
+    // Server refreshes replace tab content, not the reader's navigation or scroll target.
+  }, [fallback, partHref, tabIds]);
 
   useEffect(() => {
     if (!targetHash) return;
@@ -138,9 +147,11 @@ export function ProjectContentTabs({ tabs, initialTab, parts, scopeLabel, lang, 
     try { id = decodeURIComponent(targetHash.slice(1)); } catch { return; }
     const target = document.getElementById(id);
     if (!target || !content.current?.contains(target)) return;
+    if (target instanceof HTMLDetailsElement) target.open = true;
     for (let parent = target.parentElement; parent && parent !== content.current; parent = parent.parentElement) {
       if (parent instanceof HTMLDetailsElement) parent.open = true;
     }
+    if (restoreBrowserScroll.current) { restoreBrowserScroll.current = false; return; }
     target.scrollIntoView({ block: "start", behavior: "instant" });
   }, [active, targetHash]);
 

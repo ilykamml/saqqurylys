@@ -14,7 +14,7 @@ import { recordOfferFactsInState } from './offer-facts.js';
 import { refreshProjectRisk } from './analysis-repository.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { prepareSourcePublication, quotationPublicationSize } from './publication.js';
-import { applySourceIdentity, revalidateMaterialIdentity, sourceIdentityChecksSchema } from './source-links.js';
+import { applySourceIdentity, rejectedMaterialRelevance, revalidateMaterialIdentity, sourceIdentityChecksSchema } from './source-links.js';
 import { storeSourceReading, withSourceReadingVersion } from './analysis-input.js';
 import { legalNameKey, selectNamedRegistration } from '../../connectors/src/legal-identity.js';
 import { canonicalJson, canonicalUrl } from '../../connectors/src/hash.js';
@@ -621,7 +621,8 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     recordOfferFactsInState(state,material);
     if(input.research && normalized.metadata.projectLocationScope !== 'project_media_only')observeNamedCompanies(state,normalized,input.target,input.research,material.id,sourceVersionId);
     for(const projectId of invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized}))affectedProjectIds.add(projectId);
-    if(semanticReview?.retryable&&original&&source.config.automatedCollection===true&&allowedAi)createJobInState(state,{
+    if(semanticReview?.retryable&&original&&source.config.automatedCollection===true&&allowedAi
+      && !(materialIdentity && rejectedMaterialRelevance(materialIdentity)))createJobInState(state,{
       kind:'extract',key:`material-semantic-${material.id}-${semanticReview.captureHash}-${semanticReview.contractVersion}-${semanticReview.instructionFingerprint}${input.research?`-${input.research.requestId}-${input.research.sourceJobId}`:''}`,
       subject:{type:'material',id:material.id},sourceId:source.id,regionId:input.regionId??null,inputVersionIds:[sourceVersionId],
       payload:{purpose:'material_semantics',materialId:material.id,sourceVersionId,recordId,storageKey:original.key,contentType,
@@ -899,7 +900,21 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     if(semanticReview&&current?.sourceVersionId===input.sourceVersionId&&current.rawHash===semanticReview.rawHash&&currentReview&&!legacyInlineReview){
       const attempted=verifiedReview!;
       const retained=await readArchivedMaterialReview(currentReview);
-      if(retained.capture.origin.rawHash===current.rawHash&&shouldRetainMaterialReview(retained,attempted)){
+      if(retained.capture.origin.rawHash===current.rawHash&&(shouldRetainMaterialReview(retained,attempted)
+        || materialIdentity && rejectedMaterialRelevance(materialIdentity))){
+        // Association is independent of full-reading coverage. Retain the useful
+        // semantic archive while applying a new source-backed per-target outcome.
+        if(materialIdentity && rejectedMaterialRelevance(materialIdentity)){
+          const previousLinks=structuredClone(material.links);
+          revalidateMaterialIdentity(state,material,materialIdentity);
+          applySourceIdentity(state,material,materialIdentity.normalized,input.target);
+          synchronizeMaterialRecordProject(state,material);
+          material.metadata.materialRelevance=materialIdentity.normalized.metadata.materialRelevance;
+          material.metadata.materialReadingPending=false;
+          for(const id of invalidateRemovedSourceLinks(state,material,previousLinks,materialIdentity.normalized.significantHash))affectedProjectIds.add(id);
+          for(const id of invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized:materialIdentity.normalized}))affectedProjectIds.add(id);
+          recordOfferFactsInState(state,material);
+        }
         // Keep the failed/incomparable attempt's archive and job diagnostics separate;
         // do not replace current facts or verified links with less source coverage.
         return {materialVersionId:current.id,analysisJobId:null};
@@ -926,6 +941,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
       material.metadata.pageReview=semanticReview;
       material.metadata.materialReadingPending=normalized.metadata.materialReadingPending===true;
       material.metadata.materialInputStorageKey=normalized.metadata.materialInputStorageKey;
+      material.metadata.materialRelevance=normalized.metadata.materialRelevance;
       material.metadata.projectLocationScope=normalized.metadata.projectLocationScope;
       material.metadata.projectLocationWitnesses=normalized.metadata.projectLocationWitnesses;
       version.metadata={...version.metadata,projectLocationScope:normalized.metadata.projectLocationScope,

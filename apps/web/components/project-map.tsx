@@ -11,6 +11,7 @@ import { DEFAULT_MAP_STYLE, documentaryMapStyle, emptyMapStyle } from "../lib/ma
 import { CompareToggle } from "./comparison-selection";
 import { Icon, ProjectCover, Score } from "./document-ui";
 import { animateMotion, moveIn } from "./motion";
+import { trackProjectEntry } from "./project-return-link";
 
 const geometryColors: Record<MapGeometryView["kind"], string> = { project_point: "#8b2539", land_parcel: "#9b7752", building_footprint: "#8b2539", cadastral_quarter: "#a49576", planning_element: "#71877b", inferred_construction_zone: "#b18b69" };
 export interface ProjectMapItem extends MapItemView { address?: string; company?: string; companyId?: string | null; point?: [number, number] | null; image?: string | null; score?: number | null; zone?: string | null; unknownCount?: number; stage?: string }
@@ -39,6 +40,10 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
   const panel = useRef<HTMLElement>(null);
   const selectRef = useRef<(id: string) => void>(() => {});
   const placeSelectRef = useRef(onPlaceSelect);
+  const camera = useRef<{ center: [number, number]; zoom: number; bearing: number; pitch: number } | null>(null);
+  const focusedProject = useRef<string | null>(null);
+  // Server refreshes recreate arrays even when all persisted map data is unchanged.
+  const mapDataKey = JSON.stringify([items, neighborhood]);
   const [selectedId, setSelectedId] = useState<string | null>(items.some(item => item.id === initialSelectedId) ? initialSelectedId! : items.length === 1 ? items[0]!.id : null);
   const [unavailable, setUnavailable] = useState(false);
   const [tilesFailed, setTilesFailed] = useState(false);
@@ -107,7 +112,7 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
       }
       if (disposed) return;
       maplibre.setWorkerUrl(new URL("/map-assets/maplibre-gl-worker.mjs", window.location.origin).href);
-      map = new maplibre.Map({ container: element, style, center: [82.61, 49.96], zoom: 11, attributionControl: { compact: true }, cooperativeGestures: !catalogue });
+      map = new maplibre.Map({ container: element, style, center: [82.61, 49.96], zoom: 11, ...(catalogue ? camera.current : null), attributionControl: { compact: true }, cooperativeGestures: !catalogue });
       mapRef.current = map;
       map.addControl(new maplibre.NavigationControl({ showCompass: false }), "top-right");
       let geometryLoaded = false;
@@ -168,7 +173,7 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
             { transform: "scale(1)" },
           ], { duration: 420, easing: "cubic-bezier(.22,.75,.2,1)" }) });
         }
-        if (!bounds.isEmpty()) map.fitBounds(bounds, { padding: 80, maxZoom: 14, duration: 0 });
+        if (!bounds.isEmpty() && !(catalogue && camera.current)) map.fitBounds(bounds, { padding: 80, maxZoom: 14, duration: 0 });
         for (const layer of ["project-area", "project-border-confirmed", "project-border-candidate"]) {
           map.on("mouseenter", layer, () => { if (map) map.getCanvas().style.cursor = "pointer"; });
           map.on("mouseleave", layer, () => { if (map) map.getCanvas().style.cursor = ""; });
@@ -185,6 +190,10 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
       disposed = true;
       controller.abort();
       media.removeEventListener("change", stopMotion);
+      if (catalogue && map) {
+        const center = map.getCenter();
+        camera.current = { center: [center.lng, center.lat], zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() };
+      }
       markerRefs.current.forEach(item => { item.animation?.cancel(); item.marker.remove(); });
       markerRefs.current = [];
       placeMarkerRefs.current.forEach(item => item.marker.remove());
@@ -193,7 +202,7 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
       mapRef.current = null;
       libraryRef.current = null;
     };
-  }, [items, lang, styleUrl, catalogue, neighborhood]);
+  }, [mapDataKey, lang, styleUrl, catalogue]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -223,7 +232,10 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
     }
     if (map.getLayer("project-selected")) map.setFilter("project-selected", ["all", ["==", ["get", "projectId"], selectedId ?? ""], ["!=", ["geometry-type"], "Point"], ["==", ["get", "relation"], "confirmed"], ["!=", ["get", "kind"], "inferred_construction_zone"]]);
     if (map.getLayer("project-border-candidate")) map.setPaintProperty("project-border-candidate", "line-width", ["case", ["==", ["get", "projectId"], selectedId ?? ""], 3, 2]);
-    if (!selected) return;
+    if (!selected) { focusedProject.current = null; return; }
+    // Updating source data must not refocus a project the reader already selected.
+    if (catalogue && focusedProject.current === selected.id) return;
+    focusedProject.current = selected.id;
     const animation = moveIn(panel.current, "right");
     const points: [number, number][] = [];
     for (const geometry of selected.geometries) coordinates(geometry.geojson.coordinates, point => points.push(point));
@@ -257,7 +269,7 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
   }, [ready, neighborhood, neighborhoodCategory, selectedPlaceId]);
 
   const geometryDetails = <details className="map-geometry-details"><summary>{lang === "kz" ? "Карта деректері" : "Данные карты"}</summary><ul className="map-legend">{Object.entries(geometryColors).map(([kind, color]) => <li key={kind}><span style={{ "--swatch": color } as CSSProperties} aria-hidden="true" />{label(kind, lang)}</li>)}</ul>{(selected ? [selected] : items).map(item => <div key={item.id}><strong>{item.name}</strong>{item.geometries.map(geometry => <p key={geometry.id}>{label(geometry.kind, lang)}<br />{label(geometry.accuracy, lang)} — {label(geometry.relation, lang)}<br />{geometry.method}<br />{t.source}: {geometry.sourceId}</p>)}</div>)}</details>;
-  return <section className={catalogue ? "map-layout" : "project-map"} aria-label={t.map}>
+  return <section className={catalogue ? "map-layout" : "project-map"} aria-label={t.map} onClickCapture={catalogue ? trackProjectEntry : undefined}>
     <div className="map-frame"><div ref={container} className="map-canvas" aria-label={t.map} />{unavailable ? <p className="map-status" role="status">{t.mapUnavailable}</p> : tilesFailed ? <p className="map-status" role="status">{lang === "kz" ? "Карта негізі жүктелмеді. Нысандар тізімде қолжетімді." : "Подложка недоступна. Объекты остаются в списке."}</p> : null}</div>
     {catalogue ? <aside ref={panel} className="map-panel" tabIndex={0} aria-label={lang === "kz" ? "Таңдалған нысан" : "Выбранный объект"}>
       <div className="map-panel-top"><button type="button" className="text-button" onClick={() => setSelectedId(null)}>← {lang === "kz" ? "Барлық ЖК" : "Все ЖК"}</button>{selected && <button type="button" className="text-button" aria-label={lang === "kz" ? "Карточканы жабу" : "Закрыть карточку"} onClick={() => setSelectedId(null)}><Icon name="close" size={17} /></button>}</div>

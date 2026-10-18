@@ -31,6 +31,7 @@ import { HOMEPORTAL_REGISTRY_URL } from '../../connectors/src/homeportal-registr
 import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
 import { materialEvidence } from './source-links.js';
 import { readArchivedMaterialReview } from './ingest.js';
+import { nativeAdCreativeFields } from './native-ad-reading.js';
 
 export class DataError extends Error {
   constructor(message: string, readonly status = 400) { super(message); this.name = 'DataError'; }
@@ -321,6 +322,12 @@ export async function getCompany(id: string): Promise<Company | null> {
 async function staffMaterial(material: Material): Promise<Material> {
   const result = structuredClone(material);
   await Promise.all(result.versions.map(async version => {
+    if (result.sourceId === 'egkn') {
+      const projection = version.metadata?.publicProjection;
+      const text = projection && typeof projection === 'object' && 'text' in projection
+        && typeof projection.text === 'string' ? projection.text : version.text;
+      version.title = publicMaterialTitle(result.sourceId, version.title, text);
+    }
     if (version.contentType.split(';')[0].trim().toLowerCase() !== 'application/pdf' || !version.metadata?.pageReview) return;
     try {
       const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
@@ -398,6 +405,12 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   try {
     const { capture, review } = await readArchivedMaterialReview(metadata.pageReview);
     if (capture.origin.rawHash !== version.rawHash) throw new Error('MATERIAL_REVIEW_VERSION_MISMATCH');
+    if (internalReading && nativeMeta && typeof metadata.id === 'string') {
+      visible.metadata = { ...visible.metadata, nativeAdReading: {
+        materialVersionId: version.id, sourceVersionId: version.sourceVersionId, captureHash: capture.captureHash,
+        fields: nativeAdCreativeFields(capture, metadata.id),
+      } };
+    }
     if (capture.origin.textOrigin === 'api' || !nativeMeta && isStructuredFactInput({ sourceId: material.sourceId,
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
     if (material.kind !== 'law' && material.kind !== 'observation') {

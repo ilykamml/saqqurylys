@@ -102,7 +102,8 @@ export function identityCacheKey(normalized: NormalizedSourceRecord, input: Iden
 }
 
 /** The model sees prepared text only; the cache includes both source content and current target identifiers. */
-export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, target: SourceTarget, signal?: AbortSignal): Promise<SourceIdentityMatch> {
+export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, target: SourceTarget, signal?: AbortSignal,
+  limits?: Pick<AnalysisLimits, 'maxMaterialCharacters' | 'maxInputTokens'>): Promise<SourceIdentityMatch> {
   const preliminary = normalized.identity ?? matchSourceTarget(normalized.text, target, normalized.url,
     normalized.kind === 'geometry' || normalized.metadata.identityFields || normalized.metadata.registryFields ? 'record' : 'publication');
   if (normalized.kind === 'news' && normalized.metadata.articleTextAvailable === false) {
@@ -111,7 +112,7 @@ export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, 
   }
   if (preliminary.status !== 'ambiguous' || normalized.metadata.aiUsePermitted === false || normalized.text.trim().length < 80) return preliminary;
   const config = await getAnalysisConfiguration();
-  const input = prepareIdentityInput(normalized, target, config.limits);
+  const input = prepareIdentityInput(normalized, target, limits ?? config.limits);
   if (!input.passages.length) return { ...preliminary, reasons: [...preliminary.reasons, 'Настроенного лимита недостаточно для сопоставления текста.'] };
   const key = identityCacheKey(normalized, input, config.model);
   const directory = join(getConfig().storageDir, 'identity-matches');

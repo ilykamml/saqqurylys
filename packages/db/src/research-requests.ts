@@ -13,7 +13,7 @@ import { mayAnalyzeMaterialVersion, refreshProjectRisk, relevantMaterials } from
 import { createJobInState, enqueueAnalysisInState } from './queue.js';
 import { mutateState, type StoreState } from './state.js';
 import { loadScopedState } from './scope.js';
-import { addCompanyForParticipant, type IngestSourceResult } from './ingest.js';
+import { addCompanyForParticipant, readArchivedMaterialReview, type IngestSourceResult } from './ingest.js';
 import { sourceIdentityChecksSchema } from './source-links.js';
 
 export type ResearchRequestStatus = 'queued' | 'collecting' | 'analysing' | 'completed' | 'partial' | 'failed' | 'cancelled';
@@ -230,7 +230,23 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
         observedAt: version.fetchedAt, association: confirmed ? 'confirmed' : 'candidate', ...(readingStatus ? { readingStatus } : {}), ...(excerpt && readingApplicable ? { excerpt: publicText(excerpt, hidden, 1_200) } : {}) };
     }).sort((a, b) => a.observedAt.localeCompare(b.observedAt) || a.id.localeCompare(b.id)) };
 }
-export async function readResearchRequest(id: string): Promise<ResearchRequestDetail | null> { const snapshot = await loadResearchSnapshot(id); return snapshot ? researchDetail(snapshot) : null; }
+export async function readResearchRequest(id: string): Promise<ResearchRequestDetail | null> {
+  const snapshot = await loadResearchSnapshot(id);
+  if (!snapshot) return null;
+  const detail = researchDetail(snapshot);
+  const hidden = secrets(snapshot.state.sources);
+  await Promise.all(detail.materials.map(async summary => {
+    const material = snapshot.state.materials.find(material => material.id === summary.id)!;
+    const version = material.versions.find(version => version.id === material.currentVersionId)!;
+    if (version.contentType.split(';')[0]!.trim().toLowerCase() !== 'application/pdf' || !version.metadata?.pageReview) return;
+    try {
+      const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
+      if (capture.origin.rawHash !== version.rawHash || review.status === 'unavailable' || !review.material.title?.trim()) return;
+      summary.title = publicText(review.material.title.trim(), hidden, 500);
+    } catch { /* An unreadable archive cannot replace the retained filename with a title. */ }
+  }));
+  return detail;
+}
 export async function listResearchRequests(): Promise<ResearchRequestSummary[]> {
   const roots = await getPool().query<{ id: string }>(`SELECT id FROM jobs WHERE dataset=${getActiveDatasetSql()} AND payload->'payload'->>'operation'='research-request' ORDER BY created_at DESC LIMIT 50`);
   const summaries: ResearchRequestSummary[] = [];

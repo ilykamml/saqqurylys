@@ -18,6 +18,7 @@ import { refreshDueOverdueProjects } from '../../../packages/db/src/overdue-fact
 import { storage } from '../../../packages/db/src/storage.js';
 import { readCachedNativeAdImageOcr, readNativeAdImageOcrContexts } from '../../../packages/db/src/image-repository.js';
 import { enqueueSavedNativeGalleryPolicyReviews } from '../../../packages/db/src/image-review-scheduling.js';
+import { rejectedMaterialRelevance } from '../../../packages/db/src/source-links.js';
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
@@ -515,6 +516,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         payload:{record:attachment,...(target?{target}:{}),...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{} )}});
     },{scope:{sourceIds:[source.id]}});
     const pointer=normalized.metadata.pageReview as {retryable?:boolean};
+    const relevanceRejected=!!reviewed.capture&&!!rejectedMaterialRelevance({capture:reviewed.capture,normalized,target});
     const pendingOcr=!!processed?.ocrPendingPages.length;
     const ocrFailureIssue=processed?.ocrFailureIssue;
     const hasVisualReading=!!reviewed.review?.visual;
@@ -525,10 +527,10 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     // Unknown optional fields/resources are not unread captured text.
     const retryReading=!review||review.status==='unavailable'||review.coverage.blocks.some(block=>block.status==='unprocessed');
     // The running transition increments attempts after this job snapshot was read.
-    const retrySemantics=pointer.retryable===true&&!hasVisualReading&&retryReading&&job.attempts+1<job.maxAttempts;
-    const pending=pendingOcr||retrySemantics;
-    const incomplete=pointer.retryable===true||review?.status==='partial'||extraction.needsOcrPages.length>0;
-    const exhausted=retryReading&&pointer.retryable===true&&!hasVisualReading&&!pending;
+    const retrySemantics=!relevanceRejected&&pointer.retryable===true&&!hasVisualReading&&retryReading&&job.attempts+1<job.maxAttempts;
+    const pending=!relevanceRejected&&(pendingOcr||retrySemantics);
+    const incomplete=!relevanceRejected&&(pointer.retryable===true||review?.status==='partial'||extraction.needsOcrPages.length>0);
+    const exhausted=!relevanceRejected&&retryReading&&pointer.retryable===true&&!hasVisualReading&&!pending;
     await setJobState(job.id,{status:processed?.configurationIssue?'needs_configuration':unreadable?'needs_user_action':exhausted?'failed':pending?'queued':'completed',
       stage:pending?'material_semantics_pending':incomplete||unreadable?'material_semantics_partial':'material_semantics_complete',progress:pending?50:100,
       error:processed?.configurationIssue??ocrFailureIssue??(unreadable?'OCR выполнен, но читаемый текст не получен; оригинал сохранён.':incomplete&&!pending

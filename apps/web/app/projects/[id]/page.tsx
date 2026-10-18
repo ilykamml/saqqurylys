@@ -2,13 +2,15 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { getProject, getReport, getSignals, readProjectNeighborhood } from "@saq/db";
 import { Badge, Metadata, Timeline } from "@saq/ui";
+import type { TimelineEvent } from "@saq/domain";
 import { ProjectDetails, Deadlines } from "../../../components/project-details";
 import { ProjectNeighborhood } from "../../../components/project-neighborhood";
 import { ProjectTimeline } from "../../../components/project-timeline";
 import { ProjectRiskEvidence, ReportDocument } from "../../../components/stored-report";
 import { ImageGallery } from "../../../components/image-gallery";
 import { CompareToggle } from "../../../components/comparison-selection";
-import { BackLink, Score, SourceList } from "../../../components/document-ui";
+import { Score, SourceList } from "../../../components/document-ui";
+import { ProjectReturnLink } from "../../../components/project-return-link";
 import { ProjectContentTabs } from "../../../components/project-content-tabs";
 import { date, dictionary, href, label, language, one, type SearchValues } from "../../../lib/i18n";
 import { evidenceViews, externalUrl, loadMaterials, mapGeometryView, projectTimelineSources, reportView, timelineViews } from "../../../lib/present";
@@ -33,7 +35,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   if (project.redirectedTo && !reportId) redirect(href(`/projects/${encodeURIComponent(project.redirectedTo)}`, lang, { from: one(query.from), tab: one(query.tab), part: one(query.part) }));
   const selectedReport = reportId ? await getReport(reportId) : null;
   if (reportId && (!selectedReport || selectedReport.subject.type !== "project" || selectedReport.subject.id !== project.id)) notFound();
-  const visibleMaterialIds = [...new Set([...project.materialIds, ...(project.acquiredMaterialIds ?? [])])];
+  const visibleMaterialIds = [...new Set([...project.materialIds, ...(project.acquiredMaterialIds ?? []), ...project.timeline.flatMap(event => event.materialIds)])];
   const [materials, gallery, neighborhood, signals] = await Promise.all([loadMaterials(visibleMaterialIds, selectedReport?.id ?? project.report.report?.id), projectGallery(project), readProjectNeighborhood(project.id), staff && !selectedReport ? getSignals(project.id) : Promise.resolve([])]);
   const partId = one(query.part);
   const selectedPart = project.parts.find(part => part.id === partId);
@@ -102,11 +104,28 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   const historyHref = `${projectHref}&tab=history`;
   const projectFindingIds = new Set(report?.body.findings.filter(finding => (finding.projectId ?? (finding.subject.type === "project" ? finding.subject.id : null)) === project.id).map(finding => finding.id));
   const timelineEvidence = [...(report ? (await reportView(report, materials, lang, partId || undefined, projectHref)).findings.filter(finding => projectFindingIds.has(finding.id)).flatMap(finding => finding.evidence) : []), ...evidence];
-  const events = timelineViews(project.timeline, lang, materials, projectHref).map((event, index) => {
-    const stored = project.timeline[index]!;
-    return { ...event, year: (stored.eventDate.value ?? stored.publishedAt)?.slice(0, 4) ?? (lang === "kz" ? "Күні белгісіз" : "Дата не установлена"),
-      kind: stored.kind, partIds: stored.partIds, scope: stored.partIds.map(id => project.parts.find(part => part.id === id)?.name ?? t.notEstablished).join(", "),
-      links: projectTimelineSources(stored, materials, timelineEvidence, lang, `${historyHref}#event-${encodeURIComponent(stored.id)}`) };
+  // Later material readings retain publication dates without adding events to project.timeline.
+  // Expose those saved captures as publications, not inferred construction/legal events.
+  const publicationEvents: TimelineEvent[] = confirmedProjectMaterials.flatMap(material => {
+    const version = material.versions.find(item => item.id === material.currentVersionId);
+    if (!version || project.timeline.some(event => event.materialIds.includes(material.id)
+      && (event.id === version.sourceVersionId || event.evidenceIds.some(id => version.fragments.some(fragment => fragment.id === id))))) return [];
+    const links = material.links.filter(link => link.confirmed && link.subject.type === "project" && link.subject.id === project.id);
+    const partIds = links.some(link => !link.partIds.length) ? [] : [...new Set(links.flatMap(link => link.partIds))];
+    return [{
+      id: version.sourceVersionId, kind: "publication", title: version.title || material.title, description: "", status: "",
+      eventDate: { value: null, precision: "unknown", provenance: "" },
+      publishedAt: version.publishedAt.value, observedAt: version.fetchedAt, partIds, materialIds: [material.id],
+      evidenceIds: version.fragments.map(fragment => fragment.id), legalEntityId: null, resolvesEventId: null,
+    }];
+  });
+  const timeline = [...project.timeline, ...publicationEvents].sort((a, b) => (b.eventDate.value ?? b.publishedAt ?? "").localeCompare(a.eventDate.value ?? a.publishedAt ?? ""));
+  const events = timelineViews(timeline, lang, materials, projectHref).map((event, index) => {
+    const stored = timeline[index]!;
+    const links = projectTimelineSources(stored, materials, timelineEvidence, lang, `${historyHref}#event-${encodeURIComponent(stored.id)}`);
+    return { ...event, title: stored.kind === "publication" ? links[0]?.label || event.title : event.title,
+      year: (stored.eventDate.value ?? stored.publishedAt)?.slice(0, 4) ?? (lang === "kz" ? "Күні белгісіз" : "Дата не установлена"),
+      kind: stored.kind, partIds: stored.partIds, scope: stored.partIds.map(id => project.parts.find(part => part.id === id)?.name ?? t.notEstablished).join(", "), links };
   });
   const scopedEvents = selectedPart ? events.filter(event => !event.partIds.length || event.partIds.includes(selectedPart.id)) : events;
   const parts = project.parts.length ? [
@@ -116,7 +135,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   return <main id="main" className="project-page" lang={lang === "kz" ? "kk" : "ru"}>
     <CollectionRefresh active={project.collectionActive === true} />
     {staff && (selectedReport?.id ?? report?.id ?? project.risk?.id) && <OpenedVersion csrf={staff.csrf} token={openedVersionToken(staff, { kind: "assessment", subjectId: project.id, versionId: (selectedReport?.id ?? report?.id ?? project.risk?.id)! })} />}
-    <BackLink to={catalogueHref}>{t.catalogue}</BackLink>
+    <ProjectReturnLink fallback={catalogueHref}>{t.catalogue}</ProjectReturnLink>
     <div className="page-heading"><div><h1>{project.name}</h1><div className="page-meta"><span>{project.address || project.city}</span>{project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName} →</Link> : project.companyName && <span>{project.companyName}</span>}{project.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div>{project.identityStatus === "confirmed" && <CompareToggle id={project.id} name={project.name} lang={lang} />}</div>
     {staff && <div className="actions project-material-actions"><Link className="button" href={href("/work/materials", lang, { subject: project.id, subjectType: "project" })}>{t.addMaterial}</Link></div>}
     {selectedReport && <p className="notice">{lang === "kz" ? "Тарихи нұсқа төменде таңдалған. Нысан деректері мен жоғарғы бағалау ағымдағы бетке жатады." : "Ниже выбрана историческая версия. Сведения об объекте и оценка в шапке относятся к текущей странице."}</p>}
@@ -149,17 +168,17 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
           {selectedReport?.runnerVersion === "deterministic-project-risk-1" && <p className="muted">{lang === "kz" ? "Бұл ережелер бойынша есептелген бағалаудың сақталған нұсқасы, модельдің қорытындысы емес." : "Это сохранённая версия оценки по правилам, а не модельное заключение."}</p>}
           {selectedReport ? <><h2>{lang === "kz" ? "Тарихи нұсқа" : "Историческая версия"} {selectedReport.version}</h2><p className="notice">{date(selectedReport.publishedAt, lang)}. {lang === "kz" ? "Төмендегі қорытындылар, баллдар мен дәлелдер сақталған нұсқаға жатады. Нысан деректері, материалдар мен жоба тарихы ағымдағы күйінде көрсетіледі." : "Выводы, баллы и доказательства ниже относятся к сохранённой версии. Сведения об объекте, материалы и история проекта остаются текущими."} <Link href={`${liveHref}#report`}>{lang === "kz" ? "Ағымдағы бетке" : "К текущей странице"} →</Link></p><ReportDocument report={selectedReport} materials={materials} lang={lang} from={`${projectHref}#report`} /></> : <><p className="muted">{savedRisk && report ? `${lang === "kz" ? "Бағалау деректерінің шекті күні" : "Срез источников оценки"}: ${date(report.observationCutoffAt, lang)}. ` : ""}{lang === "kz" ? "Бағалау нақты дереккөз нұсқаларына сүйенеді. Әр фактордың негіздемесі мен дереккөз күнін тексеріңіз." : "Оценка относится к конкретным версиям источников. Проверяйте основание каждого фактора и дату источника."}</p><ProjectRiskEvidence report={savedRisk ? report : null} risk={project.risk} materials={materials} lang={lang} from={`${projectHref}#report`} /></>}
           {currentSignal && <div className="actions project-decision-actions"><Link className="button button-secondary" href={href(`/work/signals/${encodeURIComponent(currentSignal.id)}`, lang, { version: currentSignal.currentVersionId })}>{lang === "kz" ? "Осы бағалау бойынша шешім" : "Решение по этой оценке"} →</Link></div>}
-          <details className="map-geometry-details"><summary>{lang === "kz" ? "Сақталған нұсқалар" : "Сохранённые версии"}</summary>{[...new Map([...(report ? [report] : []), ...project.report.history].map(version => [version.id, version])).values()].map(version => <p key={version.id}><Link href={`${href(path, lang, { report: version.id, ...(from ? { from: catalogueHref } : {}) })}#report`}>{t.version} {version.version} — {date(version.publishedAt, lang)}</Link></p>)}</details>
+          <details className="map-geometry-details"><summary>{lang === "kz" ? "Сақталған нұсқалар" : "Сохранённые версии"}</summary>{[...new Map([...(report ? [report] : []), ...project.report.history].map(version => [version.id, version])).values()].map(version => <p key={version.id}><Link href={`${href(path, lang, { report: version.id, ...(partId ? { part: partId } : {}), ...(from ? { from: catalogueHref } : {}) })}#report`}>{t.version} {version.version} — {date(version.publishedAt, lang)}</Link></p>)}</details>
         </section>
-        <section className="panel" data-reveal><h2>{lang === "kz" ? "Соңғы өзгерістер" : "Последние изменения"}</h2><Timeline items={scopedEvents.slice(0, 3)} labels={t} /><Link href={historyHref} scroll={false}>{lang === "kz" ? "Жобаның толық тарихы" : "Вся история проекта"} →</Link></section>
+        <section className="panel" data-reveal><h2>{lang === "kz" ? "Соңғы оқиғалар мен жарияланымдар" : "Последние события и публикации"}</h2><Timeline items={scopedEvents.slice(0, 3)} labels={t} idPrefix="recent-event" /><Link href={historyHref} scroll={false}>{lang === "kz" ? "Жобаның толық тарихы" : "Вся история проекта"} →</Link></section>
       </> },
       { id: "documents", label: lang === "kz" ? "Материалдар" : "Материалы", content: <>
         <section id="documents" className="panel" data-reveal><h2>{lang === "kz" ? "Құжаттар және басқа материалдар" : "Документы и другие материалы"}</h2><SourceList materials={scopedMaterials.filter(material => material.sourceId !== "neighborhood-data")} materialStatusLabels={materialStatusLabels} lang={lang} from={`${projectHref}&tab=documents#documents`} /></section>
         {rejectedMaterials.length > 0 && <details className="panel"><summary>{lang === "kz" ? "ЖК-ге қатысы жоқ материалдар" : "Материалы, не отнесённые к ЖК"} ({rejectedMaterials.length})</summary><SourceList materials={rejectedMaterials} materialStatusLabels={materialStatusLabels} lang={lang} from={`${projectHref}&tab=documents#documents`} /></details>}
         {project.sourceUrls.length > 0 && <details id={selectedReport ? "live-sources" : "sources"} className="panel"><summary>{t.sources}</summary><ul>{project.sourceUrls.map(url => <li key={url}>{externalUrl(url) ? <a href={externalUrl(url)!} rel="noreferrer">{url}</a> : <span>{url}</span>}</li>)}</ul></details>}
       </> },
-      { id: "construction", label: lang === "kz" ? "Құрылыс барысы" : "Ход строительства", content: <section id={selectedReport ? "live-construction" : "construction"} className="panel" data-reveal><h2>{lang === "kz" ? "Мерзімдер" : "Сроки"}</h2><Deadlines items={selectedPart?.deadlines ?? project.deadlines} evidence={evidence} lang={lang} prefix="live-deadline" /></section> },
-      { id: "history", label: t.timeline, content: <section id="history"><h2>{lang === "kz" ? "Жоба тарихы" : "История проекта"}</h2><ProjectTimeline items={scopedEvents} parts={selectedPart ? [selectedPart] : project.parts} lang={lang} /></section> },
+      { id: "construction", label: lang === "kz" ? "Құрылыс мерзімдері" : "Сроки строительства", content: <section id={selectedReport ? "live-construction" : "construction"} className="panel" data-reveal><h2>{lang === "kz" ? "Дереккөздердегі мерзімдер" : "Сроки по источникам"}</h2><p className="muted">{lang === "kz" ? "Сақталған дереккөздерде көрсетілген мерзімдер. Мерзімнің келуі жұмыстың аяқталғанын немесе нысанның пайдалануға берілгенін растамайды. Бұл құрылыс барысының есебі емес." : "Сроки, указанные в сохранённых источниках. Наступление даты не подтверждает завершение работ или ввод объекта. Это не отчёт о ходе строительства."}</p><Deadlines items={selectedPart?.deadlines ?? project.deadlines} evidence={evidence} lang={lang} prefix="live-deadline" /></section> },
+      { id: "history", label: t.timeline, content: <section id="history"><h2>{lang === "kz" ? "Жоба оқиғалары мен материалдары" : "События и материалы проекта"}</h2><ProjectTimeline items={scopedEvents} parts={selectedPart ? [selectedPart] : project.parts} lang={lang} /></section> },
       { id: "company", label: t.company, content: <section id="participants"><h2>{project.companyName || t.company}</h2>{project.companyId && <p><Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{lang === "kz" ? "Компания профилі" : "Профиль компании"} →</Link></p>}<ProjectDetails project={selectedPart ? { ...project, parts: [selectedPart] } : project} evidence={evidence} lang={lang} /></section> },
       { id: "neighborhood", label: lang === "kz" ? "Аудан" : "Район", content: <ProjectNeighborhood items={[{ id: project.id, name: project.name, point: project.point, image: gallery.items.find(item => item.imageUrl)?.imageUrl, score: project.score, zone: project.zone, unknownCount: project.unknownCount, geometries }]} data={neighborhood} lang={lang} styleUrl={externalUrl(process.env.MAP_STYLE_URL) ?? undefined} /> },
     ]} />

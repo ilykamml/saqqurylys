@@ -9,7 +9,7 @@ export function DocumentPreview({ preview, title, lang }: { preview: PublicDocum
   const [zoomed, setZoomed] = useState(false);
   const page = preview.pages[Math.min(pageIndex, preview.pages.length - 1)];
   const pageLabel = lang === "kz" ? "Бет" : "Страница";
-  const totalLabel = preview.pageCount === null ? "" : lang === "kz" ? ` / ${preview.pageCount} бет` : ` из ${preview.pageCount}`;
+  const totalLabel = preview.pageCount === null ? "" : lang === "kz" ? `, барлығы ${preview.pageCount} бет` : ` из ${preview.pageCount}`;
   return <section className="panel document-preview" aria-labelledby="document-preview-heading">
     <h2 id="document-preview-heading">{lang === "kz" ? "Құжатты алдын ала қарау" : "Предпросмотр документа"}</h2>
     {preview.limitedToPages !== undefined && <p className="muted">{lang === "kz"
@@ -30,7 +30,7 @@ export function DocumentPreview({ preview, title, lang }: { preview: PublicDocum
           {preview.pages.map(item => <option key={item.pageNumber} value={item.pageNumber}>{item.pageNumber}</option>)}
         </select>{totalLabel}</label>
         <button type="button" disabled={pageIndex >= preview.pages.length - 1} onClick={() => setPageIndex(index => index + 1)} aria-label={lang === "kz" ? "Келесі бет" : "Следующая страница"}>→</button>
-        <button type="button" className="secondary" aria-pressed={zoomed} onClick={() => setZoomed(value => !value)}>{zoomed ? (lang === "kz" ? "Еніне сыйдыру" : "По ширине") : (lang === "kz" ? "Үлкейту" : "Увеличить")}</button>
+        <button type="button" className="secondary" aria-pressed={zoomed} onClick={() => setZoomed(value => !value)}>{zoomed ? (lang === "kz" ? "Бетті толық көрсету" : "Страница целиком") : (lang === "kz" ? "Үлкейту" : "Увеличить")}</button>
       </nav>
       {(preview.pageCount === null || preview.pages.length < preview.pageCount) && <p className="muted">{lang === "kz" ? `Дайын беттер: ${preview.pages.length}. Таңдауда тек дайын беттер көрсетілген.` : `Готовых страниц: ${preview.pages.length}. В выборе показаны только подготовленные страницы.`}</p>}
       <figure>

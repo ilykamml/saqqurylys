@@ -4,12 +4,12 @@ import type { ConnectorContext, DocumentExtraction, FetchedDocument, NormalizedS
 import type { MaterialCapture, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
 import { reviewedMaterialKind } from '../../../packages/connectors/src/page-review.js';
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
-import { canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
+import { canonicalJson, canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
 import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
 import { projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { canReusePageReview, unavailablePageReview, validateStoredPageReview } from '../../analysis/src/page-review-contracts.js';
 import { archiveMaterialReview, findReusableMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
-import { loadMaterialIdentityCandidates, materialEvidence, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
+import { loadMaterialIdentityCandidates, materialEvidence, materialHasTargetSupport, rejectedMaterialRelevance, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
 import { storage } from '../../../packages/db/src/storage.js';
 import type { Source } from '../../../packages/domain/src/index.js';
 import { sourceCredentials } from './targets.js';
@@ -20,11 +20,16 @@ import { runEvePageReview } from '../../analysis/src/page-review-eve.js';
 import { hasPdfSignature } from '../../../packages/connectors/src/documents.js';
 import { INSTAGRAM_POST_TYPE } from '../../../packages/analysis-contracts/src/structured-facts.js';
 import { redactSensitiveText } from '../../../packages/analysis-contracts/src/validation.js';
+import { prepareIdentityInput, resolveSourceIdentity } from '../../analysis/src/identity.js';
+import { extractDocument } from '../../../packages/connectors/src/extraction.js';
 
 const httpClient = new SafeHttpClient();
 
 /** Shared parser dependency; offline integration fixtures replace only this boundary. */
 export const materialParser = { run: runEvePageReview };
+/** Existing identity purpose, bounded text only; never receives PDF bytes or a detailed-reading task. */
+export const materialRelevanceMatcher = { run: resolveSourceIdentity };
+const RELEVANCE_LIMITS = { maxMaterialCharacters: 32_000, maxInputTokens: 140_000 };
 
 export function createConnectorContext(source: Source, signal?: AbortSignal): ConnectorContext {
   const extractions = new Map<string, Promise<PageReviewResult>>();
@@ -119,6 +124,25 @@ export async function processCollectedMaterial<T>(input: {
     normalized.warnings.push('MATERIAL_ORIGINAL_UNAVAILABLE: сохранено только наблюдение адаптера, не полный захват оригинала.');
     return { saved: await input.persist(normalized), attachments: [] };
   }
+  delete normalized.metadata.materialRelevance;
+  // Old retained captures can contain only the first pages. Reuse the ordinary
+  // deterministic extractor before any negative decision, not a first-page guess.
+  if (target && hasPdfSignature(document.body) && !input.deferSemantics
+    && normalized.extractionStatus !== 'ready' && source.config.aiUse === true
+    && normalized.metadata.aiUsePermitted !== false) {
+    try {
+      const extracted = await extractDocument({ bytes: document.body, mediaType: 'application/pdf',
+        documentMaxBytes: document.body.length, signal: context.signal,
+        limits: { maxPages: 500, maxTextCharacters: RELEVANCE_LIMITS.maxMaterialCharacters, timeoutMs: 30_000 } });
+      if (extracted.status === 'ready') {
+        input.extraction = extracted;
+        normalized.text = extracted.text; normalized.pages = extracted.pages;
+        normalized.extractionStatus = extracted.status; normalized.parserVersion = extracted.parserVersion;
+        normalized.warnings = [...new Set([...normalized.warnings.filter(warning => !/^PDF has \d+ pages; only the first \d+ were extracted$/u.test(warning)), ...extracted.warnings])];
+        normalized.metadata.needsOcrPages = [];
+      }
+    } catch { context.signal?.throwIfAborted(); /* Incomplete extraction cannot support a negative verdict. */ }
+  }
   // Bind prepared pages to the provenance retained in the retry snapshot. The
   // transient extraction's parser/status/warnings omit adapter normalization.
   const captureExtraction = input.extraction ? { ...input.extraction, parserVersion: normalized.parserVersion,
@@ -131,8 +155,26 @@ export async function processCollectedMaterial<T>(input: {
   // Retention precedes the paid model call, including for unlinked/unreadable material.
   if (document.body.length) await storage.put(document.body, 'private', visualDocument ? { documentMaxBytes: document.body.length } : undefined);
   await storage.put(Buffer.from(JSON.stringify(capture), 'utf8'), 'private');
+  if (target && visualDocument && !input.deferSemantics && source.config.aiUse === true
+    && normalized.metadata.aiUsePermitted !== false && capture.completeness.text === 'complete'
+    && !capture.completeness.missingPages.length && capture.text.trim().length >= 80
+    && !materialHasTargetSupport(capture, target)) {
+    const candidate = { ...normalized, text: capture.text,
+      identity: { status: 'ambiguous' as const, method: 'programmatic' as const, subject: null, evidence: [],
+        reasons: ['Принадлежность определяется до подробного разбора документа.'] },
+      metadata: { ...normalized.metadata, textOrigin: capture.origin.textOrigin } };
+    // A bounded prefix cannot establish that later pages contain no relevant subject.
+    if (prepareIdentityInput(candidate, target, RELEVANCE_LIMITS).source.textComplete) {
+      try {
+        const decision = await materialRelevanceMatcher.run(candidate, target, context.signal, RELEVANCE_LIMITS);
+        normalized.metadata.materialRelevance = { captureHash: capture.captureHash,
+          targetHash: sha256(canonicalJson(target)), decision };
+      } catch { context.signal?.throwIfAborted(); /* Uncertainty follows the existing detailed reading path. */ }
+    }
+  }
+  const relevance = rejectedMaterialRelevance({ capture, normalized, target });
   let review: PageReviewResult | undefined;
-  if (normalized.metadata.pageReview) {
+  if (!relevance && normalized.metadata.pageReview) {
     try {
       const value = normalized.metadata.pageReview as Record<string, unknown>;
       if (typeof value.storageKey === 'string') {
@@ -144,8 +186,9 @@ export async function processCollectedMaterial<T>(input: {
     }
     catch { /* Target-bound or changed capture metadata cannot supply semantic evidence. */ }
   }
-  if (!review || !canReusePageReview(review)) review = await findReusableMaterialReview(normalized, capture);
-  if (!review || !canReusePageReview(review)) {
+  if (!relevance && (!review || !canReusePageReview(review))) review = await findReusableMaterialReview(normalized, capture);
+  if (relevance) review = unavailablePageReview({ capture }, 'Подробный разбор не выполнялся: сопоставление извлечённого текста установило явную постороннюю принадлежность. Оригинал сохранён.');
+  if (!relevance && (!review || !canReusePageReview(review))) {
     if (source.config.aiUse !== true || normalized.metadata.aiUsePermitted === false) {
       review = unavailablePageReview({ capture }, 'Семантическое извлечение недоступно: разрешение источника на ИИ отсутствует.');
     } else if (input.deferSemantics) {
@@ -158,6 +201,7 @@ export async function processCollectedMaterial<T>(input: {
       catch { context.signal?.throwIfAborted(); review = unavailablePageReview({ capture }, 'Семантическое извлечение не завершилось; оригинал и полный capture сохранены для повторного разбора.'); }
     }
   }
+  if (!review) throw new Error('MATERIAL_REVIEW_OUTCOME_MISSING');
   context.signal?.throwIfAborted();
   const candidates = await loadMaterialIdentityCandidates(capture, review, normalized, target);
   const projectLocationWitnesses = await loadProjectLocationWitnesses(target);

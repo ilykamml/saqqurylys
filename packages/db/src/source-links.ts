@@ -8,6 +8,7 @@ import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
 import { matchSourceTarget, projectSearchName } from '../../connectors/src/entity-match.js';
 import { isProjectMediaOnly, matchProjectLocation, type ProjectLocationWitness } from '../../connectors/src/project-location.js';
 import { legalNameKey } from '../../connectors/src/legal-identity.js';
+import { canonicalJson, sha256 } from '../../connectors/src/hash.js';
 import type { Company, Material, Project, Subject } from '../../domain/src/index.js';
 import { getPool } from './client.js';
 import type { StoreState } from './state.js';
@@ -123,6 +124,40 @@ export function applySourceIdentity(state: StoreState, material: Material, norma
 
 const identityName = (value: string): string => projectSearchName(value).normalize('NFKC').toLowerCase().replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]+/gu, '');
 const excludedRole = /(?:navigation|footer|related|recommend|advertisement|search_result|menu|comment)/iu;
+
+/** Admission to detailed reading only: a literal name never establishes a project relation. */
+export function materialHasTargetSupport(capture: MaterialCapture, target: SourceTarget): boolean {
+  const words = (value: string) => value.normalize('NFKC').toLowerCase().replace(/ё/gu, 'е').match(/[\p{L}\p{N}]+/gu)?.join(' ') ?? '';
+  const text = ` ${words(capture.text)} `;
+  const names = [target.projectName, ...(target.projectAliases ?? []),
+    ...(target.developerNames ?? []), ...(target.companies ?? []).flatMap(company => company.names)];
+  return names.some(name => name && [projectSearchName(name), legalNameKey(name)].some(value => {
+    const key = words(value);
+    return key.length >= 3 && text.includes(` ${key} `);
+  })) || [...(target.bins ?? []), ...(target.companies ?? []).flatMap(company => company.bins)]
+    .some(bin => /^\d{12}$/u.test(bin) && text.includes(` ${bin} `));
+}
+
+const materialRelevanceSchema = z.object({
+  captureHash: z.string(), targetHash: z.string(), decision: sourceIdentityChecksSchema.valueType,
+});
+
+/** An association-only rejection is target/content-bound and cannot represent a full page reading. */
+export function rejectedMaterialRelevance(input: {
+  capture: MaterialCapture; normalized: NormalizedSourceRecord; target?: SourceTarget;
+}): SourceIdentityMatch | undefined {
+  const { capture, target } = input;
+  const result = materialRelevanceSchema.safeParse(input.normalized.metadata.materialRelevance);
+  if (!target || !result.success || result.data.captureHash !== capture.captureHash
+    || result.data.targetHash !== sha256(canonicalJson(target))
+    || capture.completeness.text !== 'complete' || capture.completeness.missingPages.length
+    || materialHasTargetSupport(capture, target)) return;
+  const decision = result.data.decision;
+  if (decision.status !== 'unrelated' || decision.subject !== null || !decision.evidence.length
+    || !decision.evidence.every(proof => proof.sourceUrl === capture.origin.sourceUrl
+      && !!proof.quote?.trim() && capture.text.includes(proof.quote))) return;
+  return decision;
+}
 
 /** Convert only exact validated UTF-16 source slices; generated prose never becomes evidence. */
 export function materialEvidence(capture: MaterialCapture, evidence: CaptureEvidence): Provenance | undefined {
@@ -296,6 +331,8 @@ export function resolveMaterialIdentities(input: {
       ? 'Название упомянуто в разобранном тексте, но собственный город/адрес или конкретный объект не подтверждены источником; совпадение названия не устанавливает связь с ЖК.'
       : review.status === 'reviewed' ? unresolvedMention ? 'Название упомянуто, но собственное местоположение/конкретный объект не подтверждены источником.' : 'Полный разбор не установил отдельного источникового доказательства для предмета запроса.' : 'Неполный/недоступный семантический разбор сохранён; принадлежность не установлена.'] };
   if (key && !checks[key]) checks[key] = fallback;
+  const relevance = rejectedMaterialRelevance(input);
+  if (key && relevance) checks[key] = relevance;
   const identity = key ? checks[key]! : Object.values(checks).length === 1 ? Object.values(checks)[0]! : { ...fallback, status: 'ambiguous' as const };
   return { identity, checks };
 }
@@ -313,6 +350,18 @@ export function revalidateMaterialIdentity(state: StoreState, material: Material
     || project.id === input.target?.projectId || project.identityStatus === 'confirmed' && project.sourceUrls.length > 0
     || boundProjects.has(project.id));
   const resolved = resolveMaterialIdentities({ ...input, projects, companies: state.companies });
+  if (material && rejectedMaterialRelevance(input)) {
+    const current = material.versions.find(version => version.id === material.currentVersionId);
+    const prior = sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
+    // A cheap target-local decision cannot erase independent associations that
+    // were already proved from these exact original bytes.
+    if (current?.rawHash === input.normalized.rawHash && prior.success
+      && material.metadata.identityContentHash === current.significantHash) {
+      Object.assign(resolved.checks, prior.data);
+      const key = input.target?.projectId ? `project:${input.target.projectId}` : `company:${input.target?.companyId}`;
+      resolved.checks[key] = resolved.identity;
+    }
+  }
   input.normalized.identity = resolved.identity;
   input.normalized.identityChecks = resolved.checks;
 }
