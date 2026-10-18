@@ -7,6 +7,8 @@ import { canonicalJson } from '../../../packages/connectors/src/hash.js';
 import type { AnalysisLimits } from '../../../packages/analysis-contracts/src/types.js';
 import { matchSourceTarget } from '../../../packages/connectors/src/entity-match.js';
 import type { NormalizedSourceRecord, SourceIdentityMatch, SourceTarget } from '../../../packages/connectors/src/types.js';
+import { matchProjectLocation } from '../../../packages/connectors/src/project-location.js';
+import { guardResearchPhase } from '../../../packages/db/src/source-links.js';
 import { getAnalysisConfiguration } from './config.js';
 import { IDENTITY_POLICY_VERSION, identityVerdictSchema } from './identity-contracts.js';
 import type { IdentityInput } from './identity-contracts.js';
@@ -29,15 +31,24 @@ export function validateIdentityDecision(value: unknown, input: IdentityInput): 
   });
   if (verdict.status === 'matched' && subject?.type === 'project' && input.targetProjectType === 'residential') {
     const sourceText = input.passages.map(passage => passage.text).join('');
+    const locationContext = input.source.kind === 'project' || input.source.kind === 'advertisement';
     const sourceMatch = matchSourceTarget(sourceText, input.target, input.source.url, 'publication');
+    // A model may resolve incomplete cross-paragraph context. Only the location
+    // guard's downgrade of an otherwise matched project is a boundary veto.
+    const locationConflict = locationContext && sourceMatch.status === 'matched' && sourceMatch.subject?.type === 'project'
+      && matchProjectLocation(sourceText, input.target, input.source.url).status !== 'matched';
     const projectTarget: SourceTarget = { projectId: input.target.projectId, projectName: input.target.projectName,
       projectAliases: input.target.projectAliases, city: input.target.city, address: input.target.address };
     const quotedText = evidence.map(item => item.quote).join('\n\n');
     const quotedMatch = matchSourceTarget(quotedText, input.target, input.source.url, 'publication');
     const projectEvidence = matchSourceTarget(quotedText, projectTarget, input.source.url, 'publication');
     const projectSource = matchSourceTarget(sourceText, projectTarget, input.source.url, 'publication');
+    const scoped = { text: sourceText, title: '', url: input.source.url,
+      identity: { status: verdict.status, subject, method: 'model' as const, evidence, reasons: verdict.reasons } };
+    guardResearchPhase(scoped, projectTarget);
     if (sourceMatch.status === 'unrelated' || quotedMatch.status === 'unrelated' ||
-      projectSource.status === 'unrelated' || !projectSource.evidence.length || projectEvidence.status === 'unrelated' || !projectEvidence.evidence.length) {
+      projectSource.status === 'unrelated' || !projectSource.evidence.length || projectEvidence.status === 'unrelated' || !projectEvidence.evidence.length
+      || locationConflict || scoped.identity.status !== 'matched') {
       throw new Error('Вердикт о ЖК противоречит типу или идентификаторам объекта в тексте источника');
     }
   }

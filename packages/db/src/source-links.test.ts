@@ -263,3 +263,22 @@ test('validated news name and city remain sufficient when no project location is
     f.normalized.kind = 'news';
   }
 });
+
+test('a generic project alias cannot establish a requested phase without its own exact phase evidence', async () => {
+  const f = await fixture();
+  const name = f.first.name;
+  const project = { ...f.first, name: `${name}, очередь 2`, formerNames: [name] };
+  for (const phase of ['', 'Очередь 1.', 'Очередь II.']) {
+    const text = `ЖК «${name}» в Оскемене, ${f.first.address}. ${phase}`;
+    const capture = await buildMaterialCapture({ document: { body: Buffer.from(`<main><p>${text}</p></main>`),
+      url: f.normalized.url, requestedUrl: f.normalized.url, contentType: 'text/html', fetchedAt: f.normalized.fetchedAt, status: 200, headers: {} } });
+    const block = capture.blocks[0]!;
+    const proof: CaptureEvidence = { kind: 'block', index: block.index, start: 0, end: block.end - block.start,
+      quote: capture.text.slice(block.start, block.end) };
+    const review = { ...f.review, entities: [{ ...f.review.entities[0]!, evidence: [proof] }],
+      coverage: { ...f.review.coverage, blocks: capture.blocks.map(block => ({ index: block.index, status: 'processed' as const, reason: null })) } };
+    const result = resolveMaterialIdentities({ capture, review, normalized: f.normalized, projects: [project], companies: [],
+      target: { projectId: f.first.id } });
+    assert.equal(result.identity.subject?.id ?? null, phase === 'Очередь II.' ? f.first.id : null);
+  }
+});

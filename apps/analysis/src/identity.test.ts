@@ -95,6 +95,22 @@ test('a namesake corporate BIN cannot hide a non-residential object behind a bra
   assert.deepEqual(validateIdentityDecision(matched(body, 'p1', { type: 'company', id: 'builder' }), input).subject, { type: 'company', id: 'builder' });
 });
 
+test('model project-card verdicts retain the page location boundary and exact phase scope, never restricting company-only evidence', () => {
+  const local = { ...target, address: 'ул. Абая, 10' };
+  const text = 'ЖК «CEDAR CREST» в Усть-Каменогорске, ул. Другая, 99. ТОО «Cedar Builder».';
+  const normalized = { ...article(text), kind: 'project' as const };
+  const input = prepareIdentityInput(normalized, local, limits);
+  assert.throws(() => validateIdentityDecision(matched(text), input), /типу или идентификаторам/);
+  assert.equal(validateIdentityDecision(matched(text, 'p1', { type: 'company', id: 'builder' }), input).subject?.type, 'company');
+  const phased = { ...local, projectName: 'CEDAR CREST, очередь 2', projectAliases: ['CEDAR CREST'] };
+  for (const phase of ['', 'Очередь 1.', 'Очередь II.']) {
+    const quote = `ЖК «CEDAR CREST» в Усть-Каменогорске, ул. Абая, 10. ${phase}`;
+    const scoped = prepareIdentityInput({ ...normalized, text: quote }, phased, limits);
+    if (phase === 'Очередь II.') assert.equal(validateIdentityDecision(matched(quote), scoped).subject?.id, local.projectId);
+    else assert.throws(() => validateIdentityDecision(matched(quote), scoped), /типу или идентификаторам/);
+  }
+});
+
 function nativeAdvertisement(id: string): NormalizedSourceRecord {
   const text = 'CEDAR CREST — проект, включающий три многоквартирных дома на 180 квартир.\n\nСтроительная площадка находится в Усть-Каменогорске, работы ведутся на основании проектной документации.';
   const url = `https://www.facebook.com/ads/library/?id=${id}&country=KZ`;
