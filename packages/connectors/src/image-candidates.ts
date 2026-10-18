@@ -137,10 +137,11 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
     });
   }
   $(EXCLUDED).remove();
-  // Some publisher landing pages expose only semantic slides or numbered gallery
-  // photos, without article/main. Do not scan unrelated page images as a fallback.
+  // Semantic slides, numbered photos and explicitly grouped lightboxes may live
+  // outside article/main. Do not scan unrelated page images as a fallback.
+  const lightboxSelector = "a.lightbox-group-gallery-item[data-group][href]";
   const selector = options.regionSelector ?? ARTICLE_REGIONS.find((selector) => $(selector).length) ??
-    "[aria-roledescription='slide'], [data-photo-id]:has(img[data-fullscreen-img], img[data-lazy-load-url])";
+    `[aria-roledescription='slide'], [data-photo-id]:has(img[data-fullscreen-img], img[data-lazy-load-url]), ${lightboxSelector}`;
   $(selector).each((regionIndex, region) => {
     const imageSelector = "img, video[poster], [data-original][style]";
     $(region).find(imageSelector).add($(region).filter(imageSelector)).each((index, node) => {
@@ -159,14 +160,16 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
         const best = bestImageSrcset(srcset, sourceUrl); return best ? [best] : [];
       });
       const best = variants.sort((a, b) => (b.width ?? 0) - (a.width ?? 0))[0];
-      // Explicit lazy-loader originals are media attributes. An enclosing link is
-      // navigation, even when its HTML description-page URL ends in .jpg.
+      // Ordinary enclosing links remain navigation even when they end in .jpg.
+      // A grouped lightbox explicitly declares its href as the displayed media.
       const originalAttribute = ORIGINAL_IMAGE_ATTRIBUTES.find(attribute => image.attr(attribute));
       const original = originalAttribute ? image.attr(originalAttribute) : undefined;
-      const raw = original ?? best?.url ?? image.attr("poster") ?? image.attr("data-src") ?? image.attr("src");
+      const lightboxHref = image.closest(lightboxSelector).attr("href");
+      const lightbox = lightboxHref && /\.(?:jpe?g|png|webp)(?:[?#]|$)/i.test(lightboxHref) ? lightboxHref : undefined;
+      const raw = original ?? lightbox ?? best?.url ?? image.attr("poster") ?? image.attr("data-src") ?? image.attr("src");
       const caption = text(image.closest("figure").find("figcaption").first().text());
-      const originalLocator = originalAttribute === "data-fullscreen-img" || originalAttribute === "data-lazy-load-url" ? `:${originalAttribute}` : original ? ":original" : best ? ":srcset" : "";
-      add(raw, `${prefix}:${selector}:${regionIndex}:${background ? "background" : image.is("video") ? "video" : "img"}:${index}${originalLocator}`, { alt: text(image.attr("alt")), caption, width: original ? undefined : best?.width ?? width, height: original || best ? undefined : height,
+      const originalLocator = originalAttribute === "data-fullscreen-img" || originalAttribute === "data-lazy-load-url" ? `:${originalAttribute}` : original ? ":original" : lightbox ? ":lightbox-href" : best ? ":srcset" : "";
+      add(raw, `${prefix}:${selector}:${regionIndex}:${background ? "background" : image.is("video") ? "video" : "img"}:${index}${originalLocator}`, { alt: text(image.attr("alt")), caption, width: original || lightbox ? undefined : best?.width ?? width, height: original || lightbox || best ? undefined : height,
         author: text(image.attr("data-author")) });
     });
   });

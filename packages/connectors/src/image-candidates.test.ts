@@ -59,6 +59,25 @@ test("image navigation links never replace actual src/srcset resources", () => {
   assert.match(images[2]!.provenance.locator, /:original$/);
 });
 
+test("grouped lightboxes retain literal full-size media outside article without sweeping navigation or banners", () => {
+  const html = `<a class="lightbox-group-gallery-item" data-group="project" href="/full.jpg"><figure>
+      <img src="/thumb.jpg" width="200" height="150" alt="Фасад"><figcaption>Двор</figcaption></figure></a>
+    <a href="/navigation.jpg"><img src="/navigation-thumb.jpg"></a><img src="/banner.jpg">
+    <div class="related-news"><a class="lightbox-group-gallery-item" data-group="related" href="/neighbor.jpg"><img src="/neighbor-thumb.jpg"></a></div>
+    <a class="lightbox-group-gallery-item" data-group="project" href="http://127.0.0.1/private.jpg"><img src="/unsafe-thumb.jpg"></a>`;
+  const images = extractHtmlImageCandidates(html, sourceUrl, { placement: "project_gallery" });
+  assert.equal(images.length, 1);
+  assert.equal(images[0]!.url, "https://publisher.example.com/full.jpg");
+  assert.equal(images[0]!.provenance.quote, "/full.jpg");
+  assert.match(images[0]!.provenance.locator, /:lightbox-href$/);
+  assert.equal(images[0]!.placement, "project_gallery");
+  assert.equal(images[0]!.caption, "Двор");
+  assert.equal(images[0]!.alt, "Фасад");
+  assert.equal(images[0]!.width, undefined);
+  assert.equal(images[0]!.height, undefined);
+  assert.deepEqual(extractHtmlImageCandidates(html, sourceUrl, { regionSelector: ".selected-creative", includeMetadata: false }), []);
+});
+
 test("article images preserve attribution, caption and dimensions but ignore page chrome and related cards", () => {
   const html = `<head><meta property="og:image" content="/original.webp"><meta property="og:image:width" content="1280"><meta property="og:image:height" content="720"><meta property="og:image:alt" content="Строительство"></head>
     <body><header><img src="/header.jpg"></header><img src="/unscoped.jpg"><main><article><div class="article-body"><figure><picture><source srcset="/small.webp 400w, /largest.webp 1800w"><img src="/thumb.jpg" alt="ЖК PARK LINE" width="900" height="600" data-author="Фото автора"></picture><figcaption>Фасад, октябрь 2026</figcaption></figure>

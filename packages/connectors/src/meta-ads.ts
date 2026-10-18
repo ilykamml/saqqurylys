@@ -54,7 +54,7 @@ async function collect(request: Record<string, unknown>, signal?: AbortSignal): 
   const addresses = await resolvePublicAddresses("www.facebook.com", signal ?? AbortSignal.timeout(60_000));
   const root = process.env.SAQ_ROOT_DIR || process.cwd();
   const { promise, resolve: complete, reject } = Promise.withResolvers<{ version: string; raw: string; ads: unknown[]; after: string | null }>();
-  const child = spawn(process.env.META_ADS_PYTHON_EXECUTABLE || resolve(root, ".eve/html-venv/bin/python"), ["-I", resolve(root, "packages/connectors/meta_ads_collect.py")], { shell: false, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(process.env.META_ADS_PYTHON_EXECUTABLE || process.env.HTML_PYTHON_EXECUTABLE || resolve(root, ".eve/html-venv/bin/python"), ["-I", resolve(root, "packages/connectors/meta_ads_collect.py")], { shell: false, stdio: ["pipe", "pipe", "pipe"] });
   const chunks: Buffer[] = [];
   let size = 0, stderr = "";
   let failure: Error | undefined;
