@@ -75,6 +75,7 @@ def main():
                 media = "application/pdf" if content.startswith(b"%PDF-") else {
                     "txt": "text/plain", "md": "text/markdown", "csv": "text/csv",
                     "html": "text/html", "htm": "text/html",
+                    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 }.get(suffix)
                 if media:
                     member.update(status="read", mediaType=media, body=base64.b64encode(content).decode("ascii"))

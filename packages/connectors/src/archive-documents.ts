@@ -82,7 +82,7 @@ export async function extractArchiveDocument(document: FetchedDocument, signal?:
     result = { members: [], complete: false, warnings: [error instanceof Error ? error.message : String(error)] };
   }
   const extraction: DocumentExtraction = { status: "partial", text: "", pages: [], needsOcrPages: [], language: "unknown",
-    parserVersion: "libarchive-documents-1", warnings: [...result.warnings] };
+    parserVersion: "libarchive-documents-2", warnings: [...result.warnings] };
   const provenance: Provenance[] = [];
   let characters = 0;
   const texts: string[] = [];
