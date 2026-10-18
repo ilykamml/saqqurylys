@@ -83,10 +83,14 @@ export function extractHtmlSourceDates(html: string | CheerioAPI, sourceUrl: str
   const order = new Map(nodes.map((node, index) => [node, index]));
   const heading = $("h1").filter((_index, node) => !$(node).closest(EXCLUDED).length).first().get(0);
   const headingAt = heading ? order.get(heading) ?? -1 : -1;
+  const precedingHeading = heading ? $(heading).prev() : null;
+  const precedingDatelineNodes = precedingHeading && heading && !$(heading).parent().is("body")
+    && precedingHeading.text().trim().length <= 160 && !precedingHeading.find("a, p, blockquote, h1, h2").length
+    ? new Set([...precedingHeading.toArray(), ...precedingHeading.find("*").toArray()]) : null;
   const firstParagraph = nodes.findIndex((node, index) => index > headingAt && $(node).is("p, blockquote, [itemprop='articleBody']") && !$(node).closest(EXCLUDED).length);
   const isDateline = (node: (typeof nodes)[number]) => {
     const at = order.get(node) ?? -1;
-    return headingAt >= 0 && at > headingAt && (firstParagraph < 0 || at < firstParagraph);
+    return headingAt >= 0 && (precedingDatelineNodes?.has(node) || at > headingAt && (firstParagraph < 0 || at < firstParagraph));
   };
   // A timestamp permalink identifies its publication even without a heading/dateline.
   // Declared page URLs cover publisher aliases, not arbitrary same-site post links.

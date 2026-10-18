@@ -40,6 +40,11 @@ export const imageReviewVerdictSchema = z.object({
 
 export type ImageReviewVerdict = z.infer<typeof imageReviewVerdictSchema>;
 
+/** Object imagery may illustrate a gallery; documents, banners, logos and portraits remain source material. */
+export const PROJECT_GALLERY_IMAGE_CATEGORIES: readonly ImageReviewVerdict['category'][] = [
+  'construction', 'completed', 'render', 'floorplan', 'interior', 'map',
+];
+
 export interface ImageReviewResult {
   verdict: ImageReviewVerdict;
   model: string;

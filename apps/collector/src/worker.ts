@@ -444,6 +444,30 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       if(snapshot.metadata.pageReview)normalized.metadata.pageReview=snapshot.metadata.pageReview;
       if(snapshot.metadata.materialContinuation===true)normalized.metadata.materialContinuation=true;
     }
+    const obsoleteKhcSnapshot=typeof snapshotKey==='string'&&source.adapterId==='khc-guarantee-register'&&isPdfDocument(document)
+      &&['khc-table-1','khc-table-2','khc-table-3'].includes(normalized.parserVersion.split('+')[0]!);
+    if(obsoleteKhcSnapshot){
+      // Older KHC snapshots replaced the retained PDF with target-filtered row text.
+      // Rebuild only that obsolete input, keeping this acquisition's scope, not a refreshed request target.
+      const snapshot=normalized;
+      const queuedRecord=queuedRecordSchema.safeParse(job.payload.record);
+      const retainedTarget=sourceTargetSchema.safeParse(snapshot.metadata.target
+        ??(queuedRecord.success?queuedRecord.data.data?.target:job.payload.target));
+      target=snapshot.metadata.publisherIdentificationOnly===true?undefined:retainedTarget.success?retainedTarget.data:undefined;
+      const witnesses=Object.fromEntries(Object.entries(snapshot.metadata).filter(([key])=>[
+        'target','discoveredOn','locator','discoveredAt','publicDocument','aiUsePermitted',
+        'researchRequestId','pageReview','materialContinuation','publisherIdentificationOnly',
+      ].includes(key)));
+      normalized=await adapter.normalize({
+        access:{status:'available',message:'Повторная нормализация сохранённого реестра КЖК',checkedAt:new Date().toISOString()},
+        record:{externalId:snapshot.externalId,url:snapshot.url,title:snapshot.title,kind:snapshot.kind,
+          data:{...(queuedRecord.success?queuedRecord.data.data:{}),...witnesses,target}},
+        document,
+      },{...context,extractMaterial:undefined});
+      if(normalized.rawHash!==snapshot.rawHash||normalized.sourceId!==snapshot.sourceId
+        ||normalized.externalId!==snapshot.externalId||normalized.url!==snapshot.url)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+      normalized.metadata={...normalized.metadata,...witnesses,...(target?{target}:{})};
+    }
     const scannedImage=['image/png','image/jpeg','image/tiff'].includes(document.contentType.split(';')[0]!.trim().toLowerCase());
     const pendingDocument=scannedImage||isPdfDocument(document)&&['needs_ocr','partial'].includes(normalized.extractionStatus)
       &&(normalized.parserVersion===EXTRACTION_VERSION||!normalized.text.trim());

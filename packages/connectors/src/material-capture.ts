@@ -503,7 +503,9 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
   const builder = new CaptureBuilder();
   const mediaType = document.contentType.split(";")[0]!.trim().toLowerCase();
   const pdf = isPdfDocument(document) || mediaType === "application/pdf";
-  let parserVersion = MATERIAL_CAPTURE_VERSION;
+  // v4 changes HTML alternate links only; unchanged PDF captures retain their
+  // exact v3 identity so already validated document batches remain reusable.
+  let parserVersion = pdf ? "material-capture-3" : MATERIAL_CAPTURE_VERSION;
   let textOrigin: MaterialCapture["origin"]["textOrigin"] = "document_text";
   for (const key of ["content-language", "content-disposition", "last-modified", "etag", "link"]) {
     const value = document.headers[key];

@@ -20,6 +20,8 @@ export type ResearchRequestStatus = 'queued' | 'collecting' | 'analysing' | 'com
 export interface ResearchSourceSummary { id: string; name: string; status: string; count: number; error?: string }
 export interface ResearchMaterialSummary { id: string; title: string; url: string | null; sourceName: string; observedAt: string; association: 'confirmed' | 'candidate'; excerpt?: string; readingStatus?: 'reviewed' | 'partial' | 'unavailable' }
 const materialReadingStatusSchema = z.object({ rawHash: z.string(), status: z.enum(['reviewed', 'partial', 'unavailable']) }).passthrough();
+const researchMaterialTargetSchema = z.object({ projectId: z.string().optional(), companyId: z.string().optional(),
+  companies: z.array(z.object({ id: z.string() })).optional() });
 export interface ResearchRequestSummary {
   id: string; name: string; cityId: string; city: string; status: ResearchRequestStatus;
   createdAt: string; firstResultAt: string | null; finishedAt: string | null;
@@ -190,15 +192,32 @@ export function researchMaterialIds(snapshot: ResearchSnapshot): string[] { retu
 export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetail {
   const { root, request, progress, state, project } = snapshot;
   const hidden = secrets(state.sources);
+  const targets = snapshot.jobs.filter(job => job.payload.researchRequestId === root.id).flatMap(job => {
+    const parsed = researchMaterialTargetSchema.safeParse(job.payload.target);
+    return parsed.success ? [{ job, target: parsed.data }] : [];
+  });
+  const relatedKeys = new Set(project ? [`project:${project.id}`] : []);
+  for (const { target } of targets) {
+    if (target.projectId) relatedKeys.add(`project:${target.projectId}`);
+    if (target.companyId) relatedKeys.add(`company:${target.companyId}`);
+    for (const company of target.companies ?? []) relatedKeys.add(`company:${company.id}`);
+  }
   const ids = new Set(researchMaterialIds(snapshot));
   const materials = state.materials.filter(material => {
     if (!ids.has(material.id) || isServiceNavigationLink(material.url ?? '', material.title)) return false;
     const version = material.versions.find(version => version.id === material.currentVersionId);
     if (!version) return false;
-    const checks = material.metadata.identityChecks;
-    if (project && version.significantHash === material.metadata.identityContentHash && checks && typeof checks === 'object' && !Array.isArray(checks)) {
-      const check = sourceIdentityChecksSchema.valueType.safeParse((checks as Record<string, unknown>)[`project:${project.id}`]);
-      if (check.success && check.data.status === 'unrelated') return false;
+    const checks = version.significantHash === material.metadata.identityContentHash
+      ? sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks) : null;
+    if (project && checks?.success) {
+      // A rejection is local to this request's acquisition target and original.
+      // Another requested subject's positive association keeps the shared material.
+      const matched = Object.entries(checks.data).some(([key, check]) => relatedKeys.has(key) && check.status === 'matched');
+      const acquisitionKeys = targets.filter(({ job }) => job.payload.materialId === material.id
+        && job.payload.sourceVersionId === version.sourceVersionId && job.payload.rawHash === version.rawHash)
+        .flatMap(({ target }) => target.projectId ? [`project:${target.projectId}`] : target.companyId ? [`company:${target.companyId}`] : []);
+      if (!matched && (checks.data[`project:${project.id}`]?.status === 'unrelated'
+        || acquisitionKeys.length > 0 && acquisitionKeys.every(key => checks.data[key]?.status === 'unrelated'))) return false;
     }
     return true;
   });

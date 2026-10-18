@@ -59,6 +59,16 @@ test("visible compact datelines work across layouts and retain an unzoned clock 
   }
 });
 
+test("a compact dateline immediately before the article heading is not confused with the site clock", () => {
+  const dates = extractHtmlSourceDates(`<body><header><time datetime="2026-10-18">Today</time></header>
+    <main><div class="info"><div class="date">07 Июля 2026 11:01:55</div></div><h1>Article</h1><p>Article body.</p></main></body>`, sourceUrl);
+  assert.deepEqual(dates.filter(date => date.kind === "published_at").map(date => [date.value, date.provenance.quote]), [
+    ["2026-07-07", "07 Июля 2026 11:01:55"],
+  ]);
+  const siteClock = extractHtmlSourceDates('<body><div class="date">18 октября 2026</div><h1>Article</h1><p>Body</p></body>', sourceUrl);
+  assert.equal(siteClock.some(date => date.kind === "published_at"), false);
+});
+
 test("narrative, related cards and invalid clocks cannot become a publication timestamp or fetch-time fallback", async () => {
   const html = `<body><aside><time pubdate datetime="2026-10-16">Today</time></aside><h1>Project</h1>
     <div class="article-date">31 февраля 2024, 10:00</div><div class="post-date">16.10.2024 25:53</div>

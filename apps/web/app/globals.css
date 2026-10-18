@@ -261,6 +261,17 @@ tbody tr:last-child > * { border-bottom: 0; }
 .project-summary-card .priority strong { font-size: 76px; }
 .project-summary-card p { font-size: 12px; color: var(--muted); }
 .project-summary-card .button { width: 100%; margin-top: auto; }
+.project-assessment-layout { display: grid; grid-template-areas: "risk" "main"; gap: 32px; align-items: start; }
+.project-assessment-main { grid-area: main; min-width: 0; }
+.project-assessment-risk { grid-area: risk; min-width: 0; margin-top: 0; overflow-wrap: anywhere; }
+.project-assessment-risk h2 { font-size: 24px; }
+.project-assessment-risk .report-risk-row { grid-template-columns: 22px minmax(0, 1fr) max-content 12px; gap: 8px; }
+.project-assessment-risk .report-risk-status { grid-column: 2 / -1; }
+.project-assessment-layout.is-historical { display: block; }
+@media (min-width: 1100px) {
+  .project-assessment-layout:not(.is-historical) { grid-template-columns: minmax(0, 1fr) 360px; grid-template-areas: "main risk"; gap: 40px; }
+  .project-assessment-layout:not(.is-historical) > .project-assessment-risk { border-left: 1px solid var(--line); padding-left: 24px; }
+}
 .gallery { min-width: 0; }
 .gallery-stage { height: 440px; position: relative; overflow: hidden; border-radius: 4px; }
 .gallery-stage > .project-cover { width: 100%; }

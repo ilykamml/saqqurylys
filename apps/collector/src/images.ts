@@ -28,7 +28,7 @@ import { loadTargetWebPresence } from '../../../packages/db/src/web-presence.js'
 import { enqueuePublicDocumentPreview, enqueueInternalDocumentPreview } from '../../../packages/db/src/document-previews.js';
 import { prepareImageForReview } from '../../../packages/images/src/index.js';
 import { reviewProjectImage } from '../../analysis/src/image-review.js';
-import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewInput, type ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
+import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, PROJECT_GALLERY_IMAGE_CATEGORIES, type ImageReviewInput, type ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
 import { AD_PREVIEW_POLICY_VERSION, isSafeAdPreview, type AdPreviewResult } from '../../analysis/src/ad-preview-contracts.js';
 import { reviewNativeAdPreview } from '../../analysis/src/ad-preview-review.js';
 import { createConnectorContext } from './context.js';
@@ -345,7 +345,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     }
     if (!savedReview) await setImageOriginStatus(job.id,'reviewed');
     const completed = { status: 'completed', assetId: canonical.asset.id, duplicate: canonical.duplicate, matchMethod: canonical.method,
-      accepted: result.verdict.relevance === 'project' && result.verdict.category !== 'person' && result.verdict.displayQuality !== 'low_quality'
+      accepted: result.verdict.relevance === 'project' && PROJECT_GALLERY_IMAGE_CATEGORIES.includes(result.verdict.category) && result.verdict.displayQuality !== 'low_quality'
         && Math.max(canonical.asset.width,canonical.asset.height)>=640 && Math.min(canonical.asset.width,canonical.asset.height)>=320,
       category: result.verdict.category, beautyScore: result.verdict.beautyScore,
       relevance: result.verdict.relevance, reviewCached: claim.status === 'cached', model: result.model, policyVersion: result.policyVersion };

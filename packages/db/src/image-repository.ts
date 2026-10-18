@@ -2,7 +2,7 @@ import { getActiveDatasetSql } from '../../config/src/index.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { z } from 'zod';
-import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult, type ImageReviewVerdict } from '../../../apps/analysis/src/image-review-contracts.js';
+import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, PROJECT_GALLERY_IMAGE_CATEGORIES, type ImageReviewResult, type ImageReviewVerdict } from '../../../apps/analysis/src/image-review-contracts.js';
 import { AD_PREVIEW_POLICY_VERSION, adPreviewResultSchema, isSafeAdPreview, type AdPreviewResult } from '../../../apps/analysis/src/ad-preview-contracts.js';
 import { nativeAdvertisementImageCapture } from '../../connectors/src/advertisement-image-publication.js';
 import type { SourceImageCandidate } from '../../connectors/src/types.js';
@@ -348,8 +348,8 @@ const projectImageScopeSql = `WITH RECURSIVE project_aliases(id) AS (
   ORDER BY r.asset_id,(r.project_id=$1) DESC,(r.relevance='project') DESC,r.updated_at DESC,r.project_id
 )`;
 
-// Dominant person portraits/promotional presenters are material illustrations, not project gallery subjects.
-const projectGallerySubjectSql = "r.category<>'person'";
+// Relevance establishes a link to the project, not whether a document/banner depicts the object.
+const projectGallerySubjectSql = `r.category IN (${PROJECT_GALLERY_IMAGE_CATEGORIES.map(category => `'${category}'`).join(',')})`;
 
 
 export async function readImageReferenceAssets(projectId: string, exceptAssetId: string): Promise<ImageAsset[]> {

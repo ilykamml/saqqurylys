@@ -227,6 +227,43 @@ test('image lifecycle preserves origins, verifies transformations before another
         assert.deepEqual((await listAcceptedProjectImages(projectId,{ page: 1,pageSize: 2 })).items.map(image => image.id),sortedTies);
         assert.deepEqual((await listAcceptedProjectImages(projectId,{ page: 2,pageSize: 2 })).items.map(image => image.id),[original.asset.id]);
       });
+      await t.test('gallery subjects exclude material illustrations without losing object imagery or retained originals',async () => {
+        const parameters = [projectId,beautiful.asset.id,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION];
+        const reviewSql = 'SELECT * FROM image_reviews WHERE project_id=$1 AND asset_id=$2 AND model=$3 AND policy_version=$4';
+        const retained = (await getPool().query(reviewSql,parameters)).rows[0]!;
+        const origins = (await getPool().query('SELECT * FROM image_origins WHERE asset_id=$1 ORDER BY id',[beautiful.asset.id])).rows;
+        const allowed: ImageReviewVerdict['category'][] = ['construction','completed','render','floorplan','interior','map'];
+        const excluded: ImageReviewVerdict['category'][] = ['person','logo','other'];
+        try {
+          for (const category of [...allowed,...excluded]) {
+            const result = { ...retained.result,verdict: { ...retained.result.verdict,category } };
+            await getPool().query('UPDATE image_reviews SET category=$5,result=$6 WHERE project_id=$1 AND asset_id=$2 AND model=$3 AND policy_version=$4',
+              [...parameters,category,JSON.stringify(result)]);
+            const beforeRead = (await getPool().query(reviewSql,parameters)).rows[0];
+            const expected = allowed.includes(category);
+            for (const publicOnly of [false,true]) {
+              const gallery = await listAcceptedProjectImages(projectId,{ publicOnly });
+              assert.equal(gallery.items.some(image => image.id === beautiful.asset.id),expected,category);
+              assert.equal(gallery.total,expected ? 3 : 2,category);
+              const cover = await listAcceptedProjectImages(projectId,{ publicOnly,pageSize: 1 });
+              assert.equal(cover.total,gallery.total);
+              assert.equal(cover.items.some(image => image.id === beautiful.asset.id),expected && beautiful.asset.id < tie.asset.id);
+            }
+            const references = await readImageReferenceAssets(projectId,'not-an-asset');
+            assert.equal(references.some(image => image.id === beautiful.asset.id),expected,category);
+            const publicImage = await readPublicProjectImage(projectId,beautiful.asset.id);
+            if (expected) assert.deepEqual(publicImage?.bytes,images.beautiful);
+            else assert.equal(publicImage,null,category);
+            assert.deepEqual((await readPublicProjectImage(projectId,beautiful.asset.id,{ id: 'image-category-reader',role: 'analyst' }))?.bytes,images.beautiful);
+            assert.deepEqual((await getPool().query(reviewSql,parameters)).rows[0],beforeRead,'Read projections must not rewrite the verdict');
+            assert.deepEqual((await getPool().query('SELECT * FROM image_origins WHERE asset_id=$1 ORDER BY id',[beautiful.asset.id])).rows,origins);
+          }
+        } finally {
+          await getPool().query('UPDATE image_reviews SET category=$5,result=$6 WHERE project_id=$1 AND asset_id=$2 AND model=$3 AND policy_version=$4',
+            [...parameters,retained.category,JSON.stringify(retained.result)]);
+        }
+        assert.deepEqual((await getPool().query(reviewSql,parameters)).rows[0],retained);
+      });
       await t.test('authenticated image reads preserve retained bytes regardless source and origin publication flags', async () => {
         const hooks = registerHooks({ resolve(specifier,context,nextResolve) {
           return specifier === 'server-only' ? { url: 'data:text/javascript,export {}',shortCircuit: true } : nextResolve(specifier,context);

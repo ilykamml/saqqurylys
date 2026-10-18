@@ -277,7 +277,27 @@ export async function getProject(id: string, options?: {readingActor?:Actor}): P
       JOIN material_versions current_version ON current_version.id=m.current_version_id AND current_version.material_id=m.id
       WHERE NOT COALESCE(
         m.payload#>>'{metadata,identityContentHash}'=current_version.payload->>'significantHash'
-        AND m.payload#>>ARRAY['metadata','identityChecks','project:'||$1,'status']='unrelated',false)
+        AND NOT EXISTS (
+          SELECT 1 FROM jsonb_each(COALESCE(m.payload#>'{metadata,identityChecks}','{}'::jsonb)) checked(key,decision)
+          WHERE checked.decision->>'status'='matched' AND (checked.key='project:'||$1 OR EXISTS (
+            SELECT 1 FROM jobs scoped WHERE scoped.dataset=request.dataset
+              AND scoped.payload#>>'{payload,researchRequestId}'=request.payload->>'id'
+              AND (checked.key='project:'||(scoped.payload#>>'{payload,target,projectId}')
+                OR checked.key='company:'||(scoped.payload#>>'{payload,target,companyId}')
+                OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(scoped.payload#>'{payload,target,companies}','[]'::jsonb)) company
+                  WHERE checked.key='company:'||(company->>'id'))))))
+        AND (m.payload#>>ARRAY['metadata','identityChecks','project:'||$1,'status']='unrelated'
+          OR EXISTS (
+            SELECT 1 FROM jobs scoped WHERE scoped.dataset=request.dataset
+              AND scoped.payload#>>'{payload,researchRequestId}'=request.payload->>'id'
+              AND scoped.payload#>>'{payload,materialId}'=m.id
+              AND scoped.payload#>>'{payload,sourceVersionId}'=current_version.source_version_id
+              AND scoped.payload#>>'{payload,rawHash}'=current_version.payload->>'rawHash'
+              AND COALESCE(scoped.payload#>>'{payload,target,projectId}',scoped.payload#>>'{payload,target,companyId}') IS NOT NULL
+            GROUP BY scoped.payload#>>'{payload,materialId}'
+            HAVING bool_and(COALESCE(m.payload#>>ARRAY['metadata','identityChecks',
+              CASE WHEN scoped.payload#>>'{payload,target,projectId}' IS NOT NULL THEN 'project:'||(scoped.payload#>>'{payload,target,projectId}')
+                ELSE 'company:'||(scoped.payload#>>'{payload,target,companyId}') END,'status']='unrelated',false)))),false)
     ) item),'[]'::jsonb) AS materials,(EXISTS(SELECT 1 FROM requests WHERE NOT cancel_requested
       AND status IN ('queued','running','waiting') AND payload#>>'{result,finishedAt}' IS NULL)
       OR EXISTS(SELECT 1 FROM jobs WHERE dataset=${getActiveDatasetSql()} AND kind='project_overview'
