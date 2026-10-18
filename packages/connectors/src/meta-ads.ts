@@ -11,6 +11,7 @@ import { publicFactualProjection } from "./adapters/page.js";
 import { advertisementCreativeImageIdentity } from "./advertising-image-identity.js";
 import type { ConnectorContext, DiscoveryInput, FetchedDocument, SourceAdapter, SourceImageCandidate, SourceRecord } from "./types.js";
 import { findDirectPaymentOffer } from "../../analysis-contracts/src/offer-factors.js";
+import { readMetaAdMaterial } from "./meta-ad-material.js";
 
 const transport = "meta-ready-collector";
 const coverage = sourceCoverage("Одна ограниченная страница публичной Meta Ads Library, country=KZ; продолжение использует курсор источника.", [
@@ -34,18 +35,7 @@ function read(record: SourceRecord, document: FetchedDocument): Ad {
   if (url.pathname !== "/ads/library/" || url.searchParams.get("country") !== "KZ" || record.data?.transport !== transport) throw new Error("Meta capture is not a KZ ready-collector response");
   const ad = adSchema.parse(record.data.metaAd);
   if (record.externalId !== ad.id || record.url !== adUrl(ad.id)) throw new Error("Meta record identity does not match its capture");
-  const raw = Buffer.from(document.body).toString("utf8").replace(/^for \(;;\);/, "");
-  const root = object(object(JSON.parse(raw)).data);
-  const library = object(root.ad_library_main ?? root.adLibraryMain);
-  const connection = object(library.search_results_connection ?? library.searchResultsConnection ?? root);
-  if (!Array.isArray(connection.edges)) throw new Error("Meta response has no native search connection");
-  const rows = connection.edges.flatMap(edge => {
-    const node = object(object(edge).node ?? edge);
-    return Array.isArray(node.collated_results) ? node.collated_results.map(object) : [];
-  });
-  const matches = rows.filter(row => String(row.ad_archive_id) === ad.id);
-  if (matches.length !== 1) throw new Error("Meta native ID is missing or ambiguous in captured bytes");
-  const row = matches[0]!;
+  const row = readMetaAdMaterial(document, ad.id);
   const flattened = { ...object(row.snapshot), ...row };
   if (canonicalJson(flattened) !== canonicalJson(ad.api_fields) || String(flattened.page_id) !== ad.page.id || flattened.page_name !== ad.page.name) throw new Error("Meta package row differs from captured source");
   const literals = new Set(strings(flattened));

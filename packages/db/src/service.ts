@@ -320,8 +320,9 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   const version = material.versions.find(v => v.id === (material.selectedVersionId ?? material.currentVersionId));
   const visible = result.versions.find(v => v.id === version?.id);
   const originMediaType = String(version?.metadata?.originContentType ?? '').split(';', 1)[0]!.trim().toLowerCase();
+  const nativeMeta = material.sourceId === 'meta-ads' && version?.metadata?.transport === 'meta-ready-collector';
   if (!version || !visible || version.metadata?.materialReadingApplicable === false
-    || (originMediaType !== INSTAGRAM_POST_TYPE && /^(?:application|text)\/(?:[^;]+\+)?json$/iu.test(originMediaType))) return result;
+    || (!nativeMeta && originMediaType !== INSTAGRAM_POST_TYPE && /^(?:application|text)\/(?:[^;]+\+)?json$/iu.test(originMediaType))) return result;
   const source = sources.find(source => source.id === material.sourceId);
   // Collection/model/publication switches do not revoke retained staff reading.
   const internalReading = !!options?.readingActor;
@@ -372,7 +373,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   try {
     const { capture, review } = await readArchivedMaterialReview(metadata.pageReview);
     if (capture.origin.rawHash !== version.rawHash) throw new Error('MATERIAL_REVIEW_VERSION_MISMATCH');
-    if (capture.origin.textOrigin === 'api' || isStructuredFactInput({ sourceId: material.sourceId,
+    if (capture.origin.textOrigin === 'api' || !nativeMeta && isStructuredFactInput({ sourceId: material.sourceId,
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
     if (material.kind !== 'law' && material.kind !== 'observation') {
       const reviewedKind = reviewedMaterialKind(review, material.kind === 'telegram' ? 'telegram_post' : material.kind);
@@ -410,7 +411,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       if (/(?:navigation|footer|menu|interface|cookie|login|related|recommend|comment|навигац|интерфейс|подвал|меню|рекоменд|комментар)/iu.test(group.role)) continue;
       const selected = group.blockIndices.flatMap(index => {
         const block = blocks.get(index);
-        if (!block || block.kind === 'structured_field' || !processed.has(index) || shown.has(index)) return [];
+        if (!block || !nativeMeta && block.kind === 'structured_field' || !processed.has(index) || shown.has(index)) return [];
         const text = capture.text.slice(block.start, block.end);
         if (!internalReading && !visible.text.includes(text) && !visible.fragments.some(fragment => fragment.text.includes(text))) return [];
         shown.add(index);

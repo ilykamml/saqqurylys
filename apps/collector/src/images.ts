@@ -3,8 +3,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { DelayedError, Worker } from 'bullmq';
 import { APICallError } from 'ai';
 import Redis from 'ioredis';
+import { z } from 'zod';
 import { requireRedisUrl, getActiveDataset } from '../../../packages/config/src/index.js';
 import { validatePublicUrl } from '../../../packages/connectors/src/http.js';
+import { canonicalUrl } from '../../../packages/connectors/src/hash.js';
+import { isInstagramPost } from '../../../packages/connectors/src/instagram-post.js';
 import type { NormalizedSourceRecord, SourceImageCandidate, SourceTarget } from '../../../packages/connectors/src/types.js';
 import { nativeAdvertisementImageCapture } from '../../../packages/connectors/src/advertisement-image-publication.js';
 import type { DurableJob } from '../../../packages/domain/src/index.js';
@@ -21,10 +24,11 @@ import { emptyState, mutateState, readState } from '../../../packages/db/src/sta
 import { storage } from '../../../packages/db/src/storage.js';
 import { isDatabaseConnectionError } from '../../../packages/db/src/client.js';
 import { loadProjectLocationWitnesses } from '../../../packages/db/src/project-location-witness.js';
+import { loadTargetWebPresence } from '../../../packages/db/src/web-presence.js';
 import { enqueuePublicDocumentPreview, enqueueInternalDocumentPreview } from '../../../packages/db/src/document-previews.js';
 import { prepareImageForReview } from '../../../packages/images/src/index.js';
 import { reviewProjectImage } from '../../analysis/src/image-review.js';
-import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
+import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewInput, type ImageReviewResult } from '../../analysis/src/image-review-contracts.js';
 import { AD_PREVIEW_POLICY_VERSION, isSafeAdPreview, type AdPreviewResult } from '../../analysis/src/ad-preview-contracts.js';
 import { reviewNativeAdPreview } from '../../analysis/src/ad-preview-review.js';
 import { createConnectorContext } from './context.js';
@@ -32,6 +36,15 @@ import { collectDocumentPreviewJob } from './document-previews.js';
 
 const imageTypes = ['image/jpeg','image/png','image/webp'] as const;
 const maxImageBytes = 20 * 1024 * 1024;
+
+const observedInstagramPostSchema = z.object({
+  acquisition: z.object({ tool: z.literal('yt-dlp'),format: z.literal('instagram-post-1'),publisherHtmlObtained: z.literal(false) }),
+  instagramPost: z.object({
+    schema: z.literal('instagram-post-1'),tool: z.literal('yt-dlp'),sourceUrl: z.string().url(),
+    caption: z.string().max(12_000),channel: z.string().max(200).nullable(),
+    cover: z.object({ url: z.string().url() }),
+  }),
+});
 
 function imageDependencyUnavailable(error: unknown): boolean {
   return isDatabaseConnectionError(error)
@@ -285,11 +298,26 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     const reviewOrigin = reviewOrigins[0]!;
     const caption = [...new Set(reviewOrigins.flatMap(item => item.caption ? [item.caption] : []))].sort().join('\n');
     const alt = [...new Set(reviewOrigins.flatMap(item => item.alt ? [item.alt] : []))].sort().join('\n');
+    // Reload qualified native discovery instead of trusting a traversal record or
+    // treating a source-reported website as confirmed project/image ownership.
+    const post = observedInstagramPostSchema.safeParse(context.metadata);
+    const exactObservedPost = post.success && isInstagramPost(reviewOrigin.sourceUrl)
+      && canonicalUrl(post.data.instagramPost.sourceUrl) === canonicalUrl(reviewOrigin.sourceUrl)
+      && post.data.instagramPost.cover.url === reviewOrigin.imageUrl;
+    let sourceReportedWebsite: ImageReviewInput['origin']['sourceReportedWebsite'];
+    if (exactObservedPost) {
+      const presence = await loadTargetWebPresence({ projectId: context.project.id });
+      const candidate = presence.websiteCandidates?.find(item => canonicalUrl(item.url) === canonicalUrl(reviewOrigin.sourceUrl));
+      if (candidate) sourceReportedWebsite = { ...candidate,relation: 'source_reported_destination_not_ownership' };
+    }
     const originEvidence = { sourceId: reviewOrigin.sourceId, sourceUrl: reviewOrigin.sourceUrl, placement: reviewOrigin.placement,
       identityStatus: reviewOrigin.identityStatus, nativeProjectGallery: reviewOrigin.nativeProjectGallery,
       ...(caption ? { caption } : {}), ...(alt ? { alt } : {}) };
+    const qualifiedOriginEvidence = { ...originEvidence,
+      ...(exactObservedPost ? { observedPost: { caption: post.data.instagramPost.caption,channel: post.data.instagramPost.channel } } : {}),
+      ...(sourceReportedWebsite ? { sourceReportedWebsite } : {}) };
     // A verified better variant changes the reviewed pixels/quality, not source identity.
-    const contextHash = createHash('sha256').update(JSON.stringify({ project: projectContext, origin: originEvidence,
+    const contextHash = createHash('sha256').update(JSON.stringify({ project: projectContext, origin: qualifiedOriginEvidence,
       imageSha256: canonical.asset.sha256, references: referenceAssets.map(asset => asset.sha256) })).digest('hex');
     const claim = await claimImageReview(origin.projectId,canonical.asset.id,reviewOrigin.id,contextHash,
       savedReview ? { reopenChangedContext: job.payload.refreshProvenance === true } : undefined);
@@ -310,7 +338,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
         references.push({ bytes: thumbnail.bytes, mediaType: thumbnail.mediaType });
       }
       result = await reviewProjectImage({ image: { bytes: prepared.bytes, mediaType: prepared.mediaType },
-        project: projectContext, origin: { ...originEvidence,imageUrl: reviewOrigin.imageUrl },
+        project: projectContext, origin: qualifiedOriginEvidence,
         ...(references.length ? { references } : {}) },signal);
       await completeImageReview(origin.projectId,canonical.asset.id,claim.token,result);
       review = undefined;

@@ -75,6 +75,31 @@ function fixture(input: Fixture) {
   } };
   return { http, requests };
 }
+test("Instagram profile HTML yields only observed canonical post candidates with partial inventory provenance", async () => {
+  const profile = "https://www.instagram.com/an.groups/";
+  const html = '<title>AN GROUPS</title><a href="/an.groups/reel/Dd8h2pksDI3/">Clip</a>'
+    + '<a href="/reel/Dd8h2pksDI3/">Same post</a><a href="/an.groups/p/Carousel123/">Carousel</a>'
+    + '<a href="/another/reel/Foreign123/">Other account</a><a href="/stories/an.groups/">Stories</a>';
+  const f = fixture({ pages: { [profile]: { body: html } } });
+  const discovered = await publicWebSearchAdapter.discover({ url: profile, target, limit: 20 }, {
+    http: f.http, permissions: { automatedCollection: true, aiUse: true },
+    settings: { maxLandingPages: 1, maxLinkedPages: 0 },
+    extractMaterial: async () => { throw new Error("Profile URL inventory must not invoke a model"); },
+  });
+  assert.equal(discovered.access.status, "available");
+  const posts = discovered.records.filter(record => record.data?.linkRelation === "instagram_post");
+  assert.deepEqual(posts.map(record => record.url), [
+    "https://www.instagram.com/reel/Dd8h2pksDI3/", "https://www.instagram.com/p/Carousel123/",
+  ]);
+  for (const post of posts) {
+    assert.deepEqual(post.data?.profileInventory, { sourceUrl: profile, rawHash: sha256(Buffer.from(html)),
+      complete: false, pagination: "not_acquired", stories: "not_acquired" });
+    assert.equal(post.data?.discoveredOn, profile);
+    assert.ok(Array.isArray(post.data?.discoveryChain));
+  }
+  assert.deepEqual(f.requests.map(request => request.url), [profile]);
+});
+
 function pdf(text: string): Uint8Array {
   const content = `BT /F1 12 Tf 36 760 Td (${text.replace(/[\\()]/gu, "\\$&")}) Tj ET`;
   const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",

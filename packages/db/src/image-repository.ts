@@ -391,11 +391,8 @@ const publicImageFileSql = `SELECT origin.observed_sha256 AS sha256,
       CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=640
     AND LEAST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
       CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=320
-    AND p.payload->>'identityStatus'='confirmed'
     AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id)
     AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id)
-    AND EXISTS(SELECT 1 FROM material_versions mv JOIN material_links link ON link.material_id=mv.material_id
-      WHERE mv.source_version_id=origin.source_version_id AND link.subject_type='project' AND link.subject_id=p.id AND link.confirmed)
   ORDER BY CASE WHEN origin.observed_sha256=a.sha256 THEN a.width::bigint*a.height ELSE variant.width::bigint*variant.height END DESC,
     (origin.observed_sha256=a.sha256) DESC,origin.id LIMIT 1`;
 

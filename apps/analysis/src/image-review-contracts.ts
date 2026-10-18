@@ -10,12 +10,21 @@ export interface ImageReviewInput {
   origin: {
     sourceId: string;
     sourceUrl: string;
-    imageUrl: string;
     caption?: string;
     alt?: string;
     placement: SourceImageCandidate['placement'];
     identityStatus: 'matched' | 'ambiguous';
     nativeProjectGallery: boolean;
+    /** A current native source reports this exact destination; not verified ownership or image identity. */
+    sourceReportedWebsite?: {
+      relation: 'source_reported_destination_not_ownership';
+      url: string;
+      sourceId: string;
+      sourceVersionId: string;
+      rawHash: string;
+      provenance: { sourceUrl: string; locator: string; quote?: string };
+    };
+    observedPost?: { caption: string; channel: string | null };
   };
   references?: { bytes: Uint8Array; mediaType: 'image/jpeg' }[];
 }

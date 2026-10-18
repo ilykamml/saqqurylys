@@ -253,7 +253,12 @@ test('image lifecycle preserves origins, verifies transformations before another
           await getPool().query('UPDATE image_origins SET public_display_permitted=false WHERE asset_id=$1',[original.asset.id]);
           await assertRetainedImage();
           assert.deepEqual(await storage.get(original.asset.storageKey),images.original!,'Reading never changes the retained canonical binary');
+          await getPool().query("UPDATE material_links SET confirmed=false WHERE material_id=$1 AND subject_type='project' AND subject_id=$2",[saved.materialId,projectId]);
+          await assertRetainedImage();
+          assert.ok((await listAcceptedProjectImages(projectId)).items.find(image => image.id === original.asset.id)?.imageUrl,
+            'An independently accepted photograph remains readable while the containing page association is unresolved');
         } finally {
+          await getPool().query("UPDATE material_links SET confirmed=true WHERE material_id=$1 AND subject_type='project' AND subject_id=$2",[saved.materialId,projectId]);
           await mutateState(state => { state.sources.find(source => source.id === 'homeportal-detail')!.config.publicImages = false; },{ scope: { sourceIds: ['homeportal-detail'] } });
         }
       });

@@ -10,6 +10,7 @@ import type { DocumentExtraction, ExtractedPage, FetchedDocument, NormalizedSour
 import { readableHtml } from "./readable-html.js";
 import { instagramPostExtraction } from "./instagram-post.js";
 import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-facts.js";
+import { readMetaAdMaterial } from "./meta-ad-material.js";
 
 export const MATERIAL_CAPTURE_VERSION = "material-capture-3";
 
@@ -523,6 +524,21 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
       builder.block(post.snapshot.caption, "tool:yt-dlp:description", "paragraph", "post");
       await structuredCapture(builder, { cover: post.snapshot.cover }, "tool:yt-dlp", document.url, false);
       builder.limit("Only this post caption and cover were obtained. Video, carousel and profile/gallery completeness are not established.");
+    } else if (input.normalized?.sourceId === "meta-ads" && input.normalized.metadata.transport === "meta-ready-collector") {
+      textOrigin = "publisher_body";
+      parserVersion += "/meta-native-material-1";
+      const nativeId = input.normalized.externalId;
+      const row = readMetaAdMaterial(document, nativeId);
+      const snapshot = record(row.snapshot) ? row.snapshot : {};
+      builder.meta("advertiser", String(row.page_name ?? snapshot.page_name ?? ""), `json:meta-ad:${nativeId}/page_name`);
+      const creative: Record<string, unknown> = {};
+      for (const key of ["body", "title", "caption", "link_description", "link_url", "cta_text", "cards", "images", "extra_texts", "extra_links", "extra_images"]) {
+        if (snapshot[key] !== undefined) creative[key] = snapshot[key];
+      }
+      creative.video_previews = Array.isArray(snapshot.videos) ? snapshot.videos.flatMap(video =>
+        record(video) && typeof video.video_preview_image_url === "string" ? [{ image_url: video.video_preview_image_url }] : []) : [];
+      await structuredCapture(builder, creative, `json:meta-ad:${nativeId}/snapshot`, document.url);
+      if (Array.isArray(snapshot.videos) && snapshot.videos.length) builder.limit("Only native creative copy and preview references were captured; video contents were not read.");
     } else if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
       textOrigin = indexOrigin(document) ? "index_only" : document.headers["x-saq-capture-origin"] === "browser_dom" ? "browser_dom" : "publisher_body";
       await htmlCapture(builder, text, document.url, "html", null, document.body);

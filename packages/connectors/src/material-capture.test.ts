@@ -27,6 +27,26 @@ function assertOffsets(capture: MaterialCapture): void {
   for (const item of [...capture.links, ...capture.images]) for (const index of item.blockIndices) assert.ok(capture.blocks[index]);
 }
 
+test("Meta reading selects native creative content, never sibling ads or operational API fields", async () => {
+  const row = { ad_archive_id: "123456", page_name: "Observed publisher", report_count: 42,
+    snapshot: { body: { text: "Gold jewelry, not a housing project." }, title: "Source title", link_url: "https://example.org/offer",
+      videos: [{ video_preview_image_url: "https://example.org/cover.jpg", video_sd_url: "https://example.org/not-read.mp4" }] } };
+  const body = JSON.stringify({ data: { ad_library_main: { search_results_connection: { edges: [
+    { node: { collated_results: [row, { ad_archive_id: "654321", snapshot: { body: { text: "Unrelated sibling housing offer" } } }] } },
+  ] } } } });
+  const input = { ...document(body, "application/json"), url: "https://www.facebook.com/ads/library/?country=KZ&q=example" };
+  const projection = { ...normalized("meta-ads"), externalId: "123456", metadata: { transport: "meta-ready-collector" } };
+  const capture = await buildMaterialCapture({ document: input, normalized: projection });
+  assert.match(capture.text, /Gold jewelry/);
+  assert.match(capture.text, /Source title/);
+  assert.doesNotMatch(capture.text, /Unrelated sibling|report_count|not-read\.mp4|Target-only projection/);
+  assert.ok(capture.metadata.some(field => field.key === "advertiser" && field.rawValue === "Observed publisher"));
+  assert.ok(capture.images.some(image => image.candidates.some(candidate => candidate.rawUrl === "https://example.org/cover.jpg")));
+  assert.ok(capture.links.some(link => link.rawUrl === "https://example.org/offer"));
+  assertOffsets(capture);
+  await assert.rejects(buildMaterialCapture({ document: input, normalized: { ...projection, externalId: "999999" } }), /native ID is missing/);
+});
+
 test("HTML preserves readable content and independent complete reference inventories", async () => {
   const html = `<header><p>Publisher</p></header><main id="same"><h1>First project</h1><p>Own description</p></main>
     <article id="same"><h2>Second project</h2><p>Independent body</p></article>

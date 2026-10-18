@@ -559,6 +559,35 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       expanded.add(document.url);
       const html = document.contentType.includes("html") ? decodeText(document.body) : undefined;
       const extracted = html !== undefined ? extractHtml(html, document.url) : undefined;
+      // An observed profile grid is only a partial URL inventory, not a complete
+      // feed or evidence that every post concerns the project being researched.
+      const profileUrl = new URL(document.url);
+      const profile = ["www.instagram.com", "instagram.com"].includes(profileUrl.hostname)
+        ? /^\/([A-Za-z0-9_.]+)\/?$/u.exec(profileUrl.pathname)?.[1] : undefined;
+      if (profile && extracted) {
+        let observedPosts = 0;
+        const chain = Array.isArray(record.data?.discoveryChain) ? record.data.discoveryChain : [];
+        for (const link of extracted.links) {
+          const linked = safeUrl(link.url, document.url);
+          if (!linked) continue;
+          const url = new URL(linked);
+          if (!["www.instagram.com", "instagram.com"].includes(url.hostname)) continue;
+          const post = /^\/(?:([A-Za-z0-9_.]+)\/)?(p|reel)\/([A-Za-z0-9_-]{5,64})\/?$/u.exec(url.pathname);
+          if (!post || post[1] && post[1].toLowerCase() !== profile.toLowerCase()) continue;
+          const canonical = `https://www.instagram.com/${post[2]}/${post[3]}/`;
+          if (records.has(canonical) || records.size >= 80) continue;
+          observedPosts++;
+          records.set(canonical, recordFor(canonical, target, "document", references(record), {
+            discoveredOn: document.url, linkLocator: link.locator, linkText: link.text, linkRelation: "instagram_post",
+            profileInventory: { sourceUrl: document.url, rawHash: sha256(document.body), complete: false, pagination: "not_acquired", stories: "not_acquired" },
+            discoveryChain: [...chain, { sourceUrl: document.url, locator: link.locator, quote: link.text,
+              url: canonical, relation: "instagram_post", status: "candidate" }],
+          }));
+        }
+        record.data!.profileInventory = { sourceUrl: document.url, rawHash: sha256(document.body),
+          observedPosts, complete: false, pagination: "not_acquired", stories: "not_acquired" };
+        continue;
+      }
       if (isServiceNavigationLink(document.url, extracted?.title)) {
         record.data!.serviceNavigation = true;
         continue;
