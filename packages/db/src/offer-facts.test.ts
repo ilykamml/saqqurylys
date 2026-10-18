@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { scoreRisk } from '../../analysis-contracts/src/index.js';
+import { findDirectHousingOffer, scoreRisk } from '../../analysis-contracts/src/index.js';
 import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
+import type { EvidenceFragment, SourceReadingContext } from '../../analysis-contracts/src/types.js';
 import { HomeportalAdapter } from '../../connectors/src/adapters/homeportal.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import type { Material, MaterialLink, Project } from '../../domain/src/index.js';
@@ -11,6 +12,7 @@ import type { SelectedOfferSource } from './offer-facts.js';
 import { demoState } from './state.js';
 import type { StoreState } from './state.js';
 import { contextFromState, mayAnalyzeMaterialVersion } from './analysis-repository.js';
+import { nativeAdPublisherEvidence } from './native-ad-reading.js';
 
 type AdvertisementFixture = { state: StoreState; project: Project; material: Material; link: MaterialLink };
 
@@ -118,12 +120,71 @@ async function officialCapture(fixture: AdvertisementFixture, fields: Record<str
 }
 
 function selectedInput(project: Project, selected: SelectedOfferSource[]) {
-  const evidence = selected.flatMap(capture => capture.version.fragments);
+  const evidence: EvidenceFragment[] = selected.flatMap(capture => capture.version.fragments);
   const sourceFacts = selected.flatMap(({ material, version, source }) => snapshotSourceFacts({ sourceId: material.sourceId,
     materialId: material.id, materialVersionId: version.id, sourceVersionId: source.id, contentType: version.contentType,
     extractionVersion: version.extractionVersion, text: version.text, metadata: version.metadata, scope: source.scope, evidence, companyBins: [] }));
-  return { selected, projects: [project], evidence, sourceFacts };
+  return { selected, projects: [project], evidence, sourceFacts, readingContexts: [] as SourceReadingContext[] };
 }
+
+test('native Meta R3 cites its exact private publisher sales invitation, never the public registry JSON or a foreign creative', () => {
+  const fixture = advertisementFixture();
+  const stage = nativeStageCapture(fixture, 'selected-stage', 'Строящийся');
+  const offer = 'Жоба және пәтер сатып алудың қазіргі шарттары туралы толығырақ білу үшін 📞 333 нөміріне хабарласыңыз.';
+  for (const body of [`${fixture.project.name} - Өскемендегі жоба.\n\n${offer}`, '', `${fixture.project.name} - Өскемендегі жоба. Жаңалықтар мен абаттандыру.`]) {
+    const nativeId = '123456', advertiserId = '987654';
+    const url = `https://www.facebook.com/ads/library/?id=${nativeId}&country=KZ`;
+    const ad = selectedCapture(fixture, 'selected-meta', { sourceId: 'meta-ads', url, text: body,
+      parserVersion: 'meta-ready-1:public-facts-1', fetchedAt: '2026-10-16T09:00:00Z', metadata: {} });
+    const contentHash = createHash('sha256').update(body).digest('hex');
+    const reading: SourceReadingContext = { materialId: ad.material.id, materialVersionId: ad.version.id, sourceVersionId: ad.source.id,
+      extractionVersion: ad.version.extractionVersion, contentHash, sourceUrl: url, title: ad.material.title, authors: [], text: body };
+    ad.version.metadata = { id: nativeId, advertiserId, text: body, adUrl: url, transport: 'meta-ready-collector',
+      verifiedFilters: { country: 'KZ' }, creativeTextStatus: 'source_text', nativeAdQuotation: null,
+      nativeCreativeTextProof: { version: 'native-creative-text-1', platform: 'meta-ads', nativeId, advertiserId,
+        country: 'KZ', countryProof: 'request:countries=[KZ]', transport: 'meta-ready-collector', sourceUrl: url,
+        captureUrl: 'https://www.facebook.com/ads/library/?country=KZ&q=offline', captureRawHash: ad.version.rawHash,
+        copyTextHash: contentHash, locator: `json:meta-ad:${nativeId}`, mode: 'source_text' } };
+    ad.version.extractionVersion += `:private-reading-1:${contentHash}`;
+    ad.version.text = JSON.stringify({ creativeId: nativeId, country: 'KZ', dates: [] });
+    ad.version.fragments[0] = { ...ad.version.fragments[0]!, extractionVersion: ad.version.extractionVersion,
+      locator: 'public-facts:text', text: ad.version.text };
+    const input = selectedInput(fixture.project, [ad, stage]);
+    input.readingContexts.push(reading);
+    const publisher = nativeAdPublisherEvidence(ad.material, ad.version, reading);
+    if (publisher) input.evidence.push(publisher);
+    const citations = deriveSelectedOfferFactors(input).filter(fact => fact.factor === 'R3').flatMap(fact => fact.evidence)
+      .filter(citation => citation.sourceVersionId === ad.source.id);
+    if (!body.includes(offer)) { assert.deepEqual(citations, [], 'Empty/non-sales body cannot become Meta R3 evidence'); continue; }
+    assert.equal(citations.length, 1);
+    assert.equal(citations[0]!.quote, offer);
+    assert.equal(reading.text.slice(citations[0]!.start, citations[0]!.end), offer);
+    assert.equal(citations[0]!.evidenceId, publisher!.id);
+    assert.equal(ad.version.fragments.some(fragment => fragment.text.includes(offer)), false, 'No public quotation or quota is required');
+    const original = ad.version.metadata.nativeCreativeTextProof;
+    assert.ok(original && typeof original === 'object');
+    ad.version.metadata.nativeCreativeTextProof = { ...original, nativeId: '654321' };
+    assert.equal(nativeAdPublisherEvidence(ad.material, ad.version, reading), undefined);
+    assert.ok(deriveSelectedOfferFactors(input).every(fact => fact.evidence.every(citation => citation.sourceVersionId !== ad.source.id)),
+      'An already-added fragment cannot outlive its exact-native proof');
+    ad.version.metadata.nativeCreativeTextProof = original;
+    reading.materialVersionId = 'foreign-material-version';
+    assert.equal(nativeAdPublisherEvidence(ad.material, ad.version, reading), undefined);
+  }
+});
+
+test('housing sales selection requires literal current apartment terms or direct payment, not technical or non-sales body', () => {
+  for (const text of ['Узнайте условия покупки квартир по телефону 333.', 'Купите квартиру в новом доме.',
+    'Пәтер сатып алудың шарттары туралы хабарласыңыз.', 'Первоначальный взнос: 20%.']) {
+    const literal = findDirectHousingOffer(text);
+    assert.ok(literal);
+    assert.equal(text.slice(literal.start, literal.end), literal.quote);
+  }
+  for (const text of ['', '{"creativeId":"123456","country":"KZ"}', '{"body":"Купите квартиру."}',
+    'ЖК предлагает современный образ жизни.', 'Условия покупки квартир обсуждали на уроке.',
+    'Не продаём квартиры.', 'Если купите квартиру.', 'Архивное предложение: купите квартиру.',
+    'Пәтер сатып алмаймыз.']) assert.equal(findDirectHousingOffer(text), undefined, text);
+});
 
 test('selected R3 honors native Homeportal act validation rather than an isolated date', async t => {
   for (const [name, fields, extra, fetchedAt, retained] of [

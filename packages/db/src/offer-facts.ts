@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { deriveVerifiedOfferFactors } from '../../analysis-contracts/src/index.js';
-import type { EvidenceFragment, SourceFact, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+import { deriveVerifiedOfferFactors, findDirectHousingOffer } from '../../analysis-contracts/src/index.js';
+import type { EvidenceFragment, SourceFact, SourceReadingContext, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import type { Material, MaterialVersion, Project } from '../../domain/src/index.js';
 import type { StoreState } from './state.js';
+import { nativeAdPublisherEvidence } from './native-ad-reading.js';
 
 /** Only a confirmed, single-project advertisement can produce these two literal factors. */
 export function recordOfferFactsInState(state:StoreState,material:Material):void{
@@ -28,8 +29,8 @@ const coversScope = (proofs: readonly SourceVersionInput['scope'][], advertising
   advertising.partIds.length > 0 && advertising.partIds.every(id =>
     proofs.some(proof => proof.projectId === advertising.projectId && proof.partIds.includes(id)));
 
-/** Only the selected immutable, publicly readable capture can supply advertising or its native stage claim. */
-function admittedOfferSource(selected: SelectedOfferSource, projects: readonly Project[], evidence: readonly EvidenceFragment[]): EvidenceFragment[] {
+/** Only the selected rights-admitted capture can supply advertising or its native stage claim. */
+function admittedOfferSource(selected: SelectedOfferSource, projects: readonly Project[], evidence: readonly EvidenceFragment[], readings: readonly SourceReadingContext[]): EvidenceFragment[] {
   const { material, version, source } = selected;
   const links = material.links.filter(link => link.confirmed && link.subject.type === 'project');
   const project = projects.find(project => project.id === source.scope.projectId && project.identityStatus === 'confirmed' && !project.redirectedTo);
@@ -39,10 +40,12 @@ function admittedOfferSource(selected: SelectedOfferSource, projects: readonly P
     source.sourceUrl !== material.url || !['ready', 'partial'].includes(source.extractionStatus) ||
     !material.versions.some(original => original.id === version.id && original.sourceVersionId === source.id &&
       original.extractionVersion === version.extractionVersion && original.text === version.text)) return [];
+  const nativePublisher = nativeAdPublisherEvidence(material, version, readings.find(reading => reading.materialId === material.id && reading.materialVersionId === version.id));
   return evidence.filter(fragment => fragment.materialId === material.id && fragment.sourceVersionId === source.id &&
-    fragment.extractionVersion === version.extractionVersion && version.fragments.some(original =>
+    fragment.extractionVersion === version.extractionVersion && (version.fragments.some(original =>
       original.public && original.id === fragment.id && original.sourceVersionId === fragment.sourceVersionId &&
-      original.extractionVersion === fragment.extractionVersion && original.locator === fragment.locator && original.text === fragment.text));
+      original.extractionVersion === fragment.extractionVersion && original.locator === fragment.locator && original.text === fragment.text)
+      || nativePublisher?.id === fragment.id && nativePublisher.locator === fragment.locator && nativePublisher.text === fragment.text));
 }
 
 /** A native interpretation must retain its own selected, exactly quoted source fields. */
@@ -80,9 +83,9 @@ function nativeHomeportalCommissioned(selected: AdmittedOfferSource, facts: read
 
 /** R2 and R3 use only the admitted selected snapshot; mutable project/part stages and cached offer facts are not evidence. */
 export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSource[]; projects: Project[];
-  evidence: EvidenceFragment[]; sourceFacts: SourceFact[] }): VerifiedRiskFact[] {
+  evidence: EvidenceFragment[]; sourceFacts: SourceFact[]; readingContexts: SourceReadingContext[] }): VerifiedRiskFact[] {
   const admitted = input.selected.flatMap(selected => {
-    const fragments = admittedOfferSource(selected, input.projects, input.evidence);
+    const fragments = admittedOfferSource(selected, input.projects, input.evidence, input.readingContexts);
     return fragments.length ? [{ ...selected, fragments }] : [];
   });
   const nativeStages = admitted.flatMap(selected => {
@@ -112,9 +115,17 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     const native = nativeStages.find(stage => sameProjectScope(stage.fact.scope, ad.source.scope) &&
       ['Строящийся', 'Приостановлен'].includes(stage.fact.value));
     if (!native) continue;
+    // Native registry metadata proves neither an apartment offer nor the publisher's sales language.
+    const nativePublisher = ad.material.sourceId === 'meta-ads'
+      ? nativeAdPublisherEvidence(ad.material, ad.version, input.readingContexts.find(reading => reading.materialId === ad.material.id && reading.materialVersionId === ad.version.id)) : undefined;
+    const nativeOffer = nativePublisher && findDirectHousingOffer(nativePublisher.text);
+    if (ad.material.sourceId === 'meta-ads' && (!nativePublisher || !nativeOffer ||
+      !ad.fragments.some(fragment => fragment.id === nativePublisher.id))) continue;
     const factor = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'construction', bindingVerified: true,
-      scope: ad.source.scope, fragments: ad.fragments }).find(fact => fact.factor === 'R3');
+      scope: ad.source.scope, fragments: nativePublisher ? [nativePublisher] : ad.fragments }).find(fact => fact.factor === 'R3');
     if (!factor) continue;
+    if (nativePublisher && nativeOffer) factor.evidence = [{ evidenceId: nativePublisher.id,
+      sourceVersionId: nativePublisher.sourceVersionId, ...nativeOffer }];
     for (const citation of native.fact.evidence) if (!factor.evidence.some(previous =>
       previous.evidenceId === citation.evidenceId && previous.start === citation.start && previous.end === citation.end)) factor.evidence.push(citation);
     factor.explanation = 'Сохранена реклама жилья; выбранная карточка Krisha относит тот же объект к строящимся или приостановленным. Это заявление рекламного источника, а не независимое официальное подтверждение стадии.';

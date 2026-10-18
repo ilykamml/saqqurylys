@@ -76,6 +76,24 @@ export function findDirectPaymentOffer(text: string): { quote: string; start: nu
   return undefined;
 }
 
+/** A current housing sales invitation, not a native ID, a brand slogan or technical metadata. */
+export function findDirectHousingOffer(text: string): { quote: string; start: number; end: number } | undefined {
+  if (/^\s*(?:\{|\[)/u.test(text)) return;
+  const payment = findDirectPaymentOffer(text);
+  if (payment) return payment;
+  for (const segment of new Intl.Segmenter("ru", { granularity: "sentence" }).segment(text)) {
+    const quote = segment.segment.trim();
+    if (!quote || quote.length > 1_200 ||
+      /(?:^|[^\p{L}])(?:не|нет|если|цитата|предупреждение|запрещено|жоқ)(?=$|[^\p{L}])|сатылмай|сатпай|алмай|тыйым|архивн|заверш[её]н|ист[её]к/iu.test(quote)) continue;
+    const directSale = /(?:купите|приобретайте|прода[её]м|продажа)\s+(?:[\p{L}-]+\s+){0,2}квартир[\p{L}]*|квартир[\p{L}]*\s+(?:в\s+продаже|на\s+продажу)|открыт[\p{L}]*\s+продаж[\p{L}]*\s+квартир[\p{L}]*/iu.test(quote);
+    const purchaseTerms = /услови[\p{L}]*\s+(?:покупк[\p{L}]*|приобретени[\p{L}]*)\s+квартир[\p{L}]*|пәтер[\p{L}]*\s+сатып\s+ал(?:удың|уға|у|ыңыз)(?!\p{L})/iu.test(quote);
+    if (!directSale && !(purchaseTerms && /узнайте|звоните|обращайтесь|хабарласыңыз/iu.test(quote))) continue;
+    const start = segment.index + segment.segment.indexOf(quote);
+    return { quote, start, end: start + quote.length };
+  }
+  return undefined;
+}
+
 /** Recognizes only unambiguous first-party advertisement evidence. All other cases remain unknown, not refuted. */
 export function deriveVerifiedOfferFactors(input: { materialKind: string; projectStage: string; bindingVerified: boolean; scope: AnalysisScope; fragments: readonly EvidenceFragment[] }): VerifiedRiskFact[] {
   if (!input.bindingVerified || input.materialKind !== "advertisement") return [];

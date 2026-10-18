@@ -6,7 +6,7 @@ interface Span { start: number; end: number }
 const STRING_FIELDS = ["projectId", "companyId", "projectName", "city", "address"] as const;
 const LIST_FIELDS = ["projectAliases", "developerNames", "bins", "cadastralNumbers", "sourceUrls"] as const;
 const CITY_GROUPS = [
-  ["Усть-Каменогорск", "Усть-Каменогорске", "Усть-Каменогорска", "Өскемен", "Өскеменде", "Оскемен", "Оскемене", "Ускемен", "Oskemen", "Ust Kamenogorsk"],
+  ["Усть-Каменогорск", "Усть-Каменогорске", "Усть-Каменогорска", "Өскемен", "Өскеменде", "Өскемендегі", "Өскемена", "Оскемен", "Оскемене", "Ускемен", "Oskemen", "Ust Kamenogorsk"],
   ["Астана", "Астане", "Астаны", "Astana", "Нур-Султан", "Нур-Султане", "Нур-Султана", "Nur Sultan"],
   ["Алматы", "Almaty", "Алма-Ата", "Алма-Ате", "Алма-Аты"],
   ["Шымкент", "Шымкенте", "Шымкента", "Shymkent", "Чимкент", "Чимкенте"],

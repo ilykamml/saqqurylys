@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildMaterialCapture } from '../../connectors/src/material-capture.js';
 import type { MaterialCapture, PageReviewResult, CaptureEvidence } from '../../connectors/src/page-review.js';
-import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
+import type { NormalizedSourceRecord, SourceRecord } from '../../connectors/src/types.js';
 import { canonicalJson, contentHashes, sha256 } from '../../connectors/src/hash.js';
 import { createDemoData } from '../../domain/src/demo.js';
 import { emptyState } from './state.js';
 import { applySourceIdentity, materialEvidence, nativeAdvertisementImageContext, resolveMaterialIdentities } from './source-links.js';
 import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../../apps/analysis/src/page-review-contracts.js';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult } from '../../../apps/analysis/src/image-review-contracts.js';
+import { createMetaAdsAdapter } from '../../connectors/src/meta-ads.js';
 
 async function fixture() {
   const demo = createDemoData();
@@ -33,6 +34,60 @@ async function fixture() {
     identifiers: [{ kind: 'bin', value: '240140001234', evidence: evidence(company.name) }] });
   return { demo, first, second, company, capture, normalized, review, evidence };
 }
+
+test('only exact selected native Meta creative copy escapes neighboring-ad exclusion', async () => {
+  const f = await fixture();
+  const nativeId = '123456', siblingId = '654321', advertiserId = '987654';
+  const ownText = `ЖК «${f.first.name}» в Оскемене, ${f.first.address}. Узнайте условия покупки квартир.`;
+  const relatedText = `ЖК «${f.second.name}» в Оскемене, ${f.second.address}. Соседний рекламный блок.`;
+  const siblingText = 'ЖК «Чужой native creative» в Алматы, ул. Другая, 99.';
+  const row = { ad_archive_id: nativeId, page_id: advertiserId, page_name: 'Издатель',
+    snapshot: { body: { text: ownText }, extra_texts: [relatedText] } };
+  const captureUrl = 'https://www.facebook.com/ads/library/?country=KZ&q=offline';
+  const body = Buffer.from(JSON.stringify({ data: { ad_library_main: { search_results_connection: {
+    edges: [{ node: { collated_results: [row, { ...row, ad_archive_id: siblingId, snapshot: { body: { text: siblingText } } }] } }],
+  } } } }));
+  const document = { body, url: captureUrl, requestedUrl: captureUrl, contentType: 'application/json',
+    fetchedAt: f.normalized.fetchedAt, status: 200, headers: {} };
+  const context = { permissions: { automatedCollection: true, aiUse: true, publicDisplay: false },
+    http: { request: async () => { throw new Error('Offline native fixture must never fetch'); } } };
+  const adapter = createMetaAdsAdapter();
+  const record: SourceRecord = { externalId: nativeId, url: `https://www.facebook.com/ads/library/?id=${nativeId}&country=KZ`,
+    kind: 'advertisement', title: 'Выбранное объявление', document, data: { transport: 'meta-ready-collector',
+      metaAd: { id: nativeId, page: { id: advertiserId, name: 'Издатель' }, creatives: [{ body: ownText }],
+        delivery_start_time: null, delivery_stop_time: null, api_fields: { ...row.snapshot, ...row } } } };
+  const normalized = await adapter.normalize(await adapter.fetch(record, context), context);
+  const capture = await buildMaterialCapture({ document, normalized });
+  assert.equal(capture.text.includes(siblingText), false, 'A sibling native ID is not the selected material');
+  const proof = (literal: string): CaptureEvidence[] => {
+    const block = capture.blocks.find(block => capture.text.slice(block.start, block.end).includes(literal))!;
+    return [{ kind: 'block', index: block.index, start: 0, end: block.end - block.start, quote: capture.text.slice(block.start, block.end) }];
+  };
+  const review: PageReviewResult = { ...f.review, material: { ...f.review.material, kind: 'advertisement' },
+    entities: [{ ...f.review.entities[0]!, evidence: proof(ownText) }, { ...f.review.entities[1]!, evidence: proof(relatedText) }],
+    contentGroups: [{ label: 'Реклама', role: 'advertisement', blockIndices: capture.blocks.map(block => block.index) }],
+    coverage: { ...f.review.coverage, blocks: capture.blocks.map(block => ({ index: block.index, status: 'processed', reason: null })) } };
+  const resolve = () => resolveMaterialIdentities({ capture, review, normalized, projects: [f.first, f.second], companies: [], target: { projectId: f.first.id } });
+  const matched = resolve();
+  assert.deepEqual(matched.identity.subject, { type: 'project', id: f.first.id });
+  assert.equal(matched.checks[`project:${f.second.id}`], undefined, 'Noncreative snapshot fields cannot inherit the ad exception');
+  assert.ok(matched.identity.evidence.every(entry => entry.quote?.includes(ownText) && !entry.quote.includes(relatedText)));
+  assert.equal(normalized.metadata.publicDisplayPermitted, false, 'Identity does not grant publication permission');
+  for (const role of ['navigation', 'related', 'related_advertisement']) {
+    review.contentGroups[0]!.role = role;
+    assert.equal(resolve().identity.subject, null, `${role} remains excluded`);
+  }
+  review.contentGroups[0]!.role = 'advertisement';
+  const originalProof = normalized.metadata.nativeCreativeTextProof;
+  assert.ok(originalProof && typeof originalProof === 'object' && !Array.isArray(originalProof));
+  for (const changed of [{ nativeId: siblingId }, { captureRawHash: 'b'.repeat(64) }, { captureUrl: 'https://www.facebook.com/ads/library/?country=KZ&q=other' }]) {
+    normalized.metadata.nativeCreativeTextProof = { ...originalProof, ...changed };
+    assert.equal(resolve().identity.subject, null, 'Wrong native ID, capture or origin cannot authorize own-ad evidence');
+  }
+  normalized.metadata.nativeCreativeTextProof = originalProof;
+  review.coverage.blocks.find(block => block.index === proof(ownText)[0]!.index)!.status = 'unprocessed';
+  assert.equal(resolve().identity.subject, null, 'An unread own creative is not identity proof');
+});
 
 test('one immutable target-free review resolves independent existing subjects without transferring corporate claims', async () => {
   const f = await fixture();

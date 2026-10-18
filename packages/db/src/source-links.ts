@@ -14,6 +14,8 @@ import { canonicalJson, sha256 } from '../../connectors/src/hash.js';
 import type { Company, Material, Project, Subject } from '../../domain/src/index.js';
 import { getPool } from './client.js';
 import type { StoreState } from './state.js';
+import { nativeAdCreativeFields } from './native-ad-reading.js';
+import { capturedCopy } from './advertisement-text-publication.js';
 const phasePattern = /(?:очеред[ьи]|этап)\s*(?:№\s*)?(\d+|[IVX]+)(?![\p{L}\p{N}])|(\d+)\s*[-–—]?\s*(?:я|ая|й|ый)?\s*(?:очеред[ьи]|этап)/iu;
 const romanPhases: Record<string, string> = { I: '1', II: '2', III: '3', IV: '4', V: '5', VI: '6', VII: '7', VIII: '8', IX: '9', X: '10' };
 
@@ -272,7 +274,18 @@ export function resolveMaterialIdentities(input: {
   normalized.metadata.projectLocationWitnesses = undefined;
   const checks: Record<string, SourceIdentityMatch> = {};
   const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
-  const excluded = new Set(review.contentGroups.filter(group => excludedRole.test(group.role)).flatMap(group => group.blockIndices));
+  const nativeCopy = normalized.sourceId === 'meta-ads' && normalized.metadata.transport === 'meta-ready-collector'
+    && capture.origin.rawHash === normalized.rawHash && capture.origin.contentType === 'application/json'
+    && capture.origin.textOrigin === 'publisher_body'
+    ? capturedCopy(normalized.sourceId, normalized.metadata, normalized.rawHash, normalized.text, normalized.url) : undefined;
+  const ownCreativeFields = new Set(nativeCopy?.mode === 'source_text' && nativeCopy.nativeId === normalized.externalId
+    && nativeCopy.captureUrl === capture.origin.sourceUrl && nativeCopy.captureUrl === capture.origin.requestedUrl
+    ? nativeAdCreativeFields(capture, nativeCopy.nativeId).map(field => field.locator) : []);
+  // A selected native ad's own literal copy is not a neighboring advertisement.
+  // This does not admit related/navigation groups or create publication permission.
+  const excluded = new Set(review.contentGroups.filter(group => excludedRole.test(group.role)).flatMap(group =>
+    group.blockIndices.filter(index => !/^advertisement$/iu.test(group.role)
+      || !ownCreativeFields.has(capture.blocks.find(block => block.index === index)?.locator ?? ''))));
   const evidenceAllowed = (evidence: CaptureEvidence): boolean => !!materialEvidence(capture, evidence)
     && (evidence.kind !== 'block' || processed.has(evidence.index) && !excluded.has(evidence.index));
   const add = (subject: { type: 'project' | 'company'; id: string }, evidence: CaptureEvidence[], reason: string) => {

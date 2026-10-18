@@ -23,6 +23,7 @@ import { calendarAssessmentDay, refreshOverdueFactsInState } from './overdue-fac
 import { deriveSelectedCollectiveAppealEvidence } from './collective-appeal-risk-facts.js';
 import { deriveSelectedProgressFactors } from './progress-risk-facts.js';
 import { deriveSelectedOfferFactors } from './offer-facts.js';
+import { nativeAdPublisherEvidence } from './native-ad-reading.js';
 import { isHomeportalRegistryMaterial, snapshotHomeportalRegistryChecks } from './homeportal-registry.js';
 import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, readPublicNativeAdImageQuotations, type NativeAdImageOcrReading } from './image-repository.js';
 import { enqueueProjectOverviewInState } from './project-overview.js';
@@ -137,10 +138,11 @@ export async function contextFromState(state: StoreState,subject:Subject,request
       }
       return true;
     }):[];
-    return [v,...supplements].flatMap(version=>filterNativeAdImageQuotationFragments(version,imageQuotations.get(m.id)?.get(version.id)??[])
+    const nativePublisher = nativeAdPublisherEvidence(m,v,reading);
+    return [...[v,...supplements].flatMap(version=>filterNativeAdImageQuotationFragments(version,imageQuotations.get(m.id)?.get(version.id)??[])
       .filter(fragment=>fragment.public).map(fragment=>({
         ...fragment,attribution:fragment.attribution??reading?.quotationPolicy?.attribution,
-      })));
+      }))),...(nativePublisher?[nativePublisher]:[])];
   });
   const versionIds=new Set(sourceVersions.map(v=>v.id));
   const imageEvidenceIds=new Set(linkedMaterials.flatMap(material=>material.versions.flatMap(version=>version.fragments
@@ -208,7 +210,7 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     return source ? [{material:m,version:v,source}] : [];
   });
   for (const factor of ['R2', 'R3']) if (factors.get(factor)?.verifiedBy === 'deterministic') factors.delete(factor);
-  for (const fact of deriveSelectedOfferFactors({selected:selectedCaptures,projects:involved,evidence,sourceFacts})) {
+  for (const fact of deriveSelectedOfferFactors({selected:selectedCaptures,projects:involved,evidence,sourceFacts,readingContexts})) {
     if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
   const appeals = deriveSelectedCollectiveAppealEvidence({selected:selectedCaptures,projects:involved,readingContexts,evidence});

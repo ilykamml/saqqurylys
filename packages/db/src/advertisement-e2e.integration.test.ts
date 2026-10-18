@@ -28,7 +28,7 @@ const runner: AnalysisRunner = {
 type AdvertisingCase = { name: string; id: number; stateText: string; creative?: string; duplicate?: boolean; news?: boolean; official?: boolean; gate?: 'forbidden'; wrong?: boolean };
 const cards: AdvertisingCase[] = [
   { name: 'ЖК Нативная Реклама', id: 823101, stateText: 'Строящийся' },
-  { name: 'ЖК Мета Два Источника', id: 823102, stateText: 'Строящийся', creative: 'Новые квартиры и выбор планировок. Посетите отдел продаж.' },
+  { name: 'ЖК Мета Два Источника', id: 823102, stateText: 'Строящийся', creative: 'Узнайте актуальные условия покупки квартир. Обратитесь в отдел продаж.' },
   { name: 'ЖК Пауза Источника', id: 823103, stateText: 'Приостановлен' },
   { name: 'ЖК Завершенная Реклама', id: 823104, stateText: 'Сдан в эксплуатацию', creative: 'Квартиры с ключами. Приходите на просмотр.' },
   { name: 'ЖК Редакционная Новость', id: 823105, stateText: 'Статус не указан', news: true },

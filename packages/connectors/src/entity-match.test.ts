@@ -23,6 +23,20 @@ test("project city aliases, punctuation and exact source offsets establish the p
   }
 });
 
+test("own Oskemen grammatical forms establish locality without inventing a street or borrowing another city", () => {
+  for (const text of ["PARK LINE - Өскемендегі көптен күткен жобалардың бірі.",
+    "PARK LINE - один из самых ожидаемых проектов Өскемена."]) {
+    const matched = matchSourceTarget(text, target, sourceUrl, "publication");
+    assert.deepEqual(matched.subject, { type: "project", id: target.projectId! });
+    assert.ok(matched.evidence.every(evidence => evidence.quote && text.includes(evidence.quote)));
+    const otherCity = matchSourceTarget(text, { ...target, city: "Алматы" }, sourceUrl, "publication");
+    assert.equal(otherCity.subject, null, "A recognized Oskemen form cannot establish an Almaty namesake");
+    assert.equal(otherCity.status, "unrelated");
+  }
+  assert.notEqual(matchSourceTarget("ЖК PARK LINE в Өскемендегіжаңа.", target, sourceUrl, "publication").status, "matched",
+    "A city alias is a complete token, not an arbitrary prefix");
+});
+
 test("the same generic ЖК name alone stays available for automatic adjudication", () => {
   const match = matchSourceTarget("ЖК PARK LINE объявил о начале продаж.", target, sourceUrl);
   assert.equal(match.status, "ambiguous");

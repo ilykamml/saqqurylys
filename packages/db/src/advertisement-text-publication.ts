@@ -47,7 +47,7 @@ function permittedSource(source: Source): boolean {
 }
 
 /** A native copy is the immutable private creative text, not account prose or the library HTML. */
-function capturedCopy(sourceId: string, metadata: Record<string, unknown>, rawHash: string, text: string, sourceUrl: string) {
+export function capturedCopy(sourceId: string, metadata: Record<string, unknown>, rawHash: string, text: string, sourceUrl: string) {
   const parsed = creativeCopySchema.safeParse(metadata.nativeCreativeTextProof);
   if (!parsed.success || !text.trim() || metadata.text !== text) return;
   const proof = parsed.data;
