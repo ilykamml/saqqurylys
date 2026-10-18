@@ -54,12 +54,25 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
     const { collectOnce, enqueueCollection, runCollectionJob, scheduleDueJobs } = await import('./worker.js');
     const { createConnectorContext, withTargetWebPresence } = await import('./context.js');
     const { materialParser } = await import('./context.js');
+    // Acquisition deliberately defers semantics; exercise its already-persisted reading jobs
+    // before asserting relationships, rather than assuming fetch still performs an eager review.
+    const completeSavedReadings = async (sourceId:string,externalId?:string) => {
+      const pending=await getPool().query<{payload:DurableJob}>(`
+        SELECT j.payload FROM jobs j
+        WHERE j.source_id=$1 AND j.kind='extract' AND j.status='queued'
+          AND j.payload->'payload'->>'purpose'='material_semantics'
+          AND ($2::text IS NULL OR EXISTS(
+            SELECT 1 FROM source_records r WHERE r.source_id=$1 AND r.external_id=$2
+              AND r.material_id=j.payload->'payload'->>'materialId'))
+        ORDER BY j.created_at,j.id`,[sourceId,externalId??null]);
+      for(const {payload:reading} of pending.rows)await runCollectionJob(reading.id);
+    };
     // These literals are declared by the captured documents below, not read from targets or database entities.
     const sourceSubjects = [
       'Коллектор Тестовый Берег', 'Коллектор Следующий Квартал', 'Коллектор Речной Квартал',
       'Коллектор Сосновый Квартал', 'Коллектор Лесной Квартал', 'CEDAR CREST',
     ].map(name => ({ kind: 'project' as const, name }));
-    t.mock.method(materialParser, 'run', async (input: Parameters<typeof materialParser.run>[0]) => capturedSubjectReview(input, sourceSubjects));
+    const semanticReviewMock=t.mock.method(materialParser, 'run', async (input: Parameters<typeof materialParser.run>[0]) => capturedSubjectReview(input, sourceSubjects));
     const { analysisRepository } = await import('../../../packages/db/src/analysis-repository.js');
     const { createProject, getMaterial, getProject, getPublicMaterialFile } = await import('../../../packages/db/src/service.js');
     closeDatabase = closeDb; closeQueues = closeQueueConnections;
@@ -189,6 +202,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const children=await getPool().query<{payload:DurableJob}>("SELECT payload FROM jobs WHERE kind='fetch' AND payload->'payload'->>'discoveryJobId'=$1",[partialJobId]);
       assert.equal(children.rowCount,1);
       await runCollectionJob(children.rows[0]!.payload.id);
+      await completeSavedReadings('developer-page',partialRecord.externalId);
       const saved=await getPool().query<{project_id:string}>("SELECT project_id FROM source_records WHERE source_id='developer-page' AND external_id=$1",[partialRecord.externalId]);
       assert.equal(saved.rows[0]!.project_id,projectId);
       const continuations=await getPool().query("SELECT id FROM jobs WHERE source_id='developer-page' AND kind='discovery' AND payload->'payload'->>'cursor'='after-partial'");
@@ -224,8 +238,9 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.equal(children.rowCount,1);
       assert.equal(children.rows[0]!.payload.status,'queued');
       await runCollectionJob(children.rows[0]!.payload.id);
+      await completeSavedReadings('developer-page',partialRecord.externalId);
       const saved=await getPool().query<{project_id:string;text_content:string}>(
-        "SELECT r.project_id,v.text_content FROM source_records r JOIN material_versions v ON v.material_id=r.material_id WHERE r.source_id='developer-page' AND r.external_id=$1",[partialRecord.externalId]);
+        "SELECT r.project_id,v.text_content FROM source_records r JOIN materials m ON m.id=r.material_id JOIN material_versions v ON v.id=m.current_version_id WHERE r.source_id='developer-page' AND r.external_id=$1",[partialRecord.externalId]);
       assert.equal(saved.rowCount,1);
       assert.equal(saved.rows[0]!.project_id,projectId);
       assert.match(saved.rows[0]!.text_content,/Строительные работы продолжаются/);
@@ -238,8 +253,9 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const recovered=await getPool().query<{payload:DurableJob}>("SELECT payload FROM jobs WHERE kind='fetch' AND payload->'payload'->>'discoveryJobId'=$1",[jobId]);
       assert.equal(recovered.rowCount,2);
       for(const {payload:child} of recovered.rows)await runCollectionJob(child.id);
+      await completeSavedReadings('developer-page',remainingRecord.externalId);
       const materials=await getPool().query<{external_id:string;project_id:string;text_content:string}>(
-        "SELECT r.external_id,r.project_id,v.text_content FROM source_records r JOIN material_versions v ON v.material_id=r.material_id WHERE r.source_id='developer-page' AND r.external_id=ANY($1::text[]) ORDER BY r.external_id",
+        "SELECT r.external_id,r.project_id,v.text_content FROM source_records r JOIN materials m ON m.id=r.material_id JOIN material_versions v ON v.id=m.current_version_id WHERE r.source_id='developer-page' AND r.external_id=ANY($1::text[]) ORDER BY r.external_id",
         [[partialRecord.externalId,remainingRecord.externalId]]);
       assert.equal(materials.rowCount,2);
       for(const material of materials.rows){
@@ -290,8 +306,9 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const children=await getPool().query<{payload:DurableJob}>("SELECT payload FROM jobs WHERE kind='fetch' AND payload->'payload'->>'discoveryJobId'=$1",[next.jobs[0]!.id]);
       assert.equal(children.rowCount,1);
       await runCollectionJob(children.rows[0]!.payload.id);
+      await completeSavedReadings('developer-page',articleUrl);
       const saved=await getPool().query<{project_id:string;text_content:string}>(
-        "SELECT r.project_id,v.text_content FROM source_records r JOIN material_versions v ON v.material_id=r.material_id WHERE r.source_id='developer-page' AND r.external_id=$1",[articleUrl]);
+        "SELECT r.project_id,v.text_content FROM source_records r JOIN materials m ON m.id=r.material_id JOIN material_versions v ON v.id=m.current_version_id WHERE r.source_id='developer-page' AND r.external_id=$1",[articleUrl]);
       assert.equal(saved.rowCount,1);
       assert.equal(saved.rows[0]!.project_id,second.projectId);
       assert.match(saved.rows[0]!.text_content,/Коллектор Следующий Квартал/);
@@ -332,6 +349,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const original = await collectOnce({ sourceId: 'google-news', projectId, limit: 1, immediateAnalysis: false });
       assert.equal(original.materials.length, 1);
       const materialId = original.materials[0]!;
+      await completeSavedReadings('google-news');
       const subject = { type: 'material' as const, id: materialId };
       const full = (await readState({ materialIds: [materialId] })).materials.find(material => material.id === materialId)!;
       const fullVersion = full.versions.find(version => version.id === full.currentVersionId)!;
@@ -339,6 +357,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.equal(originalContext.readingContexts[0]!.text, articleText());
       assert.ok(fullVersion.text.length <= articleText().length * 0.2);
       const originalSource = (await getPool().query('SELECT payload FROM source_versions WHERE id=$1', [fullVersion.sourceVersionId])).rows;
+      const originalSemanticCalls=semanticReviewMock.mock.calls.length;
       blocked = true;
       checkedAt = '2026-10-15T08:00:00.000Z';
       indexTitle = 'Городские строительные новости без названий проектов';
@@ -351,6 +370,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.deepEqual(second.materials, [materialId], 'The new target is checked against retained publisher text, not the unrelated index title');
       assert.ok((await getProject(projectId))!.materialIds.includes(materialId));
       assert.ok((await getProject(secondProject.id))!.materialIds.includes(materialId));
+      assert.equal(semanticReviewMock.mock.calls.length,originalSemanticCalls,'A new target reuses the validated full reading without another semantic call');
       const afterRepeat = await readState({ materialIds: [materialId] });
       const retained = afterRepeat.materials.find(material => material.id === materialId)!;
       const retainedVersion = retained.versions.find(version => version.id === retained.currentVersionId)!;
@@ -376,7 +396,14 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.equal(publicCurrent.fetchedAt, capturedAt);
       assert.equal(publicCurrent.metadata?.analysisInput, undefined);
       assert.equal(JSON.stringify(publicMaterial).includes(details), false);
-      assert.equal(Buffer.from((await getPublicMaterialFile(materialId, publicCurrent.id))!.bytes).toString('utf8'), publicCurrent.text);
+      assert.ok(retainedVersion.publicStorageKey,'The authorized quotation remains durably stored separately from its publisher original');
+      assert.equal(Buffer.from(await storage.get(retainedVersion.publicStorageKey)).toString('utf8'),publicCurrent.text);
+      assert.notEqual(contentHashes(await storage.get(retainedVersion.publicStorageKey),{},{}).rawHash,retainedVersion.rawHash);
+      assert.equal(await getPublicMaterialFile(materialId,publicCurrent.id),null,'The original-file endpoint must not present quotation bytes as the publisher original');
+      const originalFile=await getPublicMaterialFile(materialId,publicCurrent.id,{id:'retained-capture-reader',role:'admin'});
+      assert.ok(originalFile,'Authorized staff can still retrieve the immutable publisher original');
+      assert.deepEqual(originalFile.bytes,await storage.get(afterRepeat.sourceVersions.find(version=>version.id===retainedVersion.sourceVersionId)!.storageKey!));
+      assert.equal(contentHashes(originalFile.bytes,{},{}).rawHash,retainedVersion.rawHash);
 
       // Recreate a pre-fix index-only revision in this disposable database using the real adapter output.
       const source = afterRepeat.sources.find(source => source.id === 'google-news')!;
@@ -409,6 +436,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       revised = true;
       checkedAt = '2026-10-15T10:00:00.000Z';
       const changed = await collectOnce({ sourceId: 'google-news', target: secondTarget, limit: 1, immediateAnalysis: false });
+      await completeSavedReadings('google-news');
       assert.equal(changed.changed, 1);
       const changedContext = await analysisRepository.readAnalysisContext(subject);
       assert.equal(changedContext.readingContexts[0]!.text, articleText());
@@ -422,6 +450,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       indexTitle = `${firstProject.name} в Оскемене`;
       checkedAt = '2026-10-15T11:00:00.000Z';
       const candidate = await collectOnce({ sourceId: 'google-news', projectId, limit: 1, immediateAnalysis: false });
+      await completeSavedReadings('google-news');
       assert.equal(candidate.materials.length, 1);
       assert.notEqual(candidate.materials[0], materialId);
       const candidateState = await readState({ materialIds: candidate.materials });
@@ -433,6 +462,119 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.equal(candidateMaterial.links.some(link => link.confirmed), false);
       assert.equal(candidateState.jobs.some(job => job.kind === 'analysis' && job.subject?.id === candidateMaterial.id), false);
       assert.equal((await getMaterial(candidateMaterial.id))!.versions[0]!.text, '', 'An initially inaccessible article remains an honest index candidate, not public publisher text');
+    });
+    await t.test('saved news publisher HTML reparses an obsolete index snapshot without a new acquisition; index-only stays partial', async sub => {
+      const news=getAdapter('google-news')!;
+      const capturedAt='2026-10-15T13:00:00.000Z';
+      const indexUrl='https://news.google.com/rss/search?q=collector-retained';
+      const indexTitle='Архивная заметка городского издания';
+      const paragraph='ЖК «Коллектор Тестовый Берег» в Оскемене расположен по адресу ул. Абая, 10. Редакция изучила разрешение на строительство и опубликовала пояснения участников проверки.';
+      const details='В публикации отдельно приведены сведения из документов, ответы участников и последовательность проверки. Эти сведения относятся к названному жилому комплексу, а не к поисковой аннотации.';
+      const html=`<!doctype html><html><head><title>Городская проверка строительства</title><meta property="article:published_time" content="2026-10-14T09:00:00Z"><meta name="author" content="Автор сохранённой статьи"></head><body>
+        <!--$?--><template id="B:0"></template><!--/$-->
+        <div hidden id="S:0"><article><h1>Городская проверка строительства</h1><p>${paragraph}</p><p>${details}</p></article></div>
+        <div hidden id="S:99"><p>UNCONFIRMED_HIDDEN_SENTINEL</p></div><script>$RC("B:0","S:0")</script></body></html>`;
+      const http=sub.mock.method(SafeHttpClient.prototype,'request',async(url:string):Promise<HttpResult>=>{
+        if(url==='https://example.org/news/saved-retry-index')return {access:{status:'forbidden',message:'Original publisher HTTP 403',checkedAt:capturedAt,httpStatus:403}};
+        throw new Error('Saved publisher extraction must never request the network');
+      });
+      for(const transport of ['publisher','index'] as const){
+        const articleUrl=`https://example.org/news/saved-retry-${transport}`;
+        const item={provider:'rss',indexUrl,indexLocator:'rss:channel:item:0',query:'collector-retained',
+          guid:`saved-retry-${transport}`,title:indexTitle,link:articleUrl,publisher:'Городское издание',publisherUrl:'https://example.org',
+          authors:[],publishedRaw:'Tue, 21 Oct 2025 07:00:00 GMT',dateKind:'published_at',description:'Краткая индексная аннотация.',
+          copyright:null,storyId:null,language:'ru',sourceCountry:null};
+        const publisherAccess={status:transport==='publisher'?'available' as const:'forbidden' as const,
+          message:transport==='publisher'?'Original publisher response received':'Original publisher HTTP 403',checkedAt:capturedAt,httpStatus:transport==='publisher'?200:403};
+        const document={body:Buffer.from(transport==='publisher'?html:JSON.stringify(item)),
+          url:transport==='publisher'?articleUrl:indexUrl,requestedUrl:transport==='publisher'?articleUrl:indexUrl,
+          contentType:transport==='publisher'?'text/html':'application/json',fetchedAt:capturedAt,status:200,headers:{}};
+        const record:SourceRecord={externalId:`saved-retry-${transport}-${suffix}`,url:articleUrl,kind:'news',data:{news:item,target}};
+        // Seed the historical parser failure with real index normalization on the original bytes.
+        // The publisher URL/access are the retained transport witnesses, not proof of readable text.
+        const legacy=await news.normalize({access:{status:'available',message:'Retained original',checkedAt:capturedAt},record,document,
+          payload:{transport:'index',publisherAccess,resolutionMethod:'direct'}});
+        legacy.parserVersion='programmatic-news-4';
+        legacy.metadata={...legacy.metadata,target,publisherArticleUrl:transport==='publisher'?articleUrl:null,
+          discoveredOn:indexUrl,linkLocator:item.indexLocator,linkText:item.title};
+        if(transport==='publisher')for(const key of ['publisherUrl','indexAuthors','copyright','storyId','language','sourceCountry'])delete legacy.metadata[key];
+        if(transport==='index'){
+          const stored=await storage.put(document.body,'private');
+          let fetchId='';
+          await mutateState(current=>{
+            fetchId=createJobInState(current,{kind:'fetch',key:`saved-news-index-${suffix}`,sourceId:'google-news',regionId:'oskemen',
+              subject:{type:'project',id:projectId},payload:{target,record,discoveryDocument:{storageKey:stored.key,url:document.url,
+                requestedUrl:document.requestedUrl,contentType:document.contentType,fetchedAt:capturedAt,status:200,headers:{}}}}).id;
+          },{scope:{sourceIds:['google-news']}});
+          await runCollectionJob(fetchId);
+          const row=(await getPool().query<{material_id:string}>("SELECT material_id FROM source_records WHERE source_id='google-news' AND external_id=$1",[record.externalId])).rows[0]!;
+          const state=await readState({materialIds:[row.material_id]});
+          const material=state.materials.find(value=>value.id===row.material_id)!;
+          const version=material.versions.find(value=>value.id===material.currentVersionId)!;
+          const capture=state.sourceVersions.find(value=>value.id===version.sourceVersionId)!;
+          assert.equal(version.metadata?.articleTextAvailable,false);
+          assert.equal(version.metadata?.textOrigin,'news_index');
+          assert.equal(version.extractionStatus,'partial');
+          assert.equal(version.text,[item.title,item.description].join('\n\n'),'An index candidate retains its own title and description, never invented publisher text');
+          assert.equal(version.text.includes(paragraph),false);
+          assert.equal(version.text.includes(details),false);
+          assert.equal(material.links.some(link=>link.confirmed),false);
+          assert.equal(capture.rawHash,legacy.rawHash);
+          assert.deepEqual(await storage.get(capture.storageKey!),document.body);
+          assert.equal((await getPool().query("SELECT id FROM jobs WHERE kind='extract' AND payload->'payload'->>'materialId'=$1",[material.id])).rowCount,0);
+          assert.equal((await analysisRepository.readAnalysisContext({type:'material',id:material.id})).readingContexts.length,0);
+          assert.equal(http.mock.calls.length,1,'Only the ordinary index control attempts its publisher; retained publisher replay never fetches');
+          continue;
+        }
+        const snapshot=await storage.put(Buffer.from(JSON.stringify(legacy)),'private');
+        legacy.metadata.materialInputStorageKey=snapshot.key;
+        const saved=await ingestSourceRecord({normalized:legacy,document,target,regionId:'oskemen',immediateAnalysis:false});
+        const before=await readState({materialIds:[saved.materialId]});
+        const capture=before.sourceVersions.find(version=>version.id===saved.sourceVersionId)!;
+        assert.equal(capture.rawHash,contentHashes(document.body,{},{}).rawHash);
+        const originalSource=(await getPool().query('SELECT payload FROM source_versions WHERE id=$1',[saved.sourceVersionId])).rows;
+        let extractId='';
+        await mutateState(current=>{
+          extractId=createJobInState(current,{kind:'extract',key:`saved-news-retry-${transport}-${suffix}`,
+            sourceId:'google-news',regionId:'oskemen',subject:{type:'material',id:saved.materialId},
+            payload:{purpose:'material_semantics',materialId:saved.materialId,sourceVersionId:saved.sourceVersionId,
+              storageKey:capture.storageKey,contentType:document.contentType,rawHash:capture.rawHash,
+              materialInputStorageKey:snapshot.key,target,record:{externalId:record.externalId,url:articleUrl,kind:'news'}}}).id;
+        },{scope:{sourceIds:['google-news'],materialIds:[saved.materialId]}});
+        await runCollectionJob(extractId);
+        const after=await readState({materialIds:[saved.materialId],jobIds:[extractId]});
+        const material=after.materials.find(value=>value.id===saved.materialId)!;
+        const current=material.versions.find(version=>version.id===material.currentVersionId)!;
+        const replay=JSON.parse(Buffer.from(await storage.get(String(current.metadata?.materialInputStorageKey))).toString('utf8')) as typeof legacy;
+        assert.equal(after.jobs.find(job=>job.id===extractId)?.status,'completed');
+        assert.equal(current.sourceVersionId,saved.sourceVersionId);
+        assert.equal(current.rawHash,capture.rawHash);
+        assert.equal(current.fetchedAt,capturedAt);
+        assert.equal(replay.normalizedHash,legacy.normalizedHash);
+        assert.equal(replay.significantHash,legacy.significantHash);
+        assert.equal(replay.externalId,record.externalId);
+        assert.equal(replay.url,legacy.url);
+        assert.deepEqual(replay.metadata.publisherAccess,publisherAccess);
+        assert.deepEqual(replay.metadata.target,target);
+        assert.equal(replay.metadata.indexPublishedRaw,item.publishedRaw);
+        assert.deepEqual(replay.dates.filter(date=>date.kind==='index_published_at'),legacy.dates.filter(date=>date.kind==='index_published_at'));
+        assert.deepEqual((await getPool().query('SELECT payload FROM source_versions WHERE id=$1',[saved.sourceVersionId])).rows,originalSource);
+        assert.equal(after.sourceVersions.filter(version=>version.externalId===record.externalId).length,1);
+        assert.deepEqual(await storage.get(capture.storageKey!),document.body);
+        assert.equal(contentHashes(await storage.get(capture.storageKey!),{},{}).rawHash,capture.rawHash);
+        assert.equal(http.mock.calls.length,0,'Retained publisher retry reads only saved bytes');
+        assert.equal(replay.metadata.articleTextAvailable,true);
+        assert.equal(replay.metadata.textOrigin,'publisher_article');
+        assert.ok(replay.text.includes(paragraph));
+        assert.ok(replay.text.includes(details));
+        assert.equal(replay.text.includes('UNCONFIRMED_HIDDEN_SENTINEL'),false);
+        assert.equal(replay.text.includes(item.description),false);
+        assert.ok(replay.dates.some(date=>date.kind==='published_at'&&date.value.startsWith('2026-10-14')));
+        assert.ok(replay.provenance.some(proof=>proof.sourceUrl===articleUrl&&proof.quote?.includes('разрешение на строительство')));
+        assert.equal(replay.metadata.discoveredOn,indexUrl);
+        assert.equal(replay.metadata.linkLocator,item.indexLocator);
+        assert.ok(material.links.some(link=>link.confirmed&&link.subject.id===projectId));
+      }
     });
     await t.test('normal rediscovery withdraws an existing hotel misbinding without admitting unrelated spam or rewriting capture history', async sub => {
       const first = (await readState({ projectIds: [projectId] })).projects.find(project => project.id === projectId)!;
@@ -492,6 +634,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const original = await storage.get(before.sourceVersions.find(item => item.id === saved.sourceVersionId)!.storageKey!);
       // collectOnce supplies neither materialId nor recordId: rediscovery must find its owned saved capture by source key.
       const refreshed = await collectOnce({ sourceId: 'google-news', target: hotelTarget, limit: 1, immediateAnalysis: false });
+      await completeSavedReadings('google-news',current.externalId);
       assert.deepEqual(refreshed.materials, [saved.materialId], 'An unrelated source capture remains retained while its automatic association is withdrawn');
       const after = await readState({ materialIds: [saved.materialId], projectIds: [hotelProject.id, otherProject.id, first.id] });
       const material = after.materials.find(item => item.id === saved.materialId)!;
@@ -534,6 +677,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       });
       const collect = (id: string) => collectOnce({ sourceId: 'public-web-search', projectId: id, url: pageUrl, limit: 1, immediateAnalysis: false });
       const firstResult = await collect(first.id);
+      await completeSavedReadings('public-web-search');
       assert.equal(firstResult.materials.length, 1);
       const materialId = firstResult.materials[0]!;
       const original = await readState({ materialIds: [materialId] });
@@ -549,7 +693,10 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       assert.equal(legacySaved.materialId, materialId);
       assert.notEqual(legacySaved.sourceVersionId, sourceVersionId);
       for (const project of [second, first]) {
+        const semanticCalls=semanticReviewMock.mock.calls.length;
         const collected = await collect(project.id);
+        await completeSavedReadings('public-web-search');
+        assert.equal(semanticReviewMock.mock.calls.length,semanticCalls,'Target-local dates/projection are rebuilt without repeating the full semantic reading');
         assert.deepEqual(collected.materials, [materialId]);
         for (const linked of [first, second]) assert.ok((await getProject(linked.id))!.materialIds.includes(materialId));
         const selected = await readState({ materialIds: [materialId] });
@@ -583,6 +730,7 @@ test('normal CLI and worker preserve targets, source snapshots, matched-only lin
       const beforeChange = structuredClone(unchanged.materials.find(material => material.id === materialId)!.versions);
       body = `<title>Портфель проектов</title><main><p>${secondText.replace('15.12.2030', '15.12.2031')}</p></main>`;
       const changed = await collect(second.id);
+      await completeSavedReadings('public-web-search');
       assert.equal(changed.changed, 1);
       assert.equal((await getProject(first.id))!.materialIds.includes(materialId), false);
       assert.ok((await getProject(second.id))!.materialIds.includes(materialId));

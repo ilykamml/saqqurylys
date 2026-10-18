@@ -1,7 +1,7 @@
 import { load, type CheerioAPI } from "cheerio";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, sourceAccess, sourceCoverage } from "../common.js";
 import { cityAliases, matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
-import { decodeText, detectLanguage, extractHtml } from "../extraction.js";
+import { decodeText, detectLanguage, extractHtml, extractReadableHtml } from "../extraction.js";
 import { extractStructuredFacts, parseSourceDate } from "../facts.js";
 import { extractHtmlSourceDates } from "../source-dates.js";
 import { canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
@@ -11,7 +11,7 @@ import { publicAttributedQuotation } from "../quotations.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, DocumentExtraction, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceDate, SourceIdentityMatch, SourceImageCandidate, SourceRecord, SourceTarget } from "../types.js";
 import { windowData } from "./krisha-data.js";
 
-const VERSION = "programmatic-news-4";
+const VERSION = "programmatic-news-5";
 const SIGNUP = "https://serpapi.com/users/sign_up";
 const RSS_TERMS = "Google News RSS permits personal, non-commercial feed-reader use only; other uses require an appropriate grant. Publisher rights are separate.";
 const ARTICLE_TYPES = ["text/html", "application/xhtml+xml", "text/plain"];
@@ -380,7 +380,7 @@ function extractSaleListing($: CheerioAPI, document: FetchedDocument): SaleListi
   return { metadata, imageCandidates };
 }
 
-function extractArticle(document: FetchedDocument): ArticleExtraction {
+async function extractArticle(document: FetchedDocument): Promise<ArticleExtraction> {
   const sourceUrl = document.url;
   if (document.contentType === "text/plain") {
     const value = normalizeText(decodeText(document.body));
@@ -424,7 +424,7 @@ function extractArticle(document: FetchedDocument): ArticleExtraction {
   }
   $("script, style, nav, header, footer, aside, form, [hidden], [aria-hidden='true'], .related, .related-news, .recommendations, .share, .share-buttons, .social-share, .socials, .comments, .comments_box, .subscribe, .subscription, .cookie-banner").remove();
   const selectors = ["[itemprop='articleBody']", ".article__body", ".article-body", ".article-text", ".article-content", ".article_content", ".news-text", ".news-content", ".newscont .text", ".entry-content", ".post-content", ".content_text", "article", "main"];
-  let best: { extraction: DocumentExtraction; locator: string } | undefined;
+  let best: { extraction: DocumentExtraction; locator?: string } | undefined;
   for (const selector of selectors) {
     for (const [index, node] of $(selector).toArray().entries()) {
       const extraction = extractHtml(`<article>${$.html(node)}</article>`, sourceUrl, 500_000);
@@ -433,8 +433,19 @@ function extractArticle(document: FetchedDocument): ArticleExtraction {
     }
     if (best) break; // Prefer explicit article-body markup over a larger page/main containing unrelated cards.
   }
+  if (!best) {
+    // The shared reader reveals only confirmed streamed segments; use captured bytes, not the DOM stripped above.
+    const extraction = await extractReadableHtml(document.body, sourceUrl, 500_000);
+    // Library baseline rescue can return a shell's heading alone; that is metadata, not an article body.
+    const headings = new Set($("h1, h2, h3, h4, h5, h6").toArray().map(node => text($(node).text())));
+    const hasBody = extraction.pages.some(page => page.fragments.some(fragment => {
+      const value = text(fragment.text);
+      return value && !headings.has(value);
+    }));
+    if (extraction.text && hasBody) best = { extraction };
+  }
   if (!best) return { extraction: { status: "partial", text: "", pages: [], needsOcrPages: [], language: "unknown", parserVersion: VERSION, warnings: ["Publisher HTML exposed no identifiable article body; index text remains separate."] }, title, authors: [...authors], sourceDates, canonical, saleListing, provenance: [] };
-  const extracted: { extraction: DocumentExtraction; locator: string } = best;
+  const extracted: { extraction: DocumentExtraction; locator?: string } = best;
   if (saleListing) {
     // A listing's location/project fields are one source record, not unrelated article paragraphs.
     // Keep its title/address beside them so a different building is not hidden by a name/city match.
@@ -455,7 +466,7 @@ function extractArticle(document: FetchedDocument): ArticleExtraction {
     }
   }
   return { extraction: { ...extracted.extraction, parserVersion: VERSION }, title, authors: [...authors], sourceDates, canonical, saleListing,
-    provenance: extracted.extraction.pages.flatMap((page) => page.fragments.map((fragment) => ({ sourceUrl, locator: `${extracted.locator}:${fragment.locator}`, quote: fragment.text, page: page.number }))) };
+    provenance: extracted.extraction.pages.flatMap((page) => page.fragments.map((fragment) => ({ sourceUrl, locator: extracted.locator ? `${extracted.locator}:${fragment.locator ?? `page:${page.number}:text:${fragment.start}-${fragment.end}`}` : fragment.locator ?? `page:${page.number}:text:${fragment.start}-${fragment.end}`, quote: fragment.text, page: page.number }))) };
 }
 
 async function fetchNews(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {
@@ -478,7 +489,7 @@ async function normalizeNews(sourceId: string, fetched: FetchResult): Promise<No
     ? { sourceVersionId: payload.retainedCapture.sourceVersionId, metadata: payload.retainedCapture.metadata } : undefined;
   const item = retained ? itemFromCapture(fetched.record, retained.metadata) : currentItem;
   const document = fetched.document;
-  const article = payload.transport === "publisher" ? extractArticle(document) : undefined;
+  const article = payload.transport === "publisher" ? await extractArticle(document) : undefined;
   const hasArticle = Boolean(article?.extraction.text);
   const publisherAccess = !hasArticle && payload.transport === "publisher"
     ? sourceAccess("unsupported", "Publisher response exposed no readable article body; index metadata is not an updated publisher article.",

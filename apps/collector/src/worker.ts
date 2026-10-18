@@ -199,10 +199,11 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     if(typeof snapshotKey==='string'){
       const snapshot=JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord;
       if(snapshot.sourceId!==source.id||snapshot.externalId!==normalized.externalId||snapshot.rawHash!==normalized.rawHash)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
-      // Retain the text/identity reading, but not an obsolete image inventory:
-      // deterministic extractor fixes must reach image jobs on unchanged bytes.
-      normalized={...snapshot,imageCandidates:normalized.imageCandidates};
     }
+    // Only the semantic archive is reusable across targets. Fresh normalization owns
+    // extraction, identity, facts/dates, projections, permissions and acquisition witnesses.
+    // processCollectedMaterial validates this archive against the new target-independent
+    // capture inventory; changed readable content cannot borrow an obsolete review.
     if(prior?.metadata?.pageReview)normalized.metadata.pageReview=prior.metadata.pageReview;
   }
   const processed=await processCollectedMaterial({source,context,normalized,document:fetched.document,target:options.target,deferSemantics:true,persist});
@@ -435,26 +436,57 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const document:FetchedDocument={body:bytes,url:retainedCapture?.origin.sourceUrl??material.url??'',requestedUrl:retainedCapture?.origin.requestedUrl??material.url??'',
       contentType:retainedCapture?.origin.contentType??String(job.payload.contentType??state.sourceVersions.find(version=>version.id===sourceVersionId)?.contentType??previous.contentType),fetchedAt:previous.fetchedAt,status:200,headers:retainedHeaders,
       ...(typeof filename==='string'?{filename}:{})};
+    const acquiredVersion=state.sourceVersions.find(version=>version.id===sourceVersionId);
+    const acquisitionMetadata={...acquiredVersion?.metadata,...previous.metadata};
+    const newsSource=['google-news','gdelt-news'].includes(source.adapterId)&&acquisitionMetadata.materialContinuation!==true;
+    const retainedPublisherHtml=(metadata:Record<string,unknown>)=>newsSource
+      &&typeof metadata.publisherArticleUrl==='string'&&!!metadata.publisherArticleUrl.trim();
+    const retainedNewsInput=(record:SourceRecord,metadata:Record<string,unknown>):Pick<FetchResult,'record'|'payload'>=>{
+      if(!newsSource)return {record};
+      // Legacy snapshots may omit nullable index fields; absence is not invented attribution.
+      const retainedMetadata={...metadata,publisherUrl:metadata.publisherUrl??null,indexAuthors:metadata.indexAuthors??[],
+        indexPublishedRaw:metadata.indexPublishedRaw??null,copyright:metadata.copyright??null,storyId:metadata.storyId??null,
+        language:metadata.language??null,sourceCountry:metadata.sourceCountry??null};
+      const queuedRecord=queuedRecordSchema.safeParse(job.payload.record);
+      const queuedNews=queuedRecord.success?queuedRecord.data.data?.news:undefined;
+      const guid=queuedNews&&typeof queuedNews==='object'&&!Array.isArray(queuedNews)?(queuedNews as Record<string,unknown>).guid:undefined;
+      // Rebuild the adapter's index attribution from this acquisition, never a fresh search.
+      return {record:{...record,data:{...record.data,news:{
+        provider:metadata.provider,indexUrl:metadata.indexUrl,indexLocator:metadata.indexLocator,query:metadata.query,
+        guid:typeof guid==='string'?guid:metadata.googleNewsUrl??metadata.publisherArticleUrl??record.url,
+        title:metadata.indexTitle,description:metadata.indexDescription,publisher:metadata.publisher,publisherUrl:retainedMetadata.publisherUrl,
+        link:metadata.googleNewsUrl??metadata.publisherArticleUrl??record.url,authors:retainedMetadata.indexAuthors,
+        publishedRaw:retainedMetadata.indexPublishedRaw,dateKind:metadata.dateKind,copyright:retainedMetadata.copyright,
+        storyId:retainedMetadata.storyId,language:retainedMetadata.language,sourceCountry:retainedMetadata.sourceCountry,
+      }}},payload:{transport:retainedPublisherHtml(metadata)?'publisher':'index',publisherAccess:metadata.publisherAccess,
+        resolutionMethod:metadata.resolutionMethod,retainedCapture:{sourceVersionId,metadata:retainedMetadata}}};
+    };
     const retainedRecord:SourceRecord={externalId:String(material.metadata.sourceExternalId??material.id),url:document.url,
-      ...(previous.metadata?.materialContinuation===true?{data:previous.metadata}:{})};
+      ...(previous.metadata?.materialContinuation===true?{data:previous.metadata}:newsSource?{data:acquisitionMetadata}:{})};
     const adapter=collectionRecordAdapter(source.id,sourceAdapter,retainedRecord);
     // A shared immutable extraction may belong to another request's target.
     // Reparsed HTML continues this job's acquisition witnesses, not that target's snapshot.
     const requestHtml=research&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
-      &&(['public-web-search','project-documents'].includes(source.adapterId)||previous.metadata?.materialContinuation===true);
+      &&(['public-web-search','project-documents'].includes(source.adapterId)||previous.metadata?.materialContinuation===true||retainedPublisherHtml(acquisitionMetadata));
     const snapshotKey=requestHtml
       ? job.payload.materialInputStorageKey??previous.metadata?.materialInputStorageKey
       : previous.metadata?.materialInputStorageKey??job.payload.materialInputStorageKey;
     let normalized:NormalizedSourceRecord=typeof snapshotKey==='string'
       ? JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord
-      : await adapter.normalize({access:{status:'available',message:'Повторное извлечение сохранённого оригинала',checkedAt:new Date().toISOString()},
-        record:retainedRecord,document},context);
+      : await adapter.normalize({access:{status:'available',message:'Повторное извлечение сохранённого оригинала',checkedAt:newsSource?document.fetchedAt:new Date().toISOString()},
+        ...retainedNewsInput(retainedRecord,acquisitionMetadata),document},context);
     if(normalized.rawHash!==previous.rawHash||normalized.sourceId!==source.id)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+    if(newsSource&&typeof snapshotKey!=='string'&&acquiredVersion){
+      // A missing normalized snapshot must not turn a parser retry into a new acquisition.
+      if(normalized.externalId!==acquiredVersion.externalId||normalized.url!==acquiredVersion.url)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
+      normalized.normalizedHash=acquiredVersion.normalizedHash;
+      normalized.significantHash=acquiredVersion.significantHash;
+    }
     // Keep the same scope as acquisition: a separately captured corporate
     // self-name is not a candidate project page merely because its job has a parent request.
     if(normalized.metadata.publisherIdentificationOnly===true)target=undefined;
     const reparsedHtml=typeof snapshotKey==='string'&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
-      &&(['public-web-search','project-documents'].includes(source.adapterId)||normalized.metadata.materialContinuation===true);
+      &&(['public-web-search','project-documents'].includes(source.adapterId)||normalized.metadata.materialContinuation===true||retainedPublisherHtml(normalized.metadata));
     if(reparsedHtml){
       // Retry the parser against the immutable original, not its obsolete normalized text.
       // Keep acquisition witnesses, but never copy stale extracted facts into the new input.
@@ -468,10 +500,11 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       ].includes(key)));
       data.webSearch={references:Array.isArray(snapshot.metadata.searchReferences)?snapshot.metadata.searchReferences:[]};
       const retainedTarget=sourceTargetSchema.safeParse(data.target);
+      const replayRecord=targetRecord({externalId:snapshot.externalId,url:snapshot.url,kind:snapshot.kind,data},
+        research?target:retainedTarget.success?retainedTarget.data:target);
       normalized=await adapter.normalize({
-        access:{status:'available',message:'Повторная нормализация сохранённого HTML',checkedAt:new Date().toISOString()},
-        record:targetRecord({externalId:snapshot.externalId,url:snapshot.url,kind:snapshot.kind,data},
-          research?target:retainedTarget.success?retainedTarget.data:target),
+        access:{status:'available',message:'Повторная нормализация сохранённого HTML',checkedAt:newsSource?document.fetchedAt:new Date().toISOString()},
+        ...retainedNewsInput(replayRecord,snapshot.metadata),
         document,
       },{...context,extractMaterial:undefined});
       if(normalized.rawHash!==snapshot.rawHash||normalized.sourceId!==snapshot.sourceId
@@ -481,6 +514,15 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       normalized.significantHash=snapshot.significantHash;
       if(snapshot.metadata.pageReview)normalized.metadata.pageReview=snapshot.metadata.pageReview;
       if(snapshot.metadata.materialContinuation===true)normalized.metadata.materialContinuation=true;
+      if(newsSource){
+        // The replay is not another index observation or publisher request.
+        for(const key of ['retainedPublisherCapture','latestIndexObservation']){
+          if(key in snapshot.metadata)normalized.metadata[key]=snapshot.metadata[key];
+          else delete normalized.metadata[key];
+        }
+        // News normalization consumes the target for matching but does not retain record witnesses.
+        Object.assign(normalized.metadata,Object.fromEntries(Object.entries(replayRecord.data??{}).filter(([key])=>key!=='webSearch')));
+      }
     }
     const obsoleteKhcSnapshot=typeof snapshotKey==='string'&&source.adapterId==='khc-guarantee-register'&&isPdfDocument(document)
       &&['khc-table-1','khc-table-2','khc-table-3'].includes(normalized.parserVersion.split('+')[0]!);
