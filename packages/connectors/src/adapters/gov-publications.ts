@@ -337,7 +337,7 @@ export const govPublicationsAdapter: SourceAdapter = {
         const final = articleUrl(result.document.url);
         if (final.pathname.replace(/^\/org\//, "/memleket/entities/") !== url.pathname.replace(/^\/org\//, "/memleket/entities/")) throw new Error("Перенаправление gov.kz ведет к другой публикации.");
         // Scheduled refreshes carry an ID and URL, not discovery-time publication metadata.
-        // Preserve real HTML and recover the same article's date and attribution from the bounded API.
+        // Preserve real HTML and recover the same article's date and attribution by exact ID.
         const originalText = extractHtml(decodeText(result.document.body), final.toString()).text.trim();
         if (!record.data?.publication || !originalText) {
           const parts = /^\/(?:memleket\/entities|org)\/([a-z0-9-]+)\/press\/news\/details\/(\d+)\/?$/.exec(final.pathname)!;
@@ -346,9 +346,12 @@ export const govPublicationsAdapter: SourceAdapter = {
           if (record.externalId !== id) throw new Error("ID записи не соответствует публикации gov.kz.");
           const pageSize = integer(context?.settings?.pageSize, 100, 100, "pageSize");
           const maxPages = integer(context?.settings?.maxPagesPerRun, 4, 10, "maxPagesPerRun");
-          for (let page = 1; page <= maxPages; page++) {
+          for (let page = 0; page <= maxPages; page++) {
             const apiUrl = new URL(API);
-            apiUrl.search = new URLSearchParams({ projects: project, lang: "ru", size: String(pageSize), page: String(page), "sort-by": "created_date:DESC" }).toString();
+            // The list endpoint accepts native eq filters; /news/{id} returns an
+            // empty object. Only an ignored filter warrants the old bounded scan.
+            apiUrl.search = new URLSearchParams({ projects: project, lang: "ru", size: page === 0 ? "1" : String(pageSize), page: String(Math.max(1, page)) }).toString();
+            apiUrl.searchParams.set(page === 0 ? "id" : "sort-by", page === 0 ? `eq:${id}` : "created_date:DESC");
             const response = await apiPage(apiUrl.toString(), context?.http ?? defaultHttpClient, context);
             if (response.access.status !== "available" || !response.document) {
               // An unavailable metadata lookup cannot discard the readable, exact
@@ -369,9 +372,12 @@ export const govPublicationsAdapter: SourceAdapter = {
               if (originalText && metadata && typeof metadata === "object" && !Array.isArray(metadata)) (metadata as Record<string, unknown>).representation = "original-html-with-publication-metadata";
               return { access: response.access, record: { ...record, ...refreshed, data: { ...record.data, ...refreshed.data } }, document };
             }
-            if (payload.length < pageSize) break;
+            if (payload.length === 0 || page > 0 && payload.length < pageSize) break;
           }
-          return { access: sourceAccess("no_coverage", "Выбранная публикация не найдена в ограниченных страницах органа; её отсутствие на портале не установлено."), record };
+          const metadataAccess = sourceAccess("no_coverage", "Точный запрос не вернул выбранную публикацию органа; её отсутствие на портале не установлено.");
+          return originalText ? { access: result.access,
+            record: { ...record, data: { ...record.data, publicationMetadataAccess: metadataAccess } },
+            document: { ...result.document, headers: {} } } : { access: metadataAccess, record };
         }
         return { access: result.access, record, document: { ...result.document, headers: {} } };
       }

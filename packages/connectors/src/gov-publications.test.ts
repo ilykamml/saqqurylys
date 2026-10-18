@@ -102,10 +102,9 @@ test("URL-only refresh preserves real article bytes and recovers exact API publi
   assert.ok(normalized.dates.find(date => date.kind === "published_at")?.provenance.sourceUrl.includes("/api/v1/public/content-manager/news?"));
   assert.ok(normalized.text.includes("привлечены к административной ответственности"));
   assert.doesNotMatch(JSON.stringify(fetched), /private-not-retained|ephemeral-test-value/);
-  assert.equal(f.requests.filter(request => request.options?.method !== "POST").length, 1);
 });
 
-test("URL-only refresh never saves a shell or another article when the exact ID is outside the bounded API pages", async () => {
+test("URL-only refresh never saves a shell or another article when the exact ID query does not match", async () => {
   const url = `${ORIGIN}/org/vko-gask/press/news/details/72003?lang=ru`;
   const f = fixture([[row(72004, HISTORY), row(72005, HISTORY)]], { ...SETTINGS, maxPagesPerRun: 1 });
   const http: HttpClient = { async request(requested, options) {
@@ -114,7 +113,43 @@ test("URL-only refresh never saves a shell or another article when the exact ID 
   const fetched = await govPublicationsAdapter.fetch({ externalId: "72003", url }, { ...f.context, http });
   assert.equal(fetched.access.status, "no_coverage");
   assert.equal(fetched.document, undefined);
-  assert.equal(f.requests.filter(request => request.options?.method !== "POST").length, 1);
+});
+
+test("historical URL refresh recovers its own cross-posted publication date outside newest discovery pages", async () => {
+  const id = "604957";
+  const url = `${ORIGIN}/memleket/entities/astana/press/news/details/${id}?lang=ru`;
+  const body = '<p>Исторический официальный перечень.</p>';
+  const f = fixture([[row(Number(id), body, { projects: "astana;astana-uvp", created_date: "2023-08-18T17:44:39.000+00:00" })]],
+    { projectSlugs: ["astana"], pageSize: 1, maxPagesPerRun: 1 });
+  const http: HttpClient = { async request(requested, options) {
+    if (requested === url) return response(url, "<html><body><div id='app'></div></body></html>", "text/html");
+    const query = new URL(requested).searchParams;
+    if (options?.method !== "POST" && query.get("id") !== `eq:${id}`) {
+      return response(requested, JSON.stringify([row(999001, "<p>Новая публикация другого периода.</p>")]), "application/json");
+    }
+    return f.http.request(requested, options);
+  } };
+  const fetched = await govPublicationsAdapter.fetch({ externalId: id, url }, { ...f.context, http });
+  assert.equal(fetched.access.status, "available");
+  const normalized = await govPublicationsAdapter.normalize(fetched);
+  assert.equal(normalized.text, "Исторический официальный перечень.");
+  assert.equal(normalized.dates.find(date => date.kind === "published_at")?.value, "2023-08-18T17:44:39.000Z");
+});
+
+test("missing publication metadata cannot discard readable original article content", async () => {
+  const id = "72006";
+  const url = `${ORIGIN}/org/vko-gask/press/news/details/${id}?lang=ru`;
+  const html = `<html><body><main>${HISTORY}</main></body></html>`;
+  const f = fixture([[]]);
+  const http: HttpClient = { async request(requested, options) {
+    return requested === url ? response(url, html, "text/html") : f.http.request(requested, options);
+  } };
+  const fetched = await govPublicationsAdapter.fetch({ externalId: id, url }, { ...f.context, http });
+  assert.equal(fetched.access.status, "available");
+  assert.equal(new TextDecoder().decode(fetched.document!.body), html);
+  const normalized = await govPublicationsAdapter.normalize(fetched);
+  assert.ok(normalized.text.includes("привлечены к административной ответственности"));
+  assert.equal(normalized.dates.some(date => date.kind === "published_at"), false);
 });
 
 test("publication timestamp stays separate from historical events and never becomes a current permit finding", async () => {
