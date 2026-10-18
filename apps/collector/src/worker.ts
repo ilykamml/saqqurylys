@@ -182,7 +182,9 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     if(typeof snapshotKey==='string'){
       const snapshot=JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord;
       if(snapshot.sourceId!==source.id||snapshot.externalId!==normalized.externalId||snapshot.rawHash!==normalized.rawHash)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
-      normalized=snapshot;
+      // Retain the text/identity reading, but not an obsolete image inventory:
+      // deterministic extractor fixes must reach image jobs on unchanged bytes.
+      normalized={...snapshot,imageCandidates:normalized.imageCandidates};
     }
     if(prior?.metadata?.pageReview)normalized.metadata.pageReview=prior.metadata.pageReview;
   }
