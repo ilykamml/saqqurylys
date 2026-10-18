@@ -23,6 +23,13 @@ export default defineAgent({
             if (typeof init?.body !== "string") throw new Error("ANALYSIS_LIMIT: unaccountable provider request");
             const body = JSON.parse(init.body) as Record<string, unknown>;
             if (body.model !== model) throw new Error("ANALYSIS_MODEL_MISMATCH: provider attempted to substitute the snapshot model");
+            // supportsStructuredOutputs covers response_format, not Eve's reply tool.
+            // Constrain the reply before generation instead of repairing the entire material.
+            if ("pageReview" in snapshot && Array.isArray(body.tools)) {
+              for (const tool of body.tools) {
+                if (tool?.type === "function" && tool.function?.name === "eve__reply") tool.function.strict = true;
+              }
+            }
             const outputLimit = snapshot.limits.maxOutputTokens - state.outputTokens;
             if (outputLimit < 256 || state.requests >= 8) throw new Error("ANALYSIS_LIMIT: output token or model call limit reached");
             body.max_tokens = outputLimit;

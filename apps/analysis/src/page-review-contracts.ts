@@ -115,7 +115,9 @@ export function scopedPageReviewModelSchema(scope: PageReviewScope) {
       identifiers: z.array(pageReviewModelSchema.shape.entities.element.shape.identifiers.element.extend({ evidence })),
     })),
     mentions: z.array(pageReviewModelSchema.shape.mentions.element.extend({ evidence })),
-    dates: z.array(pageReviewModelSchema.shape.dates.element.extend({ evidence })),
+    // Strict provider schemas require every property; null still means no known timezone.
+    // Historical model responses may omit it and remain accepted by pageReviewModelSchema.
+    dates: z.array(pageReviewModelSchema.shape.dates.element.extend({ timezone: nullableText, evidence })),
     statements: z.array(pageReviewModelSchema.shape.statements.element.extend({ evidence })),
     links: z.array(pageReviewModelSchema.shape.links.element.extend({
       linkIndex: sourceIndex(scope.linkIndices), evidence: z.array(reference),
