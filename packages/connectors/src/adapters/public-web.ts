@@ -384,7 +384,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     const limit = Math.min(40, Math.max(1, Number.isFinite(input.limit) ? Math.floor(input.limit!) : 15));
     const scope = sha256(JSON.stringify({ id, target, url: input.url, query: input.query, domain }));
     if (input.url && isInstagramInventoryUrl(input.url) && !isInstagramPost(input.url) &&
-      (process.env.INSTAGRAM_COOKIES_FILE || /\/(?:posts\/|stories\/)/u.test(new URL(input.url).pathname))) {
+      (process.env.INSTAGRAM_COOKIES_FILE || /\/(?:posts(?:\/|$)|stories\/)/u.test(new URL(input.url).pathname))) {
       if (!context?.permissions?.automatedCollection) return failedDiscovery(sourceAccess("permission_required", "Instagram collection is not permitted."), coverage);
       let nativeCursor: string | undefined;
       if (input.cursor) {
@@ -746,7 +746,8 @@ async function fetchPage(record: SourceRecord, context?: ConnectorContext): Prom
     validatePublicUrl(record.url, undefined, LIMITS.maxUrlLength);
     if (record.document && (safeUrl(record.document.url) === safeUrl(record.url) ||
       googleDriveDownloadUrl(record.url) && safeUrl(record.document.requestedUrl) === safeUrl(record.url)) &&
-      PUBLIC_WEB_DOCUMENT_TYPES.includes(record.document.contentType.split(";")[0]!.trim().toLowerCase())) {
+      (record.document.contentType === INSTAGRAM_POST_TYPE ||
+        PUBLIC_WEB_DOCUMENT_TYPES.includes(record.document.contentType.split(";")[0]!.trim().toLowerCase()))) {
       validatePublicUrl(record.document.url, undefined, LIMITS.maxUrlLength);
       const blocked = restriction(record.document);
       if (blocked) return { access: blocked, record };

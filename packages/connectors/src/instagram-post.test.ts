@@ -7,6 +7,8 @@ import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-fac
 import { sha256 } from "./hash.js";
 import type { FetchedDocument } from "./types.js";
 import { normalizeFetchedDocument } from "./common.js";
+import { isInstagramInventoryUrl } from "./instagram-gallery.js";
+import { extractSocialProfiles } from "./social-profiles.js";
 
 const url = "https://www.instagram.com/reel/DdjN9IPtfyW/";
 const target = { projectId: "not-associated", projectName: "PARK LINE", city: "Оскемен", address: "Есенберлина, 56" };
@@ -25,6 +27,9 @@ function document(value = snapshot): FetchedDocument {
 test("single-post capture is readable caption, truthful tool metadata and unaccepted cover", async () => {
   assert.equal(isInstagramPost(url), true);
   for (const value of ["https://instagram.com/elitstroy.uka/", "https://instagram.com/reel/", "https://instagram.com.evil.org/p/abcdef/", "http://instagram.com/p/abcdef/"]) assert.equal(isInstagramPost(value), false);
+  const captured = document();
+  const fetched = await publicWebSearchAdapter.fetch({ ...record, document: captured }, { signal: AbortSignal.abort() });
+  assert.equal(fetched.document, captured, "retained tool metadata must not be reacquired");
   const first = await publicWebSearchAdapter.normalize({ record, access: { status: "available", message: "tool", checkedAt: "now" }, document: document() });
   const second = await publicWebSearchAdapter.normalize({ record, access: { status: "available", message: "tool", checkedAt: "later" },
     document: document({ ...snapshot, cover: { ...snapshot.cover, url: "https://cdn.example.org/cover.jpg?token=two" } }) });
@@ -58,9 +63,9 @@ test("gallery-dl carousel keeps ordered media and tool provenance without automa
   const captured = { ...document(), body: Buffer.from(JSON.stringify({ ...snapshot, tool: "gallery-dl",
     toolVersion: "1.32.17", media })), headers: { "x-saq-capture-origin": "gallery-dl",
     "x-saq-status-origin": "tool-success-not-publisher-http" } };
-  const normalized = await normalizeFetchedDocument("public-web-search", {
-    record, access: { status: "available", message: "tool", checkedAt: "now" }, document: captured,
-  }, "official_notice");
+  const fetched = await publicWebSearchAdapter.fetch({ ...record, document: captured }, { signal: AbortSignal.abort() });
+  assert.equal(fetched.document, captured, "native carousel inventory must reuse its acquired snapshot");
+  const normalized = await normalizeFetchedDocument("public-web-search", fetched, "official_notice");
   assert.deepEqual(normalized.imageCandidates?.map(image => image.url), media.map(image => image.url));
   assert.ok(normalized.imageCandidates?.every(image => image.placement === "unknown" &&
     image.provenance.locator.startsWith("tool:gallery-dl:media:")));
@@ -98,4 +103,17 @@ test("common post normalization retains the known Unix publication instant with 
     record, document: unknownDocument, access: { status: "available", message: "Unknown timestamp", checkedAt: "now" },
   }, "project");
   assert.equal(unknown.dates.some(date => date.kind === "published_at"), false);
+});
+
+test("native inventory admits canonical social accounts and both trailing-slash forms", () => {
+  const profile = extractSocialProfiles([{ url: "https://www.instagram.com/an.groups/", text: "Instagram", locator: "html:a:1" }], "https://angroups.kz/")[0]!;
+  assert.equal(profile.url, "https://instagram.com/an.groups");
+  for (const path of ["/an.groups", "/an.groups/posts", "/stories/an.groups", "/p/Carousel123", "/reel/DdjN9IPtfyW"]) {
+    for (const suffix of ["", "/"]) assert.equal(isInstagramInventoryUrl(`https://instagram.com${path}${suffix}`), true);
+  }
+  assert.equal(isInstagramInventoryUrl(profile.url), true);
+  for (const value of ["http://instagram.com/an.groups", "https://instagram.com.evil.org/an.groups",
+    "https://instagram.com/an.groups/other", "https://instagram.com/an.groups?session=private", "https://instagram.com/an.groups#fragment"]) {
+    assert.equal(isInstagramInventoryUrl(value), false);
+  }
 });
