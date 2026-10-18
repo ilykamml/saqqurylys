@@ -1,11 +1,9 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 
 export function CatalogueForm({ children, values }: { children: ReactNode; values: Record<string, string | number> }) {
   const form = useRef<HTMLFormElement>(null);
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const kazakh = values.lang === "kz";
 
   useLayoutEffect(() => {
     let frame = 0;
@@ -35,10 +33,7 @@ export function CatalogueForm({ children, values }: { children: ReactNode; value
     };
   }, [values]);
 
-  return <form ref={form} method="get" action="/" className="catalogue-form" data-filters-open={filtersOpen}>
-    <button type="button" className="catalogue-filter-toggle" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(open => !open)}>
-      {kazakh ? (filtersOpen ? "Сүзгілерді жасыру" : "Сүзгілер мен сұрыптау") : (filtersOpen ? "Скрыть фильтры" : "Фильтры и сортировка")} {filtersOpen ? "↑" : "↓"}
-    </button>
+  return <form ref={form} method="get" action="/" className="catalogue-form">
     {children}
   </form>;
 }
