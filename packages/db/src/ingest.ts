@@ -106,7 +106,10 @@ async function verifyMaterialReview(normalized: NormalizedSourceRecord): Promise
   const parsed = z.object({ storageKey: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/u), fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
     captureHash: z.string(), rawHash: z.string() }).passthrough().safeParse(normalized.metadata.pageReview);
   if (!parsed.success) {
-    // Legacy adapters may carry a full in-memory result. Only verified private pointers reach immutable versions.
+    // Inline adapter results are not archived evidence; archive identities must never disappear silently.
+    const value = normalized.metadata.pageReview;
+    if (value && typeof value === 'object'
+      && ('storageKey' in value || 'sha256' in value || 'fingerprint' in value)) throw new Error('MATERIAL_REVIEW_POINTER_INVALID');
     delete normalized.metadata.pageReview;
     return;
   }
