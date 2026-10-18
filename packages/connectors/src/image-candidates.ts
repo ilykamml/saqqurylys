@@ -136,12 +136,16 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
     });
   }
   $(EXCLUDED).remove();
-  const selector = options.regionSelector ?? ARTICLE_REGIONS.find((selector) => $(selector).length);
-  if (!selector) return candidates;
+  // Some publisher landing pages expose only semantic slides, without article/main.
+  // Keep this fallback scoped to actual slides, not every background/banner on the page.
+  const selector = options.regionSelector ?? ARTICLE_REGIONS.find((selector) => $(selector).length) ?? "[aria-roledescription='slide']";
   $(selector).each((regionIndex, region) => {
-    $(region).find("img, video[poster]").each((index, node) => {
+    const imageSelector = "img, video[poster], [data-original][style]";
+    $(region).find(imageSelector).add($(region).filter(imageSelector)).each((index, node) => {
       const image = $(node);
       if (image.closest(EXCLUDED).length || DECORATION.test(`${image.attr("class") ?? ""} ${image.attr("alt") ?? ""} ${image.attr("src") ?? ""}`)) return;
+      const background = !image.is("img, video");
+      if (background && !/(?:^|;)\s*background(?:-image)?\s*:/i.test(image.attr("style") ?? "")) return;
       const width = dimension(image.attr("width"));
       const height = dimension(image.attr("height"));
       if (width && width < 64 || height && height < 64) return;
@@ -158,7 +162,7 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
       const original = image.attr("data-original") ?? image.attr("data-full") ?? image.attr("data-large");
       const raw = original ?? best?.url ?? image.attr("poster") ?? image.attr("data-src") ?? image.attr("src");
       const caption = text(image.closest("figure").find("figcaption").first().text());
-      add(raw, `${prefix}:${selector}:${regionIndex}:${image.is("video") ? "video" : "img"}:${index}${original ? ":original" : best ? ":srcset" : ""}`, { alt: text(image.attr("alt")), caption, width: original ? undefined : best?.width ?? width, height: original || best ? undefined : height,
+      add(raw, `${prefix}:${selector}:${regionIndex}:${background ? "background" : image.is("video") ? "video" : "img"}:${index}${original ? ":original" : best ? ":srcset" : ""}`, { alt: text(image.attr("alt")), caption, width: original ? undefined : best?.width ?? width, height: original || best ? undefined : height,
         author: text(image.attr("data-author")) });
     });
   });

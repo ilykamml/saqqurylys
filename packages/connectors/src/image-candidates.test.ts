@@ -76,6 +76,29 @@ test("article images preserve attribution, caption and dimensions but ignore pag
   assert.deepEqual(extractHtmlImageCandidates('<img src="/whole-page.jpg">', sourceUrl), []);
 });
 
+test("semantic landing slides retain literal lazy originals without sweeping unscoped banners", () => {
+  const html = `<header><img src="/logo.png"></header>
+    <div data-original="/banner.jpg" style="background-image:url('/banner-small.jpg')"></div>
+    <div aria-roledescription="slide"><div data-original="/facade.jpg" style="background-image:url('/placeholder.jpg')"></div></div>
+    <div aria-roledescription="slide"><img data-original="/courtyard.jpg" src="/thumb.jpg"></div>
+    <div aria-roledescription="slide"><div class="related-news"><img src="/neighbor.jpg"></div><img src="/tracking-pixel.gif" width="1" height="1"></div>
+    <div aria-roledescription="slide"><div data-original="/not-an-image.jpg" style="color:red"></div></div>`;
+  const images = extractHtmlImageCandidates(html, sourceUrl);
+  assert.deepEqual(images.map(image => image.url), ["https://publisher.example.com/facade.jpg", "https://publisher.example.com/courtyard.jpg"]);
+  assert.ok(images.every(image => image.provenance.sourceUrl === sourceUrl && image.placement === "article"));
+  assert.match(images[0]!.provenance.locator, /:background:0:original$/);
+  assert.equal(images[0]!.provenance.quote, "/facade.jpg");
+  assert.deepEqual(extractHtmlImageCandidates(html, sourceUrl, { regionSelector: ".selected-creative", includeMetadata: false }), []);
+});
+
+test("a slide's own image or lazy background is retained with the same exclusions", () => {
+  const html = `<div aria-roledescription="slide" data-original="/facade.jpg" style="background-image:url('/thumb.jpg')"></div>
+    <img aria-roledescription="slide" src="/courtyard.jpg">
+    <div aria-roledescription="slide" class="related-news" data-original="/neighbor.jpg" style="background-image:url('/thumb.jpg')"></div>`;
+  const images = extractHtmlImageCandidates(html, sourceUrl);
+  assert.deepEqual(images.map(image => image.url), ["https://publisher.example.com/facade.jpg", "https://publisher.example.com/courtyard.jpg"]);
+});
+
 test("structured article image is retained, publisher logo/ImageObject outside an article is not swept", () => {
   const html = `<script type="application/ld+json">${JSON.stringify({ "@graph": [
     { "@type": "Organization", logo: "https://cdn.example.com/logo.jpg" },

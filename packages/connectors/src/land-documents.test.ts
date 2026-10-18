@@ -57,6 +57,50 @@ function source(id: string): SourceAdapter {
 const polygon = { type: "MultiPolygon", coordinates: [[[[82.6, 49.9], [82.7, 49.9], [82.7, 50], [82.6, 49.9]]]] };
 const xsd = '<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema"><xsd:complexType><xsd:sequence><xsd:element name="the_geom" type="gml:MultiSurfacePropertyType"/><xsd:element name="cadastral_number" type="xsd:string"/><xsd:element name="address" type="xsd:string"/></xsd:sequence></xsd:complexType></xsd:schema>';
 
+test("EGKN address lookup is not clipped by a displaced source marker, while explicit bounds and exact identity remain enforced", async () => {
+  const movedTarget: SourceTarget = { ...target, point: [82.5, 49.8] };
+  const http: HttpClient = { async request(url) {
+    const parameters = new URL(url).searchParams;
+    if (parameters.get("request") === "GetCapabilities") return response(url, '<WFS_Capabilities><FeatureTypeList><FeatureType><Name>egkn:zu_05_085</Name><Title>Земельные участки Оскемена</Title><DefaultCRS>EPSG:4326</DefaultCRS></FeatureType></FeatureTypeList></WFS_Capabilities>', "application/xml");
+    if (parameters.get("request") === "DescribeFeatureType") return response(url, xsd, "application/xml");
+    const clipped = parameters.has("bbox") || parameters.get("filter")?.includes("<fes:BBOX>");
+    return response(url, JSON.stringify({ type: "FeatureCollection", features: clipped ? [] : [
+      { type: "Feature", id: "zu.42", geometry: polygon, properties: { cadastral_number: "05:085:001:042", address: "г. Оскемен, пр. И. Есенберлина, 56" } },
+    ] }), "application/json");
+  } };
+  const adapter = createWfsAdapter();
+  const discovered = await adapter.discover({ target: movedTarget }, { http });
+  assert.equal(discovered.access.status, "available");
+  assert.equal(discovered.records.length, 1);
+  const record = discovered.records[0]!;
+  assert.equal(record.data?.queryKind, "address");
+  assert.equal(record.data?.bbox, null);
+  assert.doesNotMatch(new URL(record.url).searchParams.get("filter")!, /BBOX/);
+  const fetched = await adapter.fetch(record, { http });
+  const normalized = await adapter.normalize(fetched);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.equal(normalized.identity?.subject?.id, movedTarget.projectId);
+  assert.deepEqual(normalized.geometries[0]?.geometry, polygon);
+  assert.equal(normalized.geometries[0]?.kind, "land_parcel");
+  assert.equal(normalized.geometries[0]?.relation, "candidate", "Address identity does not establish exact cadastral/land-rights proof");
+  const wrongDocument = response(record.url, JSON.stringify({ type: "FeatureCollection", features: [
+    { type: "Feature", id: "zu.43", geometry: polygon, properties: { cadastral_number: "05:085:001:043", address: "г. Оскемен, пр. И. Есенберлина, 58" } },
+  ] }), "application/json").document;
+  const wrong = await adapter.normalize({ ...fetched, document: wrongDocument });
+  assert.notEqual(wrong.identity?.status, "matched");
+  assert.equal(wrong.identity?.subject, null);
+  assert.equal(wrong.geometries[0]?.relation, "candidate");
+  const explicit = await adapter.discover({ target: movedTarget, bbox: [82.49, 49.79, 82.51, 49.81] }, { http });
+  assert.match(new URL(explicit.records[0]!.url).searchParams.get("filter")!, /<fes:BBOX>/);
+  const bounded = await adapter.normalize(await adapter.fetch(explicit.records[0]!, { http }));
+  assert.equal(bounded.geometries.length, 0);
+  const pointOnly = await adapter.discover({ target: { ...movedTarget, address: undefined } }, { http });
+  assert.deepEqual(pointOnly.records[0]?.data?.bbox, [82.5 - 0.0005, 49.8 - 0.0005, 82.5 + 0.0005, 49.8 + 0.0005]);
+  const numbered = await adapter.discover({ target: { ...movedTarget, cadastralNumbers: ["05:085:001:042"] } }, { http });
+  assert.equal(numbered.records[0]?.data?.queryKind, "cadastral_number");
+  assert.equal(numbered.records[0]?.data?.bbox, null);
+});
+
 test("EGKN queries an advertised parcel's actual XSD field and preserves authoritative geometry and exact cadastral evidence", async () => {
   const calls: string[] = [];
   const http: HttpClient = { async request(url) {

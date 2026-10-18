@@ -330,6 +330,7 @@ export function createWfsAdapter(options: WfsAdapterOptions = {}): SourceAdapter
       let bbox: [number, number, number, number] | undefined;
       let cadastralNumbers: string[];
       let geometryBasis: string | undefined;
+      const address = input.externalIds?.address === undefined ? input.target?.address ?? (typeof context?.settings?.address === "string" ? context.settings.address : undefined) : String(input.externalIds.address);
       try {
         layers = context?.settings?.layers === undefined ? configuredLayers : z.array(layerSchema).max(20).parse(context.settings.layers);
         const cadastralValue = input.externalIds?.cadastralNumber ?? input.externalIds?.cadnum ?? context?.settings?.cadastralNumber;
@@ -338,7 +339,8 @@ export function createWfsAdapter(options: WfsAdapterOptions = {}): SourceAdapter
         const geometry = input.externalIds?.geometry ?? context?.settings?.geometry;
         bbox = input.bbox ?? (geometry === undefined ? undefined : geometryBounds(geometry));
         geometryBasis = input.bbox ? "input_bbox" : geometry === undefined ? undefined : "supplied_geometry";
-        if (!bbox && !cadastralNumbers.length && input.target?.point) {
+        // A source marker is only a fallback search hint; it must not clip an independently supplied address.
+        if (!bbox && !cadastralNumbers.length && !address?.trim() && input.target?.point) {
           geometryBounds({ type: "Point", coordinates: input.target.point });
           const [longitude, latitude] = input.target.point;
           // A small search envelope, not a parcel or a positional-accuracy assertion.
@@ -348,7 +350,6 @@ export function createWfsAdapter(options: WfsAdapterOptions = {}): SourceAdapter
         if (bbox && !validBbox(bbox)) throw new Error("WFS bbox должен быть корректным и не превышать один квадратный градус.");
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Некорректная конфигурация WFS."), coverage); }
       const typeName = input.typeName ?? input.externalIds?.typeName ?? input.region?.externalIds?.typeName ?? context?.settings?.typeName;
-      const address = input.externalIds?.address === undefined ? input.target?.address ?? (typeof context?.settings?.address === "string" ? context.settings.address : undefined) : String(input.externalIds.address);
       const targeted = Boolean(input.target || cadastralNumbers.length || address || bbox);
       const city = input.target?.city ?? input.region?.name;
       const knownCityRegion = city && /^(?:Оскемен|Өскемен|Усть[- ]Каменогорск|Oskemen|Ust Kamenogorsk)$/iu.test(city) ? "05_085" : "";
