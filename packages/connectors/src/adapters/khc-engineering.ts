@@ -229,7 +229,7 @@ export const khcEngineeringAdapter: SourceAdapter = {
       complete: false, rawPublicDisplay: false };
     normalized.provenance.push(...measurements.flatMap(measurement => Object.values(measurement.provenance).flat()), publication.sectionProvenance,
       ...Object.values(publication.chain).map(capture => ({ sourceUrl: capture.url, locator: capture.link.locator, quote: capture.link.text })));
-    normalized.parserVersion = `${normalized.parserVersion}/khc-progress-1`;
+    normalized.parserVersion = `${normalized.parserVersion}/khc-progress-2`;
     if (extracted.status !== "ready") normalized.extractionStatus = normalized.extractionStatus === "needs_ocr" || extracted.status === "needs_ocr" ? "needs_ocr" : "partial";
     normalized.warnings.push(...extracted.warnings, ...COVERAGE.limitations);
     const semantic = { sectionTitle: publication.sectionTitle, periodLabel: publication.periodLabel, period: extracted.reportingPeriod && { from: extracted.reportingPeriod.from, through: extracted.reportingPeriod.through },

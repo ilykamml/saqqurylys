@@ -76,7 +76,7 @@ function sourceContext(pages: readonly ExtractedPage[], sourceUrl: string): {
       if (from?.precision === "day" && through?.precision === "day" && from.value <= through.value) periods.push({ from: from.value, through: through.value,
         provenance: spanProvenance(sourceUrl, page, match.index, match.index + match[0].length) });
     }
-    for (const match of page.text.matchAll(/Информация\s+по\s+проекту\s*:\s*([^\n]+)/giu)) {
+    for (const match of page.text.matchAll(/Информация\s+по\s+проекту\s*:\s*(«[^«»]+»[^\n]*|[^\n]+)/giu)) {
       objects.push({ label: normalizeText(match[1]!), provenance: spanProvenance(sourceUrl, page, match.index, match.index + match[0].length) });
     }
     for (const match of page.text.matchAll(/Круг\s+лиц\s+представляющих\s*:\s*([^\n]+?)(?:,\s*БИН\s*\d{12}|$)/gimu)) {
@@ -123,30 +123,46 @@ export function extractKhcEngineeringProgress(pages: readonly ExtractedPage[], s
       /^План\s*,?$/iu.test(fragment.text.trim()) && Math.abs(fragment.bounds[1] - actual.bounds[1]) <= actual.bounds[3] && fragment.bounds[0] < plan[0]!.bounds[0]));
     if (monthlyPlan.length !== 1) { warnings.push(`Таблица 3, страница ${page.number}: граница названий строк не установлена; соседние проценты не используются.`); continue; }
     if (unit.length !== 1) { warnings.push(`Таблица 3, страница ${page.number}: единица % фактической накопленной колонки не установлена.`); continue; }
-    for (const line of lines) {
+    // Table 3 can end on the immediately following, equally sized landscape page.
+    // Reuse its named columns only for a heading-free continuation beginning with a numbered row.
+    const next = pages.find(candidate => candidate.number === page.number + 1);
+    const rowLabel = (line: VisualLine) => normalizeText(line.fragments
+      .filter(fragment => fragment.bounds[0] + fragment.bounds[2] < monthlyPlan[0]!.bounds[0])
+      .map(fragment => fragment.text).join(" ")).replace(/^\d+\s+/u, "");
+    const continuation = !lines.some(line => /^Всего\s*\(\s*СМР\s*\+\s*Прочее\s*\)$/iu.test(rowLabel(line))) &&
+      next && page.width !== undefined && page.height !== undefined &&
+      next.width === page.width && next.height === page.height && /^\s*\d+\s+\p{L}/u.test(next.text) &&
+      !/Таблица\s*\d|^\s*\d+\.\s+\p{L}/imu.test(next.text) ? next : null;
+    const continuationLines = continuation ? visualLines(continuation) : [];
+    const tableEnd = continuationLines.findIndex(line => /^Всего\s*\(\s*СМР\s*\+\s*Прочее\s*\)$/iu.test(rowLabel(line)));
+    const rows = [
+      ...lines.map(line => ({ line, rowPage: page })),
+      ...(continuation ? continuationLines.slice(0, tableEnd < 0 ? undefined : tableEnd + 1).map(line => ({ line, rowPage: continuation })) : []),
+    ];
+    for (const { line, rowPage } of rows) {
       const labelFragments = line.fragments.filter(fragment => fragment.bounds[0] + fragment.bounds[2] < monthlyPlan[0]!.bounds[0]);
       // Exclude the ordinal cell; its position cannot supply a measurement or denominator.
-      const rowText = normalizeText(labelFragments.map(fragment => fragment.text).join(" ")).replace(/^\d+\s+/u, "");
+      const rowText = rowLabel(line);
       const kind = /^Всего\s*\(\s*только\s+СМР\s*\)$/iu.test(rowText) ? "cumulative_smr" :
         /^Всего\s*\(\s*СМР\s*\+\s*Прочее\s*\)$/iu.test(rowText) ? "cumulative_smr_and_other" : null;
       if (!kind) continue;
-      if (line.y <= actual.bounds[1] || !context.period || !context.object || !context.issuer) continue;
+      if ((rowPage === page && line.y <= actual.bounds[1]) || !context.period || !context.object || !context.issuer) continue;
       const values = line.fragments.filter(fragment => {
         const center = fragment.bounds[0] + fragment.bounds[2] / 2;
         return center > left && center < right;
       });
       const literal = values.map(fragment => fragment.text.trim()).join("");
       if (!/^\d{1,3}(?:[.,]\d+)?$/u.test(literal) || values.some(fragment => fragment.bounds[0] < left || fragment.bounds[0] + fragment.bounds[2] > right) || Number(literal.replace(",", ".")) > 100) {
-        warnings.push(`Таблица 3, страница ${page.number}, ${rowText}: единственная фактическая ячейка не прочитана.`); continue;
+        warnings.push(`Таблица 3, страница ${rowPage.number}, ${rowText}: единственная фактическая ячейка не прочитана.`); continue;
       }
       const rowLabelFragments = labelFragments.filter(fragment => !/^\d+$/u.test(fragment.text.trim()));
       const objectParts = mentionedParts(context.object.label);
-      measurements.push({ id: `khc:table3:page:${page.number}:${kind}`, role: "independent_measurement", readyPercent: Number(literal.replace(",", ".")),
+      measurements.push({ id: `khc:table3:page:${rowPage.number}:${kind}`, role: "independent_measurement", readyPercent: Number(literal.replace(",", ".")),
         metricKind: kind, measurementBasisId: `khc_table3:${kind}`, metricLabel: actual.text.trim(), denominatorLabel: rowText,
         measuredAt: context.period.through, datePrecision: "day", dateBasis: "reporting_cutoff", reportingPeriod: { from: context.period.from, through: context.period.through },
         objectLabel: context.object.label, partLabel: objectParts.length === 1 ? objectParts[0]! : null, extent: objectParts.length === 1 ? "part_set" : "unqualified", attributionLabel: context.issuer.label,
-        provenance: { value: originalProvenance(sourceUrl, page, values), date: context.period.provenance,
-          metric: originalProvenance(sourceUrl, page, [actual, ...unit, ...rowLabelFragments]), object: context.object.provenance, attribution: context.issuer.provenance } });
+        provenance: { value: originalProvenance(sourceUrl, rowPage, values), date: context.period.provenance,
+          metric: [...originalProvenance(sourceUrl, page, [actual, ...unit]), ...originalProvenance(sourceUrl, rowPage, rowLabelFragments)], object: context.object.provenance, attribution: context.issuer.provenance } });
     }
   }
   if (!context.period) warnings.push("Явный период мониторинга не установлен однозначно; дата публикации или загрузки не подставляется.");
