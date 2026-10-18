@@ -39,7 +39,7 @@ test('duplicate model statement IDs retain every claim and dependency in respons
   const evidence: SourceReference = { kind: 'block', index: 0 };
   const value = resultFor(input, evidence);
   value.entities = [{ index: 7, kind: 'project', name: 'Проект', identifiers: [], city: null, address: null, evidence: [evidence] }];
-  value.dates = [{ index: 9, raw: '2025', value: '2025', end: null, precision: 'year', timezone: null, role: 'planned', evidence: [evidence] }];
+  value.dates = [{ index: 9, raw: evidence, value: '2025', end: null, precision: 'year', timezone: null, role: 'planned', evidence: [evidence] }];
   value.statements = [0, 1, 2, 3, 3].map((index, position) => ({
     ...value.statements[0]!, index, kind: position === 4 ? 'event' : 'fact',
     text: `Подтверждённое утверждение ${position}.`, subjectEntityIndices: [7],
@@ -48,6 +48,7 @@ test('duplicate model statement IDs retain every claim and dependency in respons
   const original = structuredClone(value);
   const resolved = validateModelPageReview(input, value);
   assert.equal(resolved.status, 'reviewed');
+  assert.equal(resolved.dates[0]!.raw, input.capture.text);
   assert.deepEqual(resolved.statements.map(statement => statement.index), [0, 1, 2, 3, 4]);
   for (const [position, statement] of resolved.statements.entries()) {
     assert.deepEqual(statement, {
@@ -183,7 +184,7 @@ test('orphan link exception does not relax publisher, entity, date or statement 
   entity.entities = [{ index: 0, kind: 'document', name: 'Документ', identifiers: [], city: null, address: null, evidence: [] }];
   assert.throws(() => validateModelPageReview(input, entity));
   const date = resultFor(input, evidence);
-  date.dates = [{ index: 0, raw: '2025', value: '2025', end: null, precision: 'year', timezone: null, role: 'mentioned', evidence: [] }];
+  date.dates = [{ index: 0, raw: evidence, value: '2025', end: null, precision: 'year', timezone: null, role: 'mentioned', evidence: [] }];
   assert.throws(() => validateModelPageReview(input, date));
   const statement = resultFor(input, evidence);
   statement.statements[0]!.evidence = [];

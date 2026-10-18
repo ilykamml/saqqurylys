@@ -11,8 +11,8 @@ export const PAGE_REVIEW_INSTRUCTIONS = `Ты выполняешь полный 
 Каждое имя издателя/автора, entity, identifier, mention, date, statement и содержательная связь links требует evidence. Evidence={kind:block|metadata,index}: выбери индекс исходного блока или метаданных, который действительно подтверждает именно это сведение. Не возвращай quote, start или end, не переписывай цитату и не считай символы: хост сам возьмет дословный текст выбранного блока. Исключение только для links с relation=navigation|unknown и entityIndices=[]: допускается evidence=[], если в захвате есть только наблюдаемый URL/пустая иконка без цитируемого текста. Это классификация инвентаря, не доказательство связи с объектом и не основание для перехода по ссылке. Для остальных relation или непустого entityIndices evidence обязательно. summary — только обзор, никогда самостоятельное доказательство. Отсутствие подтверждающего исходного блока нельзя восполнять памятью модели.
 material.summary и statements.text пиши по-русски как понятный человеку пересказ подтверждённого содержания, независимо от языка источника и других batch. Собственные имена и названия сохраняй в исходном написании; исходные термины при необходимости поясняй по-русски. Пересказ или перевод не выдавай за дословную цитату: evidence и raw дат остаются оригинальными. Ключи структурированных полей, обозначения типов и машинные значения не копируй в аналитическую прозу.
 Отличай содержательные сведения об объекте от технического состояния интерфейса. Сохраняй подтверждённые описание, статус строительства и продаж, цены, расписание работы и условия покупки, включая рассрочку, первоначальный взнос и ограничения предложения. Содержательные структурированные поля передавай обычными словами лишь при ясном значении; отрицательное логическое значение не усиливай до обратного положительного факта: отсутствие отметки о завершении продаж само по себе не доказывает, что продажи идут. Операционные флаги интерфейса (видимость элементов, доступность кнопок, открыт ли офис прямо сейчас) не превращай в statements или содержание summary; расписание работы при этом сохраняй. Неясный технический флаг не основание придумывать статус объекта или удалять другие подтверждённые сведения; исходные поля остаются в capture, а полностью служебный блок можно отметить excluded с конкретной причиной.
-Все утверждения — сообщения источника, не установленные истины. Атрибуция, отрицание, условие и план сохраняются. Неизвестная фактическая сдача НЕ означает «не сдан». Поле даты raw дословно присутствует в ее evidence. precision не повышай: год YYYY, месяц YYYY-MM, квартал YYYY-Q1..Q4, день YYYY-MM-DD, instant — ISO8601 с явным смещением/Z; interval — два таких упорядоченных конца, unknown — value/end=null. Не выдумывай timezone. Дата публикации (published/modified) не дата события; fetchedAt не дата источника и во входе его нет. Срок обещания — planned, явно состоявшееся событие — event. У statements.dateIndices только относящиеся к нему даты с сохраненной ролью.
-Если время в PDF разделено переносом строки или набрано надстрочно, raw сохраняет именно исходную запись, включая перенос, а не исправленную пунктуацию. Нормализованное время в пересказе не меняет дословный raw и не доказывает часовой пояс.
+Все утверждения — сообщения источника, не установленные истины. Атрибуция, отрицание, условие и план сохраняются. Неизвестная фактическая сдача НЕ означает «не сдан». Поле даты raw={kind:block|metadata,index}: выбери один из источников ее evidence, содержащий исходную запись даты; не копируй дату и не считай символы. Хост сохранит полный дословный текст выбранного блока или значения метаданных в raw. precision не повышай: год YYYY, месяц YYYY-MM, квартал YYYY-Q1..Q4, день YYYY-MM-DD, instant — ISO8601 с явным смещением/Z; interval — два таких упорядоченных конца, unknown — value/end=null. Не выдумывай timezone. Дата публикации (published/modified) не дата события; fetchedAt не дата источника и во входе его нет. Срок обещания — planned, явно состоявшееся событие — event. У statements.dateIndices только относящиеся к нему даты с сохраненной ролью.
+Если время в PDF разделено переносом строки или набрано надстрочно, выбирай содержащий эту исходную запись источник, а не исправляй пунктуацию. Нормализованное время в пересказе не меняет дословный raw и не доказывает часовой пояс.
 Для каждого переданного блока coverage.blocks содержит ровно одну запись: processed, excluded с конкретной причиной (например навигация) или unprocessed с причиной. Каждый переданный link/image/attachment либо классифицирован ровно один раз, либо указан в соответствующем unprocessed массиве. Не вводи квоту 12/8 и не обрезай массивы. Не заявляй полную обработку после пропусков, обрезки, OCR-пробелов, index_only вместо тела издателя или частичного транспорта. В batch status=reviewed означает полную обработку именно переданных индексов при полном транспорте; не отмечай другие batch как пропуски: итоговую полноту захвата проверит хост. partial/unavailable требуют содержательный reason. coverage.limitations и unknowns описывают реальные границы прочитанного, а не спекулятивный перечень отсутствующих документов. При batch обрабатывай только переданные индексы; локальные индексы entities/dates/statements начинай с нуля, хост объединит их. Только результат по схеме.`;
 
 const index = z.number().int().nonnegative();
@@ -49,7 +49,7 @@ export const pageReviewSchema = z.object({
   entities: z.array(z.object({ index, kind: z.enum(['project', 'project_part', 'company', 'legal_entity', 'person', 'organization', 'program', 'document', 'place']), name: label,
     identifiers: z.array(z.object({ kind: label, value: label, evidence }).strict()), city: nullableText, address: nullableText, evidence }).strict()),
   mentions: z.array(z.object({ entityIndex: index, evidence }).strict()),
-  dates: z.array(z.object({ index, raw: label, value: nullableText, end: nullableText, precision: z.enum(['instant', 'day', 'month', 'quarter', 'year', 'interval', 'unknown']), timezone: nullableText.default(null),
+  dates: z.array(z.object({ index, raw: z.string().min(1).refine(value => value.trim().length > 0), value: nullableText, end: nullableText, precision: z.enum(['instant', 'day', 'month', 'quarter', 'year', 'interval', 'unknown']), timezone: nullableText.default(null),
     role: z.enum(['published', 'modified', 'issued', 'signed', 'registered', 'effective_from', 'effective_until', 'event', 'planned', 'observation', 'mentioned']), evidence }).strict()),
   statements: z.array(z.object({ index, kind: z.enum(['fact', 'event', 'offer', 'status', 'attributed_statement']), text: label, subjectEntityIndices: indices, objectEntityIndices: indices,
     attributedToEntityIndex: index.nullable(), dateIndices: indices, evidence }).strict()),
@@ -75,7 +75,7 @@ export const pageReviewModelSchema = pageReviewSchema.extend({
     identifiers: z.array(pageReviewSchema.shape.entities.element.shape.identifiers.element.extend({ evidence: modelEvidence })),
   })),
   mentions: z.array(pageReviewSchema.shape.mentions.element.extend({ evidence: modelEvidence })),
-  dates: z.array(pageReviewSchema.shape.dates.element.extend({ timezone: nullableText.optional(), evidence: modelEvidence })),
+  dates: z.array(pageReviewSchema.shape.dates.element.extend({ raw: modelEvidenceReferenceSchema, timezone: nullableText.optional(), evidence: modelEvidence })),
   statements: z.array(pageReviewSchema.shape.statements.element.extend({ evidence: modelEvidence })),
   links: z.array(pageReviewSchema.shape.links.element.extend({ evidence: z.array(modelEvidenceReferenceSchema) })),
 });
@@ -115,9 +115,9 @@ export function scopedPageReviewModelSchema(scope: PageReviewScope) {
       identifiers: z.array(pageReviewModelSchema.shape.entities.element.shape.identifiers.element.extend({ evidence })),
     })),
     mentions: z.array(pageReviewModelSchema.shape.mentions.element.extend({ evidence })),
-    // Strict provider schemas require every property; null still means no known timezone.
-    // Historical model responses may omit it and remain accepted by pageReviewModelSchema.
-    dates: z.array(pageReviewModelSchema.shape.dates.element.extend({ timezone: nullableText, evidence })),
+    // Strict provider schemas require every property; the host validation boundary
+    // still accepts omitted timezone as unknown.
+    dates: z.array(pageReviewModelSchema.shape.dates.element.extend({ raw: reference, timezone: nullableText, evidence })),
     statements: z.array(pageReviewModelSchema.shape.statements.element.extend({ evidence })),
     links: z.array(pageReviewModelSchema.shape.links.element.extend({
       linkIndex: sourceIndex(scope.linkIndices), evidence: z.array(reference),
@@ -319,18 +319,19 @@ export function validateModelPageReview(input: PageReviewInput, value: unknown, 
   const entities = new Set(result.entities.map(entity => entity.index));
   const knownEntities = (indices: number[]): boolean => indices.every(index => entities.has(index));
   result.mentions = result.mentions.filter(mention => retain(entities.has(mention.entityIndex) && proven(mention.evidence), 'mention'));
-  result.dates = result.dates.filter(date => {
-    if (!retain(proven(date.evidence), 'date')) return false;
-    // A malformed optional date must not discard unrelated, supported page facts.
-    // Apply the existing nullable timezone default before checking date semantics;
-    // never repair a value, precision or raw quotation supplied by the model.
-    const parsed = pageReviewSchema.shape.dates.element.safeParse(date);
-    if (!parsed.success) return retain(false, 'date');
+  const reviewedDates = result.dates.flatMap(date => {
+    if (!retain(proven(date.evidence) && date.evidence.some(item => item.kind === date.raw.kind && item.index === date.raw.index), 'date')) return [];
+    // The selected source must be one of this date's scoped, processed evidence
+    // records. Keep its whole literal text; the model never copies a raw date.
+    const raw = (date.raw.kind === 'block' ? blocks : metadata).get(date.raw.index);
+    // Apply the existing nullable timezone default without repairing normalization.
+    const parsed = pageReviewSchema.shape.dates.element.safeParse({ ...date, raw });
+    if (!parsed.success) { retain(false, 'date'); return []; }
     try { validateDate(parsed.data); }
-    catch { return retain(false, 'date'); }
-    return true;
+    catch { retain(false, 'date'); return []; }
+    return [parsed.data];
   });
-  const dates = new Set(result.dates.map(date => date.index));
+  const dates = new Set(reviewedDates.map(date => date.index));
   // Never remove an owner or a date from a claim and publish a meaningfully different claim.
   result.statements = result.statements.filter(statement => retain(
     knownEntities(statement.subjectEntityIndices) && knownEntities(statement.objectEntityIndices)
@@ -387,7 +388,7 @@ export function validateModelPageReview(input: PageReviewInput, value: unknown, 
     result.coverage.limitations.push(reason);
     result.unknowns.push({ question: reason, status: 'unprocessed', entityIndices: [], blockIndices: [] });
   }
-  return validatePageReview(input, result, scope);
+  return validatePageReview(input, { ...result, dates: reviewedDates }, scope);
 }
 
 const usageSchema = z.object({ inputTokens: index, outputTokens: index, costUsd: z.number().finite().nonnegative(), durationMs: z.number().finite().nonnegative(), toolCalls: z.literal(0), accounting: z.enum(['provider', 'upper_bound']) }).strict();
