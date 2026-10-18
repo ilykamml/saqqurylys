@@ -9,7 +9,7 @@ import type { MaterialCapture } from "./page-review.js";
 import type { DocumentExtraction, ExtractedPage, FetchedDocument, NormalizedSourceRecord } from "./types.js";
 import { readableHtml } from "./readable-html.js";
 
-export const MATERIAL_CAPTURE_VERSION = "material-capture-2";
+export const MATERIAL_CAPTURE_VERSION = "material-capture-3";
 
 export interface BuildMaterialCaptureInput {
   document: FetchedDocument;
@@ -40,8 +40,9 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function dimension(value: unknown): number | null {
   if (typeof value !== "number" && (typeof value !== "string" || !/^\d+(?:\.\d+)?$/u.test(value))) return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  // Publisher layout dimensions may be fractional; never overstate observed pixels.
+  const parsed = Math.floor(Number(value));
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 function pointerPart(value: string): string {

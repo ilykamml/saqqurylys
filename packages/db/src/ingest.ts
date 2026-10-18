@@ -125,6 +125,16 @@ function materialReviewVersion(version: string, review: StoredMaterialReview | u
     model: review.modelRequested, instructions: review.instructionFingerprint, semantic: review.fingerprint };
   return `material-semantic-2:${createHash('sha256').update(canonicalJson(key)).digest('hex')}`;
 }
+
+/** Acquisition and deferred reading must name the same publication and identity witnesses. */
+function publicationExtractionVersion(normalized:NormalizedSourceRecord,baseVersion:string,websiteAssociationChecked:boolean):string{
+  const hasNamedObservation=Array.isArray(normalized.metadata.namedParticipants)&&normalized.metadata.namedParticipants.length>0||Array.isArray(normalized.metadata.developerLinks)&&normalized.metadata.developerLinks.length>0||!!normalized.metadata.selfIdentification;
+  const associated=z.object({nativeContactSupport:z.object({sourceId:z.string(),sourceVersionId:z.string(),scope:z.literal('whole_complex')}),originRawHash:z.string(),provenance:z.unknown(),
+    selfIdentification:z.object({contact:z.unknown()})}).safeParse(normalized.metadata.websitePresence);
+  const websiteProofVersion=websiteAssociationChecked?`:website-association-1:${createHash('sha256').update(JSON.stringify(
+    [normalized.rawHash,associated.success?[associated.data.nativeContactSupport,associated.data.originRawHash,associated.data.provenance,associated.data.selfIdentification.contact]:null])).digest('hex')}`:'';
+  return `${baseVersion}${hasNamedObservation?`:named-observation-1:${normalized.normalizedHash}`:''}${websiteProofVersion}`;
+}
 export class RedirectedProjectError extends Error {
   constructor(readonly projectId: string, readonly canonicalId: string) {
     super('Карточка ЖК перенаправлена; данные должны сохраняться в актуальную карточку.');
@@ -497,13 +507,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const publicDisplay=publication!==null;
     const publishedText=publication?.text??normalized.text;
     const publishedPages=publication?.pages??normalized.pages;
-    const hasNamedObservation=Array.isArray(normalized.metadata.namedParticipants)&&normalized.metadata.namedParticipants.length>0||Array.isArray(normalized.metadata.developerLinks)&&normalized.metadata.developerLinks.length>0||!!normalized.metadata.selfIdentification;
-    // New target-scoped observations are new extractions, not edits to an older immutable capture.
-    const associated=z.object({nativeContactSupport:z.object({sourceId:z.string(),sourceVersionId:z.string(),scope:z.literal('whole_complex')}),originRawHash:z.string(),provenance:z.unknown(),
-      selfIdentification:z.object({contact:z.unknown()})}).safeParse(normalized.metadata.websitePresence);
-    const websiteProofVersion=websiteAssociationChecked?`:website-association-1:${createHash('sha256').update(JSON.stringify(
-      [normalized.rawHash,associated.success?[associated.data.nativeContactSupport,associated.data.originRawHash,associated.data.provenance,associated.data.selfIdentification.contact]:null])).digest('hex')}`:'';
-    const publicExtractionVersion=materialReviewVersion(`${publication?.extractionVersion??normalized.parserVersion}${hasNamedObservation?`:named-observation-1:${normalized.normalizedHash}`:''}${websiteProofVersion}`,semanticReview);
+    const publicExtractionVersion=materialReviewVersion(publicationExtractionVersion(normalized,publication?.extractionVersion??normalized.parserVersion,websiteAssociationChecked),semanticReview);
     const previousMaterial=material&&material.rights!=='public'&&publication?material:null;
     for(const link of previousMaterial?.links??[])if(link.confirmed&&link.subject.type==='project')affectedProjectIds.add(link.subject.id);
     if(previousMaterial)material=state.materials.find(item=>item.id===`material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0,32)}`);
@@ -908,7 +912,21 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const projected=previous.metadata?.publicTextOnly===true;
     const source=state.sources.find(item=>item.id===material.sourceId);
     const allowedAi=!!source&&material.metadata.aiUsePermitted!==false&&mayUseMaterialInAi(source,{...material.metadata,...previous.metadata});
-    const publicExtractionVersion=materialReviewVersion(projected?`${extraction.parserVersion}:public-projection-1`:extraction.parserVersion,semanticReview);
+    // Facts/quotations keep their actual publication payload and provenance recipe.
+    // Nonprojected document/OCR extraction retains its existing version policy.
+    const publication=projected&&source&&input.normalized?prepareSourcePublication(source,input.normalized):null;
+    const websiteAssociationChecked=!!input.target?.projectId&&!!verifiedReview?.capture.origin.contentType.includes('html')
+      &&!!source&&['public-web-search','project-documents','developer-page'].includes(source.adapterId);
+    // This path retains the previous public payload. Never label it with a new
+    // projection's acquisition key: a later fetch must still publish that revision.
+    const retainedPublication=publication&&publication.text===previous.text
+      &&canonicalJson(publication.pages.flatMap(page=>page.fragments.map(fragment=>({page:page.number,locator:fragment.locator,text:fragment.text,bbox:fragment.bounds??null}))))
+        ===canonicalJson(previous.fragments.map(fragment=>({page:fragment.page,locator:fragment.locator,text:fragment.text,bbox:fragment.bbox??null})))
+      &&canonicalJson(input.normalized?.metadata.publicProjection??null)===canonicalJson(previous.metadata?.publicProjection??null);
+    const publicationVersion=retainedPublication&&publication&&input.normalized
+      ? publicationExtractionVersion(input.normalized,publication.extractionVersion,websiteAssociationChecked)
+      : projected?`${extraction.parserVersion}:public-projection-1`:extraction.parserVersion;
+    const publicExtractionVersion=materialReviewVersion(publicationVersion,semanticReview);
     const analysisInput=projected&&source?.config.aiUse===true&&allowedAi&&extraction.text.trim()
       ? await storeSourceReading({text:extraction.text,sourceVersionId:input.sourceVersionId,rawHash:previous.rawHash,significantHash:previous.significantHash,extractionVersion:publicExtractionVersion})
       : null;
