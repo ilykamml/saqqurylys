@@ -4,6 +4,7 @@ import { normalizeText } from "./hash.js";
 import { documentByteLimit, isPdfDocument } from "./documents.js";
 import type { DocumentExtraction, ExtractDocumentInput, ExtractedPage, TextFragment } from "./types.js";
 import { readableHtml } from "./readable-html.js";
+import { isXlsxDocument, readXlsx } from "./xlsx.js";
 
 export const EXTRACTION_VERSION = "deterministic-document-2";
 
@@ -159,6 +160,33 @@ export async function extractDocument(input: ExtractDocumentInput): Promise<Docu
     const partial = result.limited || (result.totalPages ?? 0) > pages.length;
     return { status: needsOcrPages.length === pages.length ? "needs_ocr" : partial || needsOcrPages.length ? "partial" : "ready",
       text, pages, needsOcrPages, language: detectLanguage(text), parserVersion: EXTRACTION_VERSION, warnings: result.warnings ?? [] };
+  }
+  if (isXlsxDocument(input)) {
+    const result = await readXlsx(input, maxPages, maxTextCharacters);
+    let characters = 0;
+    let limited = false;
+    const pages: ExtractedPage[] = result.sheets.flatMap((sheet, index) => {
+      if (limited || characters + (index > 0 ? 3 : 0) > maxTextCharacters) { limited = true; return []; }
+      if (index > 0) characters += 3;
+      const fragments: TextFragment[] = [];
+      const rows: string[] = [];
+      let length = 0;
+      for (const row of sheet.rows) {
+        const added = row.text.length + (rows.length ? 1 : 0);
+        if (characters + added > maxTextCharacters) { limited = true; break; }
+        const start = length + (rows.length ? 1 : 0);
+        rows.push(row.text);
+        length += added;
+        characters += added;
+        fragments.push({ text: row.text, start, end: length, locator: `xlsx:sheet:${encodeURIComponent(sheet.name)}:row:${row.number}` });
+      }
+      return [{ number: index + 1, text: rows.join("\n"), fragments }];
+    });
+    const text = pages.map(page => page.text).join("\n\f\n");
+    return { status: limited || result.warnings.length || !text.trim() ? "partial" : "ready", text, pages, needsOcrPages: [],
+      language: detectLanguage(text), parserVersion: `openpyxl-${result.version}/xlsx-1`,
+      warnings: [...result.warnings, ...(limited ? ["XLSX text character limit reached"] : []),
+        ...(!text.trim() ? ["XLSX contains no readable cell data; original workbook retained."] : [])] };
   }
   const text = decodeText(input.bytes);
   if (mediaType === "text/html" || mediaType === "application/xhtml+xml") return extractReadableHtml(input.bytes, input.sourceUrl ?? "https://source.invalid/", maxTextCharacters);

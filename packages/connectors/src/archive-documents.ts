@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { detectLanguage, extractDocument } from "./extraction.js";
 import { sha256 } from "./hash.js";
 import type { DocumentExtraction, FetchedDocument, Provenance } from "./types.js";
+import { isXlsxDocument } from "./xlsx.js";
+import { responseFilename } from "./http.js";
 
 interface ArchiveMember {
   index: number;
@@ -21,6 +23,7 @@ interface ArchiveMember {
 interface ArchiveRead { members: ArchiveMember[]; warnings: string[]; complete: boolean }
 
 export function isArchiveDocument(document: FetchedDocument): boolean {
+  if (isXlsxDocument({ mediaType: document.contentType, filename: responseFilename(document.headers["content-disposition"]) ?? document.filename, sourceUrl: document.url })) return false;
   const prefix = Buffer.from(document.body.buffer, document.body.byteOffset, Math.min(8, document.body.byteLength));
   return prefix.subarray(0, 7).equals(Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00])) ||
     prefix.equals(Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00])) ||

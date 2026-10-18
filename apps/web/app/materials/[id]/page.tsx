@@ -14,6 +14,8 @@ import { isDocumentMedia, isStructuredMaterial, mapStructuredMaterialFields } fr
 import { redactSensitiveText } from "../../../../../packages/analysis-contracts/src/validation";
 import { requireStaff } from "../../../lib/auth";
 import { DEMO_BANNERS } from "../../../../../packages/domain/src/demo-assets";
+import { OpenedVersion } from "../../../components/opened-version";
+import { openedVersionToken } from "../../../lib/view-receipts";
 
 function materialReadingMetadata(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -167,6 +169,7 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const imageFigures = images.map(image => <figure key={image.id}><img src={image.imageUrl!} alt={version?.title ?? material.title} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} />{image.origins.filter(origin => origin.sourceUrl && [original, saleListing?.sourceUrl].includes(origin.sourceUrl)).map((origin, index) => <figcaption key={`${origin.sourceId}-${index}`}><a href={origin.sourceUrl!} target="_blank" rel="noreferrer">{origin.sourceName} ↗</a></figcaption>)}</figure>);
   return <main id="main" className="source-page" lang={lang === "kz" ? "kk" : "ru"}>
     <CollectionRefresh active={!versionId && reading?.status === "pending"} />
+    {version && <OpenedVersion csrf={staff.csrf} token={openedVersionToken(staff, { kind: "material", subjectId: material.id, versionId: version.id })} />}
     <MaterialReturnLink fallback={from ?? reportHref ?? href("/", lang)} lang={lang}>{reportHref ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт") : t.catalogue}</MaterialReturnLink>
     <div className="page-heading source-heading"><div><h1>{attribution?.title ?? reading?.title ?? version?.title ?? material.title}</h1><div className="page-meta"><span>{isListing ? `${lang === "kz" ? "Жинау көзі" : "Источник сбора"}: ${material.sourceName}` : attribution?.publisher ?? material.sourceName}</span><span>{isListing ? (lang === "kz" ? "Хабарландыру" : "Объявление") : label(material.kind, lang)}</span>{version && <span>{t.version} {version.version}</span>}{material.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div><div className="actions">{fileHref && <a className="button secondary" href={fileHref}>{lang === "kz" ? "Түпнұсқаны жүктеу" : "Скачать оригинал"}</a>}{original && <a className="button secondary" href={original} target="_blank" rel="noreferrer">{t.original} ↗</a>}</div></div>
     {material.versions.length > 1 && <nav className="part-switch" aria-label={t.versions}>{material.versions.map(item => <Link replace key={item.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: item.id, ...(from ? { from } : {}), ...(contextReport?.inputVersionIds.includes(item.sourceVersionId) ? { report: contextReport.id } : {}) })} aria-current={item.id === version?.id ? "page" : undefined}>{t.version} {item.version} — {date(item.fetchedAt, lang)}</Link>)}</nav>}

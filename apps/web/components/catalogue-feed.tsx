@@ -6,8 +6,9 @@ import type { Language } from "../lib/i18n";
 import { catalogueLayout } from "../lib/catalogue-layout";
 import { catalogueCardLocation, documentReturnLocation } from "../lib/catalogue-location";
 import { CatalogueCard } from "./catalogue-card";
+import type { UnseenUpdates } from "@saq/db";
 
-type FeedItem = ProjectSummary & { coverImage?: string | null; coverWidth?: number; coverHeight?: number };
+type FeedItem = ProjectSummary & { unseen?: UnseenUpdates; coverImage?: string | null; coverWidth?: number; coverHeight?: number };
 type FeedPage = Omit<CatalogResult, "items"> & { items: FeedItem[] };
 
 export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang: Language; from: string }) {
@@ -22,6 +23,28 @@ export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang
   const sentinel = useRef<HTMLDivElement>(null);
   const request = useRef<AbortController | null>(null);
   const seen = useRef(new Set(initial.items.map(item => item.id)));
+  const loadedItems = useRef(items);
+  loadedItems.current = items;
+  useEffect(() => {
+    const controller = new AbortController();
+    const firstPage = new Map(initial.items.map(item => [item.id, item.unseen]));
+    setItems(previous => previous.map(item => firstPage.has(item.id) ? { ...item, unseen: firstPage.get(item.id) } : item));
+    const remaining = loadedItems.current.filter(item => !firstPage.has(item.id)).map(item => item.id);
+    // Refresh only personal overlays; keep loaded cards, continuation cursor and scroll position intact.
+    const refresh = async () => {
+      for (let offset = 0; offset < remaining.length; offset += 100) {
+        const url = new URL("/api/public/catalogue", window.location.origin);
+        for (const id of remaining.slice(offset, offset + 100)) url.searchParams.append("unseenIds", id);
+        const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
+        if (!response.ok) return;
+        const { unseen } = await response.json() as { unseen: Record<string, UnseenUpdates> };
+        if (controller.signal.aborted) return;
+        setItems(previous => previous.map(item => Object.hasOwn(unseen, item.id) ? { ...item, unseen: unseen[item.id] } : item));
+      }
+    };
+    void refresh().catch(() => {});
+    return () => controller.abort();
+  }, [initial]);
 
   const loadMore = useCallback(async () => {
     if (!hasMore || request.current) return;
@@ -145,7 +168,7 @@ export function CatalogueFeed({ initial, lang, from }: { initial: FeedPage; lang
   }, [hasMore, error, loadMore, page, restorePage]);
 
   return <>
-    <div ref={grid} className="catalogue-grid" onClickCapture={rememberCard}>{items.map(item => <CatalogueCard key={item.id} project={item} image={item.coverImage} imageWidth={item.coverWidth} imageHeight={item.coverHeight} lang={lang} from={catalogueCardLocation(from, item.id, page)} />)}</div>
+    <div ref={grid} className="catalogue-grid" onClickCapture={rememberCard}>{items.map(item => <CatalogueCard key={item.id} project={item} unseen={item.unseen} image={item.coverImage} imageWidth={item.coverWidth} imageHeight={item.coverHeight} lang={lang} from={catalogueCardLocation(from, item.id, page)} />)}</div>
     <div ref={sentinel} className="catalogue-continuation">
       {error && <p role="alert">{lang === "kz" ? "Келесі нысандарды жүктеу мүмкін болмады. Ашылған карточкалар сақталды." : "Не удалось загрузить следующие ЖК. Уже открытые карточки сохранены."}</p>}
       {hasMore ? <button type="button" className="text-button" disabled={loading} onClick={() => void loadMore()}>{loading ? (lang === "kz" ? "Жүктелуде…" : "Загружаем…") : error ? (lang === "kz" ? "Қайта жүктеу" : "Повторить загрузку") : (lang === "kz" ? "Тағы көрсету" : "Показать ещё")}</button> : <p className="muted">{lang === "kz" ? "Табылған барлық нысандар көрсетілді" : "Все найденные ЖК показаны"}</p>}

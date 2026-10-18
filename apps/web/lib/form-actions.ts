@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { addMaterial, addProjectPart, cancelJob, createProject, createRegion, DataError, enableAllKazakhstan, importGeometry, linkMaterial, mergeProjects, requestRefresh, resolveIdentityCandidate, retryJob, reviewSignal, splitProject, updateRegion, updateSource } from "@saq/db";
+import { recordViewedVersion } from "@saq/db";
+import { readOpenedVersionToken } from "./view-receipts";
 import type { Geometry, JobKind, MaterialKind, Role, SourceCoverage, Stage, SubjectType } from "@saq/domain";
 import { assertCsrf, assertSameOrigin, readRequestSession, requestOrigin } from "./auth";
 import { isAdminHost } from "./host-policy";
@@ -7,7 +9,7 @@ import { InputError, readForm } from "./http";
 import { externalUrl } from "./present";
 import { safeAccessDestination } from "./private-perimeter";
 
-const permissions: Record<string, Role> = { "region": "admin", "region-create": "admin", "regions-enable-all": "admin", "source": "admin", "project-create": "admin", "project-part-add": "admin", "material-add": "analyst", "material-link": "analyst", "identity-resolve": "admin", "project-merge": "admin", "project-split": "admin", "geometry-import": "admin", "job-retry": "admin", "job-cancel": "admin", "refresh": "analyst", "signal-review": "analyst" };
+const permissions: Record<string, Role> = { "version-seen": "analyst", "region": "admin", "region-create": "admin", "regions-enable-all": "admin", "source": "admin", "project-create": "admin", "project-part-add": "admin", "material-add": "analyst", "material-link": "analyst", "identity-resolve": "admin", "project-merge": "admin", "project-split": "admin", "geometry-import": "admin", "job-retry": "admin", "job-cancel": "admin", "refresh": "analyst", "signal-review": "analyst" };
 const materialKinds: MaterialKind[] = ["document", "advertisement", "news", "telegram", "court_act", "official_notice", "law", "observation"];
 const stages: Stage[] = ["announced", "design", "construction", "paused", "commissioned", "cancelled", "unknown"];
 
@@ -31,6 +33,12 @@ export async function handleFormAction(request: Request, action: string, surface
       if (value.length > maxLength || (required && !value)) throw new InputError(`Проверьте поле: ${key}`);
       return value;
     };
+    if (action === "version-seen") {
+      const target = readOpenedVersionToken(actor, field("token", true, 4000));
+      if (!target) return NextResponse.json({ error: "forbidden" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+      await recordViewedVersion(actor, target);
+      return new Response(null, { status: 204, headers: { "Cache-Control": "private, no-store" } });
+    }
     lang = field("lang") === "kz" ? "kz" : "ru";
     const desiredReturn = field("returnTo", false, 500);
     const safeReturnDestination = safeAccessDestination(desiredReturn);

@@ -20,3 +20,5 @@ tld==0.13.2
 tzlocal==5.4.4
 urllib3==2.8.0
 libarchive-c==5.3
+openpyxl==3.1.5
+et-xmlfile==2.0.0

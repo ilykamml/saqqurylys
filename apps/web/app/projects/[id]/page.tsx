@@ -18,6 +18,8 @@ import { currentStaff } from "../../../lib/auth";
 import { CollectionRefresh } from "../../../components/collection-refresh";
 import { PrintButton } from "../../../components/print-button";
 import { isStructuredMaterial, mapStructuredMaterialFields } from "../../../lib/structured-material";
+import { OpenedVersion } from "../../../components/opened-version";
+import { openedVersionToken } from "../../../lib/view-receipts";
 
 export default async function ProjectPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
@@ -111,6 +113,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
   ] : [];
   return <main id="main" className="project-page" lang={lang === "kz" ? "kk" : "ru"}>
     <CollectionRefresh active={project.collectionActive === true} />
+    {staff && (selectedReport?.id ?? report?.id ?? project.risk?.id) && <OpenedVersion csrf={staff.csrf} token={openedVersionToken(staff, { kind: "assessment", subjectId: project.id, versionId: (selectedReport?.id ?? report?.id ?? project.risk?.id)! })} />}
     <BackLink to={catalogueHref}>{t.catalogue}</BackLink>
     <div className="page-heading"><div><h1>{project.name}</h1><div className="page-meta"><span>{project.address || project.city}</span>{project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName} →</Link> : project.companyName && <span>{project.companyName}</span>}{project.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div>{project.identityStatus === "confirmed" && <CompareToggle id={project.id} name={project.name} lang={lang} />}</div>
     {staff && <div className="actions"><Link className="button" href={href("/work/materials", lang, { subject: project.id, subjectType: "project" })}>{t.addMaterial}</Link></div>}
