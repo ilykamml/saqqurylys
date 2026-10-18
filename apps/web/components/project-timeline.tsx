@@ -36,8 +36,12 @@ export function ProjectTimeline({ items, parts, lang }: { items: ProjectTimeline
   return <>
     <p className={`muted ${styles.timelineNote}`}>{lang === "kz" ? "Сақталған оқиғалар және жобаға расталған байланысы бар материалдар. Жарияланым күні оқиға күнімен бірдей емес; күні белгісіз материалдар бөлек көрсетілген. Атау дереккөздің нақты сақталған нұсқасын ашады." : "Сохранённые события и материалы с подтверждённой связью с проектом. Дата публикации не равна дате события; материалы без установленной даты показаны отдельно. Название открывает точную сохранённую версию источника."}</p>
     <div className="history-filters"><label><span className="visually-hidden">{lang === "kz" ? "Оқиға түрі" : "Тип события"}</span><select value={kind} onChange={event => setKind(event.target.value)}><option value="">{lang === "kz" ? "Барлық оқиғалар" : "Все события"}</option>{kinds.map(value => <option value={value} key={value}>{label(value === "official" ? "official_event" : value, lang)}</option>)}</select></label>{!!parts.length && <label><span className="visually-hidden">{t.blocks}</span><select value={part} onChange={event => setPart(event.target.value)}><option value="">{lang === "kz" ? "Барлық блоктар" : "Все блоки"}</option>{parts.map(value => <option value={value.id} key={value.id}>{value.name}</option>)}</select></label>}<label><span className="visually-hidden">{t.period}</span><select value={year} onChange={event => setYear(event.target.value)}><option value="">{lang === "kz" ? "Барлық кезең" : "Весь период"}</option>{years.map(value => <option value={value} key={value}>{value}</option>)}</select></label></div>
-    {visible.length ? <div className="history-layout" ref={track}>{years.filter(value => visible.some(item => item.year === value)).map(value => <section key={value}>
-      <h2 className="history-year">{value}</h2>
+    {visible.length ? <div className="history-layout" ref={track}>{years.filter(value => visible.some(item => item.year === value)).map(value => {
+      const dated = /^\d{4}$/.test(value);
+      const Group = dated ? "section" : "details";
+      const Heading = dated ? "h2" : "summary";
+      return <Group key={value}>
+      <Heading className="history-year">{value}{!dated && ` (${visible.filter(item => item.year === value).length})`}</Heading>
       {visible.filter(item => item.year === value).map(item => {
         const primary = item.links.find(source => source.quote) ?? item.links[0];
         const others = item.links.filter(source => source !== primary);
@@ -62,6 +66,6 @@ export function ProjectTimeline({ items, parts, lang }: { items: ProjectTimeline
           </div>
         </article>;
       })}
-    </section>)}</div> : <p className="muted" style={{ marginTop: 32 }}>{t.noEntries}</p>}
+    </Group>; })}</div> : <p className="muted" style={{ marginTop: 32 }}>{t.noEntries}</p>}
   </>;
 }

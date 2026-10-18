@@ -113,6 +113,42 @@ test('a partial peripheral inventory does not obscure a processed but inconclusi
   assert.match(pending.identity.reasons.join(' '), /Неполный\/недоступный/u);
 });
 
+test('a processed organization mention proves only its exact existing company despite partial reading', async () => {
+  const f = await fixture();
+  const entity = { ...f.review.entities[2]!, kind: 'organization' as const, identifiers: [] };
+  f.review.status = 'partial';
+  f.review.entities = [entity];
+  const companyBlock = entity.evidence[0]!.index;
+  f.review.coverage.blocks = f.review.coverage.blocks.map(block => ({
+    ...block, status: block.index === companyBlock ? 'processed' : 'unprocessed',
+  }));
+  const input = { ...f, projects: [f.first], companies: [f.company], target: { companyId: f.company.id } };
+  const before = structuredClone(f.review);
+  const matched = resolveMaterialIdentities(input);
+  assert.deepEqual(matched.identity.subject, { type: 'company', id: f.company.id });
+  assert.deepEqual(Object.keys(matched.checks), [`company:${f.company.id}`]);
+  assert.deepEqual(f.review, before, 'Association does not complete or rewrite the retained partial review');
+  assert.deepEqual(f.normalized.participants, [], 'An organization mention cannot create a developer role');
+  assert.deepEqual(f.normalized.dates, []);
+
+  const duplicate = { ...f.company, id: 'same-name-company' };
+  assert.equal(resolveMaterialIdentities({ ...input, companies: [f.company, duplicate] }).identity.status, 'ambiguous');
+  entity.name = `${f.company.name} и партнёры`;
+  assert.equal(resolveMaterialIdentities(input).identity.status, 'ambiguous', 'A name substring is not an exact legal identity');
+  entity.name = f.company.name;
+  entity.evidence = f.evidence(f.first.name);
+  assert.equal(resolveMaterialIdentities(input).identity.status, 'ambiguous', 'A generated name without its own source mention is not proof');
+  entity.evidence = before.entities[0]!.evidence;
+  f.review.coverage.blocks.forEach(block => { block.status = 'unprocessed'; });
+  assert.equal(resolveMaterialIdentities(input).identity.status, 'ambiguous', 'An unread block cannot prove the company');
+  f.review.coverage.blocks.forEach(block => { block.status = 'processed'; });
+  f.review.contentGroups = [{ label: 'Related organizations', role: 'related', blockIndices: [companyBlock] }];
+  assert.equal(resolveMaterialIdentities(input).identity.status, 'ambiguous', 'Peripheral recommendations are not own mentions');
+  f.review.contentGroups = [];
+  f.review.entities = [];
+  assert.equal(resolveMaterialIdentities(input).identity.status, 'ambiguous', 'Raw text alone is not a validated semantic mention');
+});
+
 test('changed capture revokes obsolete automatic subjects while preserving manual links and immutable old checks', async () => {
   const f = await fixture();
   const state = emptyState('production');

@@ -1,4 +1,5 @@
 import { load, type CheerioAPI } from "cheerio";
+import { jsonrepair } from "jsonrepair";
 import { parseSourceDate } from "./facts.js";
 import { canonicalUrl, normalizeText } from "./hash.js";
 import type { SourceDate } from "./types.js";
@@ -70,7 +71,13 @@ export function extractHtmlSourceDates(html: string | CheerioAPI, sourceUrl: str
     }
   };
   $("script[type='application/ld+json']").slice(0, 32).each((index, node) => {
-    try { visit(JSON.parse($(node).text()), `jsonld:${index}`, 0); } catch { /* Optional malformed structured data is not a date. */ }
+    const text = $(node).text();
+    try {
+      let value: unknown;
+      try { value = JSON.parse(text); }
+      catch { value = JSON.parse(jsonrepair(text)); }
+      visit(value, `jsonld:${index}`, 0);
+    } catch { /* Unrecoverable structured data is not a date. */ }
   });
   const nodes = $("body *").toArray();
   const order = new Map(nodes.map((node, index) => [node, index]));

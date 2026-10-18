@@ -198,12 +198,9 @@ export const khcGuaranteeAdapter: SourceAdapter = {
       ...(row.signedAt ? [{ kind: "signed_at", value: row.signedAt, precision: "day" as const, timeZone: null, provenance: row.fieldProvenance.signedAt?.[0] ?? row.provenance[0]! }] : []),
       ...(row.completionDate ? [{ kind: "planned_completion", value: row.completionDate, precision: "day" as const, timeZone: null, provenance: row.fieldProvenance.completionDate?.[0] ?? row.provenance[0]! }] : []),
     ])];
-    normalized.text = [normalized.title, parsed.asOf?.provenance.quote, ...rows.map((row) => row.cells.join("\n"))].filter(Boolean).join("\n\n");
-    normalized.pages = rows.length ? rows.map((row) => {
-      const text = row.cells.join("\n");
-      return { number: row.provenance[0]!.page ?? 1, text,
-        fragments: [{ text, start: 0, end: text.length, locator: row.provenance[0]!.locator }] };
-    }) : [{ number: 1, text: normalized.text, fragments: [{ text: normalized.text, start: 0, end: normalized.text.length, locator: "pdf:register-heading" }] }];
+    // Target-filtered rows are structured facts, not a replacement for the
+    // retained document. Keep every extracted page available for reading and
+    // identity checks when the table parser cannot select a matching row.
     normalized.provenance = [...(parsed.asOf ? [parsed.asOf.provenance] : []), ...rows.flatMap((row) => Object.values(row.fieldProvenance).flat())];
     normalized.participants = participants;
     normalized.metadata = { ...normalized.metadata, rows, asOf: parsed.asOf, advertisedCount: parsed.advertisedCount,
@@ -216,8 +213,8 @@ export const khcGuaranteeAdapter: SourceAdapter = {
     const semantic = { asOf: parsed.asOf?.value ?? null, advertisedCount: parsed.advertisedCount, rows: rows.map(({ rowNumber, cells }) => ({ rowNumber, cells })),
       targetProjectId: target?.projectId ?? null, targetCompanyId: target?.companyId ?? null,
       textWhenUnparsed: parsed.rows.length ? null : normalizeText(normalized.text) };
-    Object.assign(normalized, contentHashes(fetched.document!.body, { ...semantic, parser: "khc-table-3" }));
-    normalized.parserVersion = "khc-table-3";
+    Object.assign(normalized, contentHashes(fetched.document!.body, { ...semantic, parser: "khc-table-4" }));
+    normalized.parserVersion = "khc-table-4";
     if (!parsed.rows.length || parsed.rows.some((row) => row.status === "needs_review") ||
       parsed.advertisedCount !== null && parsed.rows.length !== parsed.advertisedCount) {
       normalized.extractionStatus = normalized.extractionStatus === "needs_ocr" ? "needs_ocr" : "partial";

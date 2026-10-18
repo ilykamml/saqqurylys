@@ -174,7 +174,7 @@ export function materialEvidence(capture: MaterialCapture, evidence: CaptureEvid
 export async function loadMaterialIdentityCandidates(capture: MaterialCapture, review: PageReviewResult,
   normalized: NormalizedSourceRecord, target?: SourceTarget, client: Pick<pg.PoolClient, 'query'> = getPool()): Promise<{ projects: Project[]; companies: Company[] }> {
   const projectNames = [...new Set(review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind)).map(entity => identityName(entity.name)).filter(Boolean))];
-  const companyNames = [...new Set(review.entities.filter(entity => ['company', 'legal_entity'].includes(entity.kind))
+  const companyNames = [...new Set(review.entities.filter(entity => ['company', 'legal_entity', 'organization'].includes(entity.kind))
     .map(entity => legalNameKey(entity.name).replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]+/gu, '')).filter(Boolean))];
   const bins = [...new Set(review.entities.flatMap(entity => entity.identifiers.filter(identifier => /^(?:bin|бин)$/iu.test(identifier.kind)
     && /^\d{12}$/u.test(identifier.value) && identifier.evidence.some(evidence => materialEvidence(capture, evidence)?.quote?.includes(identifier.value))).map(identifier => identifier.value)))];
@@ -223,13 +223,15 @@ export function resolveMaterialIdentities(input: {
       reasons: [...new Set([...(checks[key]?.reasons ?? []), reason])] };
   };
   if (review.status !== 'unavailable' && capture.origin.textOrigin !== 'index_only') for (const entity of review.entities) {
-    if (!['project', 'project_part', 'company', 'legal_entity'].includes(entity.kind)) continue;
+    if (!['project', 'project_part', 'company', 'legal_entity', 'organization'].includes(entity.kind)) continue;
     const evidence = [...entity.evidence, ...entity.identifiers.flatMap(identifier => identifier.evidence),
       ...review.mentions.filter(mention => mention.entityIndex === entity.index).flatMap(mention => mention.evidence),
       ...review.statements.filter(statement => statement.subjectEntityIndices.includes(entity.index) || statement.objectEntityIndices.includes(entity.index)).flatMap(statement => statement.evidence)]
       .filter(evidenceAllowed);
     const blocks = [...new Set(evidence.filter(evidence => evidence.kind === 'block').map(evidence => evidence.index))];
-    if (entity.kind === 'company' || entity.kind === 'legal_entity') {
+    // A generic organization label can still name an existing legal company;
+    // only its own validated exact name/BIN proves that company, never a project.
+    if (entity.kind === 'company' || entity.kind === 'legal_entity' || entity.kind === 'organization') {
       const entityBins = entity.identifiers.filter(identifier => /^(?:bin|бин)$/iu.test(identifier.kind) && /^\d{12}$/u.test(identifier.value)
         && identifier.evidence.some(proof => evidenceAllowed(proof) && proof.quote.includes(identifier.value))).map(identifier => identifier.value);
       const candidates = input.companies.filter(company => company.legalEntities.some(legal => entityBins.includes(legal.bin)));

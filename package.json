@@ -37,6 +37,7 @@
     "eve": "0.79.1",
     "ioredis": "5.8.2",
     "js-tiktoken": "1.0.21",
+    "jsonrepair": "3.15.0",
     "just-bash": "3.1.0",
     "maplibre-gl": "6.14.0",
     "next": "16.4.1",

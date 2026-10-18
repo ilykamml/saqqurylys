@@ -306,10 +306,12 @@ export function validateModelPageReview(input: PageReviewInput, value: unknown, 
     if (!valid) rejected.push(kind);
     return valid;
   };
-  // Invalid IDs and duplicate identities remain structural errors, not repair opportunities.
+  // Entity/date IDs have incoming references: duplicate identities are ambiguous.
   unique(result.entities.map(entity => entity.index), 'entity');
   unique(result.dates.map(date => date.index), 'date');
-  unique(result.statements.map(statement => statement.index), 'statement');
+  // No contract field references a statement ID. Assign host-owned IDs in response
+  // order without merging or dropping claims; evidence and dependencies still validate.
+  result.statements.forEach((statement, index) => { statement.index = index; });
   if (result.material.publisher && !retain(proven(result.material.publisher.evidence), 'publisher')) result.material.publisher = null;
   result.material.authors = result.material.authors.filter(author => retain(proven(author.evidence), 'author'));
   result.entities = result.entities.filter(entity => retain(proven(entity.evidence), 'entity'));

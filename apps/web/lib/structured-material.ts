@@ -26,7 +26,8 @@ export function isStructuredMaterial(material: Pick<Material, "sourceId"> & Part
 
 /** A factual API projection is not a verbatim quote; separately admitted literal quotes keep their origin. */
 export function isStructuredMaterialFragment(material: Pick<Material, "sourceId" | "kind">, version: MaterialVersion, fragment: Evidence): boolean {
-  return fragment.origin !== "article_quotation" && !fragment.locator.startsWith("public-native-ad-") && isStructuredMaterial(material, version);
+  return fragment.origin !== "article_quotation" && !fragment.locator.startsWith("public-native-ad-")
+    && (fragment.locator === "public-facts:text" || isStructuredMaterial(material, version));
 }
 
 /** The same public value formatting is used by material pages and immutable report facts. */

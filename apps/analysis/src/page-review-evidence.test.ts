@@ -34,6 +34,52 @@ test('model references select the original block, not a rewritten or ambiguous q
   assert.doesNotThrow(() => validatePageReview(input, resolved));
 });
 
+test('duplicate model statement IDs retain every claim and dependency in response order', () => {
+  const input = inputFor('Срок сдачи: 2025.');
+  const evidence: SourceReference = { kind: 'block', index: 0 };
+  const value = resultFor(input, evidence);
+  value.entities = [{ index: 7, kind: 'project', name: 'Проект', identifiers: [], city: null, address: null, evidence: [evidence] }];
+  value.dates = [{ index: 9, raw: '2025', value: '2025', end: null, precision: 'year', timezone: null, role: 'planned', evidence: [evidence] }];
+  value.statements = [0, 1, 2, 3, 3].map((index, position) => ({
+    ...value.statements[0]!, index, kind: position === 4 ? 'event' : 'fact',
+    text: `Подтверждённое утверждение ${position}.`, subjectEntityIndices: [7],
+    objectEntityIndices: [], attributedToEntityIndex: 7, dateIndices: [9],
+  }));
+  const original = structuredClone(value);
+  const resolved = validateModelPageReview(input, value);
+  assert.equal(resolved.status, 'reviewed');
+  assert.deepEqual(resolved.statements.map(statement => statement.index), [0, 1, 2, 3, 4]);
+  for (const [position, statement] of resolved.statements.entries()) {
+    assert.deepEqual(statement, {
+      ...original.statements[position]!, index: position,
+      evidence: [{ kind: 'block', index: 0, start: 0, end: input.capture.text.length, quote: input.capture.text }],
+    });
+  }
+  assert.deepEqual(value, original);
+  assert.deepEqual(validateModelPageReview(input, value), resolved);
+  const duplicateStored = structuredClone(resolved);
+  duplicateStored.statements[4]!.index = 3;
+  assert.throws(() => validatePageReview(input, duplicateStored), /duplicate statement index/);
+  assert.throws(() => validateModelPageReview(input, { ...value, entities: [...value.entities, ...value.entities] }), /duplicate entity index/);
+  assert.throws(() => validateModelPageReview(input, { ...value, dates: [...value.dates, ...value.dates] }), /duplicate date index/);
+});
+
+test('statement ID normalization never repairs unsupported evidence or dependencies', () => {
+  const input = inputFor('Подтверждённый факт.');
+  const value = resultFor(input, { kind: 'block', index: 0 });
+  value.statements.push(
+    { ...value.statements[0]!, evidence: [{ kind: 'block', index: 99 }] },
+    { ...value.statements[0]!, subjectEntityIndices: [99] },
+    { ...value.statements[0]!, dateIndices: [99] },
+  );
+  const resolved = validateModelPageReview(input, value);
+  assert.equal(resolved.status, 'partial');
+  assert.equal(resolved.statements.length, 1);
+  assert.equal(resolved.statements[0]!.evidence[0]!.quote, input.capture.text);
+  assert.match(resolved.reason!, /3 \(statement\)/);
+  assert.equal(resolved.unknowns.some(unknown => unknown.status === 'unprocessed'), true);
+});
+
 test('missing or invisible source references reject only their dependent claims', () => {
   const input = inputFor('Первый.\nВторой.');
   input.capture.blocks = [

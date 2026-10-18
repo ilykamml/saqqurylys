@@ -28,6 +28,18 @@ test("publication metadata precedes JSON-LD, primary time and visible datelines 
   assert.equal(dates.some(date => date.value === "2026-10-16" || date.value === "2023-02-13"), false);
 });
 
+test("repairable publisher JSON-LD retains its publication date without accepting another article", () => {
+  const html = `<script type="application/ld+json">{
+    "@type":"NewsArticle", "url":"${sourceUrl}", "datePublished":"2026-09-07T19:01:44+05:00",
+    "author":[{"@type":"Person","name":"Автор",}],}</script>
+    <script type="application/ld+json">{"@type":"NewsArticle","url":"https://publisher.example.com/other",
+    "datePublished":"2020-01-01",}</script>`;
+  const dates = extractHtmlSourceDates(html, sourceUrl);
+  assert.deepEqual(dates.map(date => [date.kind, date.value, date.provenance.quote]), [
+    ["published_at", "2026-09-07T14:01:44.000Z", "2026-09-07T19:01:44+05:00"],
+  ]);
+});
+
 test("visible compact datelines work across layouts and retain an unzoned clock only as source evidence", async () => {
   for (const [className, literal, expected] of [
     ["post_news__date", "Четверг, 17 Окт 2024, 11:00", "2024-10-17"],

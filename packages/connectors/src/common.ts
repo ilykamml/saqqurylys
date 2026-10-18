@@ -77,7 +77,7 @@ export async function normalizeFetchedDocument(sourceId: string, fetched: FetchR
     { title, text: normalizeText(extraction.text).replace(/\s+/g, " "), status: extraction.status };
   const normalized: NormalizedSourceRecord = { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(fetched.record.url), title, kind,
     fetchedAt: document.fetchedAt, ...contentHashes(document.body, { text: extraction.text, dates: facts.dates, participants: facts.participants, ...socialFacts }, significant),
-    parserVersion: `${extraction.parserVersion}${html ? "/source-dates-1" : ""}${!html && headerFilename ? "/source-filename-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
+    parserVersion: `${extraction.parserVersion}${html ? "/source-dates-2" : ""}${!html && headerFilename ? "/source-filename-1" : ""}${socialProfiles.length ? "/social-profiles-1" : ""}`, text: extraction.text, pages: extraction.pages, extractionStatus: extraction.status,
     dates: facts.dates, participants: facts.participants, geometries: [],
     imageCandidates: instagram?.snapshot.media ? instagram.snapshot.media.flatMap(media => {
       const url = media.kind === "image" ? media.url : media.previewUrl;

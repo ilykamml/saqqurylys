@@ -168,7 +168,7 @@ test("structured factual evidence suppresses quotes without reinterpreting publi
     const publication = { ...material, kind, sourceId: "publication" };
     const json = { ...source, contentType: "application/json", text: '{"name":"Обычный текст публикации"}' };
     assert.equal(isStructuredMaterial(publication, json), false);
-    assert.equal(isStructuredMaterialFragment(publication, json, { ...fragment, text: json.text }), false);
+    assert.equal(isStructuredMaterialFragment(publication, json, { ...fragment, text: json.text }), true);
   }
   assert.equal(isStructuredMaterialFragment(material, source, { ...fragment, origin: "article_quotation" }), false);
   for (const locator of ["public-native-ad-quotation:text:0-24", "public-native-ad-image-quotation:image:sha:text:0-24"]) {
