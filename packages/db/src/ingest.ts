@@ -878,9 +878,18 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const previous=material.versions.filter(v=>v.sourceVersionId===input.sourceVersionId&&!v.metadata?.publicQuotation).at(-1);if(!previous)throw new Error('Исходная версия извлечения не найдена');
     if(input.normalized&&(input.normalized.rawHash!==previous.rawHash||input.normalized.sourceId!==material.sourceId))throw new Error('MATERIAL_EXTRACTION_CAPTURE_MISMATCH');
     const current=material.versions.find(version=>version.id===material.currentVersionId);
-    if(semanticReview&&current?.sourceVersionId===input.sourceVersionId&&current.rawHash===semanticReview.rawHash&&current.metadata?.pageReview){
+    const currentReview=current?.metadata?.pageReview;
+    const inlineReview=currentReview&&typeof currentReview==='object'&&!Array.isArray(currentReview)
+      ? currentReview as Record<string,unknown>:null;
+    // Legacy inline summaries have no archived coverage inventory to retain.
+    // Any archive-pointer field keeps malformed archives on the strict reader path.
+    const legacyInlineReview=!!inlineReview&&!['storageKey','sha256','fingerprint','captureHash'].some(key=>key in inlineReview)
+      &&['reviewed','partial','unavailable'].includes(String(inlineReview.status))
+      &&inlineReview.rawHash===current?.rawHash&&typeof inlineReview.sourceUrl==='string'
+      &&typeof inlineReview.summary==='string'&&Array.isArray(inlineReview.facts)&&Array.isArray(inlineReview.provenance);
+    if(semanticReview&&current?.sourceVersionId===input.sourceVersionId&&current.rawHash===semanticReview.rawHash&&currentReview&&!legacyInlineReview){
       const attempted=verifiedReview!;
-      const retained=await readArchivedMaterialReview(current.metadata.pageReview);
+      const retained=await readArchivedMaterialReview(currentReview);
       if(retained.capture.origin.rawHash===current.rawHash&&shouldRetainMaterialReview(retained,attempted)){
         // Keep the failed/incomparable attempt's archive and job diagnostics separate;
         // do not replace current facts or verified links with less source coverage.
