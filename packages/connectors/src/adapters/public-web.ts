@@ -434,6 +434,19 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         if (url && (!domain || new URL(url).hostname === domain)) records.set(url, recordFor(url, target, "project", [], { knownTargetWebsite: true }));
       }
     }
+    if (!input.cursor && !input.url && target && Array.isArray(context?.settings?.targetWebsiteCandidates)) {
+      for (const value of context.settings.targetWebsiteCandidates.slice(0, 5)) {
+        if (!object(value) || typeof value.url !== "string" || !object(value.provenance)) continue;
+        const url = safeUrl(value.url);
+        const origin = value.provenance;
+        if (!url || domain && new URL(url).hostname !== domain || typeof origin.sourceUrl !== "string" || !safeUrl(origin.sourceUrl) ||
+          typeof origin.locator !== "string" || typeof origin.quote !== "string" || records.has(url)) continue;
+        records.set(url, recordFor(url, target, "project", [], {
+          discoveryChain: [{ sourceId: value.sourceId, sourceVersionId: value.sourceVersionId, rawHash: value.rawHash,
+            sourceUrl: origin.sourceUrl, locator: origin.locator, quote: origin.quote, url, relation: "source_reported_website", status: "candidate" }],
+        }));
+      }
+    }
     if (input.cursor) {
       // Resume this exact candidate inventory; never repeat indexes or rotate providers.
     } else if (input.url) {

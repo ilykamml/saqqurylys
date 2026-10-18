@@ -85,7 +85,7 @@ export async function withTargetWebPresence(context: ConnectorContext, source: S
   const targetBrowser = refreshBrowser ? createConnectorContext({ ...source, config: { ...source.config, domains: [...new Set([...configuredDomains, ...presence.domains])] } }, context.signal).browser : undefined;
   return { ...context, confirmedDomains: [...new Set([...(context.confirmedDomains ?? []), ...presence.domains])],
     ...(refreshBrowser ? { browser: targetBrowser } : {}),
-    settings: { ...context.settings, targetDomains: presence.domains, targetWebsiteUrls: presence.websiteUrls,
+    settings: { ...context.settings, targetDomains: presence.domains, targetWebsiteUrls: presence.websiteUrls, targetWebsiteCandidates: presence.websiteCandidates ?? [],
       targetDocumentIdentifiers: presence.documentIdentifiers, linkedSocialProfiles: presence.socialProfiles } };
 }
 

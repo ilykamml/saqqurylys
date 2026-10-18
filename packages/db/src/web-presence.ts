@@ -3,10 +3,13 @@ import { getPool } from './client.js';
 import { legalNameKey } from '../../connectors/src/legal-identity.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
 import { extractSocialProfiles, type SocialProfile } from '../../connectors/src/social-profiles.js';
-import type { SourceTarget } from '../../connectors/src/types.js';
+import type { Provenance, SourceTarget } from '../../connectors/src/types.js';
 import type { NativeProjectContact } from '../../connectors/src/project-contact.js';
 
-export interface TargetWebPresence { domains: string[]; socialProfiles: SocialProfile[]; websiteUrls: string[]; documentIdentifiers: string[]; nativeProjectContacts?: NativeProjectContact[] }
+export interface TargetWebPresence {
+  domains: string[]; socialProfiles: SocialProfile[]; websiteUrls: string[]; documentIdentifiers: string[]; nativeProjectContacts?: NativeProjectContact[];
+  websiteCandidates?: { url: string; provenance: Provenance; sourceId: string; sourceVersionId: string; rawHash: string }[];
+}
 
 /** Reuse current, confirmed website sources for this subject; an article about it is not website ownership. */
 export async function loadTargetWebPresence(target: SourceTarget): Promise<TargetWebPresence> {
@@ -16,12 +19,13 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
   if (!target.projectId && !companyIds.length) return { domains: [], socialProfiles: [], websiteUrls: [], documentIdentifiers: [] };
   const rows = await getPool().query<{ url: string; domains: unknown; links: unknown; proof: unknown; raw_hash: string; text_content: string;
     source_id: string; source_version_id: string; source_url: string; extraction_version: string; manual: boolean | null;
-    native_project_eligible: boolean | null; native_contacts: unknown; source_city: unknown }>(`
+    native_project_eligible: boolean | null; native_contacts: unknown; native_website: unknown; source_city: unknown }>(`
     SELECT DISTINCT m.id,m.url,m.source_id,sv.id AS source_version_id,sv.payload#>>'{metadata,provenance,0,sourceUrl}' AS source_url,
       s.payload->'config'->'confirmedDomains' AS domains,v.payload->'metadata'->'links' AS links,
       v.payload->'metadata'->'websitePresence' AS proof,v.payload->>'rawHash' AS raw_hash,v.text_content,
       v.payload->>'extractionVersion' AS extraction_version,sv.payload#>>'{metadata,manual}'='true' AS manual,
-      v.payload#>'{metadata,nativeProjectContacts}' AS native_contacts,v.payload#>'{metadata,sourceCity}' AS source_city,
+      v.payload#>'{metadata,nativeProjectContacts}' AS native_contacts,v.payload#>'{metadata,nativeProjectWebsite}' AS native_website,
+      v.payload#>'{metadata,sourceCity}' AS source_city,
       (l.subject_type='project' AND l.subject_id=$1 AND cardinality(l.part_ids)=0
         AND p.identity_status='confirmed' AND p.redirected_to IS NULL AND city.parent_id=p.region_id
         AND v.payload#>>'{metadata,sourceCity,id}'=city.payload#>>'{externalIds,homeportal-search}'
@@ -41,8 +45,9 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
         OR m.source_id IN ('homeportal-search','homeportal-detail','public-web-search','project-documents'))
     ORDER BY m.id LIMIT 200`, [target.projectId ?? null, companyIds]);
   const nativeProjectContacts: NativeProjectContact[] = [];
+  const websiteCandidates: NonNullable<TargetWebPresence['websiteCandidates']> = [];
   for (const row of rows.rows) {
-    if (!target.projectId || !row.native_project_eligible || row.manual || !/^homeportal-json-(?:5|6)(?=:|$)/u.test(row.extraction_version)
+    if (!target.projectId || !row.native_project_eligible || row.manual || !/^homeportal-json-(?:5|6|7)(?=:|$)/u.test(row.extraction_version)
       || !['homeportal-search','homeportal-detail'].includes(row.source_id) || !/^[a-f0-9]{64}$/u.test(row.raw_hash)) continue;
     try {
       const origin = validatePublicUrl(row.source_url);
@@ -54,6 +59,18 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
           || typeof value.locator !== 'string' || !/^json:\$\.data\.(?:basicData|companyData)\.developerData\.phone$/u.test(value.locator)) continue;
         nativeProjectContacts.push({ projectId: target.projectId,sourceId: row.source_id,sourceVersionId: row.source_version_id,
           sourceUrl: row.source_url,rawHash: row.raw_hash,locator: value.locator,hash: value.hash,cityNames });
+      }
+      // A source-reported destination is a traversal clue, never ownership or a social account.
+      const website = row.native_website;
+      if (/^homeportal-json-7(?=:|$)/u.test(row.extraction_version) && website && typeof website === 'object' && !Array.isArray(website)) {
+        const candidate = website as Record<string, unknown>;
+        const provenance = candidate.provenance as Partial<Provenance> | undefined;
+        if (typeof candidate.url === 'string' && provenance?.sourceUrl === row.source_url &&
+          provenance.locator === 'json:$.data.basicData.website_of_residential_complex' && typeof provenance.quote === 'string' &&
+          validatePublicUrl(provenance.quote.trim()).toString() === validatePublicUrl(candidate.url).toString()) {
+          websiteCandidates.push({ url: validatePublicUrl(candidate.url).toString(), provenance: provenance as Provenance,
+            sourceId: row.source_id, sourceVersionId: row.source_version_id, rawHash: row.raw_hash });
+        }
       }
     } catch { /* An invalid or non-native capture is not independent contact evidence. */ }
   }
@@ -109,5 +126,5 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
     } catch { /* Invalid or retired website metadata grants no domain or account trust. */ }
   }
   return { domains: [...domains].sort(), socialProfiles: [...profiles.values()], websiteUrls: [...websites].sort(), documentIdentifiers: [...documentIdentifiers].sort(),
-    ...(nativeProjectContacts.length ? { nativeProjectContacts } : {}) };
+    ...(nativeProjectContacts.length ? { nativeProjectContacts } : {}), ...(websiteCandidates.length ? { websiteCandidates } : {}) };
 }

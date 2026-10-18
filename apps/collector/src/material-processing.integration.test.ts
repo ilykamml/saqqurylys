@@ -101,7 +101,6 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     assert.equal(first.attachments[0]?.data?.materialContinuation, true);
     const before = await readState({ materialIds: [first.saved.materialId] });
     const material = before.materials.find(item => item.id === first.saved.materialId)!;
-    assert.ok(material.versions.every(version => version.extractionVersion.length <= 240), 'Immutable semantic identity must fit report source-fact contracts');
     assert.deepEqual(material.links.filter(link => link.confirmed).map(link => link.subject.id).sort(), [project.id, second.id].sort());
     const previousVersion = structuredClone(material.versions.find(version => version.id === material.currentVersionId)!);
     const next = structuredClone(normalized);

@@ -146,7 +146,7 @@ test('selected R3 honors native Homeportal act validation rather than an isolate
 test('selected R3 respects retained act evidence across supported native capture generations', async t => {
   for (const [parserVersion, retained] of [
     ['homeportal-json-4', false], ['homeportal-json-5', false],
-    ['homeportal-json-6', false], ['homeportal-json-7', true],
+    ['homeportal-json-6', false], ['homeportal-json-7', false], ['homeportal-json-8', true],
   ] as const) await t.test(parserVersion, async () => {
     const fixture = advertisementFixture();
     const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся');

@@ -30,6 +30,21 @@ function reportInput(input: SourceFactSnapshotInput, facts: SourceFact[]): { rep
   return { context, report };
 }
 
+test("source facts retain composed extraction recipes without relaxing material identity limits", () => {
+  const input = sourceInput({ address: "Есенберлина, 56", stateText: "1 дом сдан в 2024" }, "public-web-search");
+  const recipe = `trafilatura-2.3.1/readable-html-5/source-dates-1/social-profiles-1/public-web-14:public-facts-1:0123456789abcdef:website-association-1:${"a".repeat(64)}:private-reading-1:${"b".repeat(64)}`;
+  input.extractionVersion = recipe;
+  input.evidence = input.evidence.map(fragment => ({ ...fragment, extractionVersion: recipe }));
+  const { report, context } = reportInput(input, snapshotSourceFacts(input));
+  assert.equal(validateReport(report, context).source_facts!.find(fact => fact.key === "stateText")!.extractionVersion, recipe);
+  const wrongRecipe = structuredClone(report);
+  wrongRecipe.source_facts![0]!.extractionVersion += ":different";
+  assert.throws(() => validateReport(wrongRecipe, context));
+  const wrongIdentity = structuredClone(report);
+  wrongIdentity.source_facts![0]!.materialId = "m".repeat(241);
+  assert.throws(() => validateReport(wrongIdentity, context));
+});
+
 test("land snapshots preserve purpose and two distinct areas with exact extraction lineage, without unknown owner fields", () => {
   const input = sourceInput({ features: [{ layerRole: "land_parcel", cadastralId: "050850911463", address: "Есенберлина, 56",
     purpose: "Для строительства многоквартирного жилого комплекса", purposeKk: "Көппәтерлі тұрғын үй кешенін салу үшін", statedAreaM2: 5045, polygonAreaM2: 5041,

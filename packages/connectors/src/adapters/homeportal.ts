@@ -329,12 +329,20 @@ export class HomeportalAdapter implements SourceAdapter {
       const hash = projectContactHash(value);
       return hash ? [{ hash,locator: String(locator) }] : [];
     });
-    const significant = { parser: "homeportal-json-6", title, address: string(basic.address), authority: basic.authority ?? null, warrantyNumber: basic.warranty_number ?? null,
+    let nativeProjectWebsite: { url: string; provenance: Provenance } | undefined;
+    const reportedWebsite = flagged ? null : rawString(basic.website_of_residential_complex);
+    if (reportedWebsite) {
+      try {
+        nativeProjectWebsite = { url: validatePublicUrl(reportedWebsite.trim()).toString(),
+          provenance: { sourceUrl: fetched.document!.url, locator: "json:$.data.basicData.website_of_residential_complex", quote: reportedWebsite } };
+      } catch { /* Retain the reported value below, but never traverse an unsafe URL. */ }
+    }
+    const significant = { parser: "homeportal-json-7", title, address: string(basic.address), authority: basic.authority ?? null, warrantyNumber: basic.warranty_number ?? null,
       legalBasis, completionCard, stage, dates: dates.map(({ kind, value, precision }) => ({ kind, value, precision })), participants: participants.map(({ name, bin, role }) => ({ name, bin, role })),
       coordinates: geometries.map((geometry) => geometry.geometry), cadastralNumber: location.cadastral_number ?? null, parts,
       flagged, sourceRemark: data.remark ?? data.reason ?? data.description ?? null, constructionProgressUninterpreted: basic.construction_progress ?? null,
       objectData: data.objectData ?? null, apartmentData: data.apartmentData ?? null,
-      actNumber: basic.act_number ?? null, reportUrl: basic.link_to_report ?? null,
+      actNumber: basic.act_number ?? null, reportUrl: basic.link_to_report ?? null, websiteUrl: reportedWebsite,
       attachments: (attachments ?? []).map(({ externalId, url }) => ({ externalId, url })) };
     const factualFields = [
       ...fieldProvenance.map((field) => `${field.locator.replace("json:$.data.", "")}: ${field.quote}`),
@@ -344,16 +352,17 @@ export class HomeportalAdapter implements SourceAdapter {
     const text = [title, ...factualFields].join("\n");
     const target = sourceTargetFromRecord(fetched.record);
     return { sourceId: this.id, externalId: fetched.record.externalId, url: fetched.record.url, title: materialTitle, kind: "project", fetchedAt: fetched.document!.fetchedAt,
-      ...contentHashes(fetched.document!.body, { ...significant,nativeProjectContacts }), parserVersion: "homeportal-json-6", text,
+      ...contentHashes(fetched.document!.body, { ...significant,nativeProjectContacts }), parserVersion: "homeportal-json-7", text,
       pages: [{ number: 1, text, fragments: [{ text, start: 0, end: text.length, locator: flagged ? `json:$.data.objects[id=${fetched.record.externalId}]` : "json:$.data" }] }],
-      extractionStatus: "ready", dates, participants, geometries, provenance: [...fieldProvenance, ...participants.map((participant) => participant.provenance), ...dates.map((date) => date.provenance)],
+      extractionStatus: "ready", dates, participants, geometries, provenance: [...fieldProvenance, ...participants.map((participant) => participant.provenance), ...dates.map((date) => date.provenance),
+        ...(nativeProjectWebsite ? [nativeProjectWebsite.provenance] : [])],
       imageCandidates: flagged ? [] : extractHomeportalImageCandidates(data, fetched.document!.url),
       ...(target ? { identity: matchSourceTarget(text, target, fetched.document!.url) } : {}),
       project: { name: title, address: string(basic.address), stage, parts,
         ...(object(basic.region).id !== undefined ? { externalRegionId: String(object(basic.region).id) } : {}),
         ...(object(basic.city).id !== undefined || fetched.record.data?.cityId ? { externalCityId: String(object(basic.city).id ?? fetched.record.data?.cityId) } : {}) },
       metadata: { sourceReported: significant, legalBasis, completionCard, sourceFlagged: flagged, flagIsNotLegalFinding: flagged, constructionProgressInterpretation: "not_established",
-        sourceRegion: basic.region ?? null, sourceCity: basic.city ?? null, nativeProjectContacts, attachments: fetched.record.data?.attachments ?? [],
+        sourceRegion: basic.region ?? null, sourceCity: basic.city ?? null, nativeProjectContacts, ...(nativeProjectWebsite ? { nativeProjectWebsite } : {}), attachments: fetched.record.data?.attachments ?? [],
         attachmentsAccess: fetched.record.data?.attachmentsAccess ?? null,
         permitDocumentAccess: sourceAccess("no_coverage", "Карточка Homeportal сообщает номер основания; отдельный файл разрешения/гарантии в objects-detail не опубликован."),
         publicFactsPermitted: !flagged, publicFactsBasis: !flagged ? `${fetched.document!.url} — опубликованные КЖК институциональные поля карточки объекта (наименование, адрес, БИН, основание, даты, кадастровый номер и параметры здания), без контактов, изображений или оформления. Статьи 6(4), 8(4): https://adilet.zan.kz/rus/docs/Z960000006_` : null,

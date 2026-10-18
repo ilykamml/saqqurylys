@@ -20,7 +20,8 @@ export const sourceFactSchema = z.object({
   materialId: id,
   materialVersionId: id,
   sourceVersionId: id,
-  extractionVersion: id,
+  // A composed extraction recipe includes several content hashes; it is not an entity ID.
+  extractionVersion: text,
   scope: scopeSchema,
   evidence: z.array(citationSchema).min(1).max(40),
 }).strict();
