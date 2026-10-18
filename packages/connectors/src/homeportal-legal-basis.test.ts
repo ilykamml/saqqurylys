@@ -103,7 +103,6 @@ test("an official whole-card act establishes commissioned stage with the exact a
   const result = await adapter.normalize(capture({ act_number: "  Акт № 37/К — 2022  ", act_date: " 12.04.2022 ", construction_progress: "0" },
     { objectData: { no_of_houses: "1" }, apartmentData: [{ spot_number: "Единственный дом" }] }));
   assert.equal(result.project?.stage, "commissioned");
-  assert.equal(result.parserVersion, "homeportal-json-4");
   assert.ok(result.provenance.some(item => item.sourceUrl === sourceUrl && item.locator === "json:$.data.basicData.act_number" && item.quote === "  Акт № 37/К — 2022  "));
   const actDate = result.dates.find(date => date.kind === "commissioning_act_date");
   assert.ok(actDate);

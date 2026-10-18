@@ -42,7 +42,7 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
     ORDER BY m.id LIMIT 200`, [target.projectId ?? null, companyIds]);
   const nativeProjectContacts: NativeProjectContact[] = [];
   for (const row of rows.rows) {
-    if (!target.projectId || !row.native_project_eligible || row.manual || !row.extraction_version.startsWith('homeportal-json-5')
+    if (!target.projectId || !row.native_project_eligible || row.manual || !/^homeportal-json-(?:5|6)(?=:|$)/u.test(row.extraction_version)
       || !['homeportal-search','homeportal-detail'].includes(row.source_id) || !/^[a-f0-9]{64}$/u.test(row.raw_hash)) continue;
     try {
       const origin = validatePublicUrl(row.source_url);

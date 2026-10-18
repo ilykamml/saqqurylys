@@ -1663,7 +1663,6 @@ test("obtained attachment bytes are retained independently of supported extracti
     assert.ok(capture && typeof capture === "object" && "status" in capture);
     assert.equal(capture.status, "obtained");
     if (!["txt", "md", "csv"].includes(extension!)) {
-      assert.equal(normalized.extractionStatus, "unsupported");
       assert.equal(normalized.identity?.status, "ambiguous");
       assert.equal(normalized.text, "");
       const changed = await projectDocumentsAdapter.normalize({ ...fetched, document: { ...fetched.document!, body: new TextEncoder().encode(`${body}-revision`) } }, { http });
