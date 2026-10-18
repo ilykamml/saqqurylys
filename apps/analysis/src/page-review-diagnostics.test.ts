@@ -51,9 +51,20 @@ test('schema failure identifies validation path without echoing invalid values',
   });
 });
 
-test('model, provider budget and runtime failures remain distinguishable without raw messages', () => {
+test('model, local budget, provider refusal and runtime failures remain distinguishable without raw messages', () => {
   assert.match(pageReviewFailureReason(new Error('PAGE_REVIEW_MODEL_MISMATCH'), 'model_stream', 0), /kind=model_mismatch/);
-  assert.match(pageReviewFailureReason(new Error('ANALYSIS_LIMIT: SECRET_HEADER'), 'model_stream', 0), /kind=provider_budget_limit/);
+  assert.match(pageReviewFailureReason(new Error('ANALYSIS_LIMIT: SECRET_HEADER'), 'model_stream', 0), /kind=local_budget_limit/);
+  for (const message of [
+    'ANALYSIS_TIME_LIMIT: immutable snapshot deadline expired',
+    'ANALYSIS_LIMIT: duration exhausted before model invocation',
+    'ANALYSIS_LIMIT: duration exhausted during model invocation',
+  ]) assert.match(pageReviewFailureReason(new Error(message), 'model_stream', 0), /kind=local_time_limit/);
+  assert.match(pageReviewFailureReason(new Error('ANALYSIS_LIMIT: reserved input 500001 exceeds 500000 SECRET'), 'model_stream', 0), /kind=local_input_token_limit/);
+  assert.match(pageReviewFailureReason(new Error('ANALYSIS_LIMIT: reserved cost 3 exceeds 2 SECRET'), 'document_summary', null), /kind=local_cost_limit/);
+  assert.match(pageReviewFailureReason(new Error('ANALYSIS_LIMIT: previous model invocation has unconfirmed provider usage; its reservation remains held'), 'model_stream', 0), /kind=provider_usage_unconfirmed/);
+  assert.match(pageReviewFailureReason(new Error('ANALYSIS_PROVIDER_QUOTA: SECRET'), 'model_stream', 0), /kind=provider_quota_exhausted/);
+  assert.match(pageReviewFailureReason(new Error('ANALYSIS_PROVIDER_UNAVAILABLE: SECRET'), 'model_stream', 0), /kind=provider_unavailable/);
+  assert.doesNotMatch(pageReviewFailureReason(new Error('ANALYSIS_LIMIT: reserved input SECRET'), 'model_stream', 0), /SECRET/);
   assert.match(pageReviewFailureReason(new TypeError('SECRET_HEADER'), 'session_create', 0), /kind=TypeError/);
   assert.match(pageReviewFailureReason(new DOMException('SECRET_HEADER', 'TimeoutError'), 'model_stream', 0), /kind=TimeoutError/);
   const malicious = new Error('SECRET_HEADER');

@@ -1,4 +1,4 @@
-import { load } from "cheerio";
+import { load, type CheerioAPI } from "cheerio";
 import { z } from "zod";
 import { googleDriveDownloadUrl, isPdfDocument } from "../documents.js";
 import { cityAliases, projectSearchName } from "../entity-match.js";
@@ -70,8 +70,27 @@ export function isServiceNavigationLink(url: string, label = ""): boolean {
   return policyPath.test(path) || policyLabel.test(normalizeText(label)) || navigationLabel.test(normalizeText(label));
 }
 
+/** A document-like path alone does not make unrelated site navigation relevant. */
+function navigationDocumentLink($: CheerioAPI, locator: string, url: string, label: string, target?: SourceTarget): boolean {
+  const anchor = /^html:a:(\d+)$/u.exec(locator);
+  const embed = /^html:document-embed:(\d+)$/u.exec(locator);
+  const element = anchor ? $("a[href]").eq(Number(anchor[1])) :
+    embed ? $("object[data], embed[src], iframe[src], link[type][href]").eq(Number(embed[1])) :
+    locator.startsWith("html:") ? $(locator.slice(5).replace(/@(?:href|src|data)$/u, "")) : $();
+  if (!element.closest("footer,header,nav,[role='contentinfo'],[role='banner'],[role='navigation']").length) return false;
+  const mediaType = (element.attr("type") ?? "").split(";")[0]!.trim().toLowerCase();
+  if (isDocumentFileLink(url) || element.attr("download") !== undefined || DOCUMENT_FILE_TYPES.includes(mediaType)) return false;
+  // Keep explicit document navigation, including generic developer "Documents"
+  // indices. Reject only non-content links inferred from their path alone.
+  if (DOCUMENT_HINTS.test(label) || /гаранти|буклет|guarantee/iu.test(label)) return false;
+  if (target && (namesProject({ url, text: label, locator, kind: "document" }, target) ||
+    [...(target.developerNames ?? []), ...(target.companies ?? []).flatMap(company => company.names)]
+      .some(name => normalizeText(label).toLocaleLowerCase("ru").includes(normalizeText(name).toLocaleLowerCase("ru"))))) return false;
+  return true;
+}
+
 /** Explicit project-site anchors can point at an unrelated root path, not just /projects/<name>. */
-export function pageLinks(document: FetchedDocument): PageLink[] {
+export function pageLinks(document: FetchedDocument, target?: SourceTarget): PageLink[] {
   if (!document.contentType.includes("html")) return [];
   const html = decodeText(document.body);
   const links = extractHtml(html, document.url).links;
@@ -107,6 +126,7 @@ export function pageLinks(document: FetchedDocument): PageLink[] {
     const kind = documentLink ? "document" : developerAnchors.has(link.locator) ? "developer" : websiteAnchors.has(link.locator) ||
       /\/(?:projects?|zhk|residential|complex|новостройки|жилые-комплексы)(?:[/-]|$)/iu.test(path) ? "project" : undefined;
     if (!kind) continue;
+    if (kind === "document" && navigationDocumentLink($, link.locator, url, link.text, target)) continue;
     const quote = developerAnchors.get(link.locator) ?? websiteAnchors.get(link.locator) ?? link.text;
     const documentIndex = kind === "document" && !isDocumentFileLink(url) && !downloadAnchors.has(link.locator) && !link.locator.startsWith("html:document-embed:") &&
       (/\/(?:documents?|docs|documentation|документы|документация)\/?$/iu.test(path) || /^(?:все\s+)?(?:документы|документация|documents|documentation)(?:\s+(?:ЖК|проекта))?$/iu.test(quote));
@@ -222,7 +242,7 @@ export interface PageReviewCapture extends PageReviewResult {
 /** Reuse the full target-free extraction, selecting only literal captured link indices for the existing bounded traversal. */
 export async function reviewedPageLinks(input: { document: FetchedDocument; target?: SourceTarget; identity?: SourceIdentityMatch; context?: ConnectorContext; linkedProjectPage?: boolean; previous?: unknown }): Promise<{ links: PageLink[]; review?: PageReviewCapture }> {
   const { document, context } = input;
-  const candidates = pageLinks(document);
+  const candidates = pageLinks(document, input.target);
   if ((!document.contentType.includes("html") && document.contentType !== INSTAGRAM_POST_TYPE) || !context?.extractMaterial || context.permissions?.automatedCollection !== true ||
     context.permissions.aiUse !== true) return { links: candidates };
   const capture = await buildMaterialCapture({ document });
@@ -240,12 +260,14 @@ export async function reviewedPageLinks(input: { document: FetchedDocument; targ
   }
   const merged = new Map(candidates.map(link => [link.url, link]));
   const provenance: Provenance[] = [];
+  const $ = document.contentType.includes("html") ? load(decodeText(document.body)) : undefined;
   for (const link of result.links) {
     if (link.relation !== "project" && link.relation !== "document" && link.relation !== "developer") continue;
     const observed = capture.links.find(candidate => candidate.index === link.linkIndex);
     if (!observed?.fetchAllowed || !observed.resolvedUrl) continue;
     const url = safeUrl(observed.resolvedUrl, document.url);
     if (!url || isServiceNavigationLink(url, observed.text)) continue;
+    if (link.relation === "document" && $ && navigationDocumentLink($, observed.locator, url, observed.text, input.target)) continue;
     merged.set(url, { url, text: observed.text, locator: observed.locator, kind: link.relation, selection: "page_review",
       ...(link.relation === "project" ? { projectWebsite: true } : {}),
       ...(link.relation === "document" && !isDocumentFileLink(url) ? { documentIndex: true } : {}) });

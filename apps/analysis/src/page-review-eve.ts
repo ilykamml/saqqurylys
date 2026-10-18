@@ -45,6 +45,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
   let failedStreamUpperBound: Pick<PageReviewResult['usage'], 'inputTokens' | 'outputTokens' | 'costUsd'> | undefined;
   let phase = 'capture_validation';
   let activeBatch: number | null = null;
+  let deadlineSignal: AbortSignal | undefined;
   try {
     input.signal?.throwIfAborted();
     // Own the immutable input even when the caller later mutates its capture object.
@@ -69,7 +70,8 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     const expiresAt = startedAt + config.limits.maxDurationMs;
     const remainingMs = expiresAt - Date.now();
     if (remainingMs <= 0) return unavailablePageReview(input, 'Configured material parsing duration was exhausted during readiness checks.');
-    const signal = AbortSignal.any([...(input.signal ? [input.signal] : []), AbortSignal.timeout(remainingMs)]);
+    deadlineSignal = AbortSignal.timeout(remainingMs);
+    const signal = AbortSignal.any([...(input.signal ? [input.signal] : []), deadlineSignal]);
     phase = 'batch_planning';
     const scopes = buildPageReviewBatches(input.capture, config.limits.maxMaterialCharacters);
     for (const [batchIndex, scope] of scopes.entries()) {
@@ -125,7 +127,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
           accounted = true;
           failedStreamUpperBound = undefined;
         }
-        if (event.type === 'turn.failed' || event.type === 'session.failed') throw new Error(/ANALYSIS_LIMIT|ANALYSIS_TIME_LIMIT|ANALYSIS_MODEL_MISMATCH|PAGE_REVIEW_CONTRACT_MISMATCH/.test(event.data.message) ? event.data.message : `Material parsing ${event.type}`);
+        if (event.type === 'turn.failed' || event.type === 'session.failed') throw new Error(/ANALYSIS_LIMIT|ANALYSIS_TIME_LIMIT|ANALYSIS_PROVIDER_QUOTA|ANALYSIS_PROVIDER_UNAVAILABLE|ANALYSIS_MODEL_MISMATCH|PAGE_REVIEW_CONTRACT_MISMATCH/.test(event.data.message) ? event.data.message : `Material parsing ${event.type}`);
         if (event.type === 'turn.cancelled') throw new Error('Material parsing turn.cancelled');
         if (event.type === 'turn.completed') { completed = true; break; }
       }
@@ -180,7 +182,8 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
         signal.throwIfAborted();
         if (!config.apiKey || config.model !== PAGE_REVIEW_MODEL) throw new Error('PAGE_REVIEW_MODEL_MISMATCH');
         const maxOutputTokens = Math.min(2400, config.limits.maxOutputTokens - usage.outputTokens);
-        if (maxOutputTokens < 256 || Date.now() >= expiresAt) throw new Error('ANALYSIS_LIMIT: document summary budget exhausted');
+        if (Date.now() >= expiresAt) throw new Error('ANALYSIS_TIME_LIMIT: document summary deadline expired');
+        if (maxOutputTokens < 256) throw new Error('ANALYSIS_LIMIT: document summary output token budget exhausted');
         const provider = createOpenAICompatible({
           name: 'saq-codex-proxy', baseURL: config.baseUrl, apiKey: config.apiKey, includeUsage: true, supportsStructuredOutputs: true,
           fetch: async (url, init) => {
@@ -240,7 +243,8 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     }
     return verified;
   } catch (error) {
-    const reason = pageReviewFailureReason(input.signal?.aborted ? new DOMException('Cancelled', 'AbortError') : error, phase, activeBatch);
+    const reason = pageReviewFailureReason(input.signal?.aborted ? new DOMException('Cancelled', 'AbortError')
+      : deadlineSignal?.aborted ? new Error('ANALYSIS_TIME_LIMIT: material parsing deadline expired') : error, phase, activeBatch);
     usage.durationMs = Date.now() - startedAt;
     if (failedStreamUpperBound) {
       usage.inputTokens = Math.max(usage.inputTokens, failedStreamUpperBound.inputTokens);

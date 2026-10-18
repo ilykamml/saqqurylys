@@ -454,7 +454,13 @@ export function pageReviewFailureReason(error: unknown, phase: string, batchInde
   } else if (error instanceof Error) {
     kind = Object.hasOwn(PAGE_REVIEW_FAILURE_CODES, error.message) ? PAGE_REVIEW_FAILURE_CODES[error.message]! :
       /ANALYSIS_MODEL_MISMATCH|PAGE_REVIEW_CONTRACT_MISMATCH/.test(error.message) ? 'model_or_contract_mismatch' :
-      /ANALYSIS_LIMIT|ANALYSIS_TIME_LIMIT/.test(error.message) ? 'provider_budget_limit' :
+      /ANALYSIS_TIME_LIMIT|ANALYSIS_LIMIT: duration exhausted/.test(error.message) ? 'local_time_limit' :
+      /ANALYSIS_LIMIT: reserved input /.test(error.message) ? 'local_input_token_limit' :
+      /ANALYSIS_LIMIT: reserved cost /.test(error.message) ? 'local_cost_limit' :
+      /ANALYSIS_LIMIT: previous model invocation has unconfirmed provider usage/.test(error.message) ? 'provider_usage_unconfirmed' :
+      /ANALYSIS_PROVIDER_QUOTA/.test(error.message) ? 'provider_quota_exhausted' :
+      /ANALYSIS_PROVIDER_UNAVAILABLE/.test(error.message) ? 'provider_unavailable' :
+      /ANALYSIS_LIMIT/.test(error.message) ? 'local_budget_limit' :
       error.message.startsWith('Page review ') ? 'contract_validation_failed' :
       ['Error', 'TypeError', 'SyntaxError', 'AbortError', 'TimeoutError', 'APICallError'].includes(error.name) ? error.name : 'provider_or_runtime_error';
   }

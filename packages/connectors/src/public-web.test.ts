@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { publicWebSearchAdapter, projectDocumentsAdapter } from "./adapters/public-web.js";
+import { pageLinks, reviewedPageLinks } from "./adapters/public-web-links.js";
 import type { ProjectPageFact } from "./adapters/project-page-facts.js";
 import { MAX_DOCUMENT_BYTES } from "./documents.js";
 import { createPageAdapter } from "./adapters/page.js";
@@ -1522,6 +1523,46 @@ test("a same-name index result without target location does not suppress reserve
   const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(found.records[0]!, context), context);
   assert.equal(normalized.identity?.status, "matched");
   assert.deepEqual(normalized.identity?.subject, { type: "project", id: target.projectId });
+});
+
+test("path-only footer document inference excludes IT navigation but preserves explicit developer documents", async () => {
+  const html = `<title>Cedar Meadow | Astana</title><main><h1>Cedar Meadow</h1><p>${projectText}</p>
+    <a href="/files/opaque" download>Оригинал</a><a href="/company-reference.pdf">Объекты компании</a>
+    <a href="/documents">Документы</a></main><footer>
+    <a href="/it/documentation/">IT-решения</a><a href="/footer-permit.pdf">Разрешение</a>
+    <a href="/opaque-guarantee">Документ гарантии проекта</a>
+    <a href="/company/documents">Документы ТОО «Northern Habitat»</a>
+    <a href="/license-agreement.pdf">Лицензионное соглашение</a>
+    <nav><a href="/developer/documents">Документы</a>
+    <a href="/developer/documentation">Документация</a>
+    <a href="/developer/download">Скачать</a></nav></footer>`;
+  const document = received(projectUrl, html).document!;
+  const expected = ["/files/opaque", "/company-reference.pdf", "/documents", "/footer-permit.pdf",
+    "/opaque-guarantee", "/company/documents", "/developer/documents", "/developer/documentation",
+    "/developer/download"].map(path => new URL(path, projectUrl).href);
+  assert.deepEqual(pageLinks(document, target).map(link => link.url), expected);
+  const reviewed = await reviewedPageLinks({ document, target, context: {
+    permissions: { automatedCollection: true, aiUse: true },
+    async extractMaterial(input) {
+      const review = unavailablePageReview(input, "Offline link-scope fixture.");
+      review.status = "partial"; review.modelObserved = PAGE_REVIEW_MODEL;
+      const block = input.capture.blocks.find(block => block.end > block.start)!;
+      const evidence = [{ kind: "block" as const, index: block.index, start: 0, end: block.end - block.start,
+        quote: input.capture.text.slice(block.start, block.end) }];
+      review.links = input.capture.links.map(link => ({ linkIndex: link.index, relation: "document" as const, entityIndices: [], evidence }));
+      review.coverage.unprocessedLinkIndices = [];
+      return review;
+    },
+  } });
+  assert.deepEqual(reviewed.links.map(link => link.url), expected,
+    "Semantic selection cannot restore path-only IT navigation or a service agreement");
+  for (const adapter of [publicWebSearchAdapter, projectDocumentsAdapter]) {
+    const { http, requests } = fixture({ pages: { [projectUrl]: { body: html } } });
+    const found = await adapter.discover({ url: projectUrl, target, limit: 40 }, { http });
+    assert.equal(found.records.some(record => record.url.endsWith("/it/documentation/")), false);
+    assert.equal(requests.some(request => request.url.endsWith("/it/documentation/")), false);
+    for (const url of expected) assert.ok(found.records.some(record => record.url === url), url);
+  }
 });
 
 test("dedicated project links cross unrelated roots and sequentially reach all attachment types without portfolio recursion", async () => {
