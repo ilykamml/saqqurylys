@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { DelayedError, Worker, type Processor } from 'bullmq';
 import Redis from 'ioredis';
 import { getConfig, requireRedisUrl } from '../../../packages/config/src/index.js';
-import { getAdapter } from '../../../packages/connectors/src/index.js';
+import { getAdapter, projectDocumentsAdapter } from '../../../packages/connectors/src/index.js';
 import type { ConnectorContext, DiscoveryInput, DocumentExtraction, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceAdapter, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import { decodeText, EXTRACTION_VERSION } from '../../../packages/connectors/src/extraction.js';
 import { extractHtmlSourceDates } from '../../../packages/connectors/src/source-dates.js';
@@ -32,6 +32,20 @@ export type { AutomaticCollectionRequest, CollectionRequest } from './targets.js
 
 
 interface QueuedDiscoveryRecord { record:SourceRecord; discoveryDocument?:StoredDiscoveryDocument }
+
+/** A captured article link is a new web/document candidate, not another entry in its parent's index. */
+export function collectionRecordAdapter(sourceId:string,adapter:SourceAdapter,record:SourceRecord):SourceAdapter{
+  if(record.data?.materialContinuation!==true)return adapter;
+  return {...projectDocumentsAdapter,id:sourceId,async normalize(fetched,context){
+    const normalized=await projectDocumentsAdapter.normalize(fetched,context);
+    // Keep the acquisition source and witnesses; the child establishes its own identity from its own bytes.
+    normalized.sourceId=sourceId;
+    for(const key of ['materialContinuation','parentCaptureHash','parentRawHash','provenance']){
+      if(fetched.record.data?.[key]!==undefined)normalized.metadata[key]=fetched.record.data[key];
+    }
+    return normalized;
+  }};
+}
 
 async function serializeRecords(records:SourceRecord[]):Promise<QueuedDiscoveryRecord[]> {
   const documents=new Map<FetchedDocument,StoredDiscoveryDocument>();
@@ -94,6 +108,7 @@ async function retainedPublisherFetch(source:Source,fetched:FetchResult,observat
 
 async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:ConnectorContext,record:SourceRecord,options:{regionId?:string|null;target?:SourceTarget;externalIds?:DiscoveryInput['externalIds'];materialId?:string;recordId?:string;immediateAnalysis?:boolean;jobId?:string;research?:ResearchIngestOptions;researchSaved?:(saved:IngestSourceResult)=>Promise<void>}):Promise<{access:SourceAccess;saved?:IngestSourceResult;attachments?:SourceRecord[];target?:SourceTarget}>{
   context.signal?.throwIfAborted();
+  adapter=collectionRecordAdapter(source.id,adapter,record);
   if(record.data?.regionalDiscovery===true){
     const state=await readState({sourceIds:[source.id]});
     if(source.adapterId!=='krisha-projects'||!source.enabled||!source.discoveryEnabled||source.config.automatedCollection!==true||source.config.regionalDiscovery!==true||
@@ -305,7 +320,8 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     await setJobState(job.id,{status:'completed',stage:'image_ocr_complete',progress:100,error:null,result:saved});return saved;
   }
   await setJobState(job.id,{status:'running',stage:job.kind,progress:0,error:null});
-  const adapter=getAdapter(source.adapterId);if(!adapter)throw new Error(`Адаптер ${source.adapterId} отсутствует`);
+  const sourceAdapter=getAdapter(source.adapterId);if(!sourceAdapter)throw new Error(`Адаптер ${source.adapterId} отсутствует`);
+  const adapter=sourceAdapter;
   const input=collectionRequestSchema.parse({sourceId:source.id,regionId:job.regionId??undefined,
     target:job.payload.target,projectId:job.payload.target?undefined:job.payload.projectId??(job.subject?.type==='project'?job.subject.id:undefined),
     companyId:job.payload.target?undefined:job.payload.companyId??(job.subject?.type==='company'?job.subject.id:undefined),
@@ -404,23 +420,26 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const document:FetchedDocument={body:bytes,url:retainedCapture?.origin.sourceUrl??material.url??'',requestedUrl:retainedCapture?.origin.requestedUrl??material.url??'',
       contentType:retainedCapture?.origin.contentType??String(job.payload.contentType??state.sourceVersions.find(version=>version.id===sourceVersionId)?.contentType??previous.contentType),fetchedAt:previous.fetchedAt,status:200,headers:retainedHeaders,
       ...(typeof filename==='string'?{filename}:{})};
+    const retainedRecord:SourceRecord={externalId:String(material.metadata.sourceExternalId??material.id),url:document.url,
+      ...(previous.metadata?.materialContinuation===true?{data:previous.metadata}:{})};
+    const adapter=collectionRecordAdapter(source.id,sourceAdapter,retainedRecord);
     // A shared immutable extraction may belong to another request's target.
     // Reparsed HTML continues this job's acquisition witnesses, not that target's snapshot.
     const requestHtml=research&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
-      &&['public-web-search','project-documents'].includes(source.adapterId);
+      &&(['public-web-search','project-documents'].includes(source.adapterId)||previous.metadata?.materialContinuation===true);
     const snapshotKey=requestHtml
       ? job.payload.materialInputStorageKey??previous.metadata?.materialInputStorageKey
       : previous.metadata?.materialInputStorageKey??job.payload.materialInputStorageKey;
     let normalized:NormalizedSourceRecord=typeof snapshotKey==='string'
       ? JSON.parse(Buffer.from(await storage.get(snapshotKey)).toString('utf8')) as NormalizedSourceRecord
       : await adapter.normalize({access:{status:'available',message:'Повторное извлечение сохранённого оригинала',checkedAt:new Date().toISOString()},
-        record:{externalId:String(material.metadata.sourceExternalId??material.id),url:document.url},document},context);
+        record:retainedRecord,document},context);
     if(normalized.rawHash!==previous.rawHash||normalized.sourceId!==source.id)throw new Error('MATERIAL_RETRY_INPUT_MISMATCH');
     // Keep the same scope as acquisition: a separately captured corporate
     // self-name is not a candidate project page merely because its job has a parent request.
     if(normalized.metadata.publisherIdentificationOnly===true)target=undefined;
     const reparsedHtml=typeof snapshotKey==='string'&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
-      &&['public-web-search','project-documents'].includes(source.adapterId);
+      &&(['public-web-search','project-documents'].includes(source.adapterId)||normalized.metadata.materialContinuation===true);
     if(reparsedHtml){
       // Retry the parser against the immutable original, not its obsolete normalized text.
       // Keep acquisition witnesses, but never copy stale extracted facts into the new input.
@@ -430,7 +449,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       const data=Object.fromEntries(Object.entries(snapshot.metadata).filter(([key])=>[
         'target','discoveredOn','linkLocator','linkText','linkRelation','discoveryChain','searchAttempts',
         'publisherIdentificationOnly','projectTraversal','developerLinks',
-        'projectWebsiteOrigin','websiteLinkOrigin','knownTargetWebsite','materialContinuation',
+        'projectWebsiteOrigin','websiteLinkOrigin','knownTargetWebsite','materialContinuation','parentCaptureHash','parentRawHash','provenance',
       ].includes(key)));
       data.webSearch={references:Array.isArray(snapshot.metadata.searchReferences)?snapshot.metadata.searchReferences:[]};
       const retainedTarget=sourceTargetSchema.safeParse(data.target);

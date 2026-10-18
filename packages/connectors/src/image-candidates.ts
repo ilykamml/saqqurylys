@@ -25,9 +25,9 @@ function dimension(value: unknown): number | undefined {
 export function createImageCandidate(raw: unknown, sourceUrl: string, details: Omit<SourceImageCandidate, "url">, baseUrl = sourceUrl): SourceImageCandidate | undefined {
   if (typeof raw !== "string" || !raw.trim() || /[\u0000-\u001f\u007f]/u.test(raw)) return undefined;
   try {
-    const url = validatePublicUrl(new URL(raw.trim(), baseUrl).toString()).toString();
-    if (/\.(?:svgz?|avif)(?:$|[?#])/i.test(url)) return undefined;
-    return { ...details, url };
+    const url = validatePublicUrl(new URL(raw.trim(), baseUrl).toString());
+    if (/\.(?:svgz?|avif|gif)$/i.test(url.pathname)) return undefined;
+    return { ...details, url: url.toString() };
   } catch { return undefined; }
 }
 

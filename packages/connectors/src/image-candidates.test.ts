@@ -15,9 +15,9 @@ function fetched(body: string, url = sourceUrl, contentType = "text/html"): Fetc
     document: { body: new TextEncoder().encode(body), url, requestedUrl: url, contentType, fetchedAt, status: 200, headers: {} } };
 }
 
-test("image URL boundary rejects executable/local/credential-bearing URLs without inventing replacements", () => {
+test("image URL boundary rejects executable/local/credential-bearing URLs and unsupported formats without inventing replacements", () => {
   const details = { placement: "article" as const, provenance: { sourceUrl, locator: "html:img" } };
-  for (const url of ["data:image/svg+xml,<svg/>", "blob:https://publisher.example.com/id", "javascript:alert(1)", "http://127.0.0.1/image.jpg", "http://[::1]/image.jpg", "http://localhost/image.jpg", "https://user:password@cdn.example.com/a.jpg", "https://cdn.example.com/a.svg", "https://cdn.example.com:8080/a.jpg", "https://cdn.example.com/a\n.jpg"]) {
+  for (const url of ["data:image/svg+xml,<svg/>", "blob:https://publisher.example.com/id", "javascript:alert(1)", "http://127.0.0.1/image.jpg", "http://[::1]/image.jpg", "http://localhost/image.jpg", "https://user:password@cdn.example.com/a.jpg", "https://cdn.example.com/a.svg", "https://cdn.example.com/a.gif", "https://cdn.example.com/a.GIF?version=1", "https://cdn.example.com/a.gif#frame", "https://cdn.example.com:8080/a.jpg", "https://cdn.example.com/a\n.jpg"]) {
     assert.equal(createImageCandidate(url, sourceUrl, details), undefined, url);
   }
   assert.equal(createImageCandidate("/photos/house 1.jpg", sourceUrl, details)?.url, "https://publisher.example.com/photos/house%201.jpg");
@@ -36,6 +36,9 @@ test("unsupported picture formats do not hide the available JPEG fallback", () =
     '<picture><source type="image/avif" srcset="/image?id=avif 1600w"><img src="/house.jpg" width="800" height="600"></picture>',
     '<picture><source srcset="/house.avif 1600w"><img src="/house.jpg" width="800" height="600"></picture>',
     '<picture><img srcset="/house.avif 1600w" src="/house.jpg" width="800" height="600"></picture>',
+    '<picture><source type="image/gif" srcset="/image?id=gif 1600w"><img src="/house.jpg" width="800" height="600"></picture>',
+    '<picture><source srcset="/house.gif 1600w"><img src="/house.jpg" width="800" height="600"></picture>',
+    '<picture><img srcset="/house.GIF?version=1 1600w" src="/house.jpg" width="800" height="600"></picture>',
   ]) {
     assert.deepEqual(extractHtmlImageCandidates(`<article>${picture}</article>`, sourceUrl).map(image => image.url), ["https://publisher.example.com/house.jpg"]);
   }
