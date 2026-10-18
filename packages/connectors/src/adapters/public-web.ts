@@ -976,6 +976,8 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     searchAttempts: fetched.record.data?.searchAttempts ?? [], discoveredOn: fetched.record.data?.discoveredOn ?? null,
     linkLocator: fetched.record.data?.linkLocator ?? null, linkText: fetched.record.data?.linkText ?? null,
     linkRelation: fetched.record.data?.linkRelation ?? null, discoveryChain: fetched.record.data?.discoveryChain ?? [],
+    ...(fetched.record.data?.linkedSocialProfile ? { linkedSocialProfile: fetched.record.data.linkedSocialProfile } : {}),
+    ...(fetched.record.data?.profileInventory ? { profileInventory: fetched.record.data.profileInventory } : {}),
     ...(publisherIdentificationOnly ? { publisherIdentificationOnly: true, ...(selfIdentification ? { selfIdentification } : {}) } : {}),
     ...(websitePresence ? { websitePresence } : {}),
     ...(pageReview ? { pageReview } : {}),

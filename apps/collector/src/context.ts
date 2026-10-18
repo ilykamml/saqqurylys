@@ -11,8 +11,11 @@ import { canReusePageReview, unavailablePageReview, validateStoredPageReview } f
 import { archiveMaterialReview, findReusableMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
 import { loadMaterialIdentityCandidates, materialEvidence, materialHasTargetSupport, rejectedMaterialRelevance, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
 import { storage } from '../../../packages/db/src/storage.js';
-import type { Source } from '../../../packages/domain/src/index.js';
-import { sourceCredentials } from './targets.js';
+import type { DurableJob, Source } from '../../../packages/domain/src/index.js';
+import { createJobInState } from '../../../packages/db/src/queue.js';
+import { mutateState } from '../../../packages/db/src/state.js';
+import { extractSocialProfiles, type SocialProfile } from '../../../packages/connectors/src/social-profiles.js';
+import { sourceCredentials, targetSubject } from './targets.js';
 import { searchNativeWebUrls } from './native-web-search.js';
 import { loadTargetWebPresence } from '../../../packages/db/src/web-presence.js';
 import { loadProjectLocationWitnesses } from '../../../packages/db/src/project-location-witness.js';
@@ -95,6 +98,60 @@ export async function withTargetWebPresence(context: ConnectorContext, source: S
     ...(refreshBrowser ? { browser: targetBrowser } : {}),
     settings: { ...context.settings, targetDomains: presence.domains, targetWebsiteUrls: presence.websiteUrls, targetWebsiteCandidates: presence.websiteCandidates ?? [],
       targetDocumentIdentifiers: presence.documentIdentifiers, targetProjectLocationWitnesses: presence.projectLocationWitnesses ?? [], linkedSocialProfiles: presence.socialProfiles } };
+}
+
+/** Source-backed outbound links remain candidates, never account ownership or project identity. */
+export function linkedInstagramProfiles(context: ConnectorContext): SocialProfile[] {
+  const profiles = context.settings?.linkedSocialProfiles;
+  if (!Array.isArray(profiles)) return [];
+  return profiles.flatMap(value => {
+    if (!value || typeof value !== 'object' || value.platform !== 'instagram' || value.status !== 'linked_candidate'
+      || typeof value.url !== 'string' || !value.provenance || typeof value.provenance !== 'object'
+      || typeof value.provenance.sourceUrl !== 'string' || typeof value.provenance.locator !== 'string'
+      || !value.provenance.locator || typeof value.provenance.quote !== 'string' || !value.provenance.quote.trim()) return [];
+    return extractSocialProfiles([{ url: value.url, text: value.provenance.quote, locator: value.provenance.locator }], value.provenance.sourceUrl)
+      .filter(profile => profile.platform === 'instagram').map(profile => ({ ...profile, url: profile.url.toLowerCase() }));
+  });
+}
+
+/** Ordinary native discovery children do not replace or consume the web-search cursor/budget. */
+export async function enqueueLinkedInstagramProfiles(source: Source, context: ConnectorContext, target: SourceTarget | undefined, parent: DurableJob): Promise<void> {
+  if (source.adapterId !== 'public-web-search' || !source.enabled || !source.discoveryEnabled
+    || source.config.automatedCollection !== true || context.permissions?.automatedCollection !== true
+    || !target || !target.projectId && !target.companyId || parent.payload.linkedSocialProfile) return;
+  const profiles = linkedInstagramProfiles(context);
+  if (!profiles.length) return;
+  const subject = targetSubject(target);
+  const parentId = typeof parent.payload.researchSourceJobId === 'string' ? parent.payload.researchSourceJobId
+    : typeof parent.payload.discoveryJobId === 'string' ? parent.payload.discoveryJobId : parent.id;
+  const plans = profiles.map(profile => {
+    const url = `${profile.url}/posts`;
+    return { profile, url, key: `linked-instagram-${sha256(canonicalJson({ parentId, sourceId: source.id, subject, url }))}` };
+  });
+  await mutateState(state => {
+    const currentParent = state.jobs.find(job => job.id === parent.id);
+    const root = typeof parent.payload.researchRequestId === 'string' ? state.jobs.find(job => job.id === parent.payload.researchRequestId) : undefined;
+    if (!currentParent || currentParent.cancelRequested || currentParent.status === 'cancelled'
+      || root?.cancelRequested || root?.status === 'cancelled') return;
+    for (const { profile, url, key } of plans) {
+      const cursors = source.config.discoveryCursors;
+      const cursor = cursors && typeof cursors === 'object' && !Array.isArray(cursors)
+        ? Reflect.get(cursors, `${subject.type}:${subject.id}:instagram:${url}`) : undefined;
+      const child = createJobInState(state, { kind: 'discovery', key, subject, sourceId: source.id, regionId: parent.regionId,
+        payload: { target, url, limit: source.schedule.maxRequestsPerRun, remaining: source.schedule.maxRequestsPerRun,
+          linkedSocialProfile: profile, socialDiscoveryKey: key, discoveryJobId: parentId,
+          ...(typeof cursor === 'string' ? { cursor } : {}),
+          ...(root ? { researchRequestId: root.id, researchSourceJobId: parentId } : {}) } });
+      // Configuration is terminal until an operator explicitly retries; web discovery stays independent.
+      if (!process.env.INSTAGRAM_COOKIES_FILE && child.status === 'queued' && child.attempts === 0) {
+        const access = { status: 'needs_configuration', checkedAt: new Date().toISOString(),
+          message: 'Для обхода Instagram нужен явно подключённый файл сессии INSTAGRAM_COOKIES_FILE. Публикации аккаунта не запрашивались; сбор историй не включён.' };
+        child.status = 'needs_configuration'; child.stage = 'instagram-credentials'; child.error = access.message;
+        child.finishedAt = access.checkedAt; child.result = { access };
+      }
+    }
+  }, { scope: { sourceIds: [source.id], jobIds: [parent.id, parentId, ...plans.map(plan => `job-${sha256(plan.key).slice(0, 40)}`),
+    ...(typeof parent.payload.researchRequestId === 'string' ? [parent.payload.researchRequestId] : [])] } });
 }
 
 /** Capture and persist a baseline first; durable extract jobs perform deferred semantics against the same acquired bytes. */

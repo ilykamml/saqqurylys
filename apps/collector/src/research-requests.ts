@@ -15,7 +15,7 @@ import { pendingNamedCompanies, type NamedCaptureReference, type NamedCompanyPro
 import { guardResearchPhase, sourceIdentityChecksSchema } from '../../../packages/db/src/source-links.js';
 import { ensureResearchMaterialAnalysesInState, isResearchRequest, loadResearchSnapshot, recordResearchMaterial, researchDetail, researchProgress } from '../../../packages/db/src/research-requests.js';
 import { refreshProjectRisk } from '../../../packages/db/src/analysis-repository.js';
-import { createConnectorContext, processCollectedMaterial, withTargetWebPresence } from './context.js';
+import { createConnectorContext, enqueueLinkedInstagramProfiles, processCollectedMaterial, withTargetWebPresence } from './context.js';
 import { companyTarget, discoveryDefaults, projectTarget, researchPhaseParcelTargets, storedDiscoveryDocumentSchema, type StoredDiscoveryDocument } from './targets.js';
 import { storage } from '../../../packages/db/src/storage.js';
 
@@ -412,6 +412,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     };
     let contextTargetIndex = progress.targetIndex;
     let context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, progress.targets[contextTargetIndex] ?? target), progress.targets[contextTargetIndex] ?? target);
+    await enqueueLinkedInstagramProfiles(source, context, progress.targets[contextTargetIndex] ?? target, job);
     const resolveNames = async (): Promise<'finished' | 'continue' | SourceAccess> => {
       const current = await loadResearchSnapshot(requestId);
       if (!current) throw new Error('Запрос исследования не найден');
@@ -548,6 +549,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
         ? JSON.stringify([selected.companyId, selected.bins, externalId]) : externalId;
       if (contextTargetIndex !== progress.targetIndex) {
         context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, selected), selected);
+        await enqueueLinkedInstagramProfiles(source, context, selected, job);
         contextTargetIndex = progress.targetIndex;
       }
       if (!progress.pendingRecords.length) {
@@ -738,7 +740,9 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
       }
     }
     const activeSources = sourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native')
-      || state.jobs.some(job => job.payload.researchRequestId === id && ['extract','fetch'].includes(job.kind) && ['queued','running'].includes(job.status));
+      || state.jobs.some(job => job.payload.researchRequestId === id
+        && (['extract','fetch'].includes(job.kind) || job.kind === 'discovery' && !!job.payload.linkedSocialProfile)
+        && ['queued','running'].includes(job.status));
     if (root.cancelRequested || root.status === 'cancelled') {
       for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.id !== id && ['queued', 'running', 'waiting'].includes(job.status))) { child.cancelRequested = true; if (child.status !== 'running') child.status = 'cancelled'; }
       progress.status = 'cancelled'; progress.finishedAt = new Date().toISOString(); root.status = 'cancelled'; root.result = progress; return;
@@ -763,7 +767,8 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
           || !('retryable' in pointer) || pointer.retryable !== false;
       });
       const detail = researchDetail(current);
-      const deferredFailure = current.jobs.some(job => ['extract', 'fetch'].includes(job.kind) && job.status !== 'completed');
+      const deferredFailure = current.jobs.some(job => (['extract', 'fetch'].includes(job.kind)
+        || job.kind === 'discovery' && !!job.payload.linkedSocialProfile) && job.status !== 'completed');
       const limited = incompleteSemantics || deferredFailure || detail.sources.some(source => !['completed', 'no_results'].includes(source.status))
         || detail.materials.some(material => material.association === 'candidate');
       progress.status = failed ? 'failed' : limited ? 'partial' : 'completed';

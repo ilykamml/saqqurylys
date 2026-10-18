@@ -210,6 +210,30 @@ test('research detail reports saved candidates and actual source failures withou
   } finally { if (original === undefined) delete process.env.SAQ_RESEARCH_TEST_SECRET; else process.env.SAQ_RESEARCH_TEST_SECRET = original; }
 });
 
+test('linked profile work remains visible after web discovery completes and clears only when resolved', () => {
+  const state = emptyState('production');
+  const source = createSources().find(source => source.id === 'developer-page')!;
+  state.sources.push(source);
+  const request: PersistedResearchInput = { name: 'Новый объект', cityId: 'oskemen', city: 'Оскемен', actorId: 'admin' };
+  const root = createJobInState(state, { kind: 'discovery', key: 'social-projection-root', payload: { operation: 'research-request', request } });
+  const progress: ResearchProgress = { status: 'collecting', firstResultAt: null, finishedAt: null, planned: true, expanded: true, materialIds: [] };
+  const parent = createJobInState(state, { kind: 'discovery', key: 'social-projection-source', sourceId: source.id, payload: { operation: 'research-source', researchRequestId: root.id } });
+  parent.status = 'completed'; parent.result = { access: { status: 'available' }, materials: [] };
+  const profile = createJobInState(state, { kind: 'discovery', key: 'social-projection-profile', sourceId: source.id,
+    payload: { researchRequestId: root.id, researchSourceJobId: parent.id, linkedSocialProfile: { url: 'https://www.instagram.com/example' } } });
+  const snapshot = { root, request, progress, jobs: [parent, profile], state, project: undefined };
+  assert.equal(researchDetail(snapshot).sources[0]?.status, 'collecting');
+  profile.status = 'needs_configuration'; profile.error = 'Нужна сессия Instagram';
+  assert.equal(researchDetail(snapshot).sources[0]?.status, 'needs_configuration');
+  assert.equal(researchDetail(snapshot).sources[0]?.error, 'Нужна сессия Instagram');
+  profile.status = 'completed'; profile.error = null;
+  assert.equal(researchDetail(snapshot).sources[0]?.status, 'no_results');
+  assert.equal(researchDetail(snapshot).sources[0]?.error, undefined);
+  parent.status = 'failed'; parent.error = 'Поиск недоступен';
+  assert.equal(researchDetail(snapshot).sources[0]?.status, 'failed');
+  assert.equal(researchDetail(snapshot).sources[0]?.error, 'Поиск недоступен');
+});
+
 test('current material attempts follow extraction selection and shared labels, share active work and never retry one failed request indefinitely', () => {
   const data = createDemoData();
   const state = emptyState('production');

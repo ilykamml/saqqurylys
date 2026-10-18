@@ -226,8 +226,15 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
   const sources: ResearchSourceSummary[] = sourceJobs.map(job => {
     const result = job.result as { access?: { status?: string; message?: string }; materials?: string[] } | null;
     const count = new Set((result?.materials ?? []).filter(id => visibleIds.has(id))).size;
-    const status = job.status === 'running' ? 'collecting' : job.status === 'completed' ? result?.access?.status && result.access.status !== 'available' ? result.access.status : count ? 'completed' : 'no_results' : job.status;
-    const error = job.error || (result?.access?.status !== 'available' ? result?.access?.message : undefined);
+    const linkedJobs = snapshot.jobs.filter(child => child.payload.researchSourceJobId === job.id && child.payload.linkedSocialProfile);
+    const pending = linkedJobs.some(child => ['queued', 'running'].includes(child.status));
+    const limited = linkedJobs.find(child => !['completed', 'queued', 'running', 'cancelled'].includes(child.status));
+    let status = job.status === 'running' ? 'collecting' : job.status === 'completed' ? result?.access?.status && result.access.status !== 'available' ? result.access.status : count ? 'completed' : 'no_results' : job.status;
+    if (job.status === 'completed' && (!result?.access?.status || result.access.status === 'available')) {
+      if (pending) status = 'collecting';
+      else if (limited) status = limited.status;
+    }
+    const error = job.error || (result?.access?.status !== 'available' ? result?.access?.message : undefined) || limited?.error;
     return { id: job.sourceId!, name: state.sources.find(source => source.id === job.sourceId)?.name ?? job.sourceId!, status, count, ...(error ? { error: publicText(error, hidden) } : {}) };
   });
   const status = root.cancelRequested || root.status === 'cancelled' ? 'cancelled' : root.status === 'failed' ? materials.length ? 'partial' : 'failed' : progress.status;
