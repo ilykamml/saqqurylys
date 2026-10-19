@@ -38,7 +38,7 @@ stack_preflight() {
     --property=RuntimeMaxSec=60 --property=NoNewPrivileges=true \
     /usr/bin/env DEMO_MODE=true SAQ_WAIT_FOR=database,redis "$NODE" --import tsx \
     scripts/wait-for-services.ts --check
-  systemd-run --quiet --wait --collect --unit=saq-demo-model-config-check --uid=saq-demo --gid=saq-demo \
+  systemd-run --quiet --wait --collect --expand-environment=no --unit=saq-demo-model-config-check --uid=saq-demo --gid=saq-demo \
     --property="WorkingDirectory=$release" --property=EnvironmentFile=/etc/saq-demo.env \
     --property=RuntimeMaxSec=60 --property=NoNewPrivileges=true \
     /usr/bin/env DEMO_MODE=true "$NODE" --import tsx --input-type=module -e \
@@ -102,8 +102,8 @@ case "$command" in
     echo "failed_sha=$(cat "$STATE/failed-sha" 2>/dev/null || true)"
     systemctl --no-pager status "${runtime_units[@]}" saq-demo-update.timer
     exit 0 ;;
-  update|retry|rollback) ;;
-  *) echo 'Usage: saq-demo-deploy [update|retry|status|rollback]' >&2; exit 2 ;;
+  update|retry|rollback|activate-built) ;;
+  *) echo 'Usage: saq-demo-deploy [update|retry|status|rollback|activate-built RELEASE]' >&2; exit 2 ;;
 esac
 # Root-controlled live-demo isolation: dedicated SQL/Redis and external storage, never a development .env.
 set -a
@@ -179,34 +179,40 @@ timeout 120 runuser -u saq-demo -- env GIT_TERMINAL_PROMPT=0 git --git-dir="$REP
 sha=$(runuser -u saq-demo -- git --git-dir="$REPO" rev-parse refs/heads/main)
 [[ $sha =~ ^[0-9a-f]{40}$ ]]
 old=$(readlink -f "$ROOT/current")
-if [[ $command != retry && $(revision "$old") == "$sha" ]]; then echo "Unchanged main $sha; no build or restart"; exit 0; fi
-if [[ $command != retry && -f $STATE/failed-sha && $(cat "$STATE/failed-sha") == "$sha" ]]; then
-  echo "Skipping failed main $sha; inspect journal, then use retry explicitly"
-  exit 0
+if [[ $command == activate-built ]]; then
+  release=$(realpath -e "${2:?activate-built requires an existing Git release}")
+  [[ -d $release && ${release%/*} == "$ROOT/releases" && $release == "$ROOT/releases/git-$sha-"* ]]
+  [[ $(revision "$release") == "$sha" && $release != "$old" ]]
+else
+  if [[ $command != retry && $(revision "$old") == "$sha" ]]; then echo "Unchanged main $sha; no build or restart"; exit 0; fi
+  if [[ $command != retry && -f $STATE/failed-sha && $(cat "$STATE/failed-sha") == "$sha" ]]; then
+    echo "Skipping failed main $sha; inspect journal, then use retry explicitly"
+    exit 0
+  fi
+  # Bound disk usage before allocating dependencies.
+  available=$(df --output=avail -k "$ROOT")
+  available=${available##*$'\n'}
+  (( available >= 3 * 1024 * 1024 )) || { echo 'Less than 3 GiB free: refusing build' >&2; false; }
+  release=$ROOT/releases/git-$sha-$(date -u +%Y%m%dT%H%M%SZ)
+  install -d -o saq-demo -g saq-demo -m 755 "$release"
+  runuser -u saq-demo -- git --git-dir="$REPO" archive "$sha" | runuser -u saq-demo -- tar -x -C "$release"
+  [[ ! -e $release/.env ]]
+  printf '%s\n' "$sha" > "$release/REVISION"
+  smoke "$release" files
+  smoke "$release" auth
+  # Transient build service provides a deadline and resource ceiling, without stopping the public service.
+  # Use the required host Node 24; skip only the duplicate npm-packaged Node bootstrap.
+  systemd-run --quiet --wait --collect --unit=saq-demo-build --uid=saq-demo --gid=saq-demo \
+    --property="WorkingDirectory=$release" --property=MemoryMax=1400M --property=MemorySwapMax=0 \
+    --property=OOMPolicy=kill --property=CPUQuota=120% --property=Nice=10 \
+    --property=IOWeight=10 --property=RuntimeMaxSec=1200 \
+    /usr/bin/env -i HOME="$HOME_DIR" PATH="$PATH" NODE_ENV=production DEMO_MODE=true \
+    NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=768 CIRCLE_NODE_TOTAL=2 \
+    APP_ORIGIN="$APP_ORIGIN" ADMIN_ORIGIN="$ADMIN_ORIGIN" STORAGE_DIR="$STORAGE_DIR" \
+    DATABASE_URL="$DATABASE_URL" REDIS_URL="$REDIS_URL" \
+    INTERNAL_DB_PATH="$INTERNAL_DB_PATH" \
+    /bin/bash -ec '[[ $(node --version) == v24.* ]] || { echo "Deployment requires existing Node 24" >&2; exit 1; }; python3 -m venv .eve/html-venv && .eve/html-venv/bin/python -m pip install --no-cache-dir -r packages/connectors/requirements.txt && .eve/html-venv/bin/python -m pip check && python3 -m venv .eve/images-venv && .eve/images-venv/bin/python -m pip install --no-cache-dir -r packages/images/requirements.txt && .eve/images-venv/bin/python -m pip check && npm pkg set allowScripts.node=false --json && npm ci --include=dev --no-audit --no-fund && PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm exec -- playwright install chromium && npm run analysis:eve -- build && npm run build -- --experimental-next-config-strip-types'
 fi
-# Bound disk usage before allocating dependencies.
-available=$(df --output=avail -k "$ROOT")
-available=${available##*$'\n'}
-(( available >= 3 * 1024 * 1024 )) || { echo 'Less than 3 GiB free: refusing build' >&2; false; }
-release=$ROOT/releases/git-$sha-$(date -u +%Y%m%dT%H%M%SZ)
-install -d -o saq-demo -g saq-demo -m 755 "$release"
-runuser -u saq-demo -- git --git-dir="$REPO" archive "$sha" | runuser -u saq-demo -- tar -x -C "$release"
-[[ ! -e $release/.env ]]
-printf '%s\n' "$sha" > "$release/REVISION"
-smoke "$release" files
-smoke "$release" auth
-# Transient build service provides a deadline and resource ceiling, without stopping the public service.
-# Use the required host Node 24; skip only the duplicate npm-packaged Node bootstrap.
-systemd-run --quiet --wait --collect --unit=saq-demo-build --uid=saq-demo --gid=saq-demo \
-  --property="WorkingDirectory=$release" --property=MemoryMax=1400M --property=MemorySwapMax=0 \
-  --property=OOMPolicy=kill --property=CPUQuota=120% --property=Nice=10 \
-  --property=IOWeight=10 --property=RuntimeMaxSec=1200 \
-  /usr/bin/env -i HOME="$HOME_DIR" PATH="$PATH" NODE_ENV=production DEMO_MODE=true \
-  NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=768 CIRCLE_NODE_TOTAL=2 \
-  APP_ORIGIN="$APP_ORIGIN" ADMIN_ORIGIN="$ADMIN_ORIGIN" STORAGE_DIR="$STORAGE_DIR" \
-  DATABASE_URL="$DATABASE_URL" REDIS_URL="$REDIS_URL" \
-  INTERNAL_DB_PATH="$INTERNAL_DB_PATH" \
-  /bin/bash -ec '[[ $(node --version) == v24.* ]] || { echo "Deployment requires existing Node 24" >&2; exit 1; }; python3 -m venv .eve/html-venv && .eve/html-venv/bin/python -m pip install --no-cache-dir -r packages/connectors/requirements.txt && .eve/html-venv/bin/python -m pip check && python3 -m venv .eve/images-venv && .eve/images-venv/bin/python -m pip install --no-cache-dir -r packages/images/requirements.txt && .eve/images-venv/bin/python -m pip check && npm pkg set allowScripts.node=false --json && npm ci --include=dev --no-audit --no-fund && PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm exec -- playwright install chromium && npm run analysis:eve -- build && npm run build -- --experimental-next-config-strip-types'
 check_candidate "$release"
 switched=true
 systemctl stop "${runtime_units[@]}"

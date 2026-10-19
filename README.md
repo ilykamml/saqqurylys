@@ -501,6 +501,8 @@ RSC-запросы используют канонический `_rsc`, выч�
 
 Candidate останавливается перед активацией. После атомарной смены `current` весь комплект сайта и обработчиков перезапускается и проходит private smoke повторно. Ошибка до переключения оставляет действующий сайт как есть; ошибка после переключения **останавливает сайт, сборщик, обработчик анализа и Eve, не возвращая старую потенциально открытую сборку**. Поэтому снаружи возможен закрытый `502/503` до исправления и явного retry либо безопасного rollback. Rollback сначала поднимает `previous` на том же candidate-порту `18081` и допускает его к переключению только после полного private smoke. Старый публичный release не является допустимым откатом даже при наличии исправного BUILD_ID.
 
+Если сборка уже завершилась, а причина отказа была только операционной в последующей предпроверке, `activate-built RELEASE` повторно использует готовый Git release без `npm ci`/build. Директория обязана находиться непосредственно в `releases/git-<SHA>-<UTC>`, её `REVISION` — совпадать с текущим принятым `main`; проверки auth, extractor, SQL/Redis, точной модели, private candidate и post-cutover остаются теми же. Проверка `/models` передаёт JavaScript через `systemd-run --expand-environment=no`, чтобы systemd не подменял `${...}` внутри кода пустыми значениями.
+
 ```sh
 # Обновить сейчас / посмотреть состояние и журнал
 sudo systemctl start saq-demo-update.service
@@ -510,6 +512,9 @@ sudo journalctl -u saq-demo-update -u saq-demo-build -u saq-demo-candidate -u sa
 
 # Повторить ранее отклоненный main после устранения причины
 sudo /usr/local/sbin/saq-demo-deploy retry
+
+# Только готовый artifact того же принятого main: повторить все предпроверки и активацию без сборки
+sudo /usr/local/sbin/saq-demo-deploy activate-built /opt/saq-demo/releases/git-<SHA>-<UTC>
 
 # Проверить previous через private candidate и только затем вернуть; отклоненный SHA не вернется таймером
 sudo /usr/local/sbin/saq-demo-deploy rollback
