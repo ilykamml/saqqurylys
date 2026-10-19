@@ -178,6 +178,7 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
     : projectEvidence.filter(proof=>proof.kind==='block'&&presentationBlocks.has(proof.index));
   if (!promotionEvidence.length) return;
   const publisher = capture.metadata.find(field=>field.key==='post:uploader'&&field.locator==='tool:gallery-dl:uploader'
+    || field.key==='post:channel'&&field.locator==='tool:yt-dlp:channel'&&!/^\d+$/u.test(field.rawValue.replace(/^@/u,''))
     || field.key==='post:uploaderId'&&field.locator==='tool:yt-dlp:uploader_id'&&!/^\d+$/u.test(field.rawValue));
   const username = publisher?.rawValue.replace(/^@/u,'');
   if (!publisher || !username || !/^[A-Za-z0-9_.]{1,30}$/u.test(username)) return;

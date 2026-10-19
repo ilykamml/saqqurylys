@@ -159,6 +159,7 @@ export function validateSocialPromotionProof(review: PageReviewResult, context: 
     if (!/^[A-Za-z0-9_.]{1,30}$/u.test(username) || profile.pathname.replace(/\/$/u, '').toLowerCase() !== `/${username.toLowerCase()}`) return;
     const publisher = capture.metadata.find(entry => entry.locator === proof.publisher.locator && entry.rawValue === proof.publisher.quote &&
       (entry.key === 'post:uploader' && entry.locator === 'tool:gallery-dl:uploader' ||
+        entry.key === 'post:channel' && entry.locator === 'tool:yt-dlp:channel' && !/^\d+$/u.test(username) ||
         entry.key === 'post:uploaderId' && entry.locator === 'tool:yt-dlp:uploader_id' && !/^\d+$/u.test(username)));
     if (!publisher) return;
   } catch { return; }
