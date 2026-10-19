@@ -239,9 +239,7 @@ export async function facebookAlbumJobAllowed(job: DurableJob): Promise<boolean>
 /** Attribute only a native post and its own promotional passage through an already confirmed first-party website. */
 async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,capture: MaterialCapture,review: PageReviewResult,
   target?: SourceTarget): Promise<SocialPromotionProof | undefined> {
-  if (!target?.projectId || normalized.identity?.status !== 'matched' || normalized.identity.subject?.type !== 'project'
-    || normalized.identity.subject.id !== target.projectId || capture.origin.contentType !== INSTAGRAM_POST_TYPE
-    || review.status === 'unavailable') return;
+  if (!target?.projectId || capture.origin.contentType !== INSTAGRAM_POST_TYPE || review.status === 'unavailable') return;
   const names = new Set([target.projectName,...target.projectAliases??[]].filter((value):value is string=>!!value)
     .map(value=>projectSearchName(value).normalize('NFKC').toLowerCase()));
   const entities = review.entities.filter(entity=>['project','project_part'].includes(entity.kind)
@@ -250,11 +248,12 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
   if (!projectEvidence.length) return;
   const entityIds = new Set(entities.map(entity=>entity.index));
   const offers = review.statements.filter(statement=>statement.kind==='offer'&&statement.subjectEntityIndices.some(index=>entityIds.has(index)));
-  const roles = new Set(['promotion','promotional','advertisement','advertising','project_presentation','construction_progress','apartment_presentation']);
-  const presentationBlocks = new Set(review.contentGroups.filter(group=>roles.has(group.role.trim().toLowerCase().replace(/[\s-]+/gu,'_'))).flatMap(group=>group.blockIndices));
+  const projectStatements = review.statements.filter(statement=>
+    (statement.kind==='status'||statement.kind==='event')&&statement.subjectEntityIndices.some(index=>entityIds.has(index)));
+  const projectStatementBlocks = new Set(projectStatements.flatMap(statement=>statement.evidence)
+    .filter(proof=>proof.kind==='block').map(proof=>proof.index));
   const promotionEvidence: CaptureEvidence[] = offers.length ? offers.flatMap(statement=>statement.evidence)
-    : projectEvidence.filter(proof=>proof.kind==='block'&&presentationBlocks.has(proof.index));
-  if (!promotionEvidence.length) return;
+    : projectEvidence.filter(proof=>proof.kind==='block'&&projectStatementBlocks.has(proof.index));
   const publisher = capture.metadata.find(field=>field.key==='post:uploader'&&field.locator==='tool:gallery-dl:uploader'
     || field.key==='post:channel'&&field.locator==='tool:yt-dlp:channel'&&!/^\d+$/u.test(field.rawValue.replace(/^@/u,''))
     || field.key==='post:uploaderId'&&field.locator==='tool:yt-dlp:uploader_id'&&!/^\d+$/u.test(field.rawValue));
@@ -502,6 +501,12 @@ export async function processCollectedMaterial<T>(input: {
   // A reusable semantic archive is already a full reading; re-establish this
   // target's identity below, then save/finalize it rather than requeueing a quick phase.
   const associationOnly = input.relevanceOnly === true && !canReusePageReview(review);
+  // Publish only a proof derived from this exact review/capture and the retained
+  // target-owned publisher chain. Identity resolution validates it before use.
+  if (!input.deferSemantics&&!associationOnly) {
+    const proof = await sourceBackedSocialPromotion(normalized,capture,review,target);
+    if (proof) normalized.metadata.socialPromotionProof = proof;
+  }
   context.signal?.throwIfAborted();
   const candidates = await loadMaterialIdentityCandidates(capture, review, normalized, target);
   const projectLocationWitnesses = await loadProjectLocationWitnesses(target);
@@ -548,10 +553,9 @@ export async function processCollectedMaterial<T>(input: {
   }
   normalized.identity = resolved.identity;
   normalized.identityChecks = resolved.checks;
-  if (!input.deferSemantics&&!associationOnly) {
-    const proof = await sourceBackedSocialPromotion(normalized,capture,review,target);
-    if (proof) normalized.metadata.socialPromotionProof = proof;
-  }
+  const targetProjectMatch = resolved.identity.status === 'matched' && resolved.identity.subject?.type === 'project'
+    && resolved.identity.subject.id === target?.projectId;
+  if (normalized.metadata.socialPromotionProof && !targetProjectMatch) delete normalized.metadata.socialPromotionProof;
   const nativeCatalogueCard = isNativeHousingCatalogueCard(normalized.url, normalized.metadata.nativeCatalogue);
   normalized.kind = krishaHousingPageKind(normalized.url) === 'catalogue' || nativeCatalogueCard ? 'project' : reviewedMaterialKind(review,normalized.kind,target?.projectId
     ? {capture,scope:{projectId:target.projectId,partIds:[]},proof:normalized.metadata.socialPromotionProof}:undefined);

@@ -4,8 +4,9 @@ import type pg from 'pg';
 import { z } from 'zod';
 import type { NormalizedSourceRecord, Provenance, SourceIdentityMatch, SourceTarget } from '../../connectors/src/types.js';
 import type { CaptureEvidence, MaterialCapture, PageReviewResult } from '../../connectors/src/page-review.js';
-import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
+import { reviewedMaterialKind, validateSocialPromotionProof } from '../../connectors/src/page-review.js';
 import { matchSourceTarget, projectSearchName } from '../../connectors/src/entity-match.js';
+import { INSTAGRAM_POST_TYPE } from '../../analysis-contracts/src/structured-facts.js';
 import { nativeAdvertisementImageCapture } from '../../connectors/src/advertisement-image-publication.js';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, imageReviewVerdictSchema } from '../../../apps/analysis/src/image-review-contracts.js';
 import { isProjectMediaOnly, matchProjectLocation, type ProjectLocationWitness } from '../../connectors/src/project-location.js';
@@ -341,6 +342,12 @@ export function resolveMaterialIdentities(input: {
   normalized.metadata.projectLocationScope = undefined;
   normalized.metadata.projectLocationWitnesses = undefined;
   const checks: Record<string, SourceIdentityMatch> = {};
+  const targetProject = target?.projectId ? input.projects.find(project => project.id === target.projectId
+    && !project.archivedAt && !project.redirectedTo) : undefined;
+  const socialPromotion = capture.origin.contentType === INSTAGRAM_POST_TYPE && targetProject && target?.projectId
+    ? validateSocialPromotionProof(review, { capture, scope: { projectId: targetProject.id, partIds: [] },
+      proof: normalized.metadata.socialPromotionProof })
+    : undefined;
   const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
   const nativeCopy = normalized.sourceId === 'meta-ads' && normalized.metadata.transport === 'meta-ready-collector'
     && capture.origin.rawHash === normalized.rawHash && capture.origin.contentType === 'application/json'
@@ -401,8 +408,9 @@ export function resolveMaterialIdentities(input: {
         ...(project.city.trim() ? { city: project.city } : {}), ...(project.address.trim() ? { address: project.address } : {}),
         ...(target?.projectId === project.id ? { developerNames: target.developerNames, bins: target.bins } : {}) };
       // Only explicit entity evidence can join adjacent source blocks. Navigation from another city is never included.
+      let promotionFallback = false;
+      let promotionConflict = false;
       const scopes = [literal, ...blocks.map(index => { const block = capture.blocks.find(block => block.index === index)!; return capture.text.slice(block.start, block.end); })];
-      // Validated news can identify its own named subject without claiming any street/house.
       // Only project cards, entity-scoped galleries or a literal own location need the location bridge.
       const locationContext = ['project', 'advertisement'].includes(reviewedMaterialKind(review,normalized.kind,
         {capture,scope:{projectId:project.id,partIds:[]},proof:normalized.metadata.socialPromotionProof}))
@@ -432,6 +440,10 @@ export function resolveMaterialIdentities(input: {
           }
         }
         if (!isProjectMediaOnly(scoped.identity)) guardResearchPhase(scoped, localTarget);
+        if (scoped.identity.status === 'unrelated' && /conflicting city, address/iu.test(scoped.identity.reasons.join(' ')))
+          promotionConflict = true;
+        if (scoped.identity.status === 'ambiguous' && socialPromotion?.scope.projectId === project.id
+          && target?.projectId === project.id) promotionFallback = true;
         if (scoped.identity.status !== 'matched') continue;
         add({ type: 'project', id: project.id }, evidence, scoped.identity.reasons.join('; '));
         const checked = checks[`project:${project.id}`];
@@ -440,6 +452,16 @@ export function resolveMaterialIdentities(input: {
           normalized.metadata.projectLocationScope = 'project_media_only';
           normalized.metadata.projectLocationWitnesses = input.projectLocationWitnesses?.filter(witness => witness.projectId === project.id) ?? [];
         }
+        break;
+      }
+      if (promotionFallback && !promotionConflict && socialPromotion?.scope.projectId === project.id
+        && target?.projectId === project.id) {
+        const promotionEvidence = socialPromotion.projectEvidence.flatMap(proof => {
+          const checked = materialEvidence(capture, proof);
+          return checked ? [checked] : [];
+        });
+        add({ type: 'project', id: project.id }, [...evidence, ...promotionEvidence],
+          'Точная связь проекта с издателем подтверждена валидированной цепочкой; местоположение проекта этой публикацией не установлено.');
         break;
       }
     }
@@ -481,7 +503,6 @@ export function resolveMaterialIdentities(input: {
   const krishaAddressKey = target?.projectId ? `project:${target.projectId}` : undefined;
   if (krishaAddressKey && krishaAddressIdentity && !checks[krishaAddressKey]) checks[krishaAddressKey] = krishaAddressIdentity;
   const key = target?.projectId ? `project:${target.projectId}` : target?.companyId ? `company:${target.companyId}` : undefined;
-  const targetProject = target?.projectId ? input.projects.find(project => project.id === target.projectId) : undefined;
   const unresolvedEntities = targetProject ? review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind)
     && [targetProject.name, ...targetProject.formerNames].some(name => identityName(name) === identityName(entity.name))) : [];
   const unresolvedMention = unresolvedEntities.length > 0;

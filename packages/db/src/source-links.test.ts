@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildMaterialCapture } from '../../connectors/src/material-capture.js';
 import type { MaterialCapture, PageReviewResult, CaptureEvidence } from '../../connectors/src/page-review.js';
-import type { NormalizedSourceRecord, SourceRecord } from '../../connectors/src/types.js';
+import { INSTAGRAM_POST_TYPE } from '../../analysis-contracts/src/structured-facts.js';
 import { canonicalJson, contentHashes, sha256 } from '../../connectors/src/hash.js';
 import { createDemoData } from '../../domain/src/demo.js';
 import { emptyState } from './state.js';
@@ -183,6 +183,54 @@ test('a reviewed literal namesake without the existing subject location stays am
   assert.equal(resolved.identity.status, 'ambiguous');
   assert.equal(resolved.identity.subject, null);
   assert.equal(Object.values(resolved.checks).some(check => check.status === 'matched'), false);
+});
+
+// Authored resolver/proof fixture only; this is not a live publisher-chain or real-source-quality result.
+test('validated native Instagram promotion attribution can resolve unknown location only for its exact target and capture', async () => {
+  const f = await fixture();
+  const postUrl = 'https://www.instagram.com/reel/AbCdE123456/';
+  const sourceBlock = f.capture.blocks.find(block => f.capture.text.slice(block.start, block.end).includes(f.first.name))!;
+  const quote = f.capture.text.slice(sourceBlock.start, sourceBlock.end);
+  const evidence: CaptureEvidence = { kind: 'block', index: sourceBlock.index, start: 0, end: quote.length, quote };
+  const capture: MaterialCapture = {
+    ...f.capture, origin: { ...f.capture.origin, sourceUrl: postUrl, requestedUrl: postUrl,
+      contentType: INSTAGRAM_POST_TYPE },
+    metadata: [...f.capture.metadata, { index: f.capture.metadata.length, key: 'post:uploader',
+      rawValue: 'developer.fixture', locator: 'tool:gallery-dl:uploader' }],
+  };
+  const review: PageReviewResult = { ...f.review, captureHash: capture.captureHash };
+  const proof = {
+    version: 1 as const, captureHash: capture.captureHash, rawHash: capture.origin.rawHash,
+    scope: { projectId: f.first.id, partIds: [] as string[] }, profileUrl: 'https://www.instagram.com/developer.fixture/',
+    account: { subject: { type: 'project' as const, id: f.first.id }, sourceVersionId: 'website-version-fixture',
+      rawHash: 'c'.repeat(64), provenance: { sourceUrl: 'https://developer.example/', locator: 'a[href]',
+        quote: 'https://www.instagram.com/developer.fixture/' } },
+    publisher: { sourceUrl: postUrl, locator: 'tool:gallery-dl:uploader', quote: 'developer.fixture' },
+    promotion: { kind: 'promotion' as const, evidence: [evidence] }, projectEvidence: [evidence],
+  };
+  const normalized = { ...f.normalized, metadata: { ...f.normalized.metadata, socialPromotionProof: proof } };
+  const resolve = (project = f.first, currentCapture = capture, promotion = proof) =>
+    resolveMaterialIdentities({ capture: currentCapture, review, normalized: { ...normalized,
+      metadata: { ...normalized.metadata, socialPromotionProof: promotion } }, projects: [project],
+      companies: [], target: { projectId: project.id } });
+
+  f.first.city = ''; f.first.address = '';
+  assert.deepEqual(resolve().identity.subject, { type: 'project', id: f.first.id },
+    'Authored proof fixture resolves project attribution without asserting a location or payment');
+  assert.ok(resolve().identity.reasons.join(' ').includes('местоположение проекта этой публикацией не установлено'));
+  assert.equal(resolve(f.first, { ...capture, captureHash: 'd'.repeat(64) }).identity.subject, null,
+    'A proof cannot transfer to a changed capture');
+  assert.equal(resolve(f.first, capture, { ...proof, profileUrl: 'https://www.instagram.com/wrong.account/' }).identity.subject, null,
+    'A mismatched publisher account fails validation');
+  assert.equal(resolve(f.first, capture, { ...proof, scope: { projectId: 'other-project', partIds: [] } }).identity.subject, null,
+    'A proof scoped to another project fails validation');
+  f.second.city = ''; f.second.address = '';
+  assert.equal(resolve(f.second).identity.subject, null, 'A validated account/project chain does not transfer to another project');
+  assert.equal(resolve(f.first, capture, { ...proof, scope: { projectId: f.first.id, partIds: ['wrong-phase'] } }).identity.subject, null,
+    'A part-scoped proof cannot resolve the project-wide target');
+
+  f.first.city = 'Алматы'; f.first.address = 'ул. Другая, 99';
+  assert.equal(resolve().identity.subject, null, 'An explicit conflicting city/address cannot be overridden');
 });
 
 test('a partial peripheral inventory does not obscure a processed but inconclusive project mention', async () => {
