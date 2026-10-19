@@ -35,6 +35,16 @@ async function fixture() {
   return { demo, first, second, company, capture, normalized, review, evidence };
 }
 
+test('archived project is not an identity candidate for a new research request', async () => {
+  const f = await fixture();
+  const archived = { ...f.first, archivedAt: '2026-10-19T05:00:00.000Z' };
+  const before = JSON.stringify(archived);
+  const result = resolveMaterialIdentities({ ...f, projects: [archived, f.second], companies: [f.company] });
+  assert.equal(result.checks[`project:${archived.id}`], undefined);
+  assert.equal(result.checks[`project:${f.second.id}`]?.status, 'matched');
+  assert.equal(JSON.stringify(archived), before, 'Archival must not mutate preserved evidence or identity');
+});
+
 test('only exact selected native Meta creative copy escapes neighboring-ad exclusion', async () => {
   const f = await fixture();
   const nativeId = '123456', siblingId = '654321', advertiserId = '987654';

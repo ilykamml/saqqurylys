@@ -38,6 +38,7 @@ export async function readCatalog(filters:CatalogFilters,admin=false,includeDraf
   const page=Math.max(1,Math.min(100000,Math.trunc(Number(filters.page)||1)));const pageSize=Math.max(1,Math.min(100,Math.trunc(Number(filters.pageSize)||20)));
   const values:unknown[]=[getActiveDataset()];const clauses=['p.dataset=$1'];
   const parameter=(value:unknown):string=>{values.push(value);return `$${values.length}`;};
+  if (!admin) clauses.push("p.payload->>'archivedAt' IS NULL");
   if(!admin){clauses.push(includeDrafts ? "p.identity_status IN ('confirmed','needs_review')" : "p.identity_status='confirmed'","p.redirected_to IS NULL","EXISTS(SELECT 1 FROM regions r WHERE (r.id=p.region_id OR r.id=p.city_id) AND r.public_enabled)","NOT EXISTS(SELECT 1 FROM regions r WHERE (r.id=p.region_id OR r.id=p.city_id) AND NOT r.public_enabled)");if(!filters.includeHistory)clauses.push("p.stage NOT IN ('commissioned','cancelled')");}
   if(filters.q?.trim()){const query=parameter(`%${filters.q.trim().replace(/[\\%_]/g,'\\$&')}%`);clauses.push(`(p.name ILIKE ${query} OR p.address ILIKE ${query} OR array_to_string(p.former_names,' ') ILIKE ${query} OR p.payload->>'companyName' ILIKE ${query} OR EXISTS(SELECT 1 FROM participations pa JOIN legal_entities le ON le.id=pa.legal_entity_id WHERE pa.project_id=p.id AND (le.official_name ILIKE ${query} OR le.bin ILIKE ${query})))`);}
   const region=filters.regionId||filters.region;if(region){const id=parameter(region);clauses.push(`(p.region_id=${id} OR p.city_id=${id})`);}

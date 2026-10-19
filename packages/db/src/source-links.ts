@@ -244,7 +244,7 @@ export async function loadMaterialIdentityCandidates(capture: MaterialCapture, r
     && /^\d{12}$/u.test(identifier.value) && identifier.evidence.some(evidence => materialEvidence(capture, evidence)?.quote?.includes(identifier.value))).map(identifier => identifier.value)))];
   const native = ['krisha-projects', 'homeportal-search', 'homeportal-detail'].includes(normalized.sourceId);
   const projects = await client.query<{ payload: Project }>(`SELECT p.payload FROM projects p
-    WHERE p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL
+    WHERE p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL AND p.payload->>'archivedAt' IS NULL
       AND (p.id=$1 OR p.id NOT LIKE 'project-research-%' OR p.identity_status='confirmed' AND cardinality(p.source_urls)>0)
       AND (p.id=$1 OR
       lower(regexp_replace(replace(regexp_replace(p.name,'^(МЖК|ЖК|жилой комплекс)[[:space:]]+','','i'),'ё','е'),'[^[:alnum:]]','','g'))=ANY($2::text[]) OR
@@ -326,7 +326,7 @@ export function resolveMaterialIdentities(input: {
       quote: proof.quote,
       position: proof.kind === 'block' ? capture.blocks.find(block => block.index === proof.index)!.start + proof.start : Number.POSITIVE_INFINITY,
     })).sort((left, right) => left.position - right.position).map(proof => proof.quote).join('\n');
-    for (const project of input.projects.filter(project => !project.redirectedTo &&
+    for (const project of input.projects.filter(project => !project.archivedAt && !project.redirectedTo &&
       [project.name, ...project.formerNames].some(name => identityName(name) === identityName(entity.name)))) {
       const localTarget: SourceTarget = { projectId: project.id, projectName: project.name,
         projectAliases: project.formerNames.filter(name => name.trim()),

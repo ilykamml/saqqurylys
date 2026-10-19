@@ -384,13 +384,13 @@ function currentResearchNativeIdentity(state: StoreState, project: Project, mate
 /** Research aliases share the validated native object; their old company/role assertions do not. */
 function reconcileHistoricalResearchProjects(state: StoreState, root: DurableJob, canonical: Project, material: Material): void {
   const native = currentResearchNativeIdentity(state, canonical, material);
-  if (!native || canonical.redirectedTo || canonical.synthetic) return;
+  if (!native || canonical.archivedAt || canonical.redirectedTo || canonical.synthetic) return;
   const canonicalRecords = state.records.filter(record => record.projectId === canonical.id && nativeFamily(record.sourceId));
   const canonicalUrls = new Set([...canonical.sourceUrls, native.url].map(nativeCardUrl).filter((url): url is string => !!url));
   const names = new Set([canonical.name, ...canonical.formerNames, native.name].map(identityName));
   const changed = new Set<string>();
   for (const duplicate of state.projects) {
-    if (duplicate.id === canonical.id || !duplicate.id.startsWith('project-research-') || duplicate.redirectedTo || duplicate.synthetic
+    if (duplicate.archivedAt || duplicate.id === canonical.id || !duplicate.id.startsWith('project-research-') || duplicate.redirectedTo || duplicate.synthetic
       || duplicate.cityId !== canonical.cityId || !names.has(identityName(duplicate.name))
       || !state.jobs.some(job => isResearchRequest(job) && job.subject?.type === 'project' && job.subject.id === duplicate.id)) continue;
     const records = state.records.filter(record => record.projectId === duplicate.id && nativeFamily(record.sourceId));

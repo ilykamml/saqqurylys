@@ -328,7 +328,7 @@ export async function getProject(id: string, options?: {readingActor?:Actor}): P
 export async function getCompany(id: string): Promise<Company | null> {
   const company=await readCompany(id);if(!company)return null;
     const projects=await getPool().query<{payload:Project}>(`SELECT p.payload FROM projects p
-      WHERE p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL AND p.identity_status='confirmed'
+      WHERE p.dataset=${getActiveDatasetSql()} AND p.redirected_to IS NULL AND p.identity_status='confirmed' AND p.payload->>'archivedAt' IS NULL
         AND (p.company_id=$1 OR EXISTS(
           SELECT 1 FROM participations r JOIN brand_relations b ON b.legal_entity_id=r.legal_entity_id
           WHERE r.project_id=p.id AND r.confirmed AND b.confirmed AND b.company_id=$1))
@@ -544,7 +544,7 @@ export async function getPublicMaterialFile(id: string, versionId?: string,actor
 export async function compareProjects(ids: string[]): Promise<Comparison> {
   const unique=[...new Set(ids)];if(unique.length<2||unique.length>4)throw new DataError('Выберите от двух до четырех разных ЖК');
   const current=await Promise.all(unique.map(readProject));
-  if(current.some(p=>!p||p.identityStatus!=='confirmed'||p.redirectedTo))throw new DataError('Один из проектов не опубликован или не найден',404);
+  if(current.some(p=>!p||p.archivedAt||p.identityStatus!=='confirmed'||p.redirectedTo))throw new DataError('Один из проектов не опубликован или не найден',404);
   return {projects:current.map(project=>publicProject(project!)),generatedAt:new Date().toISOString(),mode:getActiveDataset()};
 }
 export async function getRegions() { return readReferenceRows('regions'); }
