@@ -1,4 +1,6 @@
+import { z } from 'zod';
 import type { MaterialKind } from './types.js';
+import { INSTAGRAM_POST_TYPE } from '../../analysis-contracts/src/structured-facts.js';
 
 /** Exact, target-independent inventory of one acquired source; original bytes stay private. */
 export interface MaterialCapture {
@@ -111,6 +113,68 @@ export interface PageReviewResult extends PageReviewSemanticResult {
   instructionFingerprint: string;
 }
 
+const socialProofProvenance = z.object({ sourceUrl: z.string().url(), locator: z.string().min(1), quote: z.string().min(1) }).passthrough();
+const socialProofEvidence = z.object({ kind: z.enum(['block', 'metadata']), index: z.number().int().nonnegative(),
+  start: z.number().int().nonnegative(), end: z.number().int().positive(), quote: z.string().min(1) });
+/** Host-issued source attribution, not a model ownership verdict or proof that money was received. */
+export const socialPromotionProofSchema = z.object({
+  version: z.literal(1), captureHash: z.string().regex(/^[a-f0-9]{64}$/u), rawHash: z.string().regex(/^[a-f0-9]{64}$/u),
+  scope: z.object({ projectId: z.string().min(1), partIds: z.array(z.string().min(1)) }),
+  profileUrl: z.string().url(),
+  account: z.object({ subject: z.object({ type: z.enum(['project', 'company']), id: z.string().min(1) }),
+    sourceVersionId: z.string().min(1), rawHash: z.string().regex(/^[a-f0-9]{64}$/u), provenance: socialProofProvenance }),
+  publisher: socialProofProvenance,
+  promotion: z.object({ kind: z.enum(['promotion', 'offer']), evidence: z.array(socialProofEvidence).min(1) }),
+  projectEvidence: z.array(socialProofEvidence).min(1),
+});
+export type SocialPromotionProof = z.infer<typeof socialPromotionProofSchema>;
+export interface SocialPromotionContext {
+  capture: MaterialCapture;
+  scope: { projectId: string; partIds: readonly string[] };
+  /** Producer verifies the current first-party website/version/outbound-link and confirmed project binding. */
+  proof: unknown;
+}
+
+/** Replays the same exact post proof for ingest and DTO; never infers identity from an account alone. */
+export function validateSocialPromotionProof(review: PageReviewResult, context: SocialPromotionContext): SocialPromotionProof | undefined {
+  if (review.status === 'unavailable' || !review.modelObserved) return;
+  const parsed = socialPromotionProofSchema.safeParse(context.proof);
+  if (!parsed.success) return;
+  const proof = parsed.data;
+  const { capture, scope } = context;
+  if (capture.origin.contentType !== INSTAGRAM_POST_TYPE || proof.captureHash !== capture.captureHash || review.captureHash !== capture.captureHash || proof.rawHash !== capture.origin.rawHash ||
+    proof.scope.projectId !== scope.projectId || JSON.stringify([...proof.scope.partIds].sort()) !== JSON.stringify([...scope.partIds].sort()) ||
+    proof.account.subject.type === 'project' && proof.account.subject.id !== scope.projectId ||
+    proof.publisher.sourceUrl !== capture.origin.sourceUrl) return;
+  try {
+    const post = new URL(capture.origin.sourceUrl);
+    const profile = new URL(proof.profileUrl);
+    const website = new URL(proof.account.provenance.sourceUrl);
+    if (post.protocol !== 'https:' || !['instagram.com', 'www.instagram.com'].includes(post.host) || post.username || post.password ||
+      !/^\/(?:p|reel)\/[A-Za-z0-9_-]{5,64}\/?$/u.test(post.pathname) &&
+      !/^\/stories\/[A-Za-z0-9_.]{1,30}\/\d+\/?$/u.test(post.pathname) ||
+      profile.protocol !== 'https:' || !['instagram.com', 'www.instagram.com'].includes(profile.host) || profile.username || profile.password || profile.search || profile.hash ||
+      website.protocol !== 'https:' || website.username || website.password || ['instagram.com', 'www.instagram.com'].includes(website.hostname)) return;
+    const username = proof.publisher.quote.replace(/^@/u, '');
+    if (!/^[A-Za-z0-9_.]{1,30}$/u.test(username) || profile.pathname.replace(/\/$/u, '').toLowerCase() !== `/${username.toLowerCase()}`) return;
+    const publisher = capture.metadata.find(entry => entry.locator === proof.publisher.locator && entry.rawValue === proof.publisher.quote &&
+      (entry.key === 'post:uploader' && entry.locator === 'tool:gallery-dl:uploader' ||
+        entry.key === 'post:uploaderId' && entry.locator === 'tool:yt-dlp:uploader_id' && !/^\d+$/u.test(username)));
+    if (!publisher) return;
+  } catch { return; }
+  for (const evidence of [...proof.promotion.evidence, ...proof.projectEvidence]) {
+    const block = evidence.kind === 'block' ? capture.blocks.find(candidate => candidate.index === evidence.index) : undefined;
+    const source = evidence.kind === 'block' ? block && capture.text.slice(block.start, block.end)
+      : capture.metadata.find(entry => entry.index === evidence.index)?.rawValue;
+    if (evidence.kind === 'block' && review.coverage.blocks.find(entry => entry.index === evidence.index)?.status !== 'processed') return;
+    if (!source || evidence.end <= evidence.start || evidence.end > source.length || source.slice(evidence.start, evidence.end) !== evidence.quote) return;
+  }
+  // A footer/contact or a different project elsewhere in the post cannot supply presentation scope.
+  if (!proof.promotion.evidence.some(promotion => promotion.kind === 'block' &&
+    proof.projectEvidence.some(project => project.kind === 'block' && project.index === promotion.index))) return;
+  return proof;
+}
+
 const reviewedKinds: Readonly<Record<string, MaterialKind>> = {
   advertisement: 'advertisement', advertising: 'advertisement', ad: 'advertisement',
   news: 'news', article: 'news', news_article: 'news', social_media_post: 'news',
@@ -121,7 +185,8 @@ const reviewedKinds: Readonly<Record<string, MaterialKind>> = {
 };
 
 /** Project a validated capture review, never the connector's operator/source category. */
-export function reviewedMaterialKind(review: PageReviewResult, fallback: MaterialKind): MaterialKind {
+export function reviewedMaterialKind(review: PageReviewResult, fallback: MaterialKind, promotion?: SocialPromotionContext): MaterialKind {
+  if (promotion && validateSocialPromotionProof(review, promotion)) return 'advertisement';
   if (review.status === 'unavailable' || !review.modelObserved) return fallback;
   const kind = review.material.kind.trim().toLowerCase().replace(/[\s-]+/gu, '_');
   return Object.hasOwn(reviewedKinds, kind) ? reviewedKinds[kind]! : fallback;
