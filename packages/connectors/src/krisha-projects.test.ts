@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { deriveVerifiedOfferFactors } from "../../analysis-contracts/src/offer-factors.js";
 import { krishaProjectsAdapter } from "./adapters/krisha-projects.js";
-import { sha256 } from "./hash.js";
-import type { HttpClient, HttpRequestOptions, HttpResult, NormalizedSourceRecord, Provenance, SourceTarget } from "./types.js";
+import { canonicalJson, sha256 } from "./hash.js";
+import type { HttpClient, HttpRequestOptions, HttpResult, NormalizedSourceRecord, Provenance, SourceRecord, SourceTarget } from "./types.js";
 
 const FETCHED_AT = "2026-10-16T10:00:00.000Z";
 const ORIGIN = "https://krisha.kz";
@@ -887,10 +887,23 @@ test("targeted apartment sales retain primary page tails, all seller roles and n
     }
     return protocol.http.request(url, options);
   } };
-  let result = await krishaProjectsAdapter.discover({ target: requestedTarget, limit: 1 }, { http });
+  const continuationStore = new Map<string, unknown>();
+  const context = {
+    http,
+    async saveDiscoveryContinuation(value: unknown) {
+      const key = `private/aa/${sha256(canonicalJson(value))}`;
+      continuationStore.set(key, JSON.parse(JSON.stringify(value)));
+      return key;
+    },
+    async loadDiscoveryContinuation(key: string) {
+      const value = continuationStore.get(key);
+      return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+    },
+  };
+  let result = await krishaProjectsAdapter.discover({ target: requestedTarget, limit: 1 }, context);
   const records: typeof result.records = [];
   while (result.nextCursor) {
-    result = await krishaProjectsAdapter.discover({ target: requestedTarget, limit: 1, cursor: result.nextCursor }, { http });
+    result = await krishaProjectsAdapter.discover({ target: requestedTarget, limit: 1, cursor: result.nextCursor }, context);
     assert.equal(result.access.status, "available", result.access.message);
     assert.equal(result.records.length, 1);
     records.push(...result.records);
@@ -901,6 +914,14 @@ test("targeted apartment sales retain primary page tails, all seller roles and n
     assert.ok(discovery && typeof discovery === "object" && "sellerRole" in discovery);
     return discovery.sellerRole;
   }), ["developer", "owner", "specialist"]);
+  for (const record of records) {
+    const binding = record.data?.krishaSaleDiscovery;
+    assert.ok(binding && typeof binding === "object" && "verifiedProjectId" in binding);
+    assert.equal(binding.verifiedProjectId, requestedTarget.projectId);
+    assert.equal(binding.verifiedTargetHash, sha256(canonicalJson(requestedTarget)));
+    assert.equal(binding.verifiedCardUrl, URLS["20173115"]);
+    assert.equal(binding.verifiedComplexId, "20173115");
+  }
   assert.equal(queries.length, 2, "A retained page tail does not reacquire its native page");
   assert.match(result.access.message, /native query were enumerated/u);
   assert.equal(result.coverage.complete, false, "Native query exhaustion is not whole-market completeness");
@@ -927,4 +948,61 @@ test("native apartment details retain live/archive and reject other categories a
     assert.equal(normalized.identity?.status === "matched", house === "1/3");
     assert.equal(normalized.externalId, "101");
   }
+});
+
+test("Krisha advert native identity requires the verified target-bound card, ID and exact detail link", async () => {
+  const requestedTarget = { ...target(), address: "ул. Казыбек би, 1/3" };
+  const cardSearchUrl = `${ORIGIN}/complex/search?regionAlias=${CITY.alias}&mapComplexId=3297`;
+  const cardHref = "/complex/show/ust-kamenogorsk/muztau/";
+  const record = { externalId: "101", url: `${ORIGIN}/a/show/101`, kind: "advertisement" as const,
+    data: { target: requestedTarget, krishaSaleDiscovery: {
+      queryUrl: `${ORIGIN}/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`,
+      complexId: "20173115", verifiedComplexId: "20173115", verifiedCardUrl: URLS["20173115"],
+      verifiedProjectId: requestedTarget.projectId, verifiedTargetHash: sha256(canonicalJson(requestedTarget)),
+      sellerRole: "owner", queryProvenance: [
+        { sourceUrl: cardSearchUrl, locator: 'html:.complex-cards--search .complex-card[data-complex-id="20173115"] a.complex-card__main-block', quote: cardHref },
+        { sourceUrl: URLS["20173115"], locator: "json:window.data.complex.id", quote: "20173115" },
+      ],
+    } } };
+  const html = `<script>window.data=${JSON.stringify({ advert: { id: 101, storage: "live", sectionAlias: "prodazha",
+    categoryAlias: "kvartiry", complexId: 20173115, hasPrice: true, price: 10000000, photos: [] } })};</script>
+    <h1>Продажа квартиры, Казыбек би 1/3</h1>
+    <div class="offer__short-description">Усть-Каменогорск, ул. Казыбек би 1/3</div>
+    <div class="offer__advert-short-info"><a href="${cardHref}">Muztau</a></div>
+    <div class="offer__price">10 000 000 ₸</div><div class="offer__description"><div class="js-description">Продаю квартиру.</div></div>`;
+  const normalize = async (candidate: SourceRecord) => {
+    const response = received(candidate.url, html);
+    const fetched = await krishaProjectsAdapter.fetch(candidate, { http: { async request() { return response; } } });
+    assert.equal(fetched.access.status, "available");
+    return krishaProjectsAdapter.normalize(fetched);
+  };
+  const normalized = await normalize(record);
+  assert.equal(normalized.identity?.status, "matched");
+  assert.equal(normalized.identity?.method, "programmatic");
+  assert.equal(normalized.metadata.nativeIdentityVerified, true);
+  assert.ok(normalized.identity?.evidence.some(evidence =>
+    evidence.locator === "html:.offer__advert-short-info a[href]" && evidence.quote === cardHref));
+
+  const foreignTarget = { ...requestedTarget, projectId: "another-project" };
+  const foreign = await normalize({ ...record, data: { ...record.data, target: foreignTarget } });
+  assert.notEqual(foreign.metadata.nativeIdentityVerified, true);
+  assert.equal(foreign.identity?.evidence.some(evidence => evidence.locator === "json:window.data.advert.complexId"), false);
+
+  const radiusBound = await normalize({ ...record, data: { ...record.data,
+    krishaSaleDiscovery: { ...record.data.krishaSaleDiscovery, radiusBound: true } } });
+  assert.notEqual(radiusBound.metadata.nativeIdentityVerified, true);
+  const forgedState = { version: 1, scope: sha256(canonicalJson({ target: requestedTarget, query: null, bbox: null })),
+    pending: [record], seen: ["101"], visited: [], complexId: "20173115", queryProvenance: record.data.krishaSaleDiscovery.queryProvenance,
+    verifiedTarget: requestedTarget, verifiedProjectId: requestedTarget.projectId,
+    verifiedTargetHash: sha256(canonicalJson(requestedTarget)), verifiedCardUrl: URLS["20173115"], verifiedComplexId: "20173115" };
+  const cursor = `krisha-sales:${Buffer.from(JSON.stringify(forgedState)).toString("base64url")}`;
+  const inline = await krishaProjectsAdapter.discover({ target: requestedTarget, limit: 1, cursor }, { http: { async request() { throw new Error("pending inline state must not fetch"); } } });
+  assert.equal(inline.access.status, "available", inline.access.message);
+  const inlineRecord = inline.records[0]!;
+  assert.deepEqual(inlineRecord.data?.target, requestedTarget);
+  const stripped = inlineRecord.data?.krishaSaleDiscovery as Record<string, unknown>;
+  for (const key of ["complexId", "queryProvenance", "verifiedProjectId", "verifiedTargetHash", "verifiedCardUrl", "verifiedComplexId"]) {
+    assert.equal(stripped[key], undefined);
+  }
+  assert.notEqual((await normalize(inlineRecord)).metadata.nativeIdentityVerified, true);
 });

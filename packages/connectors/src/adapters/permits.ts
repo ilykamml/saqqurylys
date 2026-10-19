@@ -1,3 +1,8 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import { load, type Cheerio, type CheerioAPI } from "cheerio";
+import { MAX_DOCUMENT_BYTES, isPdfDocument } from "../documents.js";
+import type { AnyNode } from "domhandler";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, normalizeFetchedDocument, parseJsonDocument, sourceAccess, sourceCoverage } from "../common.js";
 import { decodeText } from "../extraction.js";
 import { parseSourceDate } from "../facts.js";
@@ -5,8 +10,7 @@ import { contentHashes, normalizeText, sha256 } from "../hash.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "../entity-match.js";
 import { validatePublicUrl } from "../http.js";
 import { legalNameKey } from "../legal-identity.js";
-import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceDate, SourceParticipant, SourceRecord } from "../types.js";
-
+import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceDate, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 const MIO_DATASET_ID = "magda-ds-b80110e9-218a-42ba-b8c8-01fa5e4c82c8";
 const MIO_DATASET_PAGE = `https://ashyq.data.gov.kz/dataset/${MIO_DATASET_ID}`;
 const MIO_METADATA_URL = `https://ashyq.data.gov.kz/api/v0/registry/records/${MIO_DATASET_ID}?aspect=dataset-distributions&dereference=true`;
@@ -23,10 +27,9 @@ const EQ_COVERAGE = sourceCoverage("Институциональные карт�
   "Персональные данные инженерного персонала, сертификаты сотрудников и XML-подписи не собираются.",
 ]);
 const ELICENSE_SEARCH = "https://elicense.kz/LicensingContent/SimpleSearchLicense?lang=ru";
-const ELICENSE_LOGIN = "https://elicense.kz/Account/LogOn";
-const ELICENSE_REGISTER = "https://elicense.kz/Account/Register";
-const ELICENSE_COVERAGE = sourceCoverage("Официальные документы E-License по опубликованной прямой ссылке; публичный поиск защищен CAPTCHA.", [
-  "Автономный поиск по БИН/номеру требует официального интеграционного доступа; CAPTCHA не обходится и cookie не считается разрешением на обход.",
+const ELICENSE_COVERAGE = sourceCoverage("Официальный поиск разрешений E-License по БИН через документированный интеграционный сервис и PDF по DocumentGuid.", [
+  "Для машинного доступа требуются операторский адрес ШЭП, идентификатор отправителя, пароль, NCANode и параметры FileData; публичный веб-поиск по-прежнему защищен CAPTCHA.",
+  "Автономный результат связывается только с компанией по точному БИН из ответа; PDF не подтверждает право публикации его полного текста или персональных данных.",
 ]);
 const JSON_TYPES = ["application/json", "application/problem+json"];
 
@@ -43,6 +46,342 @@ function offset(input: DiscoveryInput): number {
   return value;
 }
 function boundedLimit(input: DiscoveryInput): number { return Math.min(100, Math.max(1, input.limit ?? 5)); }
+const ELICENSE_SYNC_NS = "http://bip.bee.kz/SyncChannel/v10/Types";
+const ELICENSE_SEARCH_NS = "http://integration.elicense.kz/CustomServices/Egov/EgovLicenseSearchService";
+const ELICENSE_FILE_NS = "http://integration.elicense.kz/FileData";
+const ELICENSE_PASSPORT_URL = "https://sb.egov.kz/services/passport/MIND-S-0062";
+const ELICENSE_PAGE_SIZE = 50;
+const MAX_NCANODE_P12_BYTES = 16 * 1024 * 1024;
+const MAX_NCANODE_RESPONSE_BYTES = 32 * 1024 * 1024;
+const MAX_ELICENSE_SOAP_BYTES = 30 * 1024 * 1024;
+const ELICENSE_XML_TYPES = ["application/soap+xml", "application/xml", "text/xml"];
+interface ELicenseConfig {
+  soapEndpoint: string;
+  signerUrl: string;
+  senderId: string;
+  senderPassword: string;
+  p12File: string;
+  p12Password: string;
+  fileDataServiceId: string;
+  fileDataSessionId: string;
+}
+interface ELicenseCursor { binIndex: number; pageIndex: number; totalCount?: number }
+interface ELicenseAttachment {
+  number: string | null;
+  globalUniqueNumber: string | null;
+  issueDate: string | null;
+  validityStartDate: string | null;
+  validityEndDate: string | null;
+  productionBaseRu: string | null;
+  productionBaseKz: string | null;
+  licensorBin: string | null;
+  licensorNameRu: string | null;
+  statusCode: string | null;
+  statusNameRu: string | null;
+  subTypes: { code: string | null; nameRu: string | null; nameKz: string | null; nameEn: string | null }[];
+}
+interface ELicenseFields {
+  iinBin: string | null;
+  series: string | null;
+  number: string | null;
+  globalUniqueNumber: string | null;
+  nikadNumber: string | null;
+  reqNikadNumber: string | null;
+  dateIssue: string | null;
+  validityStartDate: string | null;
+  validityEndDate: string | null;
+  licensorBin: string | null;
+  licensorNameRu: string | null;
+  licensorNameKz: string | null;
+  serviceCode: string | null;
+  serviceNameRu: string | null;
+  statusCode: string | null;
+  statusNameRu: string | null;
+  statusNameKz: string | null;
+  objectAddressRu: string | null;
+  objectAddressKz: string | null;
+  documentType: string | null;
+  documentGuids: string[];
+  attachments: ELicenseAttachment[];
+}
+type XmlSelection = Cheerio<AnyNode>;
+function xmlByName(scope: XmlSelection, name: string): XmlSelection {
+  return scope.find("*").filter((_index, node) => node.type === "tag" && xmlLocalName(node.name) === name);
+}
+function xmlChild(scope: XmlSelection, name: string): XmlSelection {
+  return scope.children().filter((_index, node) => node.type === "tag" && xmlLocalName(node.name) === name).first();
+}
+function xmlChildText(scope: XmlSelection, name: string): string | null {
+  return xmlChild(scope, name).text().trim() || null;
+}
+function xmlEscape(value: string): string { return value.replace(/[<>&"']/g, (character) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[character]!); }
+function xmlLocalName(value: string): string { return value.split(":").pop()!; }
+function requiredSetting(context: ConnectorContext | undefined, name: string): string | null {
+  return string(context?.settings?.[name]);
+}
+function elicenseConfig(context: ConnectorContext | undefined): { config?: ELicenseConfig; missing: string[] } {
+  const soapEndpoint = requiredSetting(context, "elicenseSoapEndpoint");
+  const signerUrl = requiredSetting(context, "elicenseSignerUrl");
+  const senderId = requiredSetting(context, "elicenseSenderId");
+  const fileDataServiceId = requiredSetting(context, "elicenseFileDataServiceId");
+  const fileDataSessionId = requiredSetting(context, "elicenseFileDataSessionId");
+  const senderPassword = context?.credentials?.elicenseSenderPassword;
+  const p12File = context?.credentials?.elicenseP12File;
+  const p12Password = context?.credentials?.elicenseP12Password;
+  const missing = [
+    !soapEndpoint && "elicenseSoapEndpoint",
+    !signerUrl && "elicenseSignerUrl",
+    !senderId && "elicenseSenderId",
+    !senderPassword && "ELICENSE_SENDER_PASSWORD",
+    !p12File && "ELICENSE_P12_FILE",
+    !p12Password && "ELICENSE_P12_PASSWORD",
+    !fileDataServiceId && "elicenseFileDataServiceId",
+    !fileDataSessionId && "elicenseFileDataSessionId",
+  ].filter((name): name is string => Boolean(name));
+  if (missing.length || !soapEndpoint || !signerUrl || !senderId || !senderPassword || !p12File || !p12Password || !fileDataServiceId || !fileDataSessionId) return { missing };
+  return { config: { soapEndpoint, signerUrl, senderId, senderPassword, p12File, p12Password, fileDataServiceId, fileDataSessionId }, missing };
+}
+function validateSignerUrl(value: string): string {
+  const url = new URL(value);
+  const hostname = url.hostname.toLowerCase();
+  const loopback = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || url.search || url.hash || url.pathname !== "/" ||
+    url.protocol === "http:" && !loopback) throw new Error("NCANode URL must be its configured v1 root, using loopback HTTP or HTTPS.");
+  return url.toString();
+}
+function buildSyncEnvelope(input: { serviceId: string; senderId: string; senderPassword: string; requestData: string; sessionId?: string }): string {
+  return `<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" xmlns:typ="${ELICENSE_SYNC_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema"><soap:Header/><soap:Body><typ:SendMessage><request><requestInfo><messageId>${randomUUID()}</messageId><serviceId>${xmlEscape(input.serviceId)}</serviceId><messageDate>${new Date().toISOString()}</messageDate><sender><senderId>${xmlEscape(input.senderId)}</senderId><password>${xmlEscape(input.senderPassword)}</password></sender>${input.sessionId ? `<sessionId>${xmlEscape(input.sessionId)}</sessionId>` : ""}</requestInfo><requestData>${input.requestData}</requestData></request></typ:SendMessage></soap:Body></soap:Envelope>`;
+}
+function searchRequest(config: ELicenseConfig, bin: string, pageIndex: number): string {
+  const data = `<data xsi:type="q1:UniversalLicenseRequestV2" xmlns:q1="${ELICENSE_SEARCH_NS}"><q1:IinBin>${bin}</q1:IinBin><q1:IssueDate xsi:nil="true"/><q1:PageIndex>${pageIndex}</q1:PageIndex><q1:PageSize>${ELICENSE_PAGE_SIZE}</q1:PageSize></data>`;
+  return buildSyncEnvelope({ serviceId: "Gbdel_EgovLicenseSearchService", senderId: config.senderId, senderPassword: config.senderPassword, requestData: data });
+}
+function fileDataRequest(config: ELicenseConfig, signedXml: string): string {
+  if (signedXml.includes("]]>")) throw new Error("NCANode signed XML cannot be safely represented in the FileData CDATA payload.");
+  const data = `<data xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="xsd:string"><![CDATA[${signedXml}]]></data>`;
+  return buildSyncEnvelope({ serviceId: config.fileDataServiceId, senderId: config.senderId, senderPassword: config.senderPassword, sessionId: config.fileDataSessionId, requestData: data });
+}
+async function readBoundedResponse(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) throw new Error("Remote response exceeds the configured byte limit.");
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const part = await reader.read();
+    if (part.done) break;
+    size += part.value.byteLength;
+    if (size > maxBytes) { await reader.cancel(); throw new Error("Remote response exceeds the configured byte limit."); }
+    chunks.push(part.value);
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+  return body;
+}
+async function signFileDataRequest(config: ELicenseConfig, xml: string, p12: Uint8Array, signal?: AbortSignal): Promise<string> {
+  const body = JSON.stringify({ version: "1.0", method: "XML.sign", params: { p12: Buffer.from(p12).toString("base64"), password: config.p12Password, xml, createTsp: false } });
+  let response: Response;
+  try { response = await fetch(config.signerUrl, { method: "POST", headers: { "content-type": "application/json" }, body, redirect: "error", signal }); }
+  catch { throw new Error("Configured NCANode signing request failed."); }
+  if (!response.ok) throw new Error(`Configured NCANode returned HTTP ${response.status}.`);
+  const responseBody = await readBoundedResponse(response, MAX_NCANODE_RESPONSE_BYTES);
+  let parsed: unknown;
+  try { parsed = JSON.parse(new TextDecoder().decode(responseBody)); } catch { throw new Error("Configured NCANode returned invalid JSON."); }
+  const result = object(object(parsed).result);
+  if (object(parsed).status !== 0 || typeof result.xml !== "string") throw new Error("Configured NCANode did not return a signed FileDataRequest XML document.");
+  const signed = parseXmlDocument(result.xml).root;
+  const fileRequest = xmlByName(signed, "FileDataRequest").first();
+  if (!fileRequest.length || !xmlByName(fileRequest, "Signature").length) throw new Error("Configured NCANode did not return a signed FileDataRequest XML document.");
+  return result.xml;
+}
+async function readP12(config: ELicenseConfig): Promise<Uint8Array> {
+  try {
+    const fileInfo = await stat(config.p12File);
+    if (!fileInfo.isFile() || fileInfo.size < 1 || fileInfo.size > MAX_NCANODE_P12_BYTES) throw new Error();
+    const content = await readFile(config.p12File);
+    if (!content.length || content.length > MAX_NCANODE_P12_BYTES) throw new Error();
+    return content;
+  } catch { throw new Error("Configured E-License signing certificate file is missing, unreadable or exceeds 16 MiB."); }
+}
+async function elicenseSoapRequest(endpoint: string, xml: string, context?: ConnectorContext): Promise<HttpResult> {
+  return (context?.http ?? defaultHttpClient).request(endpoint, {
+    method: "POST", body: xml, headers: { accept: "application/soap+xml, text/xml", "content-type": "application/soap+xml; charset=utf-8" },
+    allowedHosts: [new URL(endpoint).hostname], acceptedMediaTypes: ELICENSE_XML_TYPES,
+    limits: { maxBytes: MAX_ELICENSE_SOAP_BYTES }, signal: context?.signal,
+  });
+}
+function parseXmlDocument(xml: string): { $: CheerioAPI; root: XmlSelection } {
+  const $ = load(xml, { xml: { xmlMode: true } });
+  return { $, root: $.root() };
+}
+function responseStatus(xml: string): { statusCode: string | null; message: string | null } {
+  const { root } = parseXmlDocument(xml);
+  const status = xmlByName(root, "status").first();
+  return { statusCode: xmlByName(status, "code").first().text().trim() || null, message: xmlByName(status, "message").first().text().trim() || null };
+}
+function readELicensePage(xml: string, requestedPage: number): { fields: ELicenseFields[]; totalCount: number; pageSize: number } {
+  const { $, root } = parseXmlDocument(xml);
+  const typedData = xmlByName(root, "data").first();
+  const wrappedResponse = xmlByName(root, "UniversalLicenseResponseV2").first();
+  const response = wrappedResponse.length ? wrappedResponse : typedData;
+  if (!response.length || xmlChildText(response, "Success")?.toLowerCase() !== "true") throw new Error("E-License search response did not report a successful UniversalLicenseResponseV2 result.");
+  const pageIndex = Number(xmlChildText(response, "PageIndex"));
+  const pageSize = Number(xmlChildText(response, "PageSize"));
+  const totalCount = Number(xmlChildText(response, "TotalCount"));
+  if (pageIndex !== requestedPage || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 200 || !Number.isSafeInteger(totalCount) || totalCount < 0) {
+    throw new Error("E-License returned invalid page metadata.");
+  }
+  const rows = xmlByName(response, "ResultingDocument").toArray();
+  if (rows.length > pageSize || totalCount < rows.length || requestedPage * pageSize >= totalCount && rows.length > 0) throw new Error("E-License returned inconsistent page counts.");
+  const fields = rows.map((node): ELicenseFields => {
+    const row = $(node);
+    const status = xmlChild(row, "Status");
+    const licensor = xmlChild(row, "Licensiar");
+    const service = xmlChild(row, "Service");
+    const text = (scope: XmlSelection, name: string) => xmlChildText(scope, name);
+    const result: ELicenseFields = {
+      iinBin: text(row, "IinBin"), series: text(row, "Series"), number: text(row, "Number"),
+      globalUniqueNumber: text(row, "GlobalUniqueNumber"), nikadNumber: text(row, "NikadNumber"), reqNikadNumber: text(row, "ReqNikadNumber"),
+      dateIssue: text(row, "DateIssue"), validityStartDate: text(row, "ValidityStartDate"), validityEndDate: text(row, "ValidityEndDate"),
+      licensorBin: text(licensor, "Bin"), licensorNameRu: text(licensor, "NameRu"), licensorNameKz: text(licensor, "NameKz"),
+      serviceCode: text(service, "Code"), serviceNameRu: text(service, "NameRu"),
+      statusCode: text(status, "Code"), statusNameRu: text(status, "NameRu"), statusNameKz: text(status, "NameKz"),
+      objectAddressRu: text(row, "ObjectAddressRu"), objectAddressKz: text(row, "ObjectAddressKz"), documentType: text(row, "DocumentType"),
+      documentGuids: xmlByName(row, "DocumentGuid").toArray().map((guid) => $(guid).text().trim()).filter(Boolean),
+      attachments: xmlByName(row, "AttachmentDocument").toArray().map((attachmentNode) => {
+        const attachment = $(attachmentNode);
+        const attachmentStatus = xmlChild(attachment, "Status");
+        const attachmentLicensor = xmlChild(attachment, "Licensiar");
+        return {
+          number: text(attachment, "Number"), globalUniqueNumber: text(attachment, "GlobalUniqueNumber"),
+          issueDate: text(attachment, "IssueDate"), validityStartDate: text(attachment, "ValidityStartDate"), validityEndDate: text(attachment, "ValidityEndDate"),
+          productionBaseRu: text(attachment, "ProductionBaseRu"), productionBaseKz: text(attachment, "ProductionBaseKz"),
+          licensorBin: text(attachmentLicensor, "Bin"), licensorNameRu: text(attachmentLicensor, "NameRu"),
+          statusCode: text(attachmentStatus, "Code"), statusNameRu: text(attachmentStatus, "NameRu"),
+          subTypes: xmlByName(attachment, "DictionaryRecord").toArray().map((dictionaryNode) => {
+            const dictionary = $(dictionaryNode);
+            return { code: text(dictionary, "Code"), nameRu: text(dictionary, "NameRu"), nameKz: text(dictionary, "NameKz"), nameEn: text(dictionary, "NameEn") };
+          }),
+        };
+      }),
+    };
+    return result;
+  });
+  if (totalCount > 0 && rows.length === 0) throw new Error("E-License returned an empty page despite reporting matching records.");
+  return { fields, totalCount, pageSize };
+}
+function fileDataXml(fileId: string, part: number): string {
+  return `<?xml version="1.0" encoding="UTF-8"?><FileDataRequest xmlns="${ELICENSE_FILE_NS}"><FileId>${xmlEscape(fileId)}</FileId><FilePart>${part}</FilePart></FileDataRequest>`;
+}
+async function readFileDataPart(xml: string, expectedFileId: string, expectedPart: number): Promise<{ bytes: Uint8Array; fileLength: number; fileName: string | null; md5: string | null }> {
+  const { root } = parseXmlDocument(xml);
+  const data = xmlByName(root, "data").first().text().trim();
+  const payload = data.startsWith("<") ? parseXmlDocument(data).root : root;
+  const text = (name: string) => xmlByName(payload, name).first().text().trim() || null;
+  const fileId = text("FileId");
+  const partNumber = Number(text("PartNumber"));
+  const fileLength = Number(text("FileLength"));
+  const encoded = text("PartBytes")?.replace(/\s+/gu, "") ?? "";
+  if (fileId !== expectedFileId || partNumber !== expectedPart || !Number.isSafeInteger(fileLength) || fileLength < 1 || fileLength > MAX_DOCUMENT_BYTES ||
+    !encoded || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(encoded)) {
+    throw new Error("E-License FileData returned invalid file identity, part numbering, length or base64 bytes.");
+  }
+  const bytes = Buffer.from(encoded, "base64");
+  if (!bytes.length || bytes.toString("base64") !== encoded) throw new Error("E-License FileData returned invalid base64 bytes.");
+  return { bytes, fileLength, fileName: text("FileName"), md5: text("Md5") };
+}
+function pageCursor(input: DiscoveryInput): ELicenseCursor {
+  if (!input.cursor) return { binIndex: 0, pageIndex: 0 };
+  try {
+    const value: unknown = JSON.parse(input.cursor);
+    const cursor = object(value);
+    if (!Number.isSafeInteger(cursor.binIndex) || Number(cursor.binIndex) < 0 || !Number.isSafeInteger(cursor.pageIndex) || Number(cursor.pageIndex) < 0 ||
+      cursor.totalCount !== undefined && (!Number.isSafeInteger(cursor.totalCount) || Number(cursor.totalCount) < 0)) throw new Error();
+    return { binIndex: Number(cursor.binIndex), pageIndex: Number(cursor.pageIndex), ...(cursor.totalCount !== undefined ? { totalCount: Number(cursor.totalCount) } : {}) };
+  } catch { throw new Error("Некорректный курсор поиска E-License."); }
+}
+function targetForELicenseBin(target: SourceTarget | undefined, bin: string): SourceTarget | undefined {
+  if (!target || ![...(target.bins ?? []), ...(target.companies ?? []).flatMap((company) => company.bins)].includes(bin)) return undefined;
+  const companies = (target.companies ?? []).filter((company) => company.bins.includes(bin));
+  const companyId = target.bins?.includes(bin) ? target.companyId : undefined;
+  return { bins: [bin], ...(companyId ? { companyId } : {}), ...(companies.length ? { companies } : {}) };
+}
+function elicenseBins(input: DiscoveryInput): string[] {
+  const explicit = string(input.externalIds?.bin) ?? (/^\d{12}$/.test(input.query ?? "") ? input.query! : null);
+  return [...new Set(explicit ? [explicit] : [...(input.target?.bins ?? []), ...(input.target?.companies ?? []).flatMap((company) => company.bins)])];
+}
+function elicenseTarget(bin: string | null, queryBin: string, target: SourceTarget | undefined): SourceTarget | undefined {
+  return bin === queryBin ? targetForELicenseBin(target, bin) : undefined;
+}
+function elicenseRecordHasExactBin(record: SourceRecord): boolean {
+  const details = object(record.data?.elicense);
+  const queryBin = string(details.queryBin);
+  const sourceBin = string(object(details.sourceReported).iinBin);
+  return !!queryBin && /^\d{12}$/.test(queryBin) && sourceBin === queryBin;
+}
+function elicenseRecords(fields: ELicenseFields[], queryBin: string, pageIndex: number, totalCount: number, pageSize: number, target: SourceTarget | undefined): SourceRecord[] {
+  return fields.filter((row) => row.iinBin === queryBin).flatMap((row, rowIndex) => {
+    const documentGuids = [...new Set(row.documentGuids)];
+    const identities: (string | null)[] = documentGuids.length ? documentGuids : [null];
+    return identities.map((documentGuid) => {
+      if (documentGuid && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(documentGuid)) throw new Error("E-License returned an invalid DocumentGuid.");
+      const externalId = documentGuid ? sha256(`${queryBin}:${documentGuid}`) : sha256(JSON.stringify({ queryBin, pageIndex, rowIndex, row }));
+      const title = [row.documentType, row.series, row.number, row.globalUniqueNumber].filter(Boolean).join(" ") || `E-License: ${row.iinBin ?? "БИН не указан"}`;
+      return {
+        externalId, url: ELICENSE_SEARCH, title, kind: "document",
+        data: { elicense: { queryBin, documentGuid, sourceReported: row, pageIndex, pageSize, totalCount }, target: elicenseTarget(row.iinBin, queryBin, target) },
+      };
+    });
+  });
+}
+function soapStatus(xml: string): string | null {
+  return responseStatus(xml).statusCode;
+}
+function elicenseConfigUrl(config: ELicenseConfig): { soapEndpoint: string; signerUrl: string } {
+  const endpoint = validatePublicUrl(config.soapEndpoint);
+  if (endpoint.search || endpoint.hash) throw new Error("E-License SOAP endpoint cannot contain query parameters or a fragment.");
+  return { soapEndpoint: endpoint.toString(), signerUrl: validateSignerUrl(config.signerUrl) };
+}
+async function elicensePdf(record: SourceRecord, config: ELicenseConfig, context?: ConnectorContext): Promise<FetchedDocument> {
+  const details = object(record.data?.elicense);
+  const documentGuid = string(details.documentGuid);
+  if (!documentGuid || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(documentGuid)) throw new Error("E-License source record has no valid DocumentGuid.");
+  const { soapEndpoint, signerUrl } = elicenseConfigUrl(config);
+  const p12 = await readP12(config);
+  const parts: Uint8Array[] = [];
+  let length: number | null = null;
+  let expectedMd5: string | null = null;
+  let fileName: string | null = null;
+  let received = 0;
+  for (let part = 1; length === null || received < length; part += 1) {
+    const unsignedXml = fileDataXml(documentGuid, part);
+    const signedXml = await signFileDataRequest({ ...config, signerUrl }, unsignedXml, p12, context?.signal);
+    const result = await elicenseSoapRequest(soapEndpoint, fileDataRequest(config, signedXml), context);
+    if (!result.document || result.access.status !== "available") throw new Error(`E-License FileData request failed: ${result.access.status}.`);
+    const responseXml = decodeText(result.document.body);
+    const statusCode = soapStatus(responseXml);
+    if (statusCode !== "SCSS001") throw new Error(`E-License FileData returned response status ${statusCode ?? "missing"}.`);
+    const responsePart = await readFileDataPart(responseXml, documentGuid, part);
+    if (length === null) length = responsePart.fileLength;
+    if (length !== responsePart.fileLength || received + responsePart.bytes.byteLength > length) throw new Error("E-License FileData returned inconsistent total file length.");
+    if (!responsePart.md5 || !/^[0-9a-f]{32}$/i.test(responsePart.md5)) throw new Error("E-License FileData response has no valid MD5 checksum.");
+    if (expectedMd5 && expectedMd5 !== responsePart.md5.toLowerCase()) throw new Error("E-License FileData checksum changed between parts.");
+    expectedMd5 = responsePart.md5.toLowerCase();
+    fileName ??= responsePart.fileName;
+    parts.push(responsePart.bytes);
+    received += responsePart.bytes.byteLength;
+  }
+  if (length === null || received !== length) throw new Error("E-License FileData response is incomplete.");
+  const body = Buffer.concat(parts.map((part) => Buffer.from(part)), length);
+  if (createHash("md5").update(body).digest("hex") !== expectedMd5) throw new Error("E-License FileData document checksum does not match its response.");
+  if (!isPdfDocument({ body, contentType: "application/pdf" })) throw new Error("E-License FileData returned a document that is not a valid PDF.");
+  const safeFileName = fileName && !/[\\/\u0000-\u001f]/u.test(fileName) ? fileName : undefined;
+  const fetchedAt = new Date().toISOString();
+  return { body, url: record.url, requestedUrl: record.url, contentType: "application/pdf", ...(safeFileName ? { filename: safeFileName } : {}),
+    fetchedAt, status: 200, headers: { "content-type": "application/pdf", "content-length": String(body.byteLength) } };
+}
 
 /** RFC 4180, including embedded commas/newlines and doubled quotes. Malformed rows fail closed. */
 function csvRows(text: string): string[][] {
@@ -258,7 +597,7 @@ export const equrylysAdapter: SourceAdapter = {
 
 export const elicenseAdapter: SourceAdapter = {
   id: "elicense", name: "E-License, официальные разрешительные документы",
-  capabilities: adapterCapabilities({ transports: ["html", "pdf", "http"], discovery: true, access: "public", coverage: ELICENSE_COVERAGE.description,
+  capabilities: adapterCapabilities({ transports: ["pdf", "http"], discovery: true, access: "public", coverage: ELICENSE_COVERAGE.description,
     rights: { status: "not_confirmed", note: "Доступность документа не устанавливает право публикации его полного текста или персональных данных." }, limitations: ELICENSE_COVERAGE.limitations }),
   async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
     if (input.url && !/^https:\/\/(?:www\.)?elicense\.kz\/LicensingContent\/SimpleSearchLicense(?:[?#]|$)/i.test(input.url)) {
@@ -270,14 +609,58 @@ export const elicenseAdapter: SourceAdapter = {
         return result.document && result.access.status === "available" ? { access: result.access, records: [{ ...record, document: result.document }], coverage: ELICENSE_COVERAGE } : failedDiscovery(result.access, ELICENSE_COVERAGE);
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Invalid E-License document URL"), ELICENSE_COVERAGE); }
     }
-    const result = await (context?.http ?? defaultHttpClient).request(ELICENSE_SEARCH, { allowedHosts: ["elicense.kz", "www.elicense.kz"], acceptedMediaTypes: ["text/html"], signal: context?.signal,
-      ...(context?.credentials?.cookie ? { authentication: { origin: "https://elicense.kz", headers: { cookie: context.credentials.cookie } } } : {}) });
-    if (!result.document || result.access.status !== "available") return failedDiscovery(result.access, ELICENSE_COVERAGE);
-    const html = decodeText(result.document.body);
-    if (/BotDetectCaptcha|LBD_VCID_|name=["']Captcha["']/i.test(html)) return failedDiscovery(sourceAccess("needs_user_action", "Публичный поиск E-License требует BotDetect CAPTCHA; автономный API-ответ по БИН/номеру не получен. Для автономного поиска необходим официальный машинный интеграционный доступ, а не только обычная учетная запись.", { action: `${ELICENSE_SEARCH} — вход: ${ELICENSE_LOGIN}; регистрация: ${ELICENSE_REGISTER} (ЭЦП НУЦ РК)` }), ELICENSE_COVERAGE);
-    return failedDiscovery(sourceAccess("needs_authentication", "E-License не предоставил проверенный машинный результат поиска; нужен официальный интеграционный доступ либо опубликованная прямая ссылка PDF.", { action: `${ELICENSE_LOGIN}; регистрация: ${ELICENSE_REGISTER} (ЭЦП НУЦ РК)` }), ELICENSE_COVERAGE);
+    const { config, missing } = elicenseConfig(context);
+    if (!config) return failedDiscovery(sourceAccess("needs_configuration", `Для машинного поиска E-License нужны настройки: ${missing.join(", ")}.`, { action: ELICENSE_PASSPORT_URL }), ELICENSE_COVERAGE);
+    let endpoints: { soapEndpoint: string; signerUrl: string };
+    try { endpoints = elicenseConfigUrl(config); }
+    catch { return failedDiscovery(sourceAccess("needs_configuration", "Настройки E-License или NCANode URL недействительны; проверьте адреса интеграции.", { action: ELICENSE_PASSPORT_URL }), ELICENSE_COVERAGE); }
+    const bins = elicenseBins(input);
+    if (!bins.length || bins.some((bin) => !/^\d{12}$/.test(bin))) {
+      return failedDiscovery(sourceAccess("needs_configuration", "Для машинного поиска E-License нужны точные 12-значные БИН компании или компаний.", { action: ELICENSE_PASSPORT_URL }), ELICENSE_COVERAGE);
+    }
+    const cursor = pageCursor(input);
+    if (cursor.binIndex >= bins.length) return failedDiscovery(sourceAccess("error", "Курсор поиска E-License указывает за пределы списка БИН."), ELICENSE_COVERAGE);
+    const queryBin = bins[cursor.binIndex]!;
+    try {
+      const result = await elicenseSoapRequest(endpoints.soapEndpoint, searchRequest(config, queryBin, cursor.pageIndex), context);
+      if (!result.document || result.access.status !== "available") return failedDiscovery(result.access, ELICENSE_COVERAGE);
+      const xml = decodeText(result.document.body);
+      const statusCode = soapStatus(xml);
+      if (statusCode !== "SCSS001") throw new Error(`E-License search returned response status ${statusCode ?? "missing"}.`);
+      const page = readELicensePage(xml, cursor.pageIndex);
+      if (cursor.totalCount !== undefined && cursor.totalCount !== page.totalCount) throw new Error("E-License result total changed while paging; restart this BIN search to avoid missing or repeated records.");
+      const expectedRows = Math.max(0, Math.min(page.pageSize, page.totalCount - cursor.pageIndex * page.pageSize));
+      if (page.fields.length !== expectedRows) throw new Error("E-License response page is incomplete relative to its reported total.");
+      const matchingRows = page.fields.filter((row) => row.iinBin === queryBin);
+      const skippedRows = page.fields.length - matchingRows.length;
+      const records = elicenseRecords(matchingRows, queryBin, cursor.pageIndex, page.totalCount, page.pageSize, input.target);
+      const hasNextPage = cursor.pageIndex + 1 < Math.ceil(page.totalCount / page.pageSize);
+      const hasNextBin = cursor.binIndex + 1 < bins.length;
+      const next = hasNextPage
+        ? { binIndex: cursor.binIndex, pageIndex: cursor.pageIndex + 1, totalCount: page.totalCount }
+        : hasNextBin ? { binIndex: cursor.binIndex + 1, pageIndex: 0 } : null;
+      const message = `E-License: обработана страница ${cursor.pageIndex + 1} из ${Math.ceil(page.totalCount / page.pageSize)} по точному БИН; получено строк: ${page.fields.length}, с точным совпадением БИН: ${matchingRows.length}, документов: ${records.length}.${skippedRows ? ` Пропущено строк без точного совпадения БИН: ${skippedRows}.` : ""}`;
+      const coverage = skippedRows
+        ? sourceCoverage(ELICENSE_COVERAGE.description, [...ELICENSE_COVERAGE.limitations,
+          `Страница ${cursor.pageIndex + 1} по БИН ${queryBin}: пропущено ${skippedRows} строк без точного совпадения ответа IinBin; PDF для них не создавались.`])
+        : ELICENSE_COVERAGE;
+      return { access: sourceAccess("available", message),
+        records, ...(next ? { nextCursor: JSON.stringify(next) } : {}), coverage };
+    } catch (error) {
+      return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Не удалось обработать ответ интеграционного поиска E-License."), ELICENSE_COVERAGE);
+    }
   },
   async fetch(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {
+    if (record.data?.elicense) {
+      if (!elicenseRecordHasExactBin(record)) return { access: sourceAccess("error", "E-License PDF не загружен: ответ не содержит точный БИН, совпадающий с запросом."), record };
+      const { config, missing } = elicenseConfig(context);
+      if (!config) return { access: sourceAccess("needs_configuration", `Для загрузки документа E-License нужны настройки: ${missing.join(", ")}.`, { action: ELICENSE_PASSPORT_URL }), record };
+      try {
+        if (record.document) return { access: sourceAccess("available", "Документ E-License уже сохранен.", { checkedAt: record.document.fetchedAt }), record, document: record.document };
+        const document = await elicensePdf(record, config, context);
+        return { access: sourceAccess("available", "Подписанный запрос FileData вернул проверенный PDF.", { checkedAt: document.fetchedAt }), record, document };
+      } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Не удалось загрузить PDF E-License через FileData."), record }; }
+    }
     let url: URL;
     try { url = validatePublicUrl(record.url, ["elicense.kz", "www.elicense.kz"]); }
     catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "Invalid E-License URL"), record }; }
@@ -289,9 +672,32 @@ export const elicenseAdapter: SourceAdapter = {
   },
   async normalize(fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
     const normalized = await normalizeFetchedDocument(this.id, fetched, "document", context);
+    const details = object(fetched.record.data?.elicense);
+    const reported = object(details.sourceReported);
+    const queryBin = string(details.queryBin);
+    const rowBin = string(reported.iinBin);
+    const provenance: Provenance[] = Object.entries(reported).flatMap(([field, value]) => {
+      if (value === null || value === undefined || Array.isArray(value) || typeof value === "object") return [];
+      return [{ sourceUrl: fetched.document!.url, locator: `search:ResultingDocument/${field}`, quote: String(value) }];
+    });
+    const dates: SourceDate[] = [];
+    for (const [field, kind] of [["dateIssue", "issued_at"], ["validityStartDate", "valid_from"], ["validityEndDate", "valid_until"]] as const) {
+      const raw = string(reported[field]);
+      const parsed = raw ? parseSourceDate(/^\d{4}-\d{2}-\d{2}/.test(raw) ? raw.slice(0, 10) : raw) : null;
+      const evidence = provenance.find((item) => item.locator === `search:ResultingDocument/${field}`);
+      if (parsed && evidence) dates.push({ ...parsed, kind, provenance: evidence });
+    }
+    const exactBin = rowBin && /^\d{12}$/.test(rowBin) && rowBin === queryBin ? rowBin : null;
+    const binEvidence = exactBin ? provenance.find((item) => item.locator === "search:ResultingDocument/iinBin") : undefined;
+    if (exactBin && binEvidence) normalized.participants.push({ name: null, bin: exactBin, role: "licensee", provenance: binEvidence });
     const target = sourceTargetFromRecord(fetched.record);
-    if (target) normalized.identity = matchSourceTarget(normalized.text, target, fetched.document!.url, "publication");
-    normalized.metadata = { ...normalized.metadata, rawPublicDisplay: false };
+    if (target && exactBin) normalized.identity = matchSourceTarget(`BIN ${exactBin}`, target, fetched.document!.url, "publication");
+    normalized.dates.push(...dates);
+    normalized.provenance.push(...provenance);
+    normalized.metadata = { ...normalized.metadata, sourceReported: reported, searchPage: { pageIndex: details.pageIndex, pageSize: details.pageSize, totalCount: details.totalCount },
+      publicFactsPermitted: false, rawPublicDisplay: false };
+    normalized.parserVersion = "elicense-document-search-2";
+    Object.assign(normalized, contentHashes(fetched.document!.body, { text: normalized.text, reported }, { text: normalized.text, reported }));
     return normalized;
   },
 };

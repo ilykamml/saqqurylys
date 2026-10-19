@@ -12,6 +12,7 @@ import { storage } from './storage.js';
 import { validateGeometry } from '../../connectors/src/adapters/wfs.js';
 import { getPool } from './client.js';
 import { readCatalog, readCompany, readJob, readMaterial, readProject, readReferenceRows, readReport } from './reads.js';
+import { getDemoVisibility } from './demo-visibility.js';
 import type { ProjectPhaseSource } from './project-location.js';
 import type { LegalChunk } from '../../analysis-contracts/src/types.js';
 import { recordOfferFactsInState } from './offer-facts.js';
@@ -581,8 +582,9 @@ export async function getSources() { return readReferenceRows('sources'); }
 export async function getJobs() { return (await readReferenceRows('jobs')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,500).map(publicJob); }
 export async function getSignals(projectId?: string): Promise<Signal[]> {
   if (!projectId) return readReferenceRows('signals');
+  const dataset=getActiveDataset();const showDemo=dataset!=='demo'||await getDemoVisibility();
   const result = await getPool().query<{ payload: Signal }>(
-    `SELECT t.payload FROM signals t JOIN projects p ON p.id=t.project_id WHERE p.dataset=${getActiveDatasetSql()} AND t.project_id=$1`, [projectId]);
+    `SELECT t.payload FROM signals t JOIN projects p ON p.id=t.project_id WHERE p.dataset=${getActiveDatasetSql()} AND t.project_id=$1 AND ($2::boolean OR (COALESCE(p.payload->>'synthetic','false') <> 'true' AND COALESCE(t.payload->>'synthetic','false') <> 'true'))`, [projectId,showDemo]);
   return result.rows.map(row => row.payload);
 }
 export async function getSignal(id: string, options?: {versionId?:string}): Promise<Signal|null> {

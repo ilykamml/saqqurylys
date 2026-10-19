@@ -108,6 +108,27 @@ test('credentials resolve environment names only and never enter the target or q
   }
 });
 
+test('E-License credential references resolve only in memory while endpoint IDs remain explicit settings', () => {
+  const source = createSources().find(candidate => candidate.id === 'elicense')!;
+  const names = ['SAQ_ELICENSE_TEST_SENDER', 'SAQ_ELICENSE_TEST_P12_FILE', 'SAQ_ELICENSE_TEST_P12_PASSWORD'] as const;
+  const previous = names.map(name => process.env[name]);
+  try {
+    process.env[names[0]] = 'fixture-sender-password';
+    process.env[names[1]] = '/tmp/fixture-certificate.p12';
+    process.env[names[2]] = 'fixture-certificate-password';
+    source.config.credentialsEnv = { elicenseSenderPassword: names[0], elicenseP12File: names[1], elicenseP12Password: names[2] };
+    assert.deepEqual(sourceCredentials(source), { elicenseSenderPassword: 'fixture-sender-password', elicenseP12File: '/tmp/fixture-certificate.p12', elicenseP12Password: 'fixture-certificate-password' });
+    assert.equal(JSON.stringify(source).includes('fixture-sender-password'), false);
+    assert.equal(JSON.stringify(source).includes('fixture-certificate-password'), false);
+    assert.equal(source.config.elicenseSoapEndpoint, null);
+    assert.equal(source.config.elicenseSignerUrl, null);
+    assert.equal(source.config.elicenseFileDataServiceId, null);
+    assert.equal(source.config.elicenseFileDataSessionId, null);
+  } finally {
+    names.forEach((name, index) => previous[index] === undefined ? delete process.env[name] : process.env[name] = previous[index]!);
+  }
+});
+
 test('actual persisted descriptors override caller identity assertions and survive a queue JSON round trip', () => {
   const { state, project, company } = fixture();
   const selected = requestedTarget({ target: { projectId: project.id, projectName: 'Подставное имя', bins: ['999999999999'] } }, state)!;

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { addMaterial, addProjectPart, cancelJob, controlProjectResearch, createProject, createRegion, DataError, enableAllKazakhstan, importGeometry, linkMaterial, mergeProjects, requestRefresh, resolveIdentityCandidate, retryJob, reviewSignal, splitProject, updateRegion, updateSource } from "@saq/db";
+import { addMaterial, addProjectPart, cancelJob, controlProjectResearch, createProject, createRegion, DataError, enableAllKazakhstan, importGeometry, linkMaterial, mergeProjects, requestRefresh, resolveIdentityCandidate, retryJob, reviewSignal, setDemoVisibility, splitProject, updateRegion, updateSource } from "@saq/db";
 import { recordViewedVersion } from "@saq/db";
 import { readOpenedVersionToken } from "./view-receipts";
 import type { Geometry, JobKind, MaterialKind, Role, SourceCoverage, Stage, SubjectType } from "@saq/domain";
@@ -9,7 +9,7 @@ import { InputError, readForm } from "./http";
 import { externalUrl } from "./present";
 import { safeAccessDestination } from "./private-perimeter";
 
-const permissions: Record<string, Role> = { "version-seen": "analyst", "region": "admin", "region-create": "admin", "regions-enable-all": "admin", "source": "admin", "project-create": "admin", "project-part-add": "admin", "project-stop": "admin", "project-archive": "admin", "material-add": "analyst", "material-link": "analyst", "identity-resolve": "admin", "project-merge": "admin", "project-split": "admin", "geometry-import": "admin", "job-retry": "admin", "job-cancel": "admin", "refresh": "analyst", "signal-review": "analyst" };
+const permissions: Record<string, Role> = { "demo-visibility": "admin", "version-seen": "analyst", "region": "admin", "region-create": "admin", "regions-enable-all": "admin", "source": "admin", "project-create": "admin", "project-part-add": "admin", "project-stop": "admin", "project-archive": "admin", "material-add": "analyst", "material-link": "analyst", "identity-resolve": "admin", "project-merge": "admin", "project-split": "admin", "geometry-import": "admin", "job-retry": "admin", "job-cancel": "admin", "refresh": "analyst", "signal-review": "analyst" };
 const materialKinds: MaterialKind[] = ["document", "advertisement", "news", "telegram", "court_act", "official_notice", "law", "observation"];
 const stages: Stage[] = ["announced", "design", "construction", "paused", "commissioned", "cancelled", "unknown"];
 
@@ -61,6 +61,7 @@ export async function handleFormAction(request: Request, action: string, surface
       return { type: type as SubjectType, id: field("subjectId", true) };
     };
     switch (action) {
+      case "demo-visibility": await setDemoVisibility(form.has("visible")); break;
       case "region-create": {
         const kind = field("kind") || "city";
         if (kind !== "city" && kind !== "region") throw new InputError("Неизвестный вид региона");

@@ -240,11 +240,19 @@ export function discoveryDefaults(source: Source, input: DiscoveryInput): Discov
 }
 
 /** Secrets exist only in the live adapter context; queues retain environment variable names, never values. */
-export function sourceCredentials(source: Source): { apiKey?: string; bearerToken?: string; cookie?: string } | undefined {
-  const parsed = z.object({ apiKey: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(), bearerToken: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(), cookie: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional() }).strict().safeParse(source.config.credentialsEnv);
+export type SourceCredentials = { apiKey?: string; bearerToken?: string; cookie?: string; elicenseSenderPassword?: string; elicenseP12File?: string; elicenseP12Password?: string };
+export function sourceCredentials(source: Source): SourceCredentials | undefined {
+  const parsed = z.object({
+    apiKey: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
+    bearerToken: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
+    cookie: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
+    elicenseSenderPassword: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
+    elicenseP12File: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
+    elicenseP12Password: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
+  }).strict().safeParse(source.config.credentialsEnv);
   if (!parsed.success) return undefined;
-  const credentials: { apiKey?: string; bearerToken?: string; cookie?: string } = {};
-  for (const key of ['apiKey', 'bearerToken', 'cookie'] as const) {
+  const credentials: SourceCredentials = {};
+  for (const key of ['apiKey', 'bearerToken', 'cookie', 'elicenseSenderPassword', 'elicenseP12File', 'elicenseP12Password'] as const) {
     const name = parsed.data[key];
     if (name && process.env[name]) credentials[key] = process.env[name];
   }

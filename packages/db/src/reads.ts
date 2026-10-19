@@ -3,10 +3,13 @@ import type { CatalogFilters, CatalogResult, CatalogMapProjectionItem, Company, 
 import { getPool } from './client.js';
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
 import { selectProjectLocations, type ProjectPhaseSource } from './project-location.js';
+import { getDemoVisibility } from './demo-visibility.js';
 
 /** Production reads use indexed entity queries, never load a national snapshot or create work. */
 export async function readProject(id:string):Promise<(Project & { phaseSources?: ProjectPhaseSource[] })|null>{
-  const result=await getPool().query<{payload:Project;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM projects e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
+  const dataset=getActiveDataset();
+  const visible=dataset!=='demo'||await getDemoVisibility();
+  const result=await getPool().query<{payload:Project;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM projects e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2 AND ($3::boolean OR COALESCE(e.payload->>'synthetic','false') <> 'true')",[id,dataset,visible]);
   const row=result.rows[0];if(!row)return null;
   if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
   const location=(await selectProjectLocations([row.payload])).get(row.payload.id)!;
@@ -15,19 +18,30 @@ export async function readProject(id:string):Promise<(Project & { phaseSources?:
   return {...row.payload,phaseSources:location.phaseSources};
 }
 export async function readCompany(id:string):Promise<Company|null>{
-  const result=await getPool().query<{payload:Company;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM companies e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
+  const dataset=getActiveDataset();
+  const visible=dataset!=='demo'||await getDemoVisibility();
+  const result=await getPool().query<{payload:Company;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM companies e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2 AND ($3::boolean OR COALESCE(e.payload->>'synthetic','false') <> 'true')",[id,dataset,visible]);
   const row=result.rows[0];if(!row)return null;
   if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
   return row.payload;
 }
 export async function readMaterial(id:string):Promise<Material|null>{
-  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM materials e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2",[id,getActiveDataset()]);
+  const dataset=getActiveDataset();
+  const visible=dataset!=='demo'||await getDemoVisibility();
+  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM materials e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2 AND ($3::boolean OR COALESCE(e.payload->>'synthetic','false') <> 'true')",[id,dataset,visible]);
   const row=result.rows[0];if(!row)return null;
   if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
   return row.payload;
 }
 export async function readReport(id:string):Promise<ReportVersion|null>{
-  const result=await getPool().query<{payload:ReportVersion;analysis_body:ReportProjectionSource|null}>("SELECT payload,analysis_body FROM report_versions WHERE id=$1 AND dataset=$2",[id,getActiveDataset()]);
+  const dataset=getActiveDataset();
+  const visible=dataset!=='demo'||await getDemoVisibility();
+  const result=await getPool().query<{payload:ReportVersion;analysis_body:ReportProjectionSource|null}>(
+    `SELECT r.payload,r.analysis_body FROM report_versions r WHERE r.id=$1 AND r.dataset=$2 AND ($3::boolean OR NOT (
+      (r.subject_type='project' AND EXISTS(SELECT 1 FROM projects p WHERE p.id=r.subject_id AND p.dataset=r.dataset AND COALESCE(p.payload->>'synthetic','false')='true'))
+      OR (r.subject_type='company' AND EXISTS(SELECT 1 FROM companies c WHERE c.id=r.subject_id AND c.dataset=r.dataset AND COALESCE(c.payload->>'synthetic','false')='true'))
+      OR (r.subject_type='material' AND EXISTS(SELECT 1 FROM materials m WHERE m.id=r.subject_id AND m.dataset=r.dataset AND COALESCE(m.payload->>'synthetic','false')='true'))
+    ))`,[id,dataset,visible]);
   const row=result.rows[0];return row?projectReport(row.payload,row.analysis_body):null;
 }
 export async function readJob(id:string):Promise<DurableJob|null>{
@@ -36,7 +50,9 @@ export async function readJob(id:string):Promise<DurableJob|null>{
 }
 export async function readCatalog(filters:CatalogFilters,admin=false,includeDrafts=false,includeMapProjection=false):Promise<CatalogResult>{
   const page=Math.max(1,Math.min(100000,Math.trunc(Number(filters.page)||1)));const pageSize=Math.max(1,Math.min(100,Math.trunc(Number(filters.pageSize)||20)));
-  const values:unknown[]=[getActiveDataset()];const clauses=['p.dataset=$1'];
+  const dataset=getActiveDataset();
+  const visible=dataset!=='demo'||await getDemoVisibility();
+  const values:unknown[]=[dataset,visible];const clauses=['p.dataset=$1',"(COALESCE(p.payload->>'synthetic','false') <> 'true' OR $2::boolean)"];
   const parameter=(value:unknown):string=>{values.push(value);return `$${values.length}`;};
   if (!admin) clauses.push("p.payload->>'archivedAt' IS NULL");
   if(!admin){clauses.push(includeDrafts ? "p.identity_status IN ('confirmed','needs_review')" : "p.identity_status='confirmed'","p.redirected_to IS NULL","EXISTS(SELECT 1 FROM regions r WHERE (r.id=p.region_id OR r.id=p.city_id) AND r.public_enabled)","NOT EXISTS(SELECT 1 FROM regions r WHERE (r.id=p.region_id OR r.id=p.city_id) AND NOT r.public_enabled)");if(!filters.includeHistory)clauses.push("p.stage NOT IN ('commissioned','cancelled')");}
@@ -69,7 +85,8 @@ export async function readCatalog(filters:CatalogFilters,admin=false,includeDraf
 
 export async function readReferenceRows<K extends 'regions'|'sources'|'jobs'|'signals'|'audit'|'identityQueue'>(key:K):Promise<({regions:Region;sources:Source;jobs:DurableJob;signals:Signal;audit:AuditEntry;identityQueue:IdentityCandidate}[K])[]>{
   const tables={regions:'regions',sources:'sources',jobs:'jobs',signals:'signals',audit:'audit_entries',identityQueue:'identity_candidates'} as const;
-  const filter=key==='jobs'||key==='audit'||key==='identityQueue'?` WHERE t.dataset=${getActiveDatasetSql()}`:key==='signals'?` JOIN projects p ON p.id=t.project_id WHERE p.dataset=${getActiveDatasetSql()}`:'';
+  const dataset=getActiveDataset();const showDemo=key!=='signals'||dataset!=='demo'||await getDemoVisibility();
+  const filter=key==='jobs'||key==='audit'||key==='identityQueue'?` WHERE t.dataset=${getActiveDatasetSql()}`:key==='signals'?` JOIN projects p ON p.id=t.project_id WHERE p.dataset=${getActiveDatasetSql()} AND (${showDemo} OR (COALESCE(p.payload->>'synthetic','false') <> 'true' AND COALESCE(t.payload->>'synthetic','false') <> 'true'))`:'';
   const order=key==='jobs'||key==='audit'?' ORDER BY t.created_at DESC LIMIT 500':'';
   const result=await getPool().query<{payload:{regions:Region;sources:Source;jobs:DurableJob;signals:Signal;audit:AuditEntry;identityQueue:IdentityCandidate}[K]}>(`SELECT t.payload FROM ${tables[key]} t${filter}${order}`);
   return result.rows.map(row=>row.payload);

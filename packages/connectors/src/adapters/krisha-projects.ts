@@ -327,10 +327,48 @@ interface SaleState {
   complexId?: string;
   queryProvenance: Provenance[];
   radiusBound?: boolean;
+  verifiedTarget?: SourceTarget;
+  verifiedProjectId?: string;
+  verifiedTargetHash?: string;
+  verifiedCardUrl?: string;
+  verifiedComplexId?: string;
 }
+const trustedSalesStates = new WeakSet<object>();
 const SALE_CURSOR = "krisha-sales:";
 function saleScope(input: DiscoveryInput): string { return sha256(canonicalJson({ target: input.target ?? null, query: input.query ?? null, bbox: input.bbox ?? null })); }
-async function encodeSales(state: SaleState, context?: ConnectorContext): Promise<string> {
+function scrubUntrustedRecord(value: unknown, target: SourceTarget | undefined, project: boolean): SourceRecord {
+  const record = object(value);
+  const data = record.data && typeof record.data === "object" && !Array.isArray(record.data) ? { ...record.data as NativeObject } : {};
+  if (target) data.target = target;
+  else delete data.target;
+  delete data.krishaDiscovery;
+  if (project) {
+    const discovery = object(record.data && typeof record.data === "object" ? (record.data as NativeObject).krishaDiscovery : undefined);
+    data.krishaDiscovery = { ...discovery, provenance: [] };
+    return { externalId: nativeId(record.externalId), url: cardUrl(String(record.url)), kind: "project", data };
+  }
+  if (record.kind !== "advertisement") throw new Error("Krisha: invalid pending sale record.");
+  const sale = record.data && typeof record.data === "object" ? (record.data as NativeObject).krishaSaleDiscovery : undefined;
+  if (sale && typeof sale === "object" && !Array.isArray(sale)) {
+    const proof = { ...sale as NativeObject };
+    for (const key of ["complexId", "queryProvenance", "verifiedProjectId", "verifiedTargetHash", "verifiedCardUrl", "verifiedComplexId"]) delete proof[key];
+    data.krishaSaleDiscovery = proof;
+  } else delete data.krishaSaleDiscovery;
+  return { externalId: nativeId(record.externalId), url: saleListingUrl(String(record.url), ORIGIN), kind: "advertisement", data };
+}
+function sanitizeUntrustedSalesState(state: SaleState, target?: SourceTarget): void {
+  if (state.start) state.start = scrubUntrustedRecord(state.start, target, true);
+  state.pending = state.pending.map(record => scrubUntrustedRecord(record, target, false));
+  state.queryProvenance = [];
+  delete state.complexId;
+  delete state.verifiedTarget;
+  delete state.verifiedProjectId;
+  delete state.verifiedTargetHash;
+  delete state.verifiedCardUrl;
+  delete state.verifiedComplexId;
+}
+async function encodeSales(state: SaleState, context: ConnectorContext | undefined, target?: SourceTarget): Promise<string> {
+  if (!trustedSalesStates.has(state)) sanitizeUntrustedSalesState(state, target);
   const envelope = context?.saveDiscoveryContinuation ? { version: 1, scope: state.scope, key: await context.saveDiscoveryContinuation(state) } : state;
   const encoded = Buffer.from(JSON.stringify(envelope)).toString("base64url");
   if (encoded.length > 1_000_000) throw new Error("Krisha: sale continuation exceeds bounded storage.");
@@ -347,6 +385,30 @@ function saleListingUrl(value: string, base: string): string {
   const url = validatePublicUrl(new URL(value, base).toString(), HOSTS, LIMITS.maxUrlLength);
   if (url.protocol !== "https:" || !/^\/a\/show\/[1-9]\d{0,11}\/?$/u.test(url.pathname) || url.search) throw new Error("Krisha: invalid native advert link.");
   return canonicalUrl(url.toString());
+}
+function validateStoredSalesBinding(state: SaleState): void {
+  const fields = [state.verifiedTarget, state.verifiedProjectId, state.verifiedTargetHash, state.verifiedCardUrl, state.verifiedComplexId];
+  if (!fields.some(value => value !== undefined)) return;
+  let target: SourceTarget | undefined;
+  try {
+    if (state.verifiedTarget && typeof state.verifiedTarget === "object" && !Array.isArray(state.verifiedTarget)) {
+      target = sourceTargetFromRecord({ externalId: "1", url: ORIGIN, kind: "advertisement", data: { target: state.verifiedTarget } });
+    }
+    if (!target || !target.projectId || target.projectId !== state.verifiedProjectId ||
+      sha256(canonicalJson(target)) !== state.verifiedTargetHash || !state.verifiedComplexId ||
+      state.verifiedComplexId !== state.complexId || !state.verifiedCardUrl || cardUrl(state.verifiedCardUrl) !== state.verifiedCardUrl) target = undefined;
+  } catch { target = undefined; }
+  if (target) {
+    state.verifiedTarget = target;
+    return;
+  }
+  delete state.verifiedTarget;
+  delete state.verifiedProjectId;
+  delete state.verifiedTargetHash;
+  delete state.verifiedCardUrl;
+  delete state.verifiedComplexId;
+  delete state.complexId;
+  state.queryProvenance = [];
 }
 async function discoverSales(input: DiscoveryInput, state: SaleState, context?: ConnectorContext): Promise<DiscoveryResult> {
   const http = context?.http ?? defaultHttpClient;
@@ -367,11 +429,21 @@ async function discoverSales(input: DiscoveryInput, state: SaleState, context?: 
     const query = new URL(link, document.url);
     // The observed primary link adds this developer-only checkbox; all seller roles are required.
     query.searchParams.delete("das[novostroiki]");
+    const trusted = trustedSalesStates.has(state);
     state.queryUrl = saleUrl(query.toString());
-    state.complexId = nativeId(card.complex.id);
-    state.queryProvenance = [...discovered.discovery.provenance,
-      { sourceUrl: document.url, locator: "json:window.data.complex.id", quote: state.complexId },
-      { sourceUrl: document.url, locator: secondaryLink ? "json:window.data.complex.secondary.sell.link" : "json:window.data.complex.link", quote: link }];
+    if (trusted) {
+      state.complexId = nativeId(card.complex.id);
+      state.queryProvenance = [...discovered.discovery.provenance,
+        { sourceUrl: document.url, locator: "json:window.data.complex.id", quote: state.complexId },
+        { sourceUrl: document.url, locator: secondaryLink ? "json:window.data.complex.secondary.sell.link" : "json:window.data.complex.link", quote: link }];
+      if (discovered.target.projectId) {
+        state.verifiedTarget = discovered.target;
+        state.verifiedProjectId = discovered.target.projectId;
+        state.verifiedTargetHash = sha256(canonicalJson(discovered.target));
+        state.verifiedCardUrl = cardUrl(document.url);
+        state.verifiedComplexId = state.complexId;
+      }
+    }
     delete state.start;
   }
   if (!state.pending.length && state.queryUrl) {
@@ -419,11 +491,18 @@ async function discoverSales(input: DiscoveryInput, state: SaleState, context?: 
       if (hrefs.length !== 1) throw new Error("Krisha: primary card has no unique matching advert URL.");
       if (state.seen.includes(id)) continue;
       const sellerRole = card.find(".user-complex").length ? "developer" : card.find(".user-specialist").length ? "specialist" : card.find(".user-owner").length ? "owner" : "unknown";
-      found.push({ externalId: id, url: hrefs[0]!, kind: "advertisement", data: { target: input.target,
-        krishaSaleDiscovery: { queryUrl, queryProvenance: [...state.queryProvenance,
-          { sourceUrl: document.url, locator: "json:window.data.search.ids", quote: canonicalJson(search.ids) },
-          { sourceUrl: document.url, locator: `html:.a-search-list .a-card[data-id="${id}"] a@href`, quote: hrefs[0]! }],
-          ...(state.complexId ? { complexId: state.complexId } : {}), sellerRole,
+      const trusted = trustedSalesStates.has(state);
+      const verifiedTarget = trusted ? state.verifiedTarget : undefined;
+      const queryProvenance = trusted ? [...state.queryProvenance,
+        { sourceUrl: document.url, locator: "json:window.data.search.ids", quote: canonicalJson(search.ids) },
+        { sourceUrl: document.url, locator: `html:.a-search-list .a-card[data-id="${id}"] a@href`, quote: hrefs[0]! }] : [];
+      found.push({ externalId: id, url: hrefs[0]!, kind: "advertisement", data: { target: verifiedTarget ?? input.target,
+        krishaSaleDiscovery: { queryUrl, queryProvenance,
+          ...(trusted && state.complexId ? { complexId: state.complexId } : {}), sellerRole,
+          ...(trusted && state.verifiedProjectId ? { verifiedProjectId: state.verifiedProjectId } : {}),
+          ...(trusted && state.verifiedTargetHash ? { verifiedTargetHash: state.verifiedTargetHash } : {}),
+          ...(trusted && state.verifiedCardUrl ? { verifiedCardUrl: state.verifiedCardUrl } : {}),
+          ...(trusted && state.verifiedComplexId ? { verifiedComplexId: state.verifiedComplexId } : {}),
           storage: card.hasClass("a-storage-live") ? "live" : card.hasClass("a-storage-archive") ? "archive" : "unknown",
           queryPage: page, nativeTotal: total, radiusBound: state.radiusBound === true } } });
     }
@@ -440,7 +519,7 @@ async function discoverSales(input: DiscoveryInput, state: SaleState, context?: 
     records, coverage: sourceCoverage(`Krisha apartment sales: ${state.seen.length} distinct primary IDs observed; ${state.visited.length} native pages; ${continuing ? "continuation retained" : "native query exhausted"}.`, [
       ...(state.radiusBound ? ["Location viewport is a candidate boundary, not project identity or all-market completeness."] : []),
       "Seller roles and live/archive markers are source-reported; each advert requires its own exact house/native complex proof.",
-    ]), ...(continuing ? { nextCursor: await encodeSales(state, context) } : {}) };
+    ]), ...(continuing ? { nextCursor: await encodeSales(state, context, input.target) } : {}) };
 }
 
 export const krishaProjectsAdapter: SourceAdapter = {
@@ -455,7 +534,10 @@ export const krishaProjectsAdapter: SourceAdapter = {
       try {
         if (input.cursor.length > 1_000_100 || input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1)) throw new Error("Krisha: invalid sale cursor or limit.");
         const envelope = object(JSON.parse(Buffer.from(input.cursor.slice(SALE_CURSOR.length), "base64url").toString()));
-        const saved = typeof envelope.key === "string" ? await context?.loadDiscoveryContinuation?.(envelope.key) : envelope;
+        const protectedState = typeof envelope.key === "string";
+        if (protectedState && envelope.version !== 1) throw new Error("Krisha: invalid protected sale continuation envelope.");
+        const saved = protectedState ? await context?.loadDiscoveryContinuation?.(envelope.key as string) : envelope;
+        if (protectedState && saved === undefined) throw new Error("Krisha: protected sale continuation is unavailable.");
         const state = object(saved);
         if (state.version !== 1 || state.scope !== saleScope(input) || envelope.scope !== state.scope ||
           !Array.isArray(state.pending) || state.pending.length > MAX_CARDS || !Array.isArray(state.seen) || state.seen.length > 50_000 ||
@@ -463,7 +545,12 @@ export const krishaProjectsAdapter: SourceAdapter = {
           !Array.isArray(state.visited) || state.visited.length > 500 || !state.visited.every(url => typeof url === "string") ||
           !Array.isArray(state.queryProvenance) || state.queryProvenance.length > 100 ||
           state.queryUrl !== undefined && typeof state.queryUrl !== "string") throw new Error("Krisha: invalid or foreign sale continuation.");
-        return await discoverSales(input, state as unknown as SaleState, context);
+        const typedState = state as unknown as SaleState;
+        if (protectedState) {
+          validateStoredSalesBinding(typedState);
+          trustedSalesStates.add(typedState);
+        } else sanitizeUntrustedSalesState(typedState, input.target);
+        return await discoverSales(input, typedState, context);
       } catch (error) { return failedDiscovery(failure(error), COVERAGE); }
     }
     const name = input.target?.projectName ?? input.query;
@@ -536,9 +623,12 @@ export const krishaProjectsAdapter: SourceAdapter = {
         records.push({ externalId: nativeId(complex.id), url: found.url, title: complex.value, kind: "project",
           data: { target: recordTarget, krishaDiscovery: discovery, ...(regional ? { regionalDiscovery: true } : {}) } });
       }
+      const saleState: SaleState | undefined = !regional && records[0] ? { version: 1, scope: saleScope(input), start: records[0], pending: [], seen: [], visited: [], queryProvenance: [] } : undefined;
+      if (saleState) trustedSalesStates.add(saleState);
+      const saleCursor = saleState ? await encodeSales(saleState, context, input.target) : undefined;
       return { access: sourceAccess("available", "Проверены нативный индекс города и ссылки карточек ЖК."), records, coverage: COVERAGE,
         ...(regional && matches.length > selected.length && selected.length ? { nextCursor: `krisha:${nativeId(nativeRegion.id)}:${nativeId(selected[selected.length - 1]!.row.id)}` } :
-          !regional && records[0] ? { nextCursor: await encodeSales({ version: 1, scope: saleScope(input), start: records[0], pending: [], seen: [], visited: [], queryProvenance: [] }, context) } : {}) };
+          saleCursor ? { nextCursor: saleCursor } : {}) };
     } catch (error) { return { ...failedDiscovery(failure(error), COVERAGE), records }; }
   },
 

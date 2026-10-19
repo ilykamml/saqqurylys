@@ -8,7 +8,7 @@ const definitions: [string, string, string, string | null, Source['transport'], 
   ['khc-guarantee-register', 'КЖК — реестр гарантий', 'khc-guarantee-register', 'https://khc.kz/ru/equity/uslugi/357/3260/', 'http', 'none'],
   ['ashyq-mio', 'Ashyq Data — разрешения МИО', 'ashyq-mio', 'https://ashyq.data.gov.kz/dataset/magda-ds-b80110e9-218a-42ba-b8c8-01fa5e4c82c8', 'api', 'none'],
   ['qazreestr', 'Казреестр — открытые сведения долевого строительства', 'qazreestr', 'https://qazreestr.kz', 'api', 'account'],
-  ['elicense', 'E-License — разрешительные документы', 'elicense', 'https://elicense.kz', 'http', 'human'],
+  ['elicense', 'E-License — разрешительные документы', 'elicense', 'https://elicense.kz', 'api', 'account'],
   ['equrylys', 'eQurylys — строительные организации', 'equrylys', 'https://reestr.equrylys.kz/organizations', 'api', 'none'],
   ['data-egov', 'Открытые данные РК — юридические лица', 'data-egov', 'https://data.egov.kz', 'api', 'key'],
   ['egov-legal', 'eGov — юридические лица', 'egov-legal', 'https://egov.kz', 'api', 'key'],
@@ -45,7 +45,7 @@ const definitions: [string, string, string, string | null, Source['transport'], 
   ['document-import', 'Загрузка документов', 'document-import', null, 'import', 'none'],
 ];
 const internal = new Set(['homeportal-detail', 'developer-page', 'official-page', 'document-import']);
-const companies = new Set(['equrylys', 'data-egov', 'egov-legal', 'egov-tax-arrears', 'egov-bankruptcies', 'egov-liquidations', 'egov-license-history', 'gov4c-legal', 'rsp', 'kgd', 'procurement-rnu', 'enforcement', 'court']);
+const companies: Record<string, true> = { elicense: true, equrylys: true, 'data-egov': true, 'egov-legal': true, 'egov-tax-arrears': true, 'egov-bankruptcies': true, 'egov-liquidations': true, 'egov-license-history': true, 'gov4c-legal': true, rsp: true, kgd: true, 'procurement-rnu': true, enforcement: true, court: true };
 const dataEgovCredentials = { apiKey: 'DATA_EGOV_API_KEY' };
 const browser = { ocr: true, resourceHosts: ['displayads-formats.googleusercontent.com', 'tpc.googlesyndication.com'] };
 const settings: Record<string, Record<string, unknown>> = {
@@ -55,6 +55,8 @@ const settings: Record<string, Record<string, unknown>> = {
   'khc-guarantee-register': { collectionScope: 'project' },
   'ashyq-mio': { sharedOrigin: 'kazreestr-mio-b80110e9' },
   qazreestr: { sharedOrigin: 'kazreestr-mio-b80110e9' },
+  elicense: { elicenseSoapEndpoint: null, elicenseSignerUrl: null, elicenseSenderId: null, elicenseFileDataServiceId: null, elicenseFileDataSessionId: null,
+    credentialsEnv: { elicenseSenderPassword: 'ELICENSE_SENDER_PASSWORD', elicenseP12File: 'ELICENSE_P12_FILE', elicenseP12Password: 'ELICENSE_P12_PASSWORD' } },
   'data-egov': { sharedOrigin: 'data-egov-gbd-ul-v1', credentialsEnv: dataEgovCredentials, targetRequirements: 'either' },
   'egov-legal': { sharedOrigin: 'data-egov-gbd-ul-v1', credentialsEnv: dataEgovCredentials },
   'egov-tax-arrears': { credentialsEnv: dataEgovCredentials },
@@ -90,7 +92,7 @@ export function createSources(): Source[] {
     enabled: id !== 'ashyq-mio' && id !== 'neighborhood-data', discoveryEnabled: !internal.has(id) && id !== 'ashyq-mio' && id !== 'neighborhood-data', lastAttemptAt: null, lastSuccessAt: null, lastError: null,
     schedule: { intervalHours: 24, analysisHour: 1, timezone: 'Asia/Almaty', concurrency: 1, minDelayMs: 1000, maxRequestsPerRun: 20 },
     config: { automatedCollection: !internal.has(id), aiUse: true, publicDisplay: false, publicFacts: true, searchable: !internal.has(id),
-      collectionScope: companies.has(id) ? 'company' : 'project', targetRequirements: companies.has(id) ? 'bin' : 'project', maxTargetsPerRun: 5, ...structuredClone(settings[id] ?? {}) },
+      collectionScope: id in companies ? 'company' : 'project', targetRequirements: id in companies ? 'bin' : 'project', maxTargetsPerRun: 5, ...structuredClone(settings[id] ?? {}) },
     coverage: [{ regionId: 'oskemen', supported: true, externalIds: id.startsWith('homeportal') ? { cityId: 73 } : id === 'khc-progress' ? { 'khc-progress': 40 } : {}, note: 'Рабочая область поиска — Оскемен.' }],
     recordsCount: 0, versionsCount: 0,
   }));

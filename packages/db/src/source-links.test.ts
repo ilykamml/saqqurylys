@@ -277,6 +277,88 @@ test('unprocessed, excluded, wrong UTF-16 slices and unverified native cards can
   assert.equal(result.identity.status, 'ambiguous', 'Reviewed native candidates without a selected ID remain visible candidates until the full catalogue cursor is processed');
 });
 
+test('native Krisha sale identity survives unavailable semantics only with its exact captured advert link', async () => {
+  const f = await fixture();
+  const target = { projectId: f.first.id, projectName: f.first.name };
+  const advertUrl = 'https://krisha.kz/a/show/101';
+  const complexPath = '/complex/show/ust-kamenogorsk/muztau/';
+  const complexUrl = `https://krisha.kz${complexPath}`;
+  const cardSearchUrl = 'https://krisha.kz/complex/search?regionAlias=ust-kamenogorsk&mapComplexId=3297';
+  const record: SourceRecord = { externalId: '101', url: advertUrl, kind: 'advertisement', data: { target,
+    krishaSaleDiscovery: {
+      queryUrl: 'https://krisha.kz/prodazha/kvartiry/ust-kamenogorsk/?das[map.complex]=3297',
+      complexId: '20173115', verifiedComplexId: '20173115', verifiedCardUrl: complexUrl,
+      verifiedProjectId: f.first.id, verifiedTargetHash: sha256(canonicalJson(target)), sellerRole: 'owner',
+      queryProvenance: [
+        { sourceUrl: cardSearchUrl, locator: 'html:.complex-cards--search .complex-card[data-complex-id="20173115"] a.complex-card__main-block', quote: complexPath },
+        { sourceUrl: complexUrl, locator: 'json:window.data.complex.id', quote: '20173115' },
+      ],
+    } } };
+  const body = Buffer.from(`<script>window.data=${JSON.stringify({ advert: { id: 101, storage: 'live', sectionAlias: 'prodazha',
+    categoryAlias: 'kvartiry', complexId: 20173115, hasPrice: true, price: 10000000, photos: [] } })};</script>
+    <h1>Продажа квартиры, Казыбек би 1/3</h1><div class="offer__short-description">Усть-Каменогорск, ул. Казыбек би 1/3</div>
+    <div class="offer__advert-short-info"><a href="${complexPath}">Muztau</a></div>
+    <div class="offer__price">10 000 000 ₸</div><div class="offer__description"><div class="js-description">Продаю квартиру.</div></div>`);
+  const document = { body, url: advertUrl, requestedUrl: advertUrl, contentType: 'text/html', fetchedAt: '2026-10-19T00:00:00Z', status: 200, headers: {} };
+  const { normalizeKrishaApartmentSale } = await import('../../connectors/src/adapters/google-news.js');
+  const normalized = normalizeKrishaApartmentSale({ access: { status: 'available', message: 'fixture', checkedAt: document.fetchedAt },
+    record, document }, 'krisha-projects');
+  assert.ok(normalized?.identity?.status === 'matched' && normalized.metadata.nativeIdentityVerified === true);
+  const capture = await buildMaterialCapture({ document, normalized });
+  const unavailable = unavailablePageReview({ capture }, 'Offline semantic read is unavailable');
+  const resolve = (currentCapture: MaterialCapture) => resolveMaterialIdentities({ capture: currentCapture, review: unavailable,
+    normalized, target, projects: [f.first], companies: [] });
+  const preserved = resolve(capture);
+  assert.equal(preserved.identity.subject?.id, f.first.id);
+  assert.deepEqual(preserved.identity.evidence.map(proof => proof.locator), ['html:.offer__advert-short-info a[href]']);
+  const wrongLink = { ...capture, links: capture.links.map(link => link.resolvedUrl === complexUrl
+    ? { ...link, rawUrl: '/complex/show/ust-kamenogorsk/other/', resolvedUrl: 'https://krisha.kz/complex/show/ust-kamenogorsk/other/' }
+    : link) };
+  const rejected = resolve(wrongLink);
+  assert.equal(rejected.identity.status, 'ambiguous');
+  assert.equal(rejected.identity.subject, null);
+});
+
+test('radius-bound Krisha sale identity requires the captured advert own-city and exact address, not nearby candidate position', async () => {
+  const f = await fixture();
+  const project = { ...f.first, city: 'Оскемен', address: 'Усть-Каменогорск, ул. Увалиева, 8/3' };
+  const target = { projectId: project.id, city: project.city, address: project.address };
+  const sourceUrl = 'https://krisha.kz/a/show/1016589610';
+  const queryUrl = 'https://krisha.kz/prodazha/kvartiry/ust-kamenogorsk/?bounds=49.890525758674,82.608329926496,49.886525758674,82.612329926496';
+  const resolveListing = async (city: string, fullAddress: string, houseNumber: string) => {
+    const ownData = { advert: { id: 1016589610, storage: 'live', sectionAlias: 'prodazha', categoryAlias: 'kvartiry',
+      hasPrice: true, price: 10000000, photos: [], address: { city: 'Ust-Kamenogorsk', street: 'Uvalieva', house_num: houseNumber },
+      map: { lat: 49.888027, lon: 82.610125, zoom: 16 } },
+    adverts: [{ id: 1016589610, city, address: `${city}, Увалиева ${houseNumber}`, fullAddress }] };
+    const body = Buffer.from(`<script>window.data=${JSON.stringify(ownData)};</script><h1>Продажа квартиры, Увалиева ${houseNumber}</h1>
+      <div class="offer__short-description">${fullAddress}</div><div class="offer__price">10 000 000 ₸</div>`);
+    const document = { body, url: sourceUrl, requestedUrl: sourceUrl, contentType: 'text/html', fetchedAt: '2026-10-19T00:00:00Z', status: 200, headers: {} };
+    const record: SourceRecord = { externalId: '1016589610', url: sourceUrl, kind: 'advertisement',
+      data: { target, krishaSaleDiscovery: { queryUrl, radiusBound: true, sellerRole: 'owner' } } };
+    const { normalizeKrishaApartmentSale } = await import('../../connectors/src/adapters/google-news.js');
+    const normalized = normalizeKrishaApartmentSale({ access: { status: 'available', message: 'offline fixture', checkedAt: document.fetchedAt },
+      record, document }, 'krisha-projects');
+    assert.ok(normalized);
+    assert.notEqual(normalized.metadata.nativeIdentityVerified, true, 'A radius candidate is never promoted to native binding');
+    const capture = await buildMaterialCapture({ document, normalized });
+    const review = unavailablePageReview({ capture }, 'Offline semantic read is unavailable');
+    return { normalized, capture, result: resolveMaterialIdentities({ capture, review, normalized, target,
+      projects: [project], companies: [] }) };
+  };
+  const own = await resolveListing('Усть-Каменогорск', 'Усть-Каменогорск, Увалиева 8/3', '8/3');
+  assert.equal(own.capture.parserVersion.endsWith('/krisha-sale-location-1'), true);
+  assert.equal(own.capture.metadata.find(field => field.key === 'krisha-sale:own-city')?.rawValue, 'Усть-Каменогорск');
+  assert.deepEqual(own.result.identity.subject, { type: 'project', id: project.id });
+  assert.deepEqual(own.result.identity.evidence.map(proof => proof.quote), [
+    'Усть-Каменогорск', 'Усть-Каменогорск, Увалиева 8/3',
+  ]);
+  assert.ok(own.result.identity.evidence.every(proof => proof.locator.startsWith('json:window.data.adverts[0]')));
+  const neighboringBuilding = await resolveListing('Усть-Каменогорск', 'Усть-Каменогорск, Увалиева 8/4', '8/4');
+  assert.equal(neighboringBuilding.result.identity.subject, null, 'An adjacent house number is not the target address');
+  const conflictingCity = await resolveListing('Семей', 'Семей, Увалиева 8/3', '8/3');
+  assert.equal(conflictingCity.result.identity.subject, null, 'The advert own-city must match the project city');
+});
+
 test('an existing exact institutional BIN check survives unavailable semantics but cannot transfer to a project or changed returned name', async () => {
   const f = await fixture();
   f.normalized.sourceId = 'gov4c-legal';

@@ -326,7 +326,7 @@ export interface ConnectorContext {
   confirmedAdvertiserIds?: string[];
   confirmedDomains?: string[];
   settings?: Readonly<Record<string, unknown>>;
-  credentials?: { apiKey?: string; bearerToken?: string; cookie?: string };
+  credentials?: { apiKey?: string; bearerToken?: string; cookie?: string; elicenseSenderPassword?: string; elicenseP12File?: string; elicenseP12Password?: string };
 }
 export interface AdapterCapabilities {
   transports: ("http" | "json" | "pdf" | "html" | "wfs" | "browser" | "import")[];

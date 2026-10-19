@@ -255,6 +255,53 @@ export function materialEvidence(capture: MaterialCapture, evidence: CaptureEvid
     quote: evidence.quote, ...(block?.page != null ? { page: block.page } : {}) };
 }
 
+function krishaRadiusAddressIdentity(input: {
+  capture: MaterialCapture; normalized: NormalizedSourceRecord; target?: SourceTarget; projects: Project[];
+}): SourceIdentityMatch | undefined {
+  const { capture, normalized, target } = input;
+  if (normalized.sourceId !== "krisha-projects" || normalized.kind !== "advertisement"
+    || normalized.metadata.nativeIdentityVerified === true
+    || normalized.identity?.status !== "matched" || normalized.identity.method !== "programmatic"
+    || normalized.identity.subject?.type !== "project" || !target?.projectId
+    || normalized.identity.subject.id !== target.projectId
+    || capture.origin.sourceUrl !== normalized.url || capture.origin.rawHash !== normalized.rawHash
+    || !capture.parserVersion.endsWith("/krisha-sale-location-1")) return;
+  const saleValue = normalized.metadata.krishaSale;
+  if (!saleValue || typeof saleValue !== "object" || Array.isArray(saleValue)) return;
+  const queryValue = (saleValue as Record<string, unknown>).queryUrl;
+  if (typeof queryValue !== "string") return;
+  let query: URL;
+  try { query = new URL(queryValue); } catch { return; }
+  const bounds = query.searchParams.get("bounds");
+  if (query.protocol !== "https:" || !["krisha.kz", "www.krisha.kz"].includes(query.hostname)
+    || !/^\/prodazha\/kvartiry\//u.test(query.pathname)
+    || !bounds || !/^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/u.test(bounds)) return;
+  const project = input.projects.find(candidate => candidate.id === target.projectId && !candidate.archivedAt
+    && !candidate.redirectedTo && candidate.city.trim() && candidate.address.trim());
+  if (!project) return;
+  const sourceField = (key: string, locatorPattern: RegExp) => {
+    const fields = capture.metadata.filter(field => field.key === key);
+    if (fields.length !== 1 || !locatorPattern.test(fields[0]!.locator) || !fields[0]!.rawValue.trim()) return;
+    return fields[0];
+  };
+  const city = sourceField("krisha-sale:own-city", /^json:window\.data\.adverts\[\d+\]\.city$/u);
+  const fullAddress = sourceField("krisha-sale:own-full-address", /^json:window\.data\.adverts\[\d+\]\.fullAddress$/u);
+  if (!city || !fullAddress) return;
+  const projectTarget: SourceTarget = { projectId: project.id, city: project.city, address: project.address };
+  const exactLocation = matchSourceTarget(`${city.rawValue}\n${fullAddress.rawValue}`, projectTarget, capture.origin.sourceUrl);
+  if (exactLocation.status !== "matched" || exactLocation.subject?.type !== "project" || exactLocation.subject.id !== project.id) return;
+  const evidence = [city, fullAddress].map(field => materialEvidence(capture, {
+    kind: "metadata", index: field.index, start: 0, end: field.rawValue.length, quote: field.rawValue,
+  }));
+  const proofs = evidence.filter((proof): proof is Provenance => proof !== undefined);
+  if (proofs.length !== evidence.length) return;
+  return {
+    status: "matched", subject: { type: "project", id: project.id }, method: "programmatic",
+    evidence: proofs,
+    reasons: ["The radius-bounded listing's own captured Krisha city and full address exactly match the active project's stored city and address; candidate proximity alone is not identity."],
+  };
+}
+
 /** Read only existing exact-name/BIN/native-ID candidates; extraction never creates catalogue cards. */
 export async function loadMaterialIdentityCandidates(capture: MaterialCapture, review: PageReviewResult,
   normalized: NormalizedSourceRecord, target?: SourceTarget, client: Pick<pg.PoolClient, 'query'> = getPool()): Promise<{ projects: Project[]; companies: Company[] }> {
@@ -409,7 +456,18 @@ export function resolveMaterialIdentities(input: {
     && input.companies.some(company => company.id === normalized.identity?.subject?.id &&
       company.legalEntities.some(legal => normalized.participants.some(participant => participant.bin === legal.bin)));
   if ((native || nativeCompany) && normalized.identity?.status === 'matched' && normalized.identity.method === 'programmatic' && normalized.identity.subject) {
-    const proof = normalized.identity.evidence.filter(proof => !!proof.quote && (capture.text.includes(proof.quote) || capture.metadata.some(field => field.rawValue.includes(proof.quote!))));
+    const krishaSale = normalized.sourceId === 'krisha-projects' && !!normalized.metadata.krishaSale;
+    const capturedKrishaSaleAnchor = (proof: Provenance) => {
+      if (!krishaSale || target?.projectId !== normalized.identity!.subject!.id
+        || proof.sourceUrl !== capture.origin.sourceUrl || proof.locator !== 'html:.offer__advert-short-info a[href]' || !proof.quote) return false;
+      try {
+        const canonicalHref = new URL(proof.quote, capture.origin.sourceUrl).toString();
+        return capture.links.some(link => link.rawUrl === proof.quote && link.resolvedUrl === canonicalHref);
+      } catch { return false; }
+    };
+    const proof = normalized.identity.evidence.filter(entry => !!entry.quote && (krishaSale
+      ? capturedKrishaSaleAnchor(entry)
+      : capture.text.includes(entry.quote) || capture.metadata.some(field => field.rawValue.includes(entry.quote!))));
     if (proof.length && (!nativeCompany || proof.some(entry => entry.locator.endsWith(':field:name'))))
       checks[`${normalized.identity.subject.type}:${normalized.identity.subject.id}`] = { ...normalized.identity, evidence: proof };
   }
@@ -419,6 +477,9 @@ export function resolveMaterialIdentities(input: {
     : input.companies.some(company => company.id === association.subject!.id))) {
     checks[`${association.subject.type}:${association.subject.id}`] = association;
   }
+  const krishaAddressIdentity = krishaRadiusAddressIdentity(input);
+  const krishaAddressKey = target?.projectId ? `project:${target.projectId}` : undefined;
+  if (krishaAddressKey && krishaAddressIdentity && !checks[krishaAddressKey]) checks[krishaAddressKey] = krishaAddressIdentity;
   const key = target?.projectId ? `project:${target.projectId}` : target?.companyId ? `company:${target.companyId}` : undefined;
   const targetProject = target?.projectId ? input.projects.find(project => project.id === target.projectId) : undefined;
   const unresolvedEntities = targetProject ? review.entities.filter(entity => ['project', 'project_part'].includes(entity.kind)

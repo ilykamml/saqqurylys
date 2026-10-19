@@ -519,6 +519,50 @@ function indexOrigin(document: FetchedDocument, value?: unknown): boolean {
   } catch { return false; }
 }
 
+function krishaSaleLocationMetadata(builder: CaptureBuilder, document: FetchedDocument, normalized: NormalizedSourceRecord | undefined, html: string): boolean {
+  if (!normalized || normalized.sourceId !== "krisha-projects" || normalized.kind !== "advertisement") return false;
+  const url = new URL(document.url);
+  const advertId = /^\/a\/show\/([1-9]\d{0,11})\/?$/u.exec(url.pathname)?.[1];
+  const sale = normalized.metadata.krishaSale;
+  if (!["krisha.kz", "www.krisha.kz"].includes(url.hostname) || url.protocol !== "https:" ||
+    !advertId || normalized.externalId !== advertId || normalized.url !== document.url ||
+    normalized.rawHash !== sha256(document.body) || !record(sale) ||
+    sale.nativeId !== advertId || sale.section !== "prodazha" || sale.category !== "kvartiry") return false;
+  const data = windowData(load(html));
+  const advert = record(data.advert) ? data.advert : undefined;
+  if (!advert || String(advert.id) !== advertId || advert.sectionAlias !== "prodazha" || advert.categoryAlias !== "kvartiry" ||
+    !Array.isArray(data.adverts) || data.adverts.length > 100) return false;
+  const ownRows = data.adverts.filter((entry): entry is Record<string, unknown> => record(entry) && String(entry.id) === advertId);
+  if (ownRows.length !== 1) return false;
+  const own = ownRows[0]!;
+  const address = record(advert.address) ? advert.address : undefined;
+  const publisherText = (value: unknown): string | undefined => {
+    if (typeof value !== "string") return;
+    const valueText = readable(value);
+    return valueText && valueText.length <= 500 ? valueText : undefined;
+  };
+  const fields = [
+    ["krisha-sale:own-city", publisherText(own.city), `json:window.data.adverts[${data.adverts.indexOf(own)}].city`],
+    ["krisha-sale:own-full-address", publisherText(own.fullAddress), `json:window.data.adverts[${data.adverts.indexOf(own)}].fullAddress`],
+    ["krisha-sale:own-street", publisherText(address?.street), "json:window.data.advert.address.street"],
+    ["krisha-sale:own-house-number", publisherText(address?.house_num), "json:window.data.advert.address.house_num"],
+    ["krisha-sale:own-address-city", publisherText(address?.city), "json:window.data.advert.address.city"],
+  ] as const;
+  let captured = false;
+  for (const [key, value, locator] of fields) {
+    if (!value) continue;
+    builder.meta(key, value, locator);
+    captured = true;
+  }
+  const map = record(advert.map) ? advert.map : undefined;
+  if (typeof map?.lat === "number" && Number.isFinite(map.lat) && Math.abs(map.lat) <= 90 &&
+    typeof map.lon === "number" && Number.isFinite(map.lon) && Math.abs(map.lon) <= 180) {
+    builder.meta("krisha-sale:own-map-point", `${map.lat},${map.lon}`, "json:window.data.advert.map");
+    captured = true;
+  }
+  return captured;
+}
+
 /**
  * One deterministic private capture of obtained source content. No target, dataset ID,
  * normalized public projection, permission grant, fetch timestamp or model output enters its identity.
@@ -661,6 +705,7 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
     } else if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
       textOrigin = indexOrigin(document) ? "index_only" : document.headers["x-saq-capture-origin"] === "browser_dom" ? "browser_dom" : "publisher_body";
       await htmlCapture(builder, text, document.url, "html", null, document.body);
+      if (krishaSaleLocationMetadata(builder, document, input.normalized, text)) parserVersion += "/krisha-sale-location-1";
     } else if (mediaType === "application/json" || mediaType.endsWith("+json") || /^\)\]\}'/u.test(text)) {
       textOrigin = "api";
       try {

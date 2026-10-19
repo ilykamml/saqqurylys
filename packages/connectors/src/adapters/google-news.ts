@@ -4,7 +4,7 @@ import { cityAliases, matchSourceTarget, projectSearchName, sourceTargetFromReco
 import { decodeText, detectLanguage, extractHtml, extractReadableHtml } from "../extraction.js";
 import { extractStructuredFacts, parseSourceDate } from "../facts.js";
 import { extractHtmlSourceDates } from "../source-dates.js";
-import { canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
+import { canonicalJson, canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
 import { createImageCandidate, extractHtmlImageCandidates } from "../image-candidates.js";
 import { publicAttributedQuotation } from "../quotations.js";
@@ -64,6 +64,13 @@ function safeUrl(value: unknown, base?: string): string | null {
   if (typeof value !== "string" || !value.trim()) return null;
   try { return canonicalUrl(validatePublicUrl(new URL(value, base).toString(), undefined, LIMITS.maxUrlLength).toString()); }
   catch { return null; }
+}
+function krishaComplexUrl(value: string, base?: string): string | undefined {
+  try {
+    const url = validatePublicUrl(new URL(value, base).toString(), ["krisha.kz", "www.krisha.kz"], LIMITS.maxUrlLength);
+    if (url.protocol !== "https:" || !/^\/complex\/show\/[^/]+\/[^/]+\/?$/u.test(url.pathname)) return;
+    return canonicalUrl(url.toString());
+  } catch { return; }
 }
 
 function buildQuery(input: DiscoveryInput, target: SourceTarget | undefined, provider: Provider): string {
@@ -404,16 +411,38 @@ export function normalizeKrishaApartmentSale(fetched: FetchResult, sourceId: str
   const fragments = fields.map(field => { const start = offset; offset += field.text.length + 2; return { ...field, start, end: start + field.text.length }; });
   const target = sourceTargetFromRecord(fetched.record);
   // A same-name/city advert is not an exact house binding. Never use its map point as identity.
-  const identity = target ? matchSourceTarget(value, { ...target, projectName: undefined, projectAliases: [] }, document.url) : undefined;
+  let identity = target ? matchSourceTarget(value, { ...target, projectName: undefined, projectAliases: [] }, document.url) : undefined;
   const discovery = object(fetched.record.data?.krishaSaleDiscovery) ? fetched.record.data.krishaSaleDiscovery : undefined;
-  const queryProvenance = Array.isArray(discovery?.queryProvenance) ? discovery.queryProvenance as Provenance[] : [];
-  const nativeContext = target && !target.address && sale.native.complexId && discovery?.complexId === sale.native.complexId
-    ? matchSourceTarget(value, target, document.url) : undefined;
-  if (target?.projectId && identity && nativeContext?.status === "matched") {
-    identity.status = "matched";
-    identity.subject = { type: "project", id: target.projectId };
-    identity.evidence = [...nativeContext.evidence, ...queryProvenance, { sourceUrl: document.url, locator: "json:window.data.advert.complexId", quote: sale.native.complexId! }];
-    identity!.reasons = ["Native advert complexId equals the independently discovered catalogue/card ID; coordinates and seller name are not identity evidence."];
+  const queryProvenance = Array.isArray(discovery?.queryProvenance) ? discovery.queryProvenance.filter((entry): entry is Provenance =>
+    object(entry) && typeof entry.sourceUrl === "string" && typeof entry.locator === "string" &&
+    (entry.quote === undefined || typeof entry.quote === "string")) as Provenance[] : [];
+  const nativeComplexId = sale.native.complexId;
+  const verifiedComplexId = typeof discovery?.verifiedComplexId === "string" ? discovery.verifiedComplexId : undefined;
+  const verifiedCardUrl = typeof discovery?.verifiedCardUrl === "string" ? krishaComplexUrl(discovery.verifiedCardUrl) : undefined;
+  const detailAnchors = $(".offer__advert-short-info a[href]").toArray().flatMap(node => {
+    const href = $(node).attr("href");
+    const url = href ? krishaComplexUrl(href, document.url) : undefined;
+    return href && url ? [{ href, url }] : [];
+  });
+  const cardIdProofs = queryProvenance.filter(proof => proof.locator === "json:window.data.complex.id" &&
+    proof.quote === verifiedComplexId && krishaComplexUrl(proof.sourceUrl) === verifiedCardUrl);
+  const catalogueLinkLocator = verifiedComplexId
+    ? `html:.complex-cards--search .complex-card[data-complex-id="${verifiedComplexId}"] a.complex-card__main-block` : "";
+  const catalogueLinkProofs = queryProvenance.filter(proof => proof.locator === catalogueLinkLocator &&
+    typeof proof.quote === "string" && krishaComplexUrl(proof.quote, proof.sourceUrl) === verifiedCardUrl);
+  const targetBindingMatches = sourceId === "krisha-projects" && !!target?.projectId &&
+    discovery?.verifiedProjectId === target.projectId &&
+    discovery?.verifiedTargetHash === sha256(canonicalJson(target));
+  const nativeIdentityVerified = targetBindingMatches && discovery?.radiusBound !== true &&
+    !!nativeComplexId && discovery?.complexId === nativeComplexId && verifiedComplexId === nativeComplexId &&
+    !!verifiedCardUrl && cardIdProofs.length === 1 && catalogueLinkProofs.length === 1 &&
+    detailAnchors.length === 1 && detailAnchors[0]!.url === verifiedCardUrl;
+  if (nativeIdentityVerified && target?.projectId) {
+    identity = { status: "matched", method: "programmatic", subject: { type: "project", id: target.projectId },
+      evidence: [catalogueLinkProofs[0]!, cardIdProofs[0]!,
+        { sourceUrl: document.url, locator: "html:.offer__advert-short-info a[href]", quote: detailAnchors[0]!.href },
+        { sourceUrl: document.url, locator: "json:window.data.advert.complexId", quote: nativeComplexId! }],
+      reasons: ["The native advert complex ID and unique complex link agree with the verified catalogue card bound to this exact target."] };
   }
   if (identity?.status === "matched" && identity.subject?.type === "project") {
     // The generic matcher compares house/slash/letter suffixes; keep explicit corpus/building scope too.
@@ -439,7 +468,8 @@ export function normalizeKrishaApartmentSale(fetched: FetchResult, sourceId: str
     parserVersion: "krisha-apartment-sale-1", text: value, pages: [{ number: 1, text: value, fragments }],
     extractionStatus: value ? "ready" : "partial", dates: extractHtmlSourceDates($, document.url), participants: [], geometries: [],
     imageCandidates: sale.imageCandidates, provenance, ...(identity ? { identity } : {}),
-    metadata: { saleListing: sale.metadata, krishaSale, sourceDomainStatus: "aggregator_not_official",
+    metadata: { ...(nativeIdentityVerified ? { nativeIdentityVerified: true } : {}),
+      saleListing: sale.metadata, krishaSale, sourceDomainStatus: "aggregator_not_official",
       contentType: document.contentType, requestedUrl: document.requestedUrl, finalUrl: document.url,
       publicFactsPermitted: true, publicFactsBasis: basis, rawPublicDisplay: false,
       publicProjection: { kind: "facts", sourceUrl: document.url, basis,

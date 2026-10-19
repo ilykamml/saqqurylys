@@ -1,3 +1,10 @@
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pdfFixture } from "./test-support/pdf.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ashyqMioAdapter, qazreestrAdapter, equrylysAdapter, elicenseAdapter, dataEgovAdapter } from "./adapters/permits.js";
@@ -14,7 +21,7 @@ const park: SourceTarget = { projectId: "project-park", projectName: "PARK LINE"
     { id: "company-elit", names: ["Elit Stroy group"], bins: ["190740008285"] }] };
 
 function response(url: string, value: unknown, contentType = "application/json"): HttpResult {
-  const document: FetchedDocument = { url, requestedUrl: url, body: bytes.encode(typeof value === "string" ? value : JSON.stringify(value)), contentType,
+  const document: FetchedDocument = { url, requestedUrl: url, body: value instanceof Uint8Array ? value : bytes.encode(typeof value === "string" ? value : JSON.stringify(value)), contentType,
     fetchedAt: checkedAt, status: 200, headers: {} };
   return { access: { status: "available", message: "OK", checkedAt }, document };
 }
@@ -337,19 +344,143 @@ test("company registry collector defaults preserve configured and explicitly req
   }
 });
 
-test("E-License checks the official search contract and preserves CAPTCHA even with configured cookie", async () => {
+function elicenseRow(index: number, bin: string | null = "220740026935"): string {
+  const guid = `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+  return `<q:ResultingDocument>${bin === null ? "" : `<q:IinBin>${bin}</q:IinBin>`}<q:Series>LIC</q:Series><q:Number>${index}</q:Number><q:GlobalUniqueNumber>EL-${index}</q:GlobalUniqueNumber><q:DateIssue>2025-01-02T00:00:00</q:DateIssue><q:ValidityStartDate>2025-01-02</q:ValidityStartDate><q:ValidityEndDate>2030-01-02</q:ValidityEndDate><q:DocumentType>Разрешение</q:DocumentType><q:Status><q:Code>ACTIVE</q:Code><q:NameRu>Действует</q:NameRu></q:Status><q:Licensiar><q:Bin>990140001234</q:Bin><q:NameRu>Лицензирующий орган</q:NameRu></q:Licensiar><q:Service><q:Code>001</q:Code><q:NameRu>Лицензия</q:NameRu></q:Service><q:AttachmentDocument><q:Number>A-${index}</q:Number><q:DictionaryRecord><q:Code>D1</q:Code><q:NameRu>Подтип</q:NameRu><q:NameKz>Түрі</q:NameKz><q:NameEn>Type</q:NameEn></q:DictionaryRecord></q:AttachmentDocument><q:Documents><q:DocumentContentResult><q:DocumentGuid>${guid}</q:DocumentGuid></q:DocumentContentResult></q:Documents></q:ResultingDocument>`;
+}
+function elicenseSearchResponse(pageIndex: number, totalCount: number, rows: string[]): string {
+  return `<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" xmlns:typ="http://bip.bee.kz/SyncChannel/v10/Types" xmlns:q="http://integration.elicense.kz/CustomServices/Egov/EgovLicenseSearchService" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soap:Header/><soap:Body><typ:SendMessageResponse><responseInfo><status><code>SCSS001</code><message>Success</message></status></responseInfo><responseData><data xsi:type="q:UniversalLicenseResponseV2"><q:Success>true</q:Success><q:Documents>${rows.join("")}</q:Documents><q:PageIndex>${pageIndex}</q:PageIndex><q:PageSize>50</q:PageSize><q:TotalCount>${totalCount}</q:TotalCount></data></responseData></typ:SendMessageResponse></soap:Body></soap:Envelope>`;
+}
+function elicenseFileDataResponse(guid: string, pdf: Uint8Array): string {
+  const encoded = Buffer.from(pdf).toString("base64");
+  const md5 = createHash("md5").update(pdf).digest("hex");
+  const data = `<FileDataResponse xmlns="http://integration.elicense.kz/FileData"><FileId>${guid}</FileId><PartNumber>1</PartNumber><FileLength>${pdf.byteLength}</FileLength><PartBytes>${encoded}</PartBytes><FileName>permit.pdf</FileName><Md5>${md5}</Md5></FileDataResponse>`;
+  return `<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" xmlns:typ="http://bip.bee.kz/SyncChannel/v10/Types" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema"><soap:Header/><soap:Body><typ:SendMessageResponse><responseInfo><status><code>SCSS001</code></status></responseInfo><responseData><data xsi:type="xs:string"><![CDATA[${data}]]></data></responseData></typ:SendMessageResponse></soap:Body></soap:Envelope>`;
+}
+test("E-License reads every reported search page and fetches its exact DocumentGuid through the configured signer", async () => {
+  const pdf = pdfFixture("Permit page from FileData.");
+  const signRequests: Record<string, unknown>[] = [];
+  const server = createServer((request, reply) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      signRequests.push(payload);
+      const params = payload.params as Record<string, unknown>;
+      const unsigned = String(params.xml);
+      const signed = unsigned.replace("</FileDataRequest>", '<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">fixture</ds:Signature></FileDataRequest>');
+      reply.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: 0, result: { xml: signed } }));
+    });
+  });
+  const listening = once(server, "listening");
+  server.listen(0, "127.0.0.1");
+  await listening;
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const directory = await mkdtemp(join(tmpdir(), "saq-elicense-"));
+  const p12File = join(directory, "fixture.p12");
+  await writeFile(p12File, "test-only certificate bytes");
+  const guid = "00000000-0000-4000-8000-000000000051";
+  let searchCalls = 0;
+  let fileCalls = 0;
   const http: HttpClient = { async request(url, options) {
-    assert.equal(url, "https://elicense.kz/LicensingContent/SimpleSearchLicense?lang=ru");
-    assert.deepEqual(options?.authentication, { origin: "https://elicense.kz", headers: { cookie: "session=private" } });
-    assert.equal(options?.method, undefined);
-    return response(url, '<form><input name="Captcha"><input name="LBD_VCID_ExampleCaptcha"></form>', "text/html");
+    assert.equal(url, "https://soap.example.com/Service.svc");
+    assert.equal(options?.method, "POST");
+    assert.match(options?.headers?.["content-type"] ?? "", /^application\/soap\+xml/);
+    const body = String(options?.body);
+    if (body.includes("Gbdel_EgovLicenseSearchService")) {
+      searchCalls += 1;
+      assert.match(body, /<q1:IinBin>220740026935<\/q1:IinBin>/);
+      assert.match(body, /<q1:IssueDate xsi:nil="true"\/>/);
+      assert.match(body, /<q1:PageSize>50<\/q1:PageSize>/);
+      assert.match(body, /<senderId>fixture-sender<\/senderId>/);
+      assert.match(body, /<password>test-only-sender-password<\/password>/);
+      const pageIndex = searchCalls === 2 ? 1 : 0;
+      const totalCount = searchCalls === 1 ? 51 : searchCalls === 2 ? 51 : 3;
+      const rows = searchCalls === 1 ? Array.from({ length: 50 }, (_value, index) => elicenseRow(index + 1))
+        : searchCalls === 2 ? [elicenseRow(51)] : [elicenseRow(52), elicenseRow(53, null), elicenseRow(54, "190740008285")];
+      return response(url, elicenseSearchResponse(pageIndex, totalCount, rows), "application/soap+xml");
+    }
+    fileCalls += 1;
+    assert.match(body, /<serviceId>fixture-filedata-service<\/serviceId>/);
+    assert.match(body, /<!\[CDATA\[.*<ds:Signature/s);
+    assert.match(body, /<FilePart>1<\/FilePart>/);
+    return response(url, elicenseFileDataResponse(guid, pdf), "application/soap+xml");
   } };
-  const result = await elicenseAdapter.discover({ target: park }, { http, credentials: { cookie: "session=private" } });
-  assert.equal(result.access.status, "needs_user_action");
-  assert.equal(result.records.length, 0);
-  assert.match(result.access.action!, /Account\/LogOn/);
-  const homepage = await elicenseAdapter.discover({ url: "https://elicense.kz/" });
-  assert.equal(homepage.access.status, "needs_configuration");
+  try {
+    const context = {
+      http,
+      settings: { elicenseSoapEndpoint: "https://soap.example.com/Service.svc", elicenseSignerUrl: `http://127.0.0.1:${address.port}/`,
+        elicenseSenderId: "fixture-sender", elicenseFileDataServiceId: "fixture-filedata-service", elicenseFileDataSessionId: "fixture-session" },
+      credentials: { elicenseSenderPassword: "test-only-sender-password", elicenseP12File: p12File, elicenseP12Password: "test-only-p12-password" },
+    };
+    const first = await elicenseAdapter.discover({ target: park }, context);
+    assert.equal(first.access.status, "available", first.access.message);
+    assert.equal(first.records.length, 50);
+    assert.equal(first.nextCursor, JSON.stringify({ binIndex: 0, pageIndex: 1, totalCount: 51 }));
+    const firstData = first.records[0]!.data!.elicense as Record<string, unknown>;
+    assert.equal(firstData.totalCount, 51);
+    const firstReported = firstData.sourceReported as Record<string, unknown>;
+    const firstAttachments = firstReported.attachments as { subTypes: { code: string | null; nameRu: string | null }[] }[];
+    assert.deepEqual(firstAttachments[0]!.subTypes[0], { code: "D1", nameRu: "Подтип", nameKz: "Түрі", nameEn: "Type" });
+    const second = await elicenseAdapter.discover({ target: park, cursor: first.nextCursor }, context);
+    assert.equal(second.access.status, "available");
+    assert.equal(second.records.length, 1);
+    assert.notEqual(second.records[0]!.externalId, first.records[0]!.externalId);
+    assert.equal(second.nextCursor, JSON.stringify({ binIndex: 1, pageIndex: 0 }));
+    assert.equal(second.records[0]!.title, "Разрешение LIC 51 EL-51");
+    assert.doesNotMatch(JSON.stringify(second.records[0]), /test-only-sender-password|test-only-p12-password|fixture\.p12/);
+    const fetched = await elicenseAdapter.fetch(second.records[0]!, context);
+    assert.equal(fetched.access.status, "available", fetched.access.message);
+    assert.deepEqual(fetched.document?.body, pdf);
+    assert.equal(fetched.document?.filename, "permit.pdf");
+    const normalized = await elicenseAdapter.normalize(fetched);
+    assert.equal(normalized.dates.find((date) => date.kind === "issued_at")?.value, "2025-01-02");
+    assert.equal(normalized.participants.find((participant) => participant.role === "licensee")?.bin, "220740026935");
+    assert.deepEqual(normalized.identity?.subject, { type: "company", id: "company-mercury" });
+    assert.equal((normalized.metadata.sourceReported as Record<string, unknown>).documentGuids instanceof Array, true);
+    const mixed = await elicenseAdapter.discover({ target: park }, context);
+    assert.equal(mixed.access.status, "available");
+    assert.equal(mixed.records.length, 1);
+    assert.match(mixed.access.message, /Пропущено строк без точного совпадения БИН: 2/);
+    assert.match(mixed.coverage.limitations.join(" "), /пропущено 2 строк без точного совпадения ответа IinBin/);
+    const validRecord = mixed.records[0]!;
+    const validDetails = validRecord.data!.elicense as Record<string, unknown>;
+    const validReported = validDetails.sourceReported as Record<string, unknown>;
+    for (const [index, invalidBin] of [null, "190740008285"].entries()) {
+      const unboundRecord: SourceRecord = {
+        ...validRecord, externalId: `unbound-${index}`,
+        data: { ...validRecord.data, elicense: { ...validDetails, sourceReported: { ...validReported, iinBin: invalidBin } } },
+      };
+      const refused = await elicenseAdapter.fetch(unboundRecord, context);
+      assert.equal(refused.access.status, "error");
+      assert.match(refused.access.message, /ответ не содержит точный БИН/);
+    }
+    assert.equal(searchCalls, 3);
+    assert.equal(fileCalls, 1);
+    assert.equal(signRequests.length, 1);
+    assert.equal(signRequests[0]!.version, "1.0");
+    assert.equal(signRequests[0]!.method, "XML.sign");
+    const signerParams = signRequests[0]!.params as Record<string, unknown>;
+    assert.equal(signerParams.p12, Buffer.from("test-only certificate bytes").toString("base64"));
+    assert.equal(signerParams.password, "test-only-p12-password");
+    assert.equal(signerParams.createTsp, false);
+    assert.match(String(signerParams.xml), /<FileId>00000000-0000-4000-8000-000000000051<\/FileId><FilePart>1<\/FilePart>/);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+test("E-License reports missing machine settings without web fallback and keeps direct PDF retrieval", async () => {
+  let requested = false;
+  const missing = await elicenseAdapter.discover({ target: park }, { http: { async request() { requested = true; throw new Error("unexpected request"); } } });
+  assert.equal(missing.access.status, "needs_configuration");
+  assert.equal(missing.records.length, 0);
+  assert.equal(requested, false);
+  const pdf = pdfFixture("Direct published PDF.");
+  const direct = await elicenseAdapter.discover({ url: "https://elicense.kz/files/permit.pdf" }, { http: { async request(url) { return response(url, pdf, "application/pdf"); } } });
+  assert.equal(direct.access.status, "available");
+  assert.deepEqual(direct.records[0]?.document?.body, pdf);
 });
 
 const homeportalDetails = { success: true, data: { basicData: { name: 'МЖК "PARK LINE"', authority: { id: 1, name: "Разрешение МИО" }, warranty_number: "KZ25PDD00004205", issue_date: "07.10.2026", start_date: "18.09.2026", commissioning_date: "18.11.2027",
