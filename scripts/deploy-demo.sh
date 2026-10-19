@@ -196,6 +196,7 @@ printf '%s\n' "$sha" > "$release/REVISION"
 smoke "$release" files
 smoke "$release" auth
 # Transient build service provides a deadline and resource ceiling, without stopping the public service.
+# Use the required host Node 24; skip only the duplicate npm-packaged Node bootstrap.
 systemd-run --quiet --wait --collect --unit=saq-demo-build --uid=saq-demo --gid=saq-demo \
   --property="WorkingDirectory=$release" --property=MemoryMax=1400M --property=MemorySwapMax=0 \
   --property=OOMPolicy=kill --property=CPUQuota=120% --property=Nice=10 \
@@ -205,7 +206,7 @@ systemd-run --quiet --wait --collect --unit=saq-demo-build --uid=saq-demo --gid=
   APP_ORIGIN="$APP_ORIGIN" ADMIN_ORIGIN="$ADMIN_ORIGIN" STORAGE_DIR="$STORAGE_DIR" \
   DATABASE_URL="$DATABASE_URL" REDIS_URL="$REDIS_URL" \
   INTERNAL_DB_PATH="$INTERNAL_DB_PATH" \
-  /bin/bash -ec 'python3 -m venv .eve/html-venv && .eve/html-venv/bin/python -m pip install --no-cache-dir -r packages/connectors/requirements.txt && .eve/html-venv/bin/python -m pip check && python3 -m venv .eve/images-venv && .eve/images-venv/bin/python -m pip install --no-cache-dir -r packages/images/requirements.txt && .eve/images-venv/bin/python -m pip check && npm ci --include=dev --no-audit --no-fund && PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm exec -- playwright install chromium && npm run analysis:eve -- build && npm run build -- --experimental-next-config-strip-types'
+  /bin/bash -ec '[[ $(node --version) == v24.* ]] || { echo "Deployment requires existing Node 24" >&2; exit 1; }; python3 -m venv .eve/html-venv && .eve/html-venv/bin/python -m pip install --no-cache-dir -r packages/connectors/requirements.txt && .eve/html-venv/bin/python -m pip check && python3 -m venv .eve/images-venv && .eve/images-venv/bin/python -m pip install --no-cache-dir -r packages/images/requirements.txt && .eve/images-venv/bin/python -m pip check && npm pkg set allowScripts.node=false --json && npm ci --include=dev --no-audit --no-fund && PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm exec -- playwright install chromium && npm run analysis:eve -- build && npm run build -- --experimental-next-config-strip-types'
 check_candidate "$release"
 switched=true
 systemctl stop "${runtime_units[@]}"
