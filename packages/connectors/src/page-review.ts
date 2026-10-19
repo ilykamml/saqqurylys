@@ -116,6 +116,32 @@ export interface PageReviewResult extends PageReviewSemanticResult {
 const socialProofProvenance = z.object({ sourceUrl: z.string().url(), locator: z.string().min(1), quote: z.string().min(1) }).passthrough();
 const socialProofEvidence = z.object({ kind: z.enum(['block', 'metadata']), index: z.number().int().nonnegative(),
   start: z.number().int().nonnegative(), end: z.number().int().positive(), quote: z.string().min(1) });
+const socialProofHash = z.string().regex(/^[a-f0-9]{64}$/u);
+const publisherCandidateSchema = z.object({
+  projectId: z.string().min(1),
+  landing: z.object({
+    materialId: z.string().min(1), materialVersionId: z.string().min(1), sourceVersionId: z.string().min(1),
+    rawHash: socialProofHash, captureHash: socialProofHash, reviewSha256: socialProofHash, reviewFingerprint: socialProofHash,
+    sourceUrl: z.string().url(), rootLink: socialProofProvenance,
+    confirmedProjectLink: z.object({
+      linkId: z.string().min(1), subjectType: z.literal('project'), subjectId: z.string().min(1),
+      confirmed: z.literal(true), basis: z.string().min(1), partIds: z.array(z.string()).length(0),
+    }).strict(),
+    classification: z.object({
+      kind: z.literal('website'), subtype: z.literal('real_estate_project_page'),
+      projectName: z.string().min(1), city: z.string().min(1), publisherName: z.string().min(1),
+      projectEvidence: z.array(socialProofEvidence).min(1), publisherEvidence: z.array(socialProofEvidence).min(1),
+      offerEvidence: z.array(socialProofEvidence).min(1),
+    }).strict(),
+  }).strict(),
+  homepage: z.object({
+    materialId: z.string().min(1), materialVersionId: z.string().min(1), sourceVersionId: z.string().min(1),
+    rawHash: socialProofHash, captureHash: socialProofHash, reviewSha256: socialProofHash, reviewFingerprint: socialProofHash,
+    sourceUrl: z.string().url(), kind: z.literal('company_website'), subtype: z.literal('homepage'),
+    publisherName: z.string().min(1), publisherEvidence: z.array(socialProofEvidence).min(1),
+    profileUrl: z.string().url(), profileLink: socialProofProvenance,
+  }).strict(),
+}).strict();
 /** Host-issued source attribution, not a model ownership verdict or proof that money was received. */
 export const socialPromotionProofSchema = z.object({
   version: z.literal(1), captureHash: z.string().regex(/^[a-f0-9]{64}$/u), rawHash: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -126,6 +152,7 @@ export const socialPromotionProofSchema = z.object({
   publisher: socialProofProvenance,
   promotion: z.object({ kind: z.enum(['promotion', 'offer']), evidence: z.array(socialProofEvidence).min(1) }),
   projectEvidence: z.array(socialProofEvidence).min(1),
+  publisherCandidate: publisherCandidateSchema.optional(),
 });
 export type SocialPromotionProof = z.infer<typeof socialPromotionProofSchema>;
 export interface SocialPromotionContext {
@@ -157,6 +184,44 @@ export function validateSocialPromotionProof(review: PageReviewResult, context: 
       website.protocol !== 'https:' || website.username || website.password || ['instagram.com', 'www.instagram.com'].includes(website.hostname)) return;
     const username = proof.publisher.quote.replace(/^@/u, '');
     if (!/^[A-Za-z0-9_.]{1,30}$/u.test(username) || profile.pathname.replace(/\/$/u, '').toLowerCase() !== `/${username.toLowerCase()}`) return;
+    const candidate = proof.publisherCandidate;
+    if (candidate) {
+      const { landing, homepage } = candidate;
+      const landingUrl = new URL(landing.sourceUrl);
+      const homepageUrl = new URL(homepage.sourceUrl);
+      const root = new URL(landing.rootLink.quote);
+      const homepageProfile = new URL(homepage.profileUrl);
+      if (candidate.projectId !== scope.projectId || landing.confirmedProjectLink.subjectId !== candidate.projectId ||
+        proof.account.subject.type !== 'project' || proof.account.subject.id !== candidate.projectId ||
+        landing.classification.kind !== 'website' || landing.classification.subtype !== 'real_estate_project_page' ||
+        homepage.kind !== 'company_website' || homepage.subtype !== 'homepage' ||
+        !landing.classification.publisherName.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '') ||
+        landing.classification.publisherName.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '') !==
+          homepage.publisherName.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '') ||
+        landing.classification.projectEvidence.length === 0 || landing.classification.publisherEvidence.length === 0 ||
+        landing.classification.offerEvidence.length === 0 ||
+        !landing.classification.projectEvidence.some(projectEvidence => projectEvidence.kind === 'block' &&
+          landing.classification.publisherEvidence.some(publisherEvidence => publisherEvidence.kind === 'block'
+            && publisherEvidence.index === projectEvidence.index) &&
+          landing.classification.offerEvidence.some(offerEvidence => offerEvidence.kind === 'block'
+            && offerEvidence.index === projectEvidence.index)) ||
+        landing.rootLink.sourceUrl !== landing.sourceUrl || !/^html:a:\d+$/u.test(landing.rootLink.locator) ||
+        landing.rootLink.quote !== homepage.sourceUrl ||
+        landingUrl.protocol !== 'https:' || landingUrl.username || landingUrl.password ||
+        homepageUrl.protocol !== 'https:' || homepageUrl.username || homepageUrl.password ||
+        homepageUrl.pathname !== '/' || homepageUrl.search || homepageUrl.hash || landingUrl.origin !== homepageUrl.origin ||
+        root.protocol !== 'https:' || root.username || root.password || root.origin !== landingUrl.origin ||
+        root.pathname !== '/' || root.search || root.hash ||
+        homepage.profileLink.sourceUrl !== homepage.sourceUrl || !/^html:a:\d+$/u.test(homepage.profileLink.locator) ||
+        homepage.sourceUrl !== proof.account.provenance.sourceUrl || homepage.sourceVersionId !== proof.account.sourceVersionId ||
+        homepage.rawHash !== proof.account.rawHash || homepage.profileLink.locator !== proof.account.provenance.locator ||
+        homepage.profileLink.quote !== proof.account.provenance.quote ||
+        homepageProfile.protocol !== 'https:' ||
+        !['instagram.com', 'www.instagram.com'].includes(homepageProfile.hostname) ||
+        homepageProfile.username || homepageProfile.password || homepageProfile.search || homepageProfile.hash ||
+        homepage.profileUrl !== proof.profileUrl ||
+        homepageProfile.pathname.replace(/\/$/u, '').toLowerCase() !== profile.pathname.replace(/\/$/u, '').toLowerCase()) return;
+    }
     const publisher = capture.metadata.find(entry => entry.locator === proof.publisher.locator && entry.rawValue === proof.publisher.quote &&
       (entry.key === 'post:uploader' && entry.locator === 'tool:gallery-dl:uploader' ||
         entry.key === 'post:channel' && entry.locator === 'tool:yt-dlp:channel' && !/^\d+$/u.test(username) ||

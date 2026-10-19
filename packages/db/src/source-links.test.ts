@@ -17,10 +17,23 @@ async function fixture() {
   const second = { ...structuredClone(first), id: 'local-second', name: 'Лесной Квартал', address: 'ул. Лесная, 25' };
   const company = { ...structuredClone(demo.companies[0]!), id: 'local-company', name: 'ТОО «Самостоятельная Компания»', formerNames: [], materialIds: [] as string[] };
   company.legalEntities = [{ ...company.legalEntities[0]!, id: 'local-legal', name: company.name, formerNames: [], bin: '240140001234' }];
-  const body = Buffer.from(`<main><p>ЖК «${first.name}» в Оскемене, ${first.address}. Работы продолжаются.</p><p>ЖК «${second.name}» в Оскемене, ${second.address}. Отдельный объект.</p><p>${company.name}, БИН 240140001234, заключила корпоративный договор, без связи с ЖК.</p></main><nav>Алматы — другие проекты</nav>`);
+  const paragraphs = [
+    `ЖК «${first.name}» в Оскемене, ${first.address}. Работы продолжаются.`,
+    `ЖК «${second.name}» в Оскемене, ${second.address}. Отдельный объект.`,
+    `${company.name}, БИН 240140001234, заключила корпоративный договор, без связи с ЖК.`,
+  ];
+  const body = Buffer.from(paragraphs.join('\n\n'));
   const url = 'https://example.org/offline-material';
-  const document = { body, url, requestedUrl: url, contentType: 'text/html', fetchedAt: '2026-10-17T00:00:00Z', status: 200, headers: {} };
-  const capture = await buildMaterialCapture({ document });
+  const document = { body, url, requestedUrl: url, contentType: 'application/octet-stream', fetchedAt: '2026-10-17T00:00:00Z', status: 200, headers: {} };
+  let offset = 0;
+  const fragments = paragraphs.map((text, index) => {
+    const start = offset;
+    offset += text.length + (index < paragraphs.length - 1 ? 2 : 0);
+    return { text, start, end: start + text.length, locator: `fixture:paragraph:${index}` };
+  });
+  const extraction = { status: 'ready' as const, text: paragraphs.join('\n\n'),
+    pages: [{ number: 1, text: paragraphs.join('\n\n'), fragments }], needsOcrPages: [], language: 'ru' as const, parserVersion: 'fixture', warnings: [] };
+  const capture = await buildMaterialCapture({ document, extraction });
   const normalized: NormalizedSourceRecord = { sourceId: 'public-web-search', externalId: url, url, title: 'Разные субъекты', kind: 'news', fetchedAt: document.fetchedAt,
     ...contentHashes(body, { text: capture.text }), parserVersion: 'offline', text: capture.text, pages: [], extractionStatus: 'ready', dates: [], participants: [], geometries: [], provenance: [], warnings: [], metadata: {} };
   const review: PageReviewResult = { ...unavailablePageReview({ capture }, 'fixture'), status: 'reviewed', reason: null, modelObserved: PAGE_REVIEW_MODEL,

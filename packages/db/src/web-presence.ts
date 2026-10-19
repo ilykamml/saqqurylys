@@ -1,16 +1,30 @@
+import { createHash } from 'node:crypto';
 import { getActiveDatasetSql } from '../../config/src/index.js';
 import { getPool } from './client.js';
+import { storage } from './storage.js';
 import { legalNameKey } from '../../connectors/src/legal-identity.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
+import { decodeText, extractHtml } from '../../connectors/src/extraction.js';
 import { extractSocialProfiles, type SocialProfile } from '../../connectors/src/social-profiles.js';
 import type { Provenance, SourceTarget } from '../../connectors/src/types.js';
 import type { NativeProjectContact } from '../../connectors/src/project-contact.js';
 import { loadProjectLocationWitnesses } from './project-location-witness.js';
 import type { ProjectLocationWitness } from '../../connectors/src/project-location.js';
 
+export interface PublisherProfileCandidate {
+  profile: SocialProfile;
+  projectId: string;
+  landing: { materialId: string; materialVersionId: string; sourceVersionId: string; rawHash: string; sourceUrl: string;
+    confirmedProjectLink: { linkId: string; subjectType: 'project'; subjectId: string; confirmed: true; basis: string; partIds: string[] }; pageReview: unknown;
+    provenance: Provenance; destinationUrl: string };
+  homepage: { materialId: string; materialVersionId: string; sourceVersionId: string; rawHash: string; sourceUrl: string;
+    pageReview: unknown; profileProvenance: Provenance };
+}
+
 export interface TargetWebPresence {
   domains: string[]; socialProfiles: SocialProfile[]; websiteUrls: string[]; documentIdentifiers: string[]; nativeProjectContacts?: NativeProjectContact[];
   websiteCandidates?: { url: string; provenance: Provenance; sourceId: string; sourceVersionId: string; rawHash: string }[];
+  publisherProfileCandidates?: PublisherProfileCandidate[];
   projectLocationWitnesses?: ProjectLocationWitness[];
   /** Current first-party website references; the immutable capture must still prove the exact outbound profile link. */
   socialProfileSources?: { profile: SocialProfile; subject: { type: 'project' | 'company'; id: string };
@@ -23,14 +37,18 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
   const companyIds = [...new Set([...(target.companyId ? [target.companyId] : []),
     ...(target.projectId ? (target.companies ?? []).filter(company => company.names.some(name => names.has(legalNameKey(name)))).map(company => company.id) : [])])];
   if (!target.projectId && !companyIds.length) return { domains: [], socialProfiles: [], websiteUrls: [], documentIdentifiers: [] };
-  const rows = await getPool().query<{ url: string; domains: unknown; links: unknown; proof: unknown; raw_hash: string; text_content: string;
-    source_id: string; source_version_id: string; source_url: string; extraction_version: string; manual: boolean | null;
-    subject_type: 'project' | 'company'; subject_id: string; page_review: unknown;
-    native_project_eligible: boolean | null; native_contacts: unknown; native_website: unknown; source_city: unknown }>(`
-    SELECT DISTINCT m.id,m.url,m.source_id,sv.id AS source_version_id,sv.payload#>>'{metadata,provenance,0,sourceUrl}' AS source_url,
+  const rows = await getPool().query<{ id: string; url: string; domains: unknown; links: unknown; proof: unknown; raw_hash: string;
+    text_content: string; source_id: string; source_version_id: string; source_url: string; source_storage_key: string | null;
+    source_raw_hash: string; source_status: string; content_type: string; material_version_id: string;
+    extraction_version: string; manual: boolean | null; subject_type: 'project' | 'company'; subject_id: string; part_ids: string[];
+    link_id: string; link_basis: string; page_review: unknown; native_project_eligible: boolean | null; native_contacts: unknown;
+    native_website: unknown; source_city: unknown }>(`
+    SELECT DISTINCT m.id,m.url,m.source_id,m.current_version_id AS material_version_id,
+      sv.id AS source_version_id,sv.payload#>>'{metadata,provenance,0,sourceUrl}' AS source_url,
+      sv.payload->>'storageKey' AS source_storage_key,sv.raw_hash AS source_raw_hash,sv.status AS source_status,sv.content_type,
       s.payload->'config'->'confirmedDomains' AS domains,v.payload->'metadata'->'links' AS links,
       v.payload->'metadata'->'websitePresence' AS proof,v.payload->>'rawHash' AS raw_hash,v.text_content,
-      l.subject_type,l.subject_id,v.payload#>'{metadata,pageReview}' AS page_review,
+      l.subject_type,l.subject_id,l.part_ids,l.id AS link_id,l.basis AS link_basis,v.payload#>'{metadata,pageReview}' AS page_review,
       v.payload->>'extractionVersion' AS extraction_version,sv.payload#>>'{metadata,manual}'='true' AS manual,
       v.payload#>'{metadata,nativeProjectContacts}' AS native_contacts,v.payload#>'{metadata,nativeProjectWebsite}' AS native_website,
       v.payload#>'{metadata,sourceCity}' AS source_city,
@@ -52,6 +70,86 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
         OR v.payload->'metadata'->'websitePresence' IS NOT NULL
         OR m.source_id IN ('homeportal-search','homeportal-detail','public-web-search','project-documents'))
     ORDER BY m.id LIMIT 200`, [target.projectId ?? null, companyIds]);
+  const publisherProfileCandidates: PublisherProfileCandidate[] = [];
+  if (target.projectId) {
+    const roots = new Map<string, { landing: typeof rows.rows[number]; provenance: Provenance }>();
+    for (const landing of rows.rows) {
+      const landingReview = landing.page_review && typeof landing.page_review === 'object' && !Array.isArray(landing.page_review)
+        ? landing.page_review as Record<string, unknown> : undefined;
+      if (roots.size >= 5 || landing.subject_type !== 'project' || landing.subject_id !== target.projectId || landing.part_ids.length !== 0
+        || landing.source_id !== 'public-web-search' || landing.source_status !== 'available' || landing.manual === true
+        || !landing.content_type.toLowerCase().startsWith('text/html') || !/^[a-f0-9]{64}$/u.test(landing.raw_hash)
+        || landing.raw_hash !== landing.source_raw_hash || !landing.source_storage_key || landing.source_url !== landing.url
+        || !landingReview || landingReview.rawHash !== landing.raw_hash || landingReview.status === 'unavailable'
+        || landingReview.retryable !== false || typeof landingReview.modelObserved !== 'string' || !landingReview.modelObserved
+        || typeof landingReview.captureHash !== 'string' || !/^[a-f0-9]{64}$/u.test(landingReview.captureHash)
+        || typeof landingReview.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(landingReview.sha256)
+        || landingReview.storageKey !== `private/${landingReview.sha256.slice(0, 2)}/${landingReview.sha256}`) continue;
+      try {
+        const captured = await storage.get(landing.source_storage_key);
+        if (createHash('sha256').update(captured).digest('hex') !== landing.raw_hash) continue;
+        const landingUrl = validatePublicUrl(landing.url);
+        if (landingUrl.protocol !== 'https:') continue;
+        for (const link of extractHtml(decodeText(captured), landing.url).links) {
+          if (!/^html:a:\d+$/u.test(link.locator)) continue;
+          const destination = validatePublicUrl(link.url);
+          if (destination.protocol !== 'https:' || destination.origin !== landingUrl.origin
+            || destination.pathname !== '/' || destination.search || destination.hash) continue;
+          const url = destination.toString();
+          if (!roots.has(url)) roots.set(url, { landing, provenance: { sourceUrl: landing.url, locator: link.locator, quote: url } });
+          if (roots.size >= 5) break;
+        }
+      } catch { /* An unreadable or changed retained landing capture cannot seed a candidate. */ }
+    }
+    if (roots.size) {
+      const homepages = await getPool().query<{ id: string; url: string; source_version_id: string; source_storage_key: string | null;
+        source_raw_hash: string; source_status: string; content_type: string; raw_hash: string; material_version_id: string;
+        page_review: unknown; source_url: string; manual: boolean | null }>(`
+        SELECT m.id,m.url,m.current_version_id AS material_version_id,sv.id AS source_version_id,
+          sv.payload->>'storageKey' AS source_storage_key,sv.raw_hash AS source_raw_hash,sv.status AS source_status,sv.content_type,
+          v.payload->>'rawHash' AS raw_hash,v.payload#>'{metadata,pageReview}' AS page_review,
+          sv.payload#>>'{metadata,provenance,0,sourceUrl}' AS source_url,
+          sv.payload#>>'{metadata,manual}'='true' AS manual
+        FROM materials m JOIN material_versions v ON v.id=m.current_version_id
+        JOIN source_versions sv ON sv.id=v.source_version_id AND sv.source_id=m.source_id
+        JOIN sources s ON s.id=m.source_id
+        WHERE m.dataset=${getActiveDatasetSql()} AND m.source_id='public-web-search' AND s.enabled
+          AND m.url=ANY($1::text[]) AND sv.status='available' AND v.extraction_status IN ('ready','partial')
+        ORDER BY m.url LIMIT 5`, [[...roots.keys()]]);
+      for (const homepage of homepages.rows) {
+        const path = roots.get(homepage.url);
+        const pointer = homepage.page_review;
+        if (!path || homepage.source_status !== 'available' || homepage.manual === true || homepage.source_url !== homepage.url
+          || !homepage.content_type.toLowerCase().startsWith('text/html') || !/^[a-f0-9]{64}$/u.test(homepage.raw_hash)
+          || homepage.raw_hash !== homepage.source_raw_hash || !homepage.source_storage_key || !pointer
+          || typeof pointer !== 'object' || Array.isArray(pointer)) continue;
+        const review = pointer as Record<string, unknown>;
+        if (review.rawHash !== homepage.raw_hash || review.status === 'unavailable' || review.retryable !== false
+          || typeof review.modelObserved !== 'string' || !review.modelObserved
+          || typeof review.captureHash !== 'string' || !/^[a-f0-9]{64}$/u.test(review.captureHash)
+          || typeof review.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(review.sha256)
+          || review.storageKey !== `private/${review.sha256.slice(0, 2)}/${review.sha256}`) continue;
+        try {
+          const captured = await storage.get(homepage.source_storage_key);
+          if (createHash('sha256').update(captured).digest('hex') !== homepage.raw_hash) continue;
+          const profiles = extractSocialProfiles(extractHtml(decodeText(captured), homepage.url).links, homepage.url)
+            .filter(profile => profile.platform === 'instagram');
+          for (const profile of profiles) {
+            if (publisherProfileCandidates.length >= 32) break;
+            publisherProfileCandidates.push({ profile, projectId: target.projectId,
+              landing: { materialId: path.landing.id, materialVersionId: path.landing.material_version_id,
+                sourceVersionId: path.landing.source_version_id, rawHash: path.landing.raw_hash, sourceUrl: path.landing.url,
+                confirmedProjectLink: { linkId: path.landing.link_id, subjectType: 'project', subjectId: target.projectId,
+                  confirmed: true, basis: path.landing.link_basis, partIds: path.landing.part_ids },
+                pageReview: path.landing.page_review, provenance: path.provenance, destinationUrl: homepage.url },
+              homepage: { materialId: homepage.id, materialVersionId: homepage.material_version_id,
+                sourceVersionId: homepage.source_version_id, rawHash: homepage.raw_hash, sourceUrl: homepage.url,
+                pageReview: pointer, profileProvenance: profile.provenance } });
+          }
+        } catch { /* An unreadable or changed retained homepage capture cannot supply a profile candidate. */ }
+      }
+    }
+  }
   const nativeProjectContacts: NativeProjectContact[] = [];
   const websiteCandidates: NonNullable<TargetWebPresence['websiteCandidates']> = [];
   for (const row of rows.rows) {
@@ -143,5 +241,6 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
   return { domains: [...domains].sort(), socialProfiles: [...profiles.values()], websiteUrls: [...websites].sort(), documentIdentifiers: [...documentIdentifiers].sort(),
     ...(projectLocationWitnesses.length ? { projectLocationWitnesses } : {}),
     ...(socialProfileSources.length ? {socialProfileSources} : {}),
+    ...(publisherProfileCandidates.length ? { publisherProfileCandidates } : {}),
     ...(nativeProjectContacts.length ? { nativeProjectContacts } : {}), ...(websiteCandidates.length ? { websiteCandidates } : {}) };
 }
