@@ -916,7 +916,8 @@ test("targeted apartment sales retain primary page tails, all seller roles and n
   }), ["developer", "owner", "specialist"]);
   for (const record of records) {
     const binding = record.data?.krishaSaleDiscovery;
-    assert.ok(binding && typeof binding === "object" && "verifiedProjectId" in binding);
+    assert.ok(binding && typeof binding === "object" && "verifiedProjectId" in binding
+      && "verifiedTargetHash" in binding && "verifiedCardUrl" in binding && "verifiedComplexId" in binding);
     assert.equal(binding.verifiedProjectId, requestedTarget.projectId);
     assert.equal(binding.verifiedTargetHash, sha256(canonicalJson(requestedTarget)));
     assert.equal(binding.verifiedCardUrl, URLS["20173115"]);

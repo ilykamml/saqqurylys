@@ -343,18 +343,22 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
         &&profile.provenance.locator===candidate.homepage.profileProvenance.locator
         &&profile.provenance.quote===candidate.homepage.profileProvenance.quote
         &&profile.provenance.sourceUrl===candidate.homepage.profileProvenance.sourceUrl);
-      if (!exactProfile) continue;
+      const profileQuote=exactProfile?.provenance.quote;
+      const landingQuote=candidate.landing.provenance.quote;
+      if (!exactProfile||!profileQuote||!landingQuote) continue;
+      const profileLink={...exactProfile.provenance,quote:profileQuote};
+      const rootLinkProvenance={...candidate.landing.provenance,quote:landingQuote};
       const proof:SocialPromotionProof={version:1,captureHash:capture.captureHash,rawHash:capture.origin.rawHash,
         scope:{projectId:target.projectId,partIds:[]},profileUrl,
         account:{subject:{type:'project',id:target.projectId},sourceVersionId:candidate.homepage.sourceVersionId,
-          rawHash:candidate.homepage.rawHash,provenance:exactProfile.provenance},
+          rawHash:candidate.homepage.rawHash,provenance:profileLink},
         publisher:{sourceUrl:capture.origin.sourceUrl,locator:publisher.locator,quote:publisher.rawValue},
         promotion:{kind:offers.length?'offer':'promotion',evidence:promotionEvidence},projectEvidence,
         publisherCandidate:{projectId:target.projectId,
           landing:{materialId:candidate.landing.materialId,materialVersionId:candidate.landing.materialVersionId,
             sourceVersionId:candidate.landing.sourceVersionId,rawHash:candidate.landing.rawHash,
             captureHash:landing.capture.captureHash,reviewSha256:landing.pointer.sha256,reviewFingerprint:landing.pointer.fingerprint,
-            sourceUrl:candidate.landing.sourceUrl,rootLink:candidate.landing.provenance,
+            sourceUrl:candidate.landing.sourceUrl,rootLink:rootLinkProvenance,
             confirmedProjectLink:candidate.landing.confirmedProjectLink,
             classification:{kind:'website',subtype:'real_estate_project_page',projectName:project.name,city:project.city,
               publisherName:landingPublisher.name,projectEvidence,publisherEvidence,offerEvidence}},
@@ -363,7 +367,7 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
             captureHash:homepage.capture.captureHash,reviewSha256:homepage.pointer.sha256,reviewFingerprint:homepage.pointer.fingerprint,
             sourceUrl:candidate.homepage.sourceUrl,kind:'company_website',subtype:'homepage',
             publisherName:homepagePublisher.name,publisherEvidence:[...homepagePublisherEvidence,...homepageCompanyEvidence],
-            profileUrl:exactProfile.url,profileLink:exactProfile.provenance}}};
+            profileUrl:exactProfile.url,profileLink}}};
       const validated=validateSocialPromotionProof(review,{capture,scope:proof.scope,proof});
       if (validated) return validated;
     } catch { /* A changed or incomplete retained chain cannot establish publisher attribution. */ }

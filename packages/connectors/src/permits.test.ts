@@ -12,7 +12,7 @@ import { HomeportalAdapter } from "./adapters/homeportal.js";
 import { createSources } from "../../domain/src/sources.js";
 import { prepareSourcePublication } from "../../db/src/publication.js";
 import { discoveryDefaults } from "../../../apps/collector/src/targets.js";
-import type { FetchedDocument, HttpClient, HttpRequestOptions, HttpResult, SourceTarget } from "./types.js";
+import type { FetchedDocument, HttpClient, HttpRequestOptions, HttpResult, SourceRecord, SourceTarget } from "./types.js";
 
 const bytes = new TextEncoder();
 const checkedAt = "2026-10-15T00:00:00Z";

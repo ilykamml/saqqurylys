@@ -10,6 +10,7 @@ import { applySourceIdentity, materialEvidence, nativeAdvertisementImageContext,
 import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../../apps/analysis/src/page-review-contracts.js';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, type ImageReviewResult } from '../../../apps/analysis/src/image-review-contracts.js';
 import { createMetaAdsAdapter } from '../../connectors/src/meta-ads.js';
+import type { NormalizedSourceRecord, SourceRecord } from '../../connectors/src/types.js';
 
 async function fixture() {
   const demo = createDemoData();

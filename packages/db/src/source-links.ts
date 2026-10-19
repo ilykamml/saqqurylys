@@ -456,11 +456,7 @@ export function resolveMaterialIdentities(input: {
       }
       if (promotionFallback && !promotionConflict && socialPromotion?.scope.projectId === project.id
         && target?.projectId === project.id) {
-        const promotionEvidence = socialPromotion.projectEvidence.flatMap(proof => {
-          const checked = materialEvidence(capture, proof);
-          return checked ? [checked] : [];
-        });
-        add({ type: 'project', id: project.id }, [...evidence, ...promotionEvidence],
+        add({ type: 'project', id: project.id }, evidence,
           'Точная связь проекта с издателем подтверждена валидированной цепочкой; местоположение проекта этой публикацией не установлено.');
         break;
       }
