@@ -1,12 +1,12 @@
 import Link from "next/link";
-import { getCatalog, getProject, getRegions } from "@saq/db";
+import { getCatalog, getRegions } from "@saq/db";
 import { getUnseenProjectUpdates } from "@saq/db";
 import { EmptyState, Field } from "@saq/ui";
 import type { RiskFactor } from "@saq/domain";
 import { CatalogueFeed } from "../components/catalogue-feed";
 import { Icon } from "../components/document-ui";
 import { ProjectMap } from "../components/project-map";
-import { externalUrl, mapGeometryView } from "../lib/present";
+import { externalUrl } from "../lib/present";
 import { projectGallery } from "../lib/gallery";
 import { dictionary, href, label, language, one, type SearchValues } from "../lib/i18n";
 import { CatalogueForm } from "../components/catalogue-form";
@@ -28,11 +28,14 @@ export default async function Catalogue({ searchParams }: { searchParams: Promis
   const filters = { q: one(query.q).slice(0, 200), regionId: regionId === "all" ? "" : regionId, stage: one(query.stage), zone: one(query.zone), basis: one(query.basis), dataAvailability: one(query.dataAvailability), reportStatus: one(query.reportStatus), sort, factor: /^R[1-6]$/.test(factor) ? factor as RiskFactor["code"] : undefined, includeHistory: one(query.includeHistory) === "true" || ["commissioned", "cancelled"].includes(one(query.stage)), page: Math.max(1, Number(one(query.page)) || 1), pageSize: 12 };
   if (view === "photo") filters.page = 1;
   const staff = await currentStaff();
-  const catalogue = await getCatalog(filters, { includeDrafts: Boolean(staff) });
+  const catalogue = await getCatalog(filters, { includeDrafts: Boolean(staff), includeMapProjection: view === "map" });
   const unseen = staff ? await getUnseenProjectUpdates(staff, catalogue.items.map(item => item.id)) : {};
   const galleries = await Promise.all(catalogue.items.map(item => projectGallery(item, { pageSize: 1, publicOnly: true })));
-  const detailed = view === "map" ? await Promise.all(catalogue.items.map(item => getProject(item.id))) : [];
-  const mapItems = detailed.flatMap((item, index) => item ? [{ id: item.id, name: item.name, address: item.address, company: item.companyName, companyId: item.companyId, point: item.point, score: item.score, zone: item.zone, unknownCount: item.unknownCount, stage: item.stage, image: galleries[index]?.items.find(image => image.imageUrl)?.imageUrl, geometries: [...item.geometries, ...item.parts.flatMap(part => part.geometries)].filter((geometry, position, all) => all.findIndex(other => other.id === geometry.id) === position).map(mapGeometryView) }] : []);
+  const mapItems = view === "map" ? catalogue.items.map((item, index) => {
+    const projection = catalogue.mapProjection?.[index];
+    if (!projection || projection.id !== item.id) throw new Error("Catalogue map projection does not match selected page items");
+    return { id: item.id, name: item.name, address: item.address, company: item.companyName, companyId: item.companyId, point: projection.point, score: item.score, zone: item.zone, unknownCount: item.unknownCount, stage: item.stage, image: galleries[index]?.items.find(image => image.imageUrl)?.imageUrl, geometries: projection.geometries };
+  }) : [];
   const selection = { q: filters.q, regionId, stage: filters.stage, zone: filters.zone, basis: filters.basis, dataAvailability: filters.dataAvailability, reportStatus: filters.reportStatus, sort: sort === "updated_asc" ? sort : "", factor: filters.factor ?? "", includeHistory: filters.includeHistory ? "true" : "", page: filters.page, view, selected: one(query.selected) };
   const pageLink = (extras: Record<string, string | number>) => href("/", lang, { ...selection, ...extras });
   const stages = ["announced", "design", "construction", "paused", "commissioned", "cancelled", "unknown"];

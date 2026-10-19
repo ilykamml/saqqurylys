@@ -106,6 +106,8 @@ export async function findReusableMaterialReview(normalized: NormalizedSourceRec
 }
 
 async function verifyMaterialReview(normalized: NormalizedSourceRecord): Promise<ArchivedMaterialReview | undefined> {
+  // Only the existing validated archive may supply this cheap per-version DTO projection.
+  delete normalized.metadata.pageReviewTitle;
   const parsed = z.object({ storageKey: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/u), fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
     captureHash: z.string(), rawHash: z.string() }).passthrough().safeParse(normalized.metadata.pageReview);
   if (!parsed.success) {
@@ -121,6 +123,10 @@ async function verifyMaterialReview(normalized: NormalizedSourceRecord): Promise
   const archived = await readArchivedMaterialReview(pointer);
   if (archived.pointer.rawHash !== normalized.rawHash) throw new Error('MATERIAL_REVIEW_POINTER_MISMATCH');
   normalized.metadata.pageReview = archived.pointer;
+  if (archived.review.status !== 'unavailable' && archived.review.material.title?.trim()) {
+    const { rawHash, captureHash, fingerprint, sha256 } = archived.pointer;
+    normalized.metadata.pageReviewTitle = { title: archived.review.material.title.trim(), rawHash, captureHash, fingerprint, sha256 };
+  }
   return archived;
 }
 

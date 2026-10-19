@@ -379,8 +379,8 @@ async function admitArticleQuotations(state: StoreState, context: AnalysisContex
 
 const PROJECT_RISK_CHECKPOINT_VERSION = 'deterministic-project-risk-1';
 
-/** Re-read the expanded current scope under its normal row locks; never score a caller's partial mutation state. */
-export async function refreshProjectRisk(projectId: string, options?: { assessmentAt?: Date }): Promise<{ changed: boolean; checkpointId: string | null }> {
+/** Re-read the expanded current scope under its normal row locks; enqueueOverview:false updates retained risk only, without scheduling narrative generation. */
+export async function refreshProjectRisk(projectId: string, options?: { assessmentAt?: Date; enqueueOverview?: boolean }): Promise<{ changed: boolean; checkpointId: string | null }> {
   const subject: Subject = {type:'project',id:projectId};
   return mutateState(async state=>{
     const project=state.projects.find(project=>project.id===projectId);
@@ -426,7 +426,7 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
         links:material.links,rights:material.rights,metadata:material.metadata})).sort((a,b)=>a.id.localeCompare(b.id)),
     })).digest('hex');
     const analysisVersion=`${PROJECT_RISK_CHECKPOINT_VERSION}:${checkpointFingerprint}`;
-    await enqueueProjectOverviewInState(state, projectId);
+    if(options?.enqueueOverview!==false)await enqueueProjectOverviewInState(state, projectId);
     const current=project.report.report;
     if(current?.runnerVersion===PROJECT_RISK_CHECKPOINT_VERSION&&state.analysisBodies[current.id]?.analysis_version===analysisVersion)
       return {changed:false,checkpointId:current.id};

@@ -1,5 +1,5 @@
 import { getActiveDataset, getActiveDatasetSql } from '../../config/src/index.js';
-import type { CatalogFilters, CatalogResult, Company, DurableJob, Material, Project, Region, ReportVersion, Signal, Source, AuditEntry, IdentityCandidate } from '../../domain/src/index.js';
+import type { CatalogFilters, CatalogResult, CatalogMapProjectionItem, Company, DurableJob, Material, Project, Region, ReportVersion, Signal, Source, AuditEntry, IdentityCandidate } from '../../domain/src/index.js';
 import { getPool } from './client.js';
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
 import { selectProjectLocations, type ProjectPhaseSource } from './project-location.js';
@@ -34,7 +34,7 @@ export async function readJob(id:string):Promise<DurableJob|null>{
   const result=await getPool().query<{payload:DurableJob}>('SELECT payload FROM jobs WHERE id=$1 AND dataset=$2',[id,getActiveDataset()]);
   return result.rows[0]?.payload||null;
 }
-export async function readCatalog(filters:CatalogFilters,admin=false,includeDrafts=false):Promise<CatalogResult>{
+export async function readCatalog(filters:CatalogFilters,admin=false,includeDrafts=false,includeMapProjection=false):Promise<CatalogResult>{
   const page=Math.max(1,Math.min(100000,Math.trunc(Number(filters.page)||1)));const pageSize=Math.max(1,Math.min(100,Math.trunc(Number(filters.pageSize)||20)));
   const values:unknown[]=[getActiveDataset()];const clauses=['p.dataset=$1'];
   const parameter=(value:unknown):string=>{values.push(value);return `$${values.length}`;};
@@ -56,7 +56,15 @@ export async function readCatalog(filters:CatalogFilters,admin=false,includeDraf
   const locations=await selectProjectLocations(rows.rows.map(row=>row.payload));
   for(const row of rows.rows)row.payload.point=locations.get(row.payload.id)!.point;
   const items=rows.rows.map(({payload:p})=>{const {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset,identityStatus}=p;return {id,name,formerNames,address,regionId,cityId,city,stage,companyId,companyName,score,zone,unknownCount,highlights,reportAt,updateStatus,point,basisKinds,dataAvailability,synthetic,dataset,identityStatus};});
-  return {items,total:Number(count.rows[0]!.total),page,pageSize,mode:getActiveDataset()};
+  const mapProjection:CatalogMapProjectionItem[]|undefined=includeMapProjection?rows.rows.map(({payload:p})=>{
+    const location=locations.get(p.id)!;
+    const seen=new Set<string>();
+    const candidates=[...p.geometries,...(location.calculatedMarker?[location.calculatedMarker]:[]),...p.parts.flatMap(part=>part.geometries)];
+    const geometries=candidates.filter(geometry=>{if(seen.has(geometry.id))return false;seen.add(geometry.id);return true;})
+      .map(({id,kind,geojson,accuracy,method,sourceId,relation})=>({id,kind,geojson:{type:geojson.type,coordinates:geojson.coordinates},accuracy,method,sourceId,relation}));
+    return {id:p.id,point:location.point,geometries};
+  }):undefined;
+  return {items,total:Number(count.rows[0]!.total),page,pageSize,mode:getActiveDataset(),...(mapProjection?{mapProjection}:{})};
 }
 
 export async function readReferenceRows<K extends 'regions'|'sources'|'jobs'|'signals'|'audit'|'identityQueue'>(key:K):Promise<({regions:Region;sources:Source;jobs:DurableJob;signals:Signal;audit:AuditEntry;identityQueue:IdentityCandidate}[K])[]>{

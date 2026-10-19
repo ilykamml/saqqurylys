@@ -97,13 +97,13 @@ export function cardReading($: CheerioAPI, sourceUrl: string, complex: Record<st
 }
 
 /** Read only a JSON object literal; publisher JavaScript is never evaluated. */
-export function windowData($: CheerioAPI): Record<string, unknown> {
+export function windowData($: CheerioAPI, assignment: "data" | "INITIAL_STATE" = "data"): Record<string, unknown> {
   const scripts = $("script").toArray();
   if (scripts.length > 256) throw new Error("Krisha: превышен предел script-элементов.");
   let result: Record<string, unknown> | undefined;
   for (const script of scripts) {
     const source = $(script).text();
-    const assignments = /(?:^|[;\r\n])\s*window\.data\s*=\s*/gu;
+    const assignments = assignment === "data" ? /(?:^|[;\r\n])\s*window\.data\s*=\s*/gu : /(?:^|[;\r\n])\s*window\.INITIAL_STATE\s*=\s*/gu;
     for (const match of source.matchAll(assignments)) {
       if (result) throw new Error("Krisha: неоднозначное присваивание window.data.");
       const start = match.index + match[0].length;

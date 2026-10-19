@@ -31,6 +31,7 @@ import { mayUseMaterialInAi } from './ai-permissions.js';
 import { isHomeportalRegistryMaterial } from './homeportal-registry.js';
 import { HOMEPORTAL_REGISTRY_URL } from '../../connectors/src/homeportal-registry.js';
 import { reviewedMaterialKind, socialPromotionProofSchema } from '../../connectors/src/page-review.js';
+import { isNativeHousingCatalogueCard } from '../../connectors/src/adapters/project-page-facts.js';
 import { materialEvidence } from './source-links.js';
 import { readArchivedMaterialReview } from './ingest.js';
 import { nativeAdCreativeFields, nativeAdPublisherEvidence } from './native-ad-reading.js';
@@ -258,8 +259,8 @@ function scheduleDiscovery(state: StoreState, regionId: string, key: string): vo
   region.fillStatus = count ? 'queued' : 'partial';
 }
 
-export async function getCatalog(filters: CatalogFilters = {}, options: { includeDrafts?: boolean } = {}): Promise<CatalogResult> {
-  return readCatalog(filters,false,options.includeDrafts===true);
+export async function getCatalog(filters: CatalogFilters = {}, options: { includeDrafts?: boolean; includeMapProjection?: boolean } = {}): Promise<CatalogResult> {
+  return readCatalog(filters,false,options.includeDrafts===true,options.includeMapProjection===true);
 }
 
 /** Request acquisitions are a display-only list, not confirmed project evidence or report input. */
@@ -367,7 +368,21 @@ async function staffMaterial(material: Material): Promise<Material> {
         version.metadata = { ...version.metadata, internalSourceReading: { versionId: version.id, fragments: [fragment] } };
       }
     }
-    if (version.contentType.split(';')[0].trim().toLowerCase() !== 'application/pdf' || !version.metadata?.pageReview) return;
+    const isPdf = version.contentType.split(';')[0].trim().toLowerCase() === 'application/pdf';
+    const pointer = version.metadata?.pageReview;
+    const projection = version.metadata?.pageReviewTitle;
+    if (!isPdf && pointer && typeof pointer === 'object' && !Array.isArray(pointer)
+      && projection && typeof projection === 'object' && !Array.isArray(projection)) {
+      const review = pointer as Record<string, unknown>;
+      const title = projection as Record<string, unknown>;
+      if (review.rawHash === version.rawHash && ['reviewed', 'partial'].includes(String(review.status))
+        && ['rawHash', 'captureHash', 'fingerprint', 'sha256'].every(key => typeof review[key] === 'string' && review[key] === title[key])
+        && typeof title.title === 'string') {
+        const label = removeMarkdown(title.title).trim();
+        if (label) version.title = label;
+      }
+    }
+    if (!isPdf || !version.metadata?.pageReview) return;
     try {
       const { capture, review } = await readArchivedMaterialReview(version.metadata.pageReview);
       if (capture.origin.rawHash !== version.rawHash || review.status === 'unavailable') return;
@@ -375,7 +390,7 @@ async function staffMaterial(material: Material): Promise<Material> {
       if (title) version.title = title;
     } catch { /* An unreadable archive must not invent a document label. */ }
   }));
-  result.title = result.versions.find(version => version.id === result.currentVersionId)?.title ?? result.title;
+  result.title = result.versions.find(version => version.id === (result.selectedVersionId ?? result.currentVersionId))?.title ?? result.title;
   return result;
 }
 
@@ -453,7 +468,8 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     const nativeGoogleCapture = nativeGoogle && capture.parserVersion.endsWith('/google-native-material-1');
     if (capture.origin.textOrigin === 'api' || !nativeMeta && !nativeGoogleCapture && isStructuredFactInput({ sourceId: material.sourceId,
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
-    if (material.kind !== 'law' && material.kind !== 'observation' && krishaHousingPageKind(material.url) !== 'catalogue') {
+    if (material.kind !== 'law' && material.kind !== 'observation' && krishaHousingPageKind(material.url) !== 'catalogue'
+      && !(material.url !== null && isNativeHousingCatalogueCard(material.url, metadata.nativeCatalogue))) {
       const promotion = socialPromotionProofSchema.safeParse(metadata.socialPromotionProof);
       const promotionLink = promotion.success ? material.links.find(link=>link.confirmed&&link.subject.type==='project'
         &&link.subject.id===promotion.data.scope.projectId):undefined;
@@ -507,7 +523,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       coverage: { totalBlocks: capture.blocks.length,processedBlocks: processed.size,
         processedPages: [...new Set(capture.blocks.filter(block => processed.has(block.index)).flatMap(block => block.page === null ? [] : [block.page]))].sort((a,b) => a-b),
         missingTextPages: capture.completeness.missingPages },
-      title: review.status === 'unavailable' || !review.material.title ? null : publicText(review.material.title),
+      title: review.status === 'unavailable' || !review.material.title ? null : publicText(review.material.title).trim() || null,
       summary: review.status === 'unavailable' ? null : publicText(review.material.summary), groups,
       statements: review.status !== 'unavailable' && (internalReading || source?.config.publicFacts === true)
         ? review.statements.filter(statement => !shownStatements.has(statement.index)).map(statement => publicText(statement.text)) : [],

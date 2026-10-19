@@ -4,6 +4,7 @@ import type { ConnectorContext, DocumentExtraction, FetchedDocument, NormalizedS
 import type { CaptureEvidence, MaterialCapture, PageReviewResult, SocialPromotionProof } from '../../../packages/connectors/src/page-review.js';
 import { reviewedMaterialKind, validateSocialPromotionProof } from '../../../packages/connectors/src/page-review.js';
 import { krishaHousingPageKind } from '../../../packages/analysis-contracts/src/offer-factors.js';
+import { isNativeHousingCatalogueCard } from '../../../packages/connectors/src/adapters/project-page-facts.js';
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
 import { canonicalJson, canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
 import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
@@ -351,7 +352,8 @@ export async function processCollectedMaterial<T>(input: {
   // Resolve an already validated exact-capture reading before asking the short
   // matcher again. Identity is still re-established from its evidence below.
   let review: PageReviewResult | undefined;
-  if (!relevance && normalized.metadata.pageReview) {
+  // A target-local rejection must not erase a reusable full reading on replay.
+  if (normalized.metadata.pageReview) {
     try {
       const value = normalized.metadata.pageReview as Record<string, unknown>;
       if (typeof value.storageKey === 'string') {
@@ -367,7 +369,7 @@ export async function processCollectedMaterial<T>(input: {
   const nativeIdentity = normalized.identity?.status === 'matched' && normalized.identity.method === 'programmatic'
     && normalized.identity.subject?.id === (target?.projectId ?? target?.companyId)
     && (normalized.metadata.nativeIdentityVerified === true || normalized.metadata.researchNativeIdentityConfirmed === true);
-  if (target && !retainedRelevance && !relevance && (!review || !canReusePageReview(review)) && !nativeIdentity && source.config.aiUse === true
+  if (target && !retainedRelevance && !relevance && !nativeIdentity && source.config.aiUse === true
     && normalized.metadata.aiUsePermitted !== false && capture.text.trim().length >= 80
     && (input.relevanceOnly || visualDocument && !input.deferSemantics
       && capture.completeness.text === 'complete' && !capture.completeness.missingPages.length && !materialHasTargetSupport(capture, target))) {
@@ -390,7 +392,8 @@ export async function processCollectedMaterial<T>(input: {
     }
   }
   relevance = rejectedMaterialRelevance({ capture, normalized, target });
-  if (relevance) review = unavailablePageReview({ capture }, 'Подробный разбор не выполнялся: сопоставление извлечённого текста установило явную постороннюю принадлежность. Оригинал сохранён.');
+  if (relevance && (!review || !canReusePageReview(review)))
+    review = unavailablePageReview({ capture }, 'Подробный разбор не выполнялся: сопоставление извлечённого текста установило явную постороннюю принадлежность. Оригинал сохранён.');
   if (!relevance && (!review || !canReusePageReview(review))) {
     if (source.config.aiUse !== true || normalized.metadata.aiUsePermitted === false) {
       review = unavailablePageReview({ capture }, 'Семантическое извлечение недоступно: разрешение источника на ИИ отсутствует.');
@@ -461,7 +464,8 @@ export async function processCollectedMaterial<T>(input: {
     const proof = await sourceBackedSocialPromotion(normalized,capture,review,target);
     if (proof) normalized.metadata.socialPromotionProof = proof;
   }
-  normalized.kind = krishaHousingPageKind(normalized.url) === 'catalogue' ? 'project' : reviewedMaterialKind(review,normalized.kind,target?.projectId
+  const nativeCatalogueCard = isNativeHousingCatalogueCard(normalized.url, normalized.metadata.nativeCatalogue);
+  normalized.kind = krishaHousingPageKind(normalized.url) === 'catalogue' || nativeCatalogueCard ? 'project' : reviewedMaterialKind(review,normalized.kind,target?.projectId
     ? {capture,scope:{projectId:target.projectId,partIds:[]},proof:normalized.metadata.socialPromotionProof}:undefined);
   // Reuse the mandatory reading's title; the source filename and original bytes stay unchanged.
   if (visualDocument && review.status !== 'unavailable' && review.material.title?.trim()) {

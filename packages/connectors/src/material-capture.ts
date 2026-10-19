@@ -1,6 +1,7 @@
 import { load } from "cheerio";
 import type { AnyNode, Element } from "domhandler";
 import { cardReading, windowData } from "./adapters/krisha-data.js";
+import { extractNativeHousingCatalogue } from "./adapters/project-page-facts.js";
 import { isPdfDocument } from "./documents.js";
 import { decodeText, EXTRACTION_VERSION } from "./extraction.js";
 import { sha256 } from "./hash.js";
@@ -15,7 +16,7 @@ import { readGoogleCreative } from "./google-ads.js";
 import { extractAdvertisementImageCandidates } from "./image-candidates.js";
 import { FACEBOOK_PHOTO_TYPE, readFacebookPhoto } from "./facebook-gallery.js";
 
-export const MATERIAL_CAPTURE_VERSION = "material-capture-4";
+export const MATERIAL_CAPTURE_VERSION = "material-capture-5";
 
 export interface BuildMaterialCaptureInput {
   document: FetchedDocument;
@@ -287,6 +288,31 @@ async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: str
   for (const node of $("script[type='application/ld+json'],script[type='application/json']").toArray()) {
     try { await structuredCapture(builder, JSON.parse($(node).text()), `${locator(node)}/json`, base, false); }
     catch { builder.limit(`Unreadable structured JSON at ${locator(node)}; original script remains in the private capture.`, true); }
+  }
+
+  const catalogue = extractNativeHousingCatalogue(html, sourceUrl);
+  if (catalogue) {
+    const locator = catalogue.provenance.locator;
+    const blockIndices: number[] = [];
+    const overview = builder.block([
+      `Каталог ${catalogue.provider}: ${catalogue.name}`,
+      catalogue.city && `Город: ${catalogue.city}`, catalogue.address && `Адрес карточки: ${catalogue.address}`,
+      catalogue.status && `Заявленный статус карточки: ${catalogue.status}`,
+      catalogue.developers.length && `Застройщик по карточке: ${catalogue.developers.join(", ")}`,
+    ].filter(Boolean).join("\n"), locator, "structured_field", locator);
+    if (overview !== null) blockIndices.push(overview);
+    for (const part of catalogue.parts) {
+      const index = builder.block([
+        `Дом/часть источника ${part.sourcePartId}${part.name ? `: ${part.name}` : ""}`,
+        part.address && `Адрес: ${part.address}`, part.status && `Заявленный статус: ${part.status}`,
+        part.completion && `Заявленная сдача этой части: ${part.completion.year}${part.completion.quarter ? `, квартал ${part.completion.quarter}` : ""}`,
+        part.floors && `Этажность: ${part.floors}`,
+        part.geometry && `Геометрия этой части опубликована источником (${part.geometry.type}); не подтверждает совпадение с частями других источников.`,
+      ].filter(Boolean).join("\n"), part.provenance.locator, "structured_field", part.provenance.locator);
+      if (index !== null) blockIndices.push(index);
+    }
+    for (const image of catalogue.images) builder.image(image.provenance.locator, [{ rawUrl: image.url, origin: "metadata" }], sourceUrl,
+      { alt: image.alt, caption: image.caption, blockIndices });
   }
 
   // Reuse the native source parser, not a target-bound normalized projection or executable JavaScript.

@@ -137,6 +137,89 @@ test('material boundary retains unlinked captures, reuses target-free review, re
       assert.equal(calls,1,'Reusing the capture does not invoke the model');
     });
 
+    await t.test('same-version semantic titles reach staff lists without archive reads and keep historical/PDF fallbacks', async titleTest => {
+      const actor = { id: 'semantic-title-reader', role: 'analyst' as const };
+      const collect = async (revision: string, title: string, pdf = false) => {
+        const body = `${text} Редакция ${revision}.`;
+        const acquired = document(pdf ? '%PDF-offline-semantic-title' : `<main><p>${body}</p></main>`,
+          pdf ? 'semantic-title.pdf' : 'semantic-title', pdf ? 'application/pdf' : 'text/html');
+        const candidate = normalize(acquired, body);
+        if (pdf) candidate.kind = 'document';
+        return processCollectedMaterial({ source, document: acquired, normalized: candidate, target,
+          context: { extractMaterial: async input => { const review = await extractMaterial(input); review.material.title = title; return review; } },
+          persist: value => ingestSourceRecord({ normalized: value, document: acquired, target }) });
+      };
+      const first = await collect('А', '**Ход строительства — первая публикация**');
+      const oldMaterial = (await readState({ materialIds: [first.saved.materialId] })).materials[0]!;
+      const oldVersion = structuredClone(oldMaterial.versions.find(version => version.id === oldMaterial.currentVersionId)!);
+      const second = await collect('Б', '  Уточнённый ход строительства  ');
+      assert.equal(second.saved.materialId, first.saved.materialId);
+      const current = (await readState({ materialIds: [first.saved.materialId] })).materials[0]!;
+      const currentVersion = current.versions.find(version => version.id === current.currentVersionId)!;
+      assert.ok(currentVersion.metadata?.pageReviewTitle);
+      assert.deepEqual(current.versions.find(version => version.id === oldVersion.id), oldVersion);
+      const { archiveMaterialReview } = await import('../../../packages/db/src/ingest.js');
+      const retained = await readArchivedMaterialReview(oldVersion.metadata!.pageReview);
+      retained.review.material.title = 'Уточнение сохранённой первой публикации';
+      const originalText = `${text} Редакция А.`;
+      const originalDocument = document(`<main><p>${originalText}</p></main>`, 'semantic-title');
+      const extractionInput = normalize(originalDocument, originalText);
+      extractionInput.metadata.pageReview = await archiveMaterialReview(retained.capture, retained.review);
+      const reextracted = await saveMaterialExtraction({ materialId: current.id, sourceVersionId: oldVersion.sourceVersionId, target,
+        normalized: extractionInput, extraction: { text: extractionInput.text, pages: extractionInput.pages,
+          status: 'ready', needsOcrPages: [], language: 'ru', parserVersion: extractionInput.parserVersion, warnings: [] } });
+      const rejectedIds: string[] = [];
+      await mutateState(state => {
+        const material = state.materials.find(material => material.id === current.id)!;
+        const variants = ['rawHash', 'captureHash', 'fingerprint', 'sha256', 'unavailable', 'legacy'] as const;
+        for (const key of variants) {
+          const version = structuredClone(currentVersion);
+          version.version = material.versions.length + 1; version.id = `${material.id}-v${version.version}`;
+          version.title = `Original ${key}`;
+          version.extractionVersion = `${currentVersion.extractionVersion}:title-fixture-${key}`;
+          version.fragments = version.fragments.map((fragment, index) => ({ ...fragment, id: `${version.id}-f${index}`, extractionVersion: version.extractionVersion }));
+          const metadata = version.metadata!;
+          if (key === 'legacy') delete metadata.pageReviewTitle;
+          else if (key === 'unavailable') metadata.pageReview = { ...(metadata.pageReview as object), status: 'unavailable' };
+          else metadata.pageReviewTitle = { ...(metadata.pageReviewTitle as object), [key]: 'mismatched-binding' };
+          material.versions.push(version); rejectedIds.push(version.id);
+        }
+      }, { scope: { materialIds: [current.id] } });
+      const noArchive = titleTest.mock.method(storage, 'get', async () => { throw new Error('Non-PDF title list must not read archives'); });
+      try {
+        const list = (await getMaterial(current.id, { readingActor: actor }))!;
+        assert.equal(list.title, 'Уточнённый ход строительства');
+        assert.equal(list.versions.find(version => version.id === oldVersion.id)!.title, 'Ход строительства — первая публикация');
+        assert.equal(list.versions.find(version => version.id === reextracted.materialVersionId)!.title, 'Уточнение сохранённой первой публикации', 'Successful extraction saves its own verified title without replacing current');
+        for (const id of rejectedIds) assert.match(list.versions.find(version => version.id === id)!.title, /^Original /u);
+        const historical = (await getMaterial(current.id, { versionId: oldVersion.sourceVersionId, readingActor: actor }))!;
+        assert.equal(historical.title, 'Ход строительства — первая публикация');
+        assert.equal(noArchive.mock.callCount(), 0);
+      } finally { noArchive.mock.restore(); }
+      const page = (await getMaterial(current.id, { versionId: oldVersion.id, readingActor: actor, includeReading: true }))!;
+      const reading = page.versions.find(version => version.id === oldVersion.id)!.metadata?.materialReading as { title: string };
+      assert.equal(reading.title, page.title, 'MaterialPage receives the same selected-version title as the list DTO');
+      assert.doesNotMatch(JSON.stringify(await getMaterial(current.id)), /pageReviewTitle/u, 'Staff title metadata is not a public projection');
+      const unverifiedDocument = document(`<main><p>${text}</p></main>`, 'unverified-semantic-title');
+      const unverified = normalize(unverifiedDocument, text);
+      unverified.metadata.pageReviewTitle = currentVersion.metadata!.pageReviewTitle;
+      const unverifiedSaved = await ingestSourceRecord({ normalized: unverified, document: unverifiedDocument });
+      const unverifiedMaterial = (await readState({ materialIds: [unverifiedSaved.materialId] })).materials[0]!;
+      assert.equal(unverifiedMaterial.versions[0]!.metadata?.pageReviewTitle, undefined);
+      const pdf = await collect('PDF', 'Сведения о строительстве из PDF', true);
+      await mutateState(state => {
+        const material = state.materials.find(material => material.id === pdf.saved.materialId)!;
+        const version = structuredClone(material.versions.find(version => version.id === material.currentVersionId)!);
+        version.version = material.versions.length + 1; version.id = `${material.id}-v${version.version}`; version.title = 'legacy-file.pdf';
+        version.extractionVersion = `${version.extractionVersion}:title-fixture-legacy-pdf`;
+        delete version.metadata!.pageReviewTitle;
+        version.fragments = version.fragments.map((fragment, index) => ({ ...fragment, id: `${version.id}-f${index}`, extractionVersion: version.extractionVersion }));
+        material.versions.push(version); material.currentVersionId = version.id;
+      }, { scope: { materialIds: [pdf.saved.materialId] } });
+      assert.equal((await getMaterial(pdf.saved.materialId, { readingActor: actor }))!.title, 'Сведения о строительстве из PDF');
+    });
+    if (process.env.SAQ_MATERIAL_TITLE_ONLY === '1') return;
+
     await t.test('native Google JSON enters ordinary deferred reading without granting a project or gallery image', async () => {
       const google = createSources().find(item => item.id === 'google-ads')!;
       google.config = { ...google.config, automatedCollection: true, aiUse: true, publicDisplay: false };
@@ -455,6 +538,16 @@ test('material boundary retains unlinked captures, reuses target-free review, re
         assert.deepEqual(afterRejection.metadata.pageReview, oldPointer, 'Association-only rejection preserves the useful full semantic archive');
         assert.ok(afterRejection.links.some(link => link.confirmed && link.subject.id === second.id), 'Target-local rejection cannot erase a proved independent project mention');
         assert.equal((afterRejection.metadata.identityChecks as Record<string, { status: string }>)[`project:${project.id}`]?.status, 'unrelated');
+        const checksBeforeReplay = relevanceCalls;
+        await processCollectedMaterial({ source, context: spy, normalized: mixed, document: mixedDocument, extraction: mixedExtraction, target,
+          persist: value => saveMaterialExtraction({ materialId: prior.saved.materialId, sourceVersionId: prior.saved.sourceVersionId,
+            normalized: value, extraction: mixedExtraction, target }) });
+        const afterReplay = (await readState({ materialIds: [prior.saved.materialId] })).materials.find(material => material.id === prior.saved.materialId)!;
+        assert.equal(relevanceCalls, checksBeforeReplay, 'An exact target rejection is reused without another association call');
+        assert.equal(detailedCalls, 0, 'Replaying the target-local rejection does not invoke the detailed parser');
+        assert.deepEqual(afterReplay.metadata.pageReview, oldPointer, 'Replaying rejection preserves the validated full semantic archive');
+        assert.ok(afterReplay.links.some(link => link.confirmed && link.subject.id === second.id), 'Replay preserves the independent project association');
+        assert.equal((afterReplay.metadata.identityChecks as Record<string, { status: string }>)[`project:${project.id}`]?.status, 'unrelated');
 
         for (const [path, content, status] of [
           ['later-page', `${'Общие сведения об объекте. '.repeat(5)}\n${text}`, 'ready'],

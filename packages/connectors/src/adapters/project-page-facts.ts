@@ -4,6 +4,9 @@ import { cityAliases, matchSourceTarget, projectSearchName } from "../entity-mat
 import { extractBuildingFacts, extractStructuredFacts } from "../facts.js";
 import { normalizeText } from "../hash.js";
 import type { Provenance, SourceDate, SourceIdentityMatch, SourceParticipant, SourceTarget } from "../types.js";
+import { windowData } from "./krisha-data.js";
+import { createImageCandidate, extractHtmlImageCandidates } from "../image-candidates.js";
+import type { SourceImageCandidate } from "../types.js";
 
 type Scope = "project" | "apartment_layout";
 type StatedClass = "business" | "comfort" | "economy" | "premium" | "elite";
@@ -336,4 +339,165 @@ export function extractProjectPageFacts(input: PageInput): ProjectPageFact[] {
   };
   visit(root, "none", 0);
   return facts.filter((fact, index, all) => all.findIndex(other => other.kind === fact.kind && other.scope === fact.scope && other.value === fact.value && other.provenance.locator === fact.provenance.locator) === index);
+}
+
+export interface NativeCataloguePart {
+  /** Publisher-local identity, never an internal projectPartId or a cross-source join key. */
+  sourcePartId: string;
+  name?: string;
+  address?: string;
+  status?: string;
+  completion?: { year: number; quarter?: number };
+  floors?: number;
+  geometry?: { type: "Point"; coordinates: [number, number] } | { type: "Polygon"; coordinates: [number, number][][] };
+  geometryProvenance?: Provenance;
+  provenance: Provenance;
+}
+export interface NativeHousingCatalogue {
+  provider: "korter" | "kn";
+  sourceUrl: string;
+  sourceProjectId?: string;
+  name: string;
+  city?: string;
+  address?: string;
+  status?: string;
+  developers: string[];
+  parts: NativeCataloguePart[];
+  images: SourceImageCandidate[];
+  provenance: Provenance;
+}
+
+/** Only project cards: apartment/sale paths remain ordinary material, not catalogues. */
+export function housingCatalogueProvider(sourceUrl: string): NativeHousingCatalogue["provider"] | undefined {
+  let url: URL;
+  try { url = new URL(sourceUrl); } catch { return undefined; }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return undefined;
+  let path: string;
+  try { path = decodeURIComponent(url.pathname).replace(/\/$/u, ""); } catch { return undefined; }
+  if (["korter.kz", "www.korter.kz"].includes(url.hostname) && /^\/жк-[^/]+$/iu.test(path)) return "korter";
+  if (["kn.kz", "www.kn.kz"].includes(url.hostname) && /^\/zhilye-kompleksy\/[^/]+\/[^/]+$/u.test(path)) return "kn";
+  return undefined;
+}
+
+function nativeObject(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+function nativeText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? normalizeText(value).slice(0, 500) : undefined;
+}
+function nativePoint(latitude: unknown, longitude: unknown): [number, number] | undefined {
+  return typeof latitude === "number" && Number.isFinite(latitude) && latitude >= -90 && latitude <= 90 &&
+    typeof longitude === "number" && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180 ? [longitude, latitude] : undefined;
+}
+
+/** A retained native card cannot change a sale URL's classification. */
+export function isNativeHousingCatalogueCard(sourceUrl: string, value: unknown): boolean {
+  const provider = housingCatalogueProvider(sourceUrl);
+  const catalogue = nativeObject(value);
+  if (!provider || catalogue.provider !== provider || !nativeText(catalogue.name) || typeof catalogue.sourceUrl !== "string") return false;
+  try { return new URL(catalogue.sourceUrl).href === new URL(sourceUrl).href; } catch { return false; }
+}
+
+/** Read only known own-card fields; nearby houses, interface state and contacts are excluded.
+ * Geometry/status/date are source-reported part facets, not legal commissioning or entity resolution.
+ */
+export function extractNativeHousingCatalogue(html: string, sourceUrl: string): NativeHousingCatalogue | undefined {
+  const provider = housingCatalogueProvider(sourceUrl);
+  if (!provider) return undefined;
+  const $ = load(html);
+  const parts: NativeCataloguePart[] = [];
+  if (provider === "korter") {
+    let state: Record<string, unknown>;
+    try { state = windowData($, "INITIAL_STATE"); } catch { return undefined; }
+    const card = nativeObject(state.buildingLandingStore);
+    const main = nativeObject(card.main);
+    const name = nativeText(main.name);
+    if (!name || !Number.isSafeInteger(card.buildingId)) return undefined;
+    const houses = nativeObject(card.houses).houses;
+    const mapHouses = nativeObject(card.map).houses;
+    const mapById = new Map((Array.isArray(mapHouses) ? mapHouses : []).slice(0, 200).map(value => {
+      const house = nativeObject(value);
+      return [house.houseId, house] as const;
+    }));
+    for (const value of (Array.isArray(houses) ? houses : []).slice(0, 200)) {
+      const house = nativeObject(value);
+      if (!Number.isSafeInteger(house.houseId)) continue;
+      const sourcePartId = String(house.houseId);
+      const provenance = { sourceUrl, locator: `json:window.INITIAL_STATE.buildingLandingStore.houses.houses[houseId=${sourcePartId}]` };
+      const part: NativeCataloguePart = { sourcePartId, provenance,
+        ...(nativeText(house.name) ? { name: nativeText(house.name) } : {}),
+        ...(nativeText(house.address) ? { address: nativeText(house.address) } : {}),
+        ...(nativeText(house.constructionStatus) ? { status: nativeText(house.constructionStatus) } : {}) };
+      if (typeof house.endYear === "number" && Number.isInteger(house.endYear) && house.endYear >= 1900 && house.endYear <= 2200) {
+        part.completion = { year: house.endYear,
+          ...(typeof house.endQuarter === "number" && Number.isInteger(house.endQuarter) && house.endQuarter >= 1 && house.endQuarter <= 4 ? { quarter: house.endQuarter } : {}) };
+      }
+      if (typeof house.floorCount === "number" && Number.isInteger(house.floorCount) && house.floorCount > 0 && house.floorCount <= 200) part.floors = house.floorCount;
+      const polygon = mapById.get(house.houseId)?.polygon;
+      if (typeof polygon === "string") {
+        // Native Korter pairs are latitude,longitude; GeoJSON requires longitude,latitude.
+        try {
+          const raw: unknown = JSON.parse(polygon);
+          if (Array.isArray(raw) && raw.length >= 3 && raw.length <= 500) {
+            const ring = raw.map(pair => Array.isArray(pair) && pair.length === 2 ? nativePoint(pair[0], pair[1]) : undefined);
+            if (ring.every((point): point is [number, number] => point !== undefined)) {
+              const first = ring[0]!;
+              const last = ring[ring.length - 1]!;
+              if (first[0] !== last[0] || first[1] !== last[1]) ring.push([...first]);
+              part.geometry = { type: "Polygon", coordinates: [ring] };
+              part.geometryProvenance = { sourceUrl, locator: `json:window.INITIAL_STATE.buildingLandingStore.map.houses[houseId=${sourcePartId}].polygon`, quote: polygon };
+            }
+          }
+        } catch { /* A malformed polygon does not discard the house's other fields. */ }
+      }
+      parts.push(part);
+    }
+    const images = (Array.isArray(nativeObject(card.gallery).images) ? nativeObject(card.gallery).images as unknown[] : [])
+      .slice(0, 100).flatMap((value, index) => {
+        const image = nativeObject(value);
+        if (image.imageType !== "photo" || typeof image.src !== "string") return [];
+        const candidate = createImageCandidate(image.src, sourceUrl, { placement: "project_gallery",
+          provenance: { sourceUrl, locator: `json:window.INITIAL_STATE.buildingLandingStore.gallery.images[${index}].src` } });
+        return candidate ? [candidate] : [];
+      });
+    return { provider, sourceUrl, sourceProjectId: String(card.buildingId), name,
+      ...(nativeText(main.mainGeoObjectNominative) ? { city: nativeText(main.mainGeoObjectNominative) } : {}),
+      ...(nativeText(main.address) ? { address: nativeText(main.address) } : {}),
+      ...(nativeText(main.constructionStatus) ? { status: nativeText(main.constructionStatus) } : {}),
+      developers: [...new Set((Array.isArray(main.developers) ? main.developers : []).flatMap(value => nativeText(nativeObject(value).name) ?? []))],
+      parts, images, provenance: { sourceUrl, locator: "json:window.INITIAL_STATE.buildingLandingStore" } };
+  }
+  const root = $('[data-controller~="complex-map"]');
+  const aside = $(".kn-complex-aside");
+  const name = nativeText($("h1").first().text());
+  if (root.length !== 1 || aside.length !== 1 || !name) return undefined;
+  root.find('[data-complex-map-target~="point"][data-map]').each((_index, node) => {
+    let value: unknown;
+    try { value = JSON.parse($(node).attr("data-map") ?? ""); } catch { return; }
+    for (const row of (Array.isArray(value) ? value : [value]).slice(0, 200)) {
+      const house = nativeObject(row);
+      if (house.name !== "building" || typeof house.geoId !== "string" || !/^building-\d+$/u.test(house.geoId)) continue;
+      const point = nativePoint(house.latitude, house.longitude);
+      const content = load(typeof house.content === "string" ? house.content : "");
+      const lines = content("body").children().find(".col-12").toArray().map(element => normalizeText(content(element).text())).filter(Boolean);
+      const completion = lines.map(line => /^Сдан:\s*((?:19|20|21)\d{2})$/u.exec(line)).find(Boolean);
+      parts.push({ sourcePartId: house.geoId, ...(lines[0] && !/^Сдан:/u.test(lines[0]) ? { address: lines[0] } : {}),
+        ...(completion ? { status: "Сдан", completion: { year: Number(completion[1]) } } : {}),
+        ...(point ? { geometry: { type: "Point", coordinates: point } as const,
+          geometryProvenance: { sourceUrl, locator: `html:[data-map][geoId=${house.geoId}]:latitude,longitude`, quote: `${house.latitude},${house.longitude}` } } : {}),
+        provenance: { sourceUrl, locator: `html:[data-map][geoId=${house.geoId}]`, quote: lines.join("; ") } });
+    }
+  });
+  const fields = new Map<string, string>();
+  aside.find("div").each((_index, node) => {
+    const label = normalizeText($(node).text());
+    if (label === "Статус" || label === "Застройщик") {
+      const value = normalizeText($(node).next().text());
+      if (value) fields.set(label, value);
+    }
+  });
+  return { provider, sourceUrl, name, ...(fields.get("Статус") ? { status: fields.get("Статус") } : {}),
+    developers: fields.get("Застройщик") ? [fields.get("Застройщик")!] : [], parts,
+    images: extractHtmlImageCandidates(html, sourceUrl, { regionSelector: ".knSwiperThumbs", placement: "project_gallery", includeMetadata: false }),
+    provenance: { sourceUrl, locator: 'html:[data-controller~="complex-map"]' } };
 }

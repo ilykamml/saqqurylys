@@ -17,7 +17,7 @@ import { extractProgressMeasurements } from "../progress-facts.js";
 import { publicFactualProjection } from "./page.js";
 import { searchDuckDuckGoLite } from "./duckduckgo-lite.js";
 import { searchGoogleWeb } from "./google-search.js";
-import { extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, extractProjectPageStatus, isDedicatedProjectPage } from "./project-page-facts.js";
+import { extractNativeHousingCatalogue, extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, extractProjectPageStatus, isDedicatedProjectPage } from "./project-page-facts.js";
 import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
 import { acquireInstagramPost, instagramInventoryDocuments, isInstagramPost } from "../instagram-post.js";
 import { acquireInstagramInventory, isInstagramInventoryUrl } from "../instagram-gallery.js";
@@ -26,7 +26,7 @@ import { FACEBOOK_PHOTO_TYPE, facebookGallery, facebookInventoryDocuments, isFac
 import { normalizeKrishaApartmentSale } from "./google-news.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
-const VERSION = "public-web-16";
+const VERSION = "public-web-17";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
 const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: настроенный SearXNG JSON API с готовым резервом DDGS, иначе DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
@@ -979,8 +979,11 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
   const progressMeasurements = extractProgressMeasurements({
     sourceUrl: document.url, pages: progressPages, role: sourceOwnProjectPage ? "developer_statement" : "unattributed_statement",
   }).filter(measurement => !target || progressNames.includes(projectSearchName(measurement.objectLabel).toLowerCase()));
+  const nativeCatalogue = html === undefined ? undefined : extractNativeHousingCatalogue(html, document.url);
+  if (nativeCatalogue) normalized.imageCandidates = [...(normalized.imageCandidates ?? []), ...nativeCatalogue.images]
+    .filter((image, index, all) => all.findIndex(other => other.url === image.url) === index);
   let publication = publicFactualProjection({ sourceUrl: document.url, text: projectionText, dates: normalized.dates, participants: normalized.participants, progressMeasurements,
-    ...((projectFacts.length || projectStatus) ? { fields: { ...(projectFacts.length ? { projectFacts } : {}), ...(projectStatus ? { stateText: projectStatus.value } : {}) } } : {}) });
+    ...((projectFacts.length || projectStatus || nativeCatalogue) ? { fields: { ...(projectFacts.length ? { projectFacts } : {}), ...(projectStatus ? { stateText: projectStatus.value } : {}), ...(nativeCatalogue ? { nativeCatalogue } : {}) } } : {}) });
   const factualProjection = publication.publicProjection;
   if (object(factualProjection) && Array.isArray(factualProjection.provenance)) {
     factualProjection.provenance.push(...projectFacts.flatMap(fact => [fact.provenance, ...(fact.contextProvenance ?? [])]));
@@ -1016,6 +1019,7 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     projectLinks: links.filter(link => link.kind === "project").map(link => ({ ...link, provenance: { sourceUrl: document.url, locator: link.locator, quote: link.text } })),
     developerLinks,
     progressMeasurements, ...(projectFacts.length ? { projectFacts } : {}),
+    ...(nativeCatalogue ? { nativeCatalogue } : {}),
     authors, authorProvenance, sourceDomainStatus: "not_verified_official", publisherRights: "not_confirmed", absenceEstablished: false,
     factScope: publisherIdentificationOnly ? "corporate_publisher_identification_only" : !target ? "unscoped_source" : normalized.identity?.status !== "matched" ? "unmatched_candidate" :
       normalized.identity.subject?.type === "project" ? projectFacts.length ? "matched_project_text_spans_and_dedicated_groups" : "matched_project_text_spans" : "exact_company_identity_only",
@@ -1029,6 +1033,7 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
   if (permission) normalized.metadata.publicDocument = permission;
   Object.assign(normalized, contentHashes(document.body,
     { text: normalized.text, title: normalized.title, dates: normalized.dates, participants: normalized.participants, projectFacts, namedParticipants, developerLinks, progressMeasurements,
+      ...(nativeCatalogue ? { nativeCatalogue } : {}),
       ...(normalized.metadata.socialProfiles ? { socialProfiles: normalized.metadata.socialProfiles } : {}),
       ...(websitePresence ? { websitePresence } : {}),
       ...(publisherIdentificationOnly ? { selfIdentification: selfIdentification ?? null } : {}), identity: normalized.identity ?? null },
@@ -1038,6 +1043,7 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     // Fetch time, query scope and model-selected links never become source-change evidence.
     publisherIdentificationOnly || websitePresence || fetched.record.data?.websiteLinkOrigin === true || capturedDocument(document) && !normalized.text.trim() ? { rawHash: normalized.rawHash } :
       { text: normalized.text, title: normalized.title, dates: allDates, participants: allParticipants, authors, links: pageLinks(document),
+        ...(nativeCatalogue ? { nativeCatalogue } : {}),
         ...(normalized.metadata.socialProfiles ? { socialProfiles: normalized.metadata.socialProfiles } : {}) }));
   normalized.warnings.push(...coverage.limitations);
   return normalized;
