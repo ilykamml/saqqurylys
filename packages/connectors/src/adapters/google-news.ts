@@ -54,6 +54,7 @@ interface ArticleExtraction {
 interface SaleListingExtraction {
   metadata: { sourceUrl: string; price?: { amount: number; currency: string }; description?: string; provenance: Provenance[] };
   imageCandidates: SourceImageCandidate[];
+  native: { id: string; category: string; storage: string; complexId?: string };
 }
 
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
@@ -377,7 +378,75 @@ function extractSaleListing($: CheerioAPI, document: FetchedDocument): SaleListi
     // Keep interiors AND exteriors for the existing visual relevance/type gate, never pre-approve a project cover.
     if (candidate && !seen.has(candidate.url)) { imageCandidates.push(candidate); seen.add(candidate.url); }
   }
-  return { metadata, imageCandidates };
+  return { metadata, imageCandidates, native: { id, category: String(advert.categoryAlias),
+    storage: text(advert.storage) || "unknown",
+    ...(typeof advert.complexId === "number" && Number.isSafeInteger(advert.complexId) && advert.complexId > 0 ? { complexId: String(advert.complexId) } : {}) } };
+}
+
+/** Native apartment-sale capture shared by catalogue discovery and direct public-web records. */
+export function normalizeKrishaApartmentSale(fetched: FetchResult, sourceId: string): NormalizedSourceRecord | undefined {
+  const document = fetched.document;
+  if (fetched.access.status !== "available" || !document || !document.contentType.includes("html")) return;
+  const source = new URL(document.url);
+  if (!["krisha.kz", "www.krisha.kz"].includes(source.hostname) || !/^\/a\/show\/[1-9]\d{0,11}\/?$/u.test(source.pathname)) return;
+  const $ = load(decodeText(document.body));
+  const sale = extractSaleListing($, document);
+  if (!sale || sale.native.category !== "kvartiry" || new URL(document.url).protocol !== "https:") return;
+  if (sourceId === "krisha-projects" && fetched.record.externalId !== sale.native.id) throw new Error("Krisha: native advert ID differs from discovered record.");
+  const fields = [
+    { text: text($("h1").first().text()), locator: "html:h1:0" },
+    { text: text($(".offer__short-description").first().text()), locator: "html:.offer__short-description:0" },
+    ...(sale.metadata.description ? [{ text: sale.metadata.description, locator: "html:.offer__description .js-description:0" }] : []),
+    ...(sale.metadata.price ? [{ text: text($(".offer__price").first().text()), locator: "html:.offer__price:0" }] : []),
+  ].filter(field => field.text);
+  const value = fields.map(field => field.text).join("\n\n");
+  let offset = 0;
+  const fragments = fields.map(field => { const start = offset; offset += field.text.length + 2; return { ...field, start, end: start + field.text.length }; });
+  const target = sourceTargetFromRecord(fetched.record);
+  // A same-name/city advert is not an exact house binding. Never use its map point as identity.
+  const identity = target ? matchSourceTarget(value, { ...target, projectName: undefined, projectAliases: [] }, document.url) : undefined;
+  const discovery = object(fetched.record.data?.krishaSaleDiscovery) ? fetched.record.data.krishaSaleDiscovery : undefined;
+  const queryProvenance = Array.isArray(discovery?.queryProvenance) ? discovery.queryProvenance as Provenance[] : [];
+  const nativeContext = target && !target.address && sale.native.complexId && discovery?.complexId === sale.native.complexId
+    ? matchSourceTarget(value, target, document.url) : undefined;
+  if (target?.projectId && identity && nativeContext?.status === "matched") {
+    identity.status = "matched";
+    identity.subject = { type: "project", id: target.projectId };
+    identity.evidence = [...nativeContext.evidence, ...queryProvenance, { sourceUrl: document.url, locator: "json:window.data.advert.complexId", quote: sale.native.complexId! }];
+    identity!.reasons = ["Native advert complexId equals the independently discovered catalogue/card ID; coordinates and seller name are not identity evidence."];
+  }
+  if (identity?.status === "matched" && identity.subject?.type === "project") {
+    // The generic matcher compares house/slash/letter suffixes; keep explicit corpus/building scope too.
+    const [expectedParts, actualParts] = [target?.address ?? "", fields.slice(0, 2).map(field => field.text).join("\n")].map(location =>
+      [...new Set([...location.matchAll(/(?:^|[^\p{L}])(корпус|корп\.?|строение|стр\.?|блок)\s*[:№-]?\s*([\dа-яa-z/-]+)/giu)]
+        .map(match => `${/^корп/iu.test(match[1]!) ? "корпус" : /^блок/iu.test(match[1]!) ? "блок" : "строение"}:${match[2]!.toLowerCase()}`))].sort());
+    if (JSON.stringify(expectedParts) !== JSON.stringify(actualParts)) {
+      identity.status = "ambiguous";
+      identity.subject = null;
+      identity.reasons.push("Explicit corpus/building/block differs or is absent on one side; whole-complex identity does not confirm an individual building.");
+    }
+  }
+  const provenance = [...sale.metadata.provenance, ...fields.map(field => ({ sourceUrl: document.url, locator: field.locator, quote: field.text }))];
+  const basis = `${document.url} — independently captured sale listing: source URL and advertised price/currency only; factual information, Article 6(4): https://adilet.zan.kz/rus/docs/Z960000006_. No description, images or original HTML republication grant.`;
+  const krishaSale = { nativeId: sale.native.id, section: "prodazha", category: sale.native.category,
+    storage: sale.native.storage, active: sale.native.storage === "live",
+    sellerRole: typeof discovery?.sellerRole === "string" ? discovery.sellerRole : "unknown",
+    ...(sale.native.complexId ? { complexId: sale.native.complexId } : {}),
+    ...(typeof discovery?.queryUrl === "string" ? { queryUrl: discovery.queryUrl } : {}), queryProvenance };
+  return { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(document.url), title: fields[0]?.text || sale.native.id,
+    kind: "advertisement", fetchedAt: document.fetchedAt,
+    ...contentHashes(document.body, { value, sale: sale.metadata, krishaSale }, { value, sale: sale.metadata, krishaSale, images: sale.imageCandidates.map(image => image.url) }),
+    parserVersion: "krisha-apartment-sale-1", text: value, pages: [{ number: 1, text: value, fragments }],
+    extractionStatus: value ? "ready" : "partial", dates: extractHtmlSourceDates($, document.url), participants: [], geometries: [],
+    imageCandidates: sale.imageCandidates, provenance, ...(identity ? { identity } : {}),
+    metadata: { saleListing: sale.metadata, krishaSale, sourceDomainStatus: "aggregator_not_official",
+      contentType: document.contentType, requestedUrl: document.requestedUrl, finalUrl: document.url,
+      publicFactsPermitted: true, publicFactsBasis: basis, rawPublicDisplay: false,
+      publicProjection: { kind: "facts", sourceUrl: document.url, basis,
+        text: JSON.stringify({ sourceUrl: document.url, ...(sale.metadata.price ? { price: sale.metadata.price } : {}) }),
+        provenance: sale.metadata.provenance.filter(entry => entry.locator === "json:window.data.advert.price" || entry.locator === "html:.offer__price:0") } },
+    warnings: ["Seller category is source-reported, not a receipt of payment or proof of developer ownership.",
+      ...(!krishaSale.active ? ["The captured apartment-sale advert is not verified live; do not count it as a current offer."] : [])] };
 }
 
 async function extractArticle(document: FetchedDocument): Promise<ArticleExtraction> {

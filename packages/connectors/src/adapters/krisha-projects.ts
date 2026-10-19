@@ -4,11 +4,12 @@ import { adapterCapabilities, defaultHttpClient, failedDiscovery, sourceAccess, 
 import { cityAliases, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
 import { parseSourceDate } from "../facts.js";
 import { decodeText, type HtmlExtraction } from "../extraction.js";
-import { canonicalJson, canonicalUrl, contentHashes, normalizeText } from "../hash.js";
+import { canonicalJson, canonicalUrl, contentHashes, normalizeText, sha256 } from "../hash.js";
 import { validatePublicUrl } from "../http.js";
 import { createImageCandidate } from "../image-candidates.js";
 import { publicFactualProjection } from "./page.js";
 import { cardReading, windowData } from "./krisha-data.js";
+import { normalizeKrishaApartmentSale } from "./google-news.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAdapter, SourceImageCandidate, SourceRecord, SourceTarget } from "../types.js";
 
 const ORIGIN = "https://krisha.kz";
@@ -23,8 +24,8 @@ const PARAMETER_ROOT = ".offer__content > .complex-parameters#parameters";
 const SIDEBAR_ROOT = ".offer__sidebar .complex__short-description";
 const DESCRIPTION_ROOT = ".offer__content > .offer__description > .text";
 const PARAMETER_KEYS: Record<string, true> = { housingClass: true, "count.of.floors": true, "ceilings.height": true, "home.type": true, "facing.type": true, "count.of.apartments": true, parking: true, heating: true, lifts: true };
-const COVERAGE = sourceCoverage("Публичный каталог новостроек Krisha: ограниченное обнаружение по городу или точное название и город, нативные идентификаторы и карточка из выдачи, без угадывания URL.", [
-  "Региональный проход проверяет не более пяти записей нативного индекса; курсор продолжает индекс в следующем проходе. Поиск по имени возвращает не более одного однозначного совпадения.",
+const COVERAGE = sourceCoverage("Публичный каталог ЖК Krisha и отдельные объявления продажи квартир: нативные идентификаторы, ссылки источника и ограниченные запросы по установленному положению.", [
+  "Региональный проход проверяет до пяти записей каталога. Целевой проход сначала получает карточку ЖК, затем отдельным курсором перечисляет primary-объявления всех категорий продавцов; хвост каждой страницы сохраняется.",
   "Рекламные сведения и отметка документов отражают заявления Krisha, а не самостоятельную юридическую проверку.",
   "Координаты — сообщенная площадкой точка ЖК, не граница или подтверждение кадастрового участка.",
   "Публичный доступ не предоставляет лицензию на фотографии или перепубликацию исходной карточки; блокировки не обходятся.",
@@ -310,6 +311,133 @@ function gallery(complex: NativeObject, sourceUrl: string): SourceImageCandidate
   return candidates;
 }
 
+interface SaleState {
+  version: 1;
+  scope: string;
+  start?: SourceRecord;
+  queryUrl?: string;
+  pending: SourceRecord[];
+  seen: string[];
+  visited: string[];
+  complexId?: string;
+  queryProvenance: Provenance[];
+  radiusBound?: boolean;
+}
+const SALE_CURSOR = "krisha-sales:";
+function saleScope(input: DiscoveryInput): string { return sha256(canonicalJson({ target: input.target ?? null, query: input.query ?? null, bbox: input.bbox ?? null })); }
+async function encodeSales(state: SaleState, context?: ConnectorContext): Promise<string> {
+  const envelope = context?.saveDiscoveryContinuation ? { version: 1, scope: state.scope, key: await context.saveDiscoveryContinuation(state) } : state;
+  const encoded = Buffer.from(JSON.stringify(envelope)).toString("base64url");
+  if (encoded.length > 1_000_000) throw new Error("Krisha: sale continuation exceeds bounded storage.");
+  return SALE_CURSOR + encoded;
+}
+function saleUrl(value: string, base = ORIGIN): string {
+  const url = validatePublicUrl(new URL(value, base).toString(), HOSTS, LIMITS.maxUrlLength);
+  if (url.protocol !== "https:" || !/^\/prodazha\/kvartiry\/[a-z0-9-]+\/?$/u.test(url.pathname) ||
+    [...url.searchParams.keys()].some(key => !["das[map.complex]", "bounds", "page"].includes(key))) throw new Error("Krisha: expected an unrestricted native apartment-sale query.");
+  if (!url.searchParams.has("das[map.complex]") && !url.searchParams.has("bounds")) throw new Error("Krisha: apartment query has no native complex or bounded location.");
+  return url.toString();
+}
+function saleListingUrl(value: string, base: string): string {
+  const url = validatePublicUrl(new URL(value, base).toString(), HOSTS, LIMITS.maxUrlLength);
+  if (url.protocol !== "https:" || !/^\/a\/show\/[1-9]\d{0,11}\/?$/u.test(url.pathname) || url.search) throw new Error("Krisha: invalid native advert link.");
+  return canonicalUrl(url.toString());
+}
+async function discoverSales(input: DiscoveryInput, state: SaleState, context?: ConnectorContext): Promise<DiscoveryResult> {
+  const http = context?.http ?? defaultHttpClient;
+  const request = (url: string) => http.request(url, { allowedHosts: HOSTS, acceptedMediaTypes: ["text/html", "application/xhtml+xml"], limits: LIMITS, signal: context?.signal });
+  if (state.start) {
+    const record = state.start;
+    const discovered = recordDiscovery(record);
+    const result = await request(record.url);
+    if (result.access.status !== "available") return failedDiscovery(result.access, COVERAGE);
+    const document = requireDocument(result);
+    const card = parseCard(document);
+    verifyCard(card, document, record, discovered.discovery, discovered.target);
+    const secondary = card.complex.secondary ? object(card.complex.secondary) : undefined;
+    const sell = secondary?.sell ? object(secondary.sell) : undefined;
+    const secondaryLink = sell ? text(sell.link) : null;
+    const link = secondaryLink ?? text(card.complex.link);
+    if (!link) throw new NativeMatchError("needs_user_action", "Krisha: native card exposes no apartment-sale link.");
+    const query = new URL(link, document.url);
+    // The observed primary link adds this developer-only checkbox; all seller roles are required.
+    query.searchParams.delete("das[novostroiki]");
+    state.queryUrl = saleUrl(query.toString());
+    state.complexId = nativeId(card.complex.id);
+    state.queryProvenance = [...discovered.discovery.provenance,
+      { sourceUrl: document.url, locator: "json:window.data.complex.id", quote: state.complexId },
+      { sourceUrl: document.url, locator: secondaryLink ? "json:window.data.complex.secondary.sell.link" : "json:window.data.complex.link", quote: link }];
+    delete state.start;
+  }
+  if (!state.pending.length && state.queryUrl) {
+    const queryUrl = saleUrl(state.queryUrl);
+    if (state.visited.includes(queryUrl) || state.visited.length >= 500) throw new Error("Krisha: repeated or bounded-out sale page; query not exhausted.");
+    const result = await request(queryUrl);
+    if (result.access.status !== "available") return failedDiscovery(result.access, COVERAGE);
+    const document = requireDocument(result);
+    if (saleUrl(document.url) !== queryUrl) throw new Error("Krisha: sale query redirected to another scope.");
+    const $ = load(decodeText(document.body));
+    const data = windowData($);
+    const search = object(data.search);
+    const parameters = object(search.parameters);
+    if (parameters.section !== "prodazha" || parameters.category !== "kvartiry" || !Array.isArray(search.ids) || search.ids.length > MAX_CARDS) throw new Error("Krisha: missing native apartment-sale primary IDs.");
+    const url = new URL(queryUrl);
+    for (const key of ["das[map.complex]", "bounds"]) if (url.searchParams.has(key) && String(parameters[key]) !== url.searchParams.get(key)) throw new Error("Krisha: returned search filter differs from requested scope.");
+    const ids = [...new Set(search.ids.map(nativeId))];
+    const total = Number(String(search.nbTotal).replace(/\s/gu, ""));
+    if (!Number.isSafeInteger(total) || total < 0) throw new Error("Krisha: missing native sale-query total.");
+    const page = Number(search.currentPage);
+    if (!Number.isSafeInteger(page) || page < 1) throw new Error("Krisha: missing native page number.");
+    const nextLinks = $("a[rel='next'], .paginator a[href], .pagination a[href]").toArray().flatMap(node => {
+      const href = $(node).attr("href");
+      if (!href) return [];
+      const candidate = new URL(href, queryUrl);
+      return Number(candidate.searchParams.get("page")) === page + 1 ? [saleUrl(candidate.toString())] : [];
+    });
+    const next = [...new Set(nextLinks)];
+    if (next.length > 1) throw new Error("Krisha: ambiguous next sale page.");
+    if (next[0]) {
+      const a = new URL(queryUrl); const b = new URL(next[0]);
+      a.searchParams.delete("page"); b.searchParams.delete("page");
+      a.searchParams.sort(); b.searchParams.sort();
+      if (a.toString() !== b.toString()) throw new Error("Krisha: next page changes sale-query filters.");
+    }
+    const found: SourceRecord[] = [];
+    for (const id of ids) {
+      const cards = $(`.a-search-list .a-card[data-id="${id}"]`);
+      if (!cards.length) throw new Error("Krisha: native primary ID has no owning search card.");
+      const card = cards.first();
+      const hrefs = [...new Set(card.find("a[href]").toArray().flatMap(node => {
+        const href = $(node).attr("href")!;
+        return new URL(href, document.url).pathname.replace(/\/$/u, "") === `/a/show/${id}` ? [saleListingUrl(href, document.url)] : [];
+      }))];
+      if (hrefs.length !== 1) throw new Error("Krisha: primary card has no unique matching advert URL.");
+      if (state.seen.includes(id)) continue;
+      const sellerRole = card.find(".user-complex").length ? "developer" : card.find(".user-specialist").length ? "specialist" : card.find(".user-owner").length ? "owner" : "unknown";
+      found.push({ externalId: id, url: hrefs[0]!, kind: "advertisement", data: { target: input.target,
+        krishaSaleDiscovery: { queryUrl, queryProvenance: [...state.queryProvenance,
+          { sourceUrl: document.url, locator: "json:window.data.search.ids", quote: canonicalJson(search.ids) },
+          { sourceUrl: document.url, locator: `html:.a-search-list .a-card[data-id="${id}"] a@href`, quote: hrefs[0]! }],
+          ...(state.complexId ? { complexId: state.complexId } : {}), sellerRole,
+          storage: card.hasClass("a-storage-live") ? "live" : card.hasClass("a-storage-archive") ? "archive" : "unknown",
+          queryPage: page, nativeTotal: total, radiusBound: state.radiusBound === true } } });
+    }
+    state.seen.push(...found.map(record => record.externalId));
+    if (state.seen.length > 50_000) throw new Error("Krisha: bounded query inventory exceeded; query not exhausted.");
+    if (!next.length && state.seen.length < total) throw new Error("Krisha: native total exceeds observed IDs but no next-page link is available; query not exhausted.");
+    state.visited.push(queryUrl);
+    state.pending = found;
+    state.queryUrl = next[0];
+  }
+  const records = state.pending.splice(0, Math.min(input.limit ?? 4, MAX_CARDS));
+  const continuing = !!state.queryUrl || state.pending.length > 0;
+  return { access: sourceAccess("available", continuing ? "Native apartment-sale query continues; page tail retained." : "All primary IDs reported by this bounded native query were enumerated; this is not all-market coverage."),
+    records, coverage: sourceCoverage(`Krisha apartment sales: ${state.seen.length} distinct primary IDs observed; ${state.visited.length} native pages; ${continuing ? "continuation retained" : "native query exhausted"}.`, [
+      ...(state.radiusBound ? ["Location viewport is a candidate boundary, not project identity or all-market completeness."] : []),
+      "Seller roles and live/archive markers are source-reported; each advert requires its own exact house/native complex proof.",
+    ]), ...(continuing ? { nextCursor: await encodeSales(state, context) } : {}) };
+}
+
 export const krishaProjectsAdapter: SourceAdapter = {
   id: "krisha-projects",
   name: "Krisha, каталог жилых комплексов",
@@ -318,16 +446,32 @@ export const krishaProjectsAdapter: SourceAdapter = {
     limits: LIMITS, limitations: COVERAGE.limitations }),
 
   async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
+    if (input.cursor?.startsWith(SALE_CURSOR)) {
+      try {
+        if (input.cursor.length > 1_000_100 || input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1)) throw new Error("Krisha: invalid sale cursor or limit.");
+        const envelope = object(JSON.parse(Buffer.from(input.cursor.slice(SALE_CURSOR.length), "base64url").toString()));
+        const saved = typeof envelope.key === "string" ? await context?.loadDiscoveryContinuation?.(envelope.key) : envelope;
+        const state = object(saved);
+        if (state.version !== 1 || state.scope !== saleScope(input) || envelope.scope !== state.scope ||
+          !Array.isArray(state.pending) || state.pending.length > MAX_CARDS || !Array.isArray(state.seen) || state.seen.length > 50_000 ||
+          !state.seen.every(id => typeof id === "string" && /^[1-9]\d{0,11}$/u.test(id)) ||
+          !Array.isArray(state.visited) || state.visited.length > 500 || !state.visited.every(url => typeof url === "string") ||
+          !Array.isArray(state.queryProvenance) || state.queryProvenance.length > 100 ||
+          state.queryUrl !== undefined && typeof state.queryUrl !== "string") throw new Error("Krisha: invalid or foreign sale continuation.");
+        return await discoverSales(input, state as unknown as SaleState, context);
+      } catch (error) { return failedDiscovery(failure(error), COVERAGE); }
+    }
     const name = input.target?.projectName ?? input.query;
     const city = input.target?.city ?? input.region?.name;
     const regional = !name?.trim() && !input.target && !input.url;
-    if (!city?.trim() || !regional && !name?.trim()) return failedDiscovery(sourceAccess("needs_configuration", "Для Krisha требуется город; для поиска конкретного ЖК — также название. Заранее известный URL не нужен."), COVERAGE);
+    const location = input.bbox ?? (input.target?.point ? [input.target.point[0] - .002, input.target.point[1] - .002, input.target.point[0] + .002, input.target.point[1] + .002] : undefined);
+    if (!city?.trim() || !regional && !name?.trim() && !location) return failedDiscovery(sourceAccess("needs_configuration", "Для Krisha требуется город и название ЖК либо установленное положение; URL заранее не нужен."), COVERAGE);
     if ((name?.length ?? 0) > 2_000 || city.length > 200 || (input.target?.projectAliases?.length ?? 0) > 100 || !regional && input.cursor !== undefined || input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1)) {
       return failedDiscovery(sourceAccess("error", "Krisha: некорректный или превышающий ограничения запрос."), COVERAGE);
     }
     const target: SourceTarget = { ...input.target, ...(name?.trim() ? { projectName: name.trim() } : {}), city: cityName(city) };
     const names = targetNames(target);
-    if (!regional && !names.size) return failedDiscovery(sourceAccess("needs_configuration", "Krisha: требуется собственное название ЖК, а не только обозначение «ЖК»."), COVERAGE);
+    if (!regional && !names.size && !location) return failedDiscovery(sourceAccess("needs_configuration", "Krisha: требуется название или установленное положение."), COVERAGE);
     const http = context?.http ?? defaultHttpClient;
     const options = { allowedHosts: HOSTS, limits: LIMITS, signal: context?.signal };
     const cityUrl = new URL("/region/ajaxAutocomplete", ORIGIN);
@@ -339,7 +483,7 @@ export const krishaProjectsAdapter: SourceAdapter = {
       const cityDocument = requireDocument(cities);
       const cityRows = jsonRows(cityDocument, MAX_CITIES);
       if (cityRows.some(row => !text(row.name) || typeof row.type !== "string")) throw new Error("Krisha: изменилась структура autocomplete.");
-      const matchingCities = cityRows.filter(row => row.type === "city" && sameCity(String(row.name), target.city!)).map(nativeCity).filter(row => row.hasComplexes);
+      const matchingCities = cityRows.filter(row => row.type === "city" && sameCity(String(row.name), target.city!)).map(nativeCity).filter(row => row.hasComplexes || !!location);
       if (!matchingCities.length) throw new NativeMatchError("not_found", "Krisha: точный город с каталогом новостроек не найден.");
       if (matchingCities.length !== 1) throw new NativeMatchError("needs_user_action", "Krisha: несколько точных городов; regionAlias не выбирается произвольно.");
       const nativeRegion = matchingCities[0]!;
@@ -357,6 +501,15 @@ export const krishaProjectsAdapter: SourceAdapter = {
         if (input.cursor && (!cursor || cursor[1] !== nativeId(nativeRegion.id))) throw new Error("Krisha: курсор не принадлежит выбранному городу.");
         matches = indexed.sort((a, b) => Number(a.row.id) - Number(b.row.id)).filter(({ row }) => !cursor || Number(row.id) > Number(cursor[2]));
       } else {
+        if (!matches.length && location) {
+          const [west, south, east, north] = location;
+          if (location.length !== 4 || !location.every(Number.isFinite) || west! < -180 || east! > 180 || south! < -90 || north! > 90 || west! >= east! || south! >= north!) throw new Error("Krisha: invalid location viewport.");
+          const query = new URL(`/prodazha/kvartiry/${nativeRegion.alias}/`, ORIGIN);
+          // Native map/list form uses north,west,south,east, not GeoJSON bbox order.
+          query.searchParams.set("bounds", [north, west, south, east].join(","));
+          return await discoverSales(input, { version: 1, scope: saleScope(input), queryUrl: query.toString(), pending: [], seen: [], visited: [],
+            queryProvenance: [{ sourceUrl: cityDocument.url, locator: `json:$[${cityRows.indexOf(nativeRegion)}].alias`, quote: nativeRegion.alias }], radiusBound: true }, context);
+        }
         if (!matches.length) throw new NativeMatchError("not_found", "Krisha: точное название ЖК в выбранном городе не найдено; другие очереди не подменяют объект.");
         if (matches.length !== 1) throw new NativeMatchError("needs_user_action", "Krisha: название совпадает с несколькими нативными записями; объект не подтвержден.");
       }
@@ -379,11 +532,24 @@ export const krishaProjectsAdapter: SourceAdapter = {
           data: { target: recordTarget, krishaDiscovery: discovery, ...(regional ? { regionalDiscovery: true } : {}) } });
       }
       return { access: sourceAccess("available", "Проверены нативный индекс города и ссылки карточек ЖК."), records, coverage: COVERAGE,
-        ...(regional && matches.length > selected.length && selected.length ? { nextCursor: `krisha:${nativeId(nativeRegion.id)}:${nativeId(selected[selected.length - 1]!.row.id)}` } : {}) };
+        ...(regional && matches.length > selected.length && selected.length ? { nextCursor: `krisha:${nativeId(nativeRegion.id)}:${nativeId(selected[selected.length - 1]!.row.id)}` } :
+          !regional && records[0] ? { nextCursor: await encodeSales({ version: 1, scope: saleScope(input), start: records[0], pending: [], seen: [], visited: [], queryProvenance: [] }, context) } : {}) };
     } catch (error) { return { ...failedDiscovery(failure(error), COVERAGE), records }; }
   },
 
   async fetch(record: SourceRecord, context?: ConnectorContext): Promise<FetchResult> {
+    if (record.data?.krishaSaleDiscovery) {
+      try {
+        const url = saleListingUrl(record.url, ORIGIN);
+        const result = record.document ? { access: sourceAccess("available", "Retained native sale advert.", { checkedAt: record.document.fetchedAt }), document: record.document } :
+          await (context?.http ?? defaultHttpClient).request(url, { allowedHosts: HOSTS, acceptedMediaTypes: ["text/html", "application/xhtml+xml"], limits: LIMITS, signal: context?.signal });
+        if (result.access.status !== "available") return { ...result, record };
+        if (saleListingUrl(requireDocument(result).url, ORIGIN) !== url) throw new Error("Krisha: advert redirect changed native identity.");
+        const advert = object(windowData(load(decodeText(requireDocument(result).body))).advert);
+        if (nativeId(advert.id) !== record.externalId || advert.sectionAlias !== "prodazha" || advert.categoryAlias !== "kvartiry") return { ...result, record, access: sourceAccess("not_found", "Native record is not the discovered apartment-sale advert; rental/commercial entries are not current sales.") };
+        return { ...result, record };
+      } catch (error) { return { record, access: failure(error) }; }
+    }
     if (!record.data?.krishaDiscovery) return { access: sourceAccess("needs_configuration", "Krisha: сначала требуется обнаружение имени и города через нативный каталог, а не угадывание URL."), record };
     let discovered: DiscoveredRecord;
     try { discovered = recordDiscovery(record); }
@@ -402,6 +568,11 @@ export const krishaProjectsAdapter: SourceAdapter = {
   async normalize(fetched: FetchResult): Promise<NormalizedSourceRecord> {
     if (fetched.access.status !== "available") throw new Error(`Cannot normalize source access state ${fetched.access.status}`);
     const document = requireDocument(fetched);
+    if (fetched.record.data?.krishaSaleDiscovery) {
+      const sale = normalizeKrishaApartmentSale(fetched, "krisha-projects");
+      if (!sale) throw new Error("Krisha: fetched record is not a native apartment-sale advert.");
+      return sale;
+    }
     const { discovery, target } = recordDiscovery(fetched.record);
     const card = parseCard(document);
     verifyCard(card, document, fetched.record, discovery, target);

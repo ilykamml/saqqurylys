@@ -22,6 +22,7 @@ import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, namesPro
 import { acquireInstagramPost, instagramInventoryDocuments, isInstagramPost } from "../instagram-post.js";
 import { acquireInstagramInventory, isInstagramInventoryUrl } from "../instagram-gallery.js";
 import { INSTAGRAM_POST_TYPE } from "../../../analysis-contracts/src/structured-facts.js";
+import { normalizeKrishaApartmentSale } from "./google-news.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
 const VERSION = "public-web-16";
@@ -851,6 +852,8 @@ function scopedProjectPages(normalized: NormalizedSourceRecord, target: SourceTa
   });
 }
 async function normalize(id: AdapterId, fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
+  const sale = normalizeKrishaApartmentSale(fetched, id);
+  if (sale) return sale;
   // An absent source title must never be filled with the search-index title for identity/fact extraction.
   const normalized = await normalizeFetchedDocument(id, { ...fetched, record: { ...fetched.record, title: undefined } },
     fetched.document && capturedDocument(fetched.document) ? "document" : "project", context);

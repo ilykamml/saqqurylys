@@ -240,7 +240,7 @@ test("Krisha discovers an ordinary name and city without a URL and follows nativ
   const discovered = await krishaProjectsAdapter.discover({ target: requestedTarget, limit: 30 }, context);
   assert.equal(discovered.access.status, "available");
   assert.equal(discovered.records.length, 1);
-  assert.equal(discovered.nextCursor, undefined);
+  assert.ok(discovered.nextCursor?.startsWith("krisha-sales:"), "Targeted discovery retains a separate apartment-sales phase");
   const record = discovered.records[0]!;
   assert.equal(record.externalId, "20173115");
   assert.equal(record.url, URLS["20173115"]);
@@ -849,4 +849,66 @@ test("commercial-source changes create new versions and ambiguous owned DOM is e
   assert.equal(duplicate.extractionStatus, "partial");
   assert.ok(duplicate.warnings.some(warning => warning.includes("единственный собственный блок .offer__content")));
   assert.doesNotMatch(duplicate.text, /Не выбирай произвольную копию/u);
+});
+
+test("targeted apartment sales retain primary page tails, all seller roles and native pagination", async () => {
+  const link = `/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`;
+  const protocol = fixture({ cardHtml: nativeCard({ ...NATIVE_CARDS["20173115"], secondary: { sell: { link } } }, URLS["20173115"]!) });
+  const requestedTarget = { ...target(), address: "ул. Казыбек би, 1/3" };
+  const queries: string[] = [];
+  const http: HttpClient = { async request(url, options) {
+    const parsed = new URL(url);
+    if (parsed.pathname.startsWith("/prodazha/")) {
+      queries.push(url);
+      const second = parsed.searchParams.get("page") === "2";
+      const ids = second ? [103] : [101, 102];
+      return received(url, `<script>window.data=${JSON.stringify({ search: { ids, currentPage: second ? 2 : 1, nbTotal: "3",
+        parameters: { section: "prodazha", category: "kvartiry", "das[map.complex]": "3297" } } })};</script>
+        <div class="a-search-list">${ids.map((id, index) => `<div class="a-card a-storage-live" data-id="${id}"><a href="/a/show/${id}">Apartment</a>
+        <div class="a-card__footer user-${second ? "specialist" : index ? "owner" : "complex"}"></div></div>`).join("")}</div>
+        ${second ? "" : `<div class="paginator"><a href="${htmlAttribute(link + "&page=2")}">2</a></div>`}
+        <aside><a href="/a/show/999">Unrelated recommendation</a></aside>`);
+    }
+    return protocol.http.request(url, options);
+  } };
+  let result = await krishaProjectsAdapter.discover({ target: requestedTarget, limit: 1 }, { http });
+  const records: typeof result.records = [];
+  while (result.nextCursor) {
+    result = await krishaProjectsAdapter.discover({ target: requestedTarget, limit: 1, cursor: result.nextCursor }, { http });
+    assert.equal(result.access.status, "available", result.access.message);
+    assert.equal(result.records.length, 1);
+    records.push(...result.records);
+  }
+  assert.deepEqual(records.map(record => record.externalId), ["101", "102", "103"]);
+  assert.deepEqual(records.map(record => {
+    const discovery = record.data?.krishaSaleDiscovery;
+    assert.ok(discovery && typeof discovery === "object" && "sellerRole" in discovery);
+    return discovery.sellerRole;
+  }), ["developer", "owner", "specialist"]);
+  assert.equal(queries.length, 2, "A retained page tail does not reacquire its native page");
+  assert.match(result.access.message, /native query were enumerated/u);
+  assert.equal(result.coverage.complete, false, "Native query exhaustion is not whole-market completeness");
+});
+
+test("native apartment details retain live/archive and reject other categories and neighboring houses", async () => {
+  const requestedTarget = { ...target(), address: "ул. Казыбек би, 1/3" };
+  for (const [house, storage, category] of [["1/3", "live", "kvartiry"], ["1/3", "archive", "kvartiry"], ["1/4", "live", "kvartiry"], ["1/3 корп. 2", "live", "kvartiry"], ["1/3", "live", "kommercheskaya-nedvizhimost"]] as const) {
+    const record = { externalId: "101", url: `${ORIGIN}/a/show/101`, kind: "advertisement" as const,
+      data: { target: requestedTarget, krishaSaleDiscovery: { queryUrl: `${ORIGIN}/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`,
+        complexId: "20173115", sellerRole: "owner", queryProvenance: [] } } };
+    const response = received(record.url, `<script>window.data=${JSON.stringify({ advert: { id: 101, storage, sectionAlias: "prodazha", categoryAlias: category, complexId: 20173115, hasPrice: true, price: 10000000, photos: [] } })};</script>
+      <h1>Продажа квартиры, Казыбек би ${house}</h1><div class="offer__short-description">Усть-Каменогорск, ул. Казыбек би ${house}</div>
+      <div class="offer__price">10 000 000 ₸</div><div class="offer__description"><div class="js-description">Продаю квартиру.</div></div>`);
+    const fetched = await krishaProjectsAdapter.fetch(record, { http: { async request() { return response; } } });
+    if (category !== "kvartiry") { assert.equal(fetched.access.status, "not_found"); continue; }
+    const normalized = await krishaProjectsAdapter.normalize(fetched);
+    assert.equal(normalized.kind, "advertisement");
+    assert.equal(normalized.project, undefined);
+    assert.equal(normalized.metadata.nativeIdentityVerified, undefined);
+    const sale = normalized.metadata.krishaSale;
+    assert.ok(sale && typeof sale === "object" && "active" in sale);
+    assert.equal(sale.active, storage === "live");
+    assert.equal(normalized.identity?.status === "matched", house === "1/3");
+    assert.equal(normalized.externalId, "101");
+  }
 });
