@@ -616,7 +616,11 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const nativeIdentity=normalized.identity?.status==='matched'&&normalized.identity.method==='programmatic'
       &&normalized.identity.subject?.id===(target?.projectId??target?.companyId)
       &&(normalized.metadata.nativeIdentityVerified===true||normalized.metadata.researchNativeIdentityConfirmed===true);
-    const association=confirmedMaterialRelevance({normalized,target,captureHash:String(job.payload.materialRelevanceCaptureHash??'')});
+    const relevanceCapture=job.payload.materialRelevanceChecked===true&&normalized.metadata.pageReview
+      ?(await readArchivedMaterialReview(normalized.metadata.pageReview)).capture:undefined;
+    const association=relevanceCapture?.origin.rawHash===normalized.rawHash
+      &&relevanceCapture.captureHash===job.payload.materialRelevanceCaptureHash
+      ?confirmedMaterialRelevance({normalized,target,captureHash:relevanceCapture.captureHash,capture:relevanceCapture}):undefined;
     const relevanceOnly=job.payload.purpose==='material_semantics'&&!!target&&!nativeIdentity
       &&!(job.payload.materialRelevanceChecked===true&&association);
     const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,relevanceOnly,confirmedOnly:!!target,

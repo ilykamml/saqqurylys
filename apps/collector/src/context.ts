@@ -268,7 +268,7 @@ export async function processCollectedMaterial<T>(input: {
   if (document.body.length) await storage.put(document.body, 'private', visualDocument ? { documentMaxBytes: document.body.length } : undefined);
   await storage.put(Buffer.from(JSON.stringify(capture), 'utf8'), 'private');
   normalized.metadata.materialRelevance = previousMaterialRelevance;
-  const retainedRelevance = confirmedMaterialRelevance({ normalized, target, captureHash: capture.captureHash });
+  const retainedRelevance = confirmedMaterialRelevance({ normalized, target, captureHash: capture.captureHash, capture });
   if (!retainedRelevance) delete normalized.metadata.materialRelevance;
   const nativeIdentity = normalized.identity?.status === 'matched' && normalized.identity.method === 'programmatic'
     && normalized.identity.subject?.id === (target?.projectId ?? target?.companyId)

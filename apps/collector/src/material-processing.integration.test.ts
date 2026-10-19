@@ -49,6 +49,7 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const { getPool, closeDatabase: close } = await import('../../../packages/db/src/client.js'); closeDatabase = close;
     const { mutateState, readState } = await import('../../../packages/db/src/state.js');
     const { ingestSourceRecord, saveMaterialExtraction, readArchivedMaterialReview } = await import('../../../packages/db/src/ingest.js');
+    const { confirmedMaterialRelevance } = await import('../../../packages/db/src/source-links.js');
     const { storage } = await import('../../../packages/db/src/storage.js');
     const { getMaterial } = await import('../../../packages/db/src/service.js');
     const { processCollectedMaterial, materialRelevanceMatcher, materialParser } = await import('./context.js');
@@ -298,6 +299,46 @@ test('material boundary retains unlinked captures, reuses target-free review, re
         assert.equal(completed.jobs.find(job => job.id === reading.id)!.status,'completed');
         assert.equal(parser.mock.callCount(),1,'Detailed reading runs only in the next execution');
         assert.equal(association.mock.callCount(),1,'The exact capture/target proof is reused');
+      } finally { association.mock.restore(); parser.mock.restore(); }
+    });
+
+    await t.test('native projection reuses the exact archived-capture proof in the same reading job', async () => {
+      const nativeSource = createSources().find(item => item.id === 'meta-ads')!;
+      nativeSource.schedule.minDelayMs = 0; nativeSource.config = { ...nativeSource.config, aiUse: true, publicDisplay: false };
+      await mutateState(state => { state.sources.push(nativeSource); }, { scope: { sourceIds: [nativeSource.id] } });
+      const projection = 'Опубликованы условия приобретения квартир и сведения о жилом комплексе. Дополнительные сведения доступны в заголовке публикации.';
+      const quote = `${project.name}, ${project.city}, ${project.address}`;
+      const row = { ad_archive_id: '123456', page_name: 'Observed publisher', snapshot: { body: { text: projection }, title: quote } };
+      const acquired = { ...document(JSON.stringify({ data: { ad_library_main: { search_results_connection: { edges: [
+        { node: { collated_results: [row] } },
+      ] } } } }), 'native-capture-proof', 'application/json'), url: 'https://www.facebook.com/ads/library/?id=123456&country=KZ' };
+      const candidate: NormalizedSourceRecord = { ...normalize(acquired, projection), sourceId: nativeSource.id, externalId: '123456', kind: 'advertisement',
+        metadata: { aiUsePermitted: true, publicDisplayPermitted: false, transport: 'meta-ready-collector' } };
+      const saved = await processCollectedMaterial({ source: nativeSource, context, normalized: candidate, document: acquired, target, deferSemantics: true,
+        persist: value => ingestSourceRecord({ normalized: value, document: acquired, target }) });
+      const before = await readState({ materialIds: [saved.saved.materialId] });
+      const reading = before.jobs.find(job => job.kind === 'extract' && job.payload.materialId === saved.saved.materialId && job.payload.purpose === 'material_semantics')!;
+      const association = t.mock.method(materialRelevanceMatcher, 'run', async (input: NormalizedSourceRecord) => {
+        assert.ok(input.text.includes(quote)); assert.equal(projection.includes(quote), false);
+        return { status: 'matched' as const, subject: { type: 'project' as const, id: project.id }, method: 'model' as const,
+          evidence: [{ sourceUrl: acquired.url, locator: 'native:retained-title', quote }], reasons: ['Exact native title identifies the target'] };
+      });
+      const parser = t.mock.method(materialParser, 'run', extractMaterial);
+      try {
+        await runCollectionJob(reading.id);
+        const pending = (await readState({ jobIds: [reading.id] })).jobs.find(job => job.id === reading.id)!;
+        assert.equal(pending.stage, 'material_semantics_pending'); assert.equal(parser.mock.callCount(), 0);
+        const snapshot = JSON.parse(Buffer.from(await storage.get(String(pending.payload.materialInputStorageKey))).toString('utf8')) as NormalizedSourceRecord;
+        const { capture } = await readArchivedMaterialReview(snapshot.metadata.pageReview);
+        assert.equal(snapshot.text.includes(quote), false); assert.ok(capture.text.includes(quote));
+        const binding = { normalized: snapshot, target, capture, captureHash: capture.captureHash };
+        assert.equal(confirmedMaterialRelevance(binding)?.status, 'matched');
+        assert.equal(confirmedMaterialRelevance({ ...binding, captureHash: '0'.repeat(64) }), undefined);
+        assert.equal(confirmedMaterialRelevance({ ...binding, target: { ...target, projectId: second.id } }), undefined);
+        await runCollectionJob(reading.id);
+        assert.equal((await readState({ jobIds: [reading.id] })).jobs.find(job => job.id === reading.id)!.status, 'completed');
+        assert.equal(association.mock.callCount(), 1, 'Native capture proof must not repeat the short phase');
+        assert.equal(parser.mock.callCount(), 1, 'The next execution performs detailed reading exactly once');
       } finally { association.mock.restore(); parser.mock.restore(); }
     });
 

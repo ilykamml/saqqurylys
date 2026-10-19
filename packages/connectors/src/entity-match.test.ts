@@ -199,3 +199,40 @@ test("an explicit housing heading scopes only its consecutive housing-company ro
   }
   assert.equal(matchSourceTarget(`Жилищное строительство в Алматы\n\n${row}`, target, sourceUrl, "publication").status, "unrelated");
 });
+
+test("independent complete address rows bind only the matching native ad address, not all advertised homes", () => {
+  const nativeTarget: SourceTarget = { projectId: "renesans", projectName: 'МЖК "Renesans"', city: "Оскемен",
+    address: "г. Усть-Каменогорск, пр. а И. Есенберлина, д. 20/1" };
+  // Literal address paragraph from native Meta ad 4730320957132829; not a model verdict or stage proof.
+  const own = "📍 Усть-Каменогорск, пр. Есенберлина, 20/1";
+  const other = "📍 Усть-Каменогорск, пр. Есенберлина, 58";
+  for (const rows of [`${own}\n${other}`, `${other}\n${own}`]) {
+    const match = matchSourceTarget(`Доступны квартиры в готовом доме.\n\n${rows}\n\nНапишите нам.`, nativeTarget, sourceUrl, "publication");
+    assert.equal(match.status, "matched");
+    assert.deepEqual(match.subject, { type: "project", id: nativeTarget.projectId });
+    assert.deepEqual(match.evidence.map(item => item.quote), [own]);
+    for (const proof of match.evidence) {
+      const [, start, end] = /^text:offset:(\d+)-(\d+)$/.exec(proof.locator)!;
+      assert.equal(`Доступны квартиры в готовом доме.\n\n${rows}\n\nНапишите нам.`.slice(Number(start), Number(end)), proof.quote);
+    }
+  }
+  assert.equal(matchSourceTarget(other, nativeTarget, sourceUrl, "publication").status, "unrelated");
+});
+
+test("line breaks never turn conflicting prose, a named other project or a different developer into an address list", () => {
+  const nativeTarget: SourceTarget = { projectId: "renesans", projectName: 'МЖК "Renesans"', city: "Оскемен",
+    address: "Есенберлина, 20/1", developerNames: ["Mercury Construction"] };
+  const own = "Усть-Каменогорск, пр. Есенберлина, 20/1";
+  const other = "Усть-Каменогорск, пр. Есенберлина, 58";
+  for (const text of [
+    `${own}, прежний адрес этого дома: ${other}`,
+    `${own}\nУточнение адреса этого дома: ${other}`,
+    `ЖК «Другой»:\n${own}\n${other}`,
+    `Застройщик: ТОО «Other Builder»\n${own}\n${other}`,
+    `${own}\nпр. Есенберлина, 58`,
+    `${own}\nАлматы, пр. Есенберлина, 58`,
+    `${own}\n${other}, строится вторая очередь`,
+  ]) assert.notEqual(matchSourceTarget(text, nativeTarget, sourceUrl, "publication").status, "matched", text);
+  assert.equal(matchSourceTarget(`${own}\n${other}`, nativeTarget, sourceUrl, "record").status, "unrelated",
+    "Native record matching is unchanged; only independently complete publication rows may be separated");
+});

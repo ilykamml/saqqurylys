@@ -189,6 +189,23 @@ function publicationHousingLists(text: string, cities: string[]): { heading: Spa
   return rows;
 }
 
+/** Complete address-only rows are independent locations, not competing descriptions of one house. */
+function addressListRow(text: string, scope: Span, mention: Span, haystack: Token[], addresses: AddressEvidence, cities: Span[]): Span {
+  let selected: Span | undefined;
+  let count = 0;
+  for (const block of text.slice(scope.start, scope.end).matchAll(/[^\n]+/gu)) {
+    const row = { start: scope.start + block.index, end: scope.start + block.index + block[0].length };
+    const locations = [...addresses.exact, ...addresses.conflicting].filter(span => inSpan(span, row));
+    const localCities = cities.filter(span => inSpan(span, row));
+    if (locations.length !== 1 || !localCities.length || haystack.some(token => inSpan(token, row)
+      && !ADDRESS_WORDS[token.value] && !/^\p{L}$/u.test(token.value)
+      && !inSpan(token, locations[0]!) && !localCities.some(city => inSpan(token, city)))) return scope;
+    count += 1;
+    if (inSpan(mention, row)) selected = row;
+  }
+  return count > 1 && selected ? selected : scope;
+}
+
 /** Conservative row/article matching. Exact company identity is not evidence of a particular project. */
 export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: string, context: "record" | "publication" = "record"): SourceIdentityMatch {
   const target = parseTarget(input);
@@ -220,7 +237,9 @@ export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: 
   const otherObjectScopes: Span[] = [];
   let projectCandidate = false;
   for (const mention of [...projectMentions, ...addresses.exact]) {
-    const scope = localSpan(text, mention);
+    const paragraph = localSpan(text, mention);
+    const scope = context === "publication" && addresses.conflicting.length && addresses.exact.includes(mention)
+      ? addressListRow(text, paragraph, mention, haystack, addresses, targetCities) : paragraph;
     const local = text.slice(scope.start, scope.end);
     const projectMention = projectMentions.some((span) => inSpan(span, scope));
     const objectType = context === "publication" ? publicationMentionType(text, mention) : "unknown";

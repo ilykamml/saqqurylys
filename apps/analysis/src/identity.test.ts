@@ -164,3 +164,25 @@ test('native semantic caching cannot merge different pages, unverified countries
     assert.notEqual(key(changedFirst), key(changedSecond));
   }
 });
+
+test('native multi-address copy admits only a source-backed project quote, not the neighboring house or its stage', () => {
+  const nativeTarget: SourceTarget = { projectId: 'renesans', projectName: 'МЖК "Renesans"', city: 'Оскемен',
+    address: 'г. Усть-Каменогорск, пр. а И. Есенберлина, д. 20/1', developerNames: ['Mercury Construction'] };
+  // Literal native ad 4730320957132829 excerpt. The verdict below is a unit fixture, not a retained model response.
+  const own = '📍 Усть-Каменогорск, пр. Есенберлина, 20/1';
+  const other = '📍 Усть-Каменогорск, пр. Есенберлина, 58';
+  const text = `Доступны квартиры в готовом доме:\n\n${own}\n${other}\n\nИпотека на готовые квартиры`;
+  const normalized = { ...article(text), kind: 'advertisement' as const,
+    url: 'https://www.facebook.com/ads/library/?id=4730320957132829&country=KZ' };
+  const input = prepareIdentityInput(normalized, nativeTarget, limits);
+  const unitVerdict = matched(own, 'p1', { type: 'project', id: nativeTarget.projectId! });
+  const decision = validateIdentityDecision(unitVerdict, input);
+  assert.deepEqual(decision.subject, { type: 'project', id: nativeTarget.projectId });
+  assert.deepEqual(decision.evidence.map(proof => proof.quote), [own]);
+  assert.throws(() => validateIdentityDecision({ ...unitVerdict, evidence: [{ passageId: 'p1', quote: other }] }, input),
+    /типу или идентификаторам/, 'A quote about 58 cannot substantiate the target house 20/1');
+  for (const prefix of ['ЖК «Другой»:', 'Застройщик: ТОО «Other Builder»']) {
+    const conflicting = prepareIdentityInput({ ...normalized, text: `${prefix}\n${own}\n${other}` }, nativeTarget, limits);
+    assert.throws(() => validateIdentityDecision(unitVerdict, conflicting), /типу или идентификаторам/);
+  }
+});
