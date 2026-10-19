@@ -534,7 +534,23 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
       }
       builder.meta("cover:dimensions", "Tool-reported dimensions only; ordinary image download/decoding determines actual pixel dimensions.", `${tool}:thumbnails`);
       builder.block(post.snapshot.caption, `${tool}:description`, "paragraph", "post");
-      await structuredCapture(builder, post.snapshot.media ? { media: post.snapshot.media } : { cover: post.snapshot.cover }, tool, document.url, false);
+      if (post.snapshot.media) {
+        parserVersion += "/instagram-native-media-1";
+        // One native attachment owns its primary/preview variants; equal URLs are not two photos.
+        for (const [index, media] of post.snapshot.media.entries()) {
+          const locator = `${tool}/media/${index}`;
+          builder.meta("media:url", media.url, `${locator}/url`);
+          if (media.previewUrl) builder.meta("media:previewUrl", media.previewUrl, `${locator}/previewUrl`);
+          if (media.kind === "video") builder.link(media.url, "url", `${locator}/url`, document.url);
+          const imageUrl = media.kind === "image" ? media.url : media.previewUrl;
+          if (!imageUrl) continue;
+          const candidates = [{ rawUrl: imageUrl, origin: "metadata" as const }];
+          if (media.kind === "image" && media.previewUrl && media.previewUrl !== imageUrl) {
+            candidates.push({ rawUrl: media.previewUrl, origin: "metadata" });
+          }
+          builder.image(locator, candidates, document.url, { width: media.width, height: media.height });
+        }
+      } else await structuredCapture(builder, { cover: post.snapshot.cover }, tool, document.url, false);
       builder.limit(post.snapshot.media
         ? "Caption and ordered tool-reported media obtained; video bytes and full profile/gallery completeness are not established."
         : "Only this post caption and cover were obtained. Video, carousel and profile/gallery completeness are not established.");
