@@ -1,7 +1,7 @@
 import Link from "next/link";
 import type { Evidence } from "@saq/domain";
 import { notFound } from "next/navigation";
-import { DataError, getCompany, getMaterial, getProject, getDocumentPreview, getPublicMaterialFileMetadata, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, type AcceptedProjectImage } from "@saq/db";
+import { DataError, getCompany, getMaterial, getProject, getDocumentPreview, getPublicMaterialFileMetadata, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, listMaterialFacebookPhotos, type AcceptedProjectImage } from "@saq/db";
 import { Badge, EvidenceList, Metadata, Panel, Timeline } from "@saq/ui";
 import { StoredReport } from "../../../components/stored-report";
 import { SourceReader } from "../../../components/source-reader";
@@ -148,6 +148,8 @@ export default async function MaterialPage({ params, searchParams }: { params: P
   const advertisementImages = material.kind === "advertisement" && !isListing && version && !material.synthetic && material.dataset === "production"
     ? await listMaterialAdvertisementImages(material.id, version.id)
     : [];
+  const facebookPhotos = version && version.metadata?.facebookPhoto && !material.synthetic
+    ? await listMaterialFacebookPhotos(staff, material.id, version.id) : [];
   const documentPreview = version && version.contentType.split(";")[0].trim().toLowerCase() === "application/pdf" && !material.synthetic && material.dataset === "production"
     ? await getDocumentPreview(material.id, version.id, staff)
     : null;
@@ -196,6 +198,11 @@ export default async function MaterialPage({ params, searchParams }: { params: P
       <p className="muted">{lang === "kz" ? "Төлем шарттары суреттен алынбаған: олар оқу хабарландыруының ілеспе мәтінінде бөлек көрсетілген. Бұл жаңа ЖИ талдауы емес." : "Условия оплаты не извлечены из изображения: они отдельно указаны в сопроводительном тексте учебного объявления. Это не новый ИИ-анализ."}</p>
     </section>}
     {advertisementImages.length > 0 && <section aria-label={lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}><h2>{lang === "kz" ? "Жарнаманы алдын ала қарау" : "Предпросмотр рекламы"}</h2>{advertisementImages.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${lang === "kz" ? "Жарнамалық креатив" : "Рекламный креатив"}: ${material.sourceName}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /><figcaption>{material.sourceName}</figcaption></figure>)}</section>}
+    {facebookPhotos.length > 0 && <section aria-label={lang === "kz" ? "Facebook альбомының түпнұсқасы" : "Оригинал фотоальбома Facebook"}>
+      <h2>{lang === "kz" ? "Facebook альбомының түпнұсқасы" : "Оригинал фотоальбома Facebook"}</h2>
+      {facebookPhotos.map(image => <figure key={image.imageId}><img src={image.imageUrl} alt={`${material.sourceName}: ${lang === "kz" ? "альбом суреті" : "фото из альбома"}`} width={image.width} height={image.height} loading="lazy" style={{ maxWidth: "100%", height: "auto" }} /></figure>)}
+      <p className="muted">{lang === "kz" ? "Бұл альбом суретінің түпнұсқасы, толық қабырға жарияланымы емес. Мәтін, сурет және ЖК-ге тиесілік бөлек тексеріледі." : "Получен оригинал фотографии альбома, не полная публикация стены. Текст, изображение и принадлежность ЖК проверяются отдельно."}</p>
+    </section>}
     {reading && <section><p className="eyebrow">{lang === "kz" ? "Қысқаша сипаттама" : "Краткое описание"}</p>
       {reading.summary && <p style={{ whiteSpace: "pre-wrap" }}>{reading.summary}</p>}
       {!!reading.visualPages.length && <p className="muted">{lang === "kz" ? `Көрнекі сипаттама ${reading.visualPageCount ?? "?"} беттің ${reading.visualPages.join(", ")} беттеріне негізделген. Бұл мәтіннің дәйексөзі емес.` : `Визуальное описание основано на страницах ${reading.visualPages.join(", ")} из ${reading.visualPageCount ?? "?"}. Это не дословная цитата текста.`}</p>}

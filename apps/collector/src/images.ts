@@ -98,6 +98,7 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
   if (!projectId) return 0;
   const context = await readImageCollectionContext(projectId,normalized.sourceId,saved.sourceVersionId);
   if (!context) return 0;
+  if (normalized.metadata.facebookPhoto && (context.project.archivedAt || context.project.redirectedTo || context.project.id !== projectId)) return 0;
   const identityStatus = normalized.identity?.status === 'matched' && normalized.identity.subject?.type === 'project' && normalized.identity.subject.id === projectId
     || !normalized.identity && !!saved.projectId && normalized.kind === 'project' && !!normalized.project ? 'matched' : 'ambiguous';
   // Media-only identity deliberately has no facts-bearing project projection.
@@ -152,6 +153,7 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
     const job = createJobInState(emptyState(getActiveDataset()), { kind: 'fetch', key, subject: { type: 'project', id: projectId }, sourceId: normalized.sourceId,
       regionId: context.project.cityId, inputVersionIds: [saved.sourceVersionId], payload: { operation: 'image', projectId, sourceVersionId: saved.sourceVersionId, imageUrl: url, collectionSlot: slot,
         ...(input.researchRequestId ? { researchRequestId: input.researchRequestId } : {}),
+        ...(normalized.metadata.facebookPhoto ? { nativeFacebookPhoto: true } : {}),
         ...(advertisementPreview ? { reviewPurpose: 'advertisement_preview' } : {}) } });
     if (await persistImageCandidateJob({ job, projectId, sourceVersionId: saved.sourceVersionId, sourceUrl: normalized.url, candidates,
       identityStatus, nativeProjectGallery, aiUsePermitted, publicDisplayPermitted: groupPublicDisplayPermitted,

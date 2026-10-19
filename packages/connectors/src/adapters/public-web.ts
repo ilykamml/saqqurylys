@@ -22,6 +22,7 @@ import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, namesPro
 import { acquireInstagramPost, instagramInventoryDocuments, isInstagramPost } from "../instagram-post.js";
 import { acquireInstagramInventory, isInstagramInventoryUrl } from "../instagram-gallery.js";
 import { INSTAGRAM_POST_TYPE } from "../../../analysis-contracts/src/structured-facts.js";
+import { FACEBOOK_PHOTO_TYPE, facebookGallery, facebookInventoryDocuments, isFacebookAlbumUrl, normalizeFacebookPhoto } from "../facebook-gallery.js";
 import { normalizeKrishaApartmentSale } from "./google-news.js";
 import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, FetchResult, FetchedDocument, HttpResult, NormalizedSourceRecord, Provenance, SourceAccess, SourceAdapter, SourceIdentityMatch, SourceParticipant, SourceRecord, SourceTarget } from "../types.js";
 
@@ -384,6 +385,27 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     const maxLinkDepth = boundedSetting(context, "maxLinkDepth", 3, 4, 0);
     const limit = Math.min(40, Math.max(1, Number.isFinite(input.limit) ? Math.floor(input.limit!) : 15));
     const scope = sha256(JSON.stringify({ id, target, url: input.url, query: input.query, domain }));
+    if (input.url && isFacebookAlbumUrl(input.url)) {
+      if (!context?.permissions?.automatedCollection) return failedDiscovery(sourceAccess("permission_required", "Facebook album collection is not permitted."), coverage);
+      let nativeCursor: unknown;
+      if (input.cursor) {
+        if (!input.cursor.startsWith("facebook-album-1.") || input.cursor.length > 8192) throw new Error("Invalid Facebook album continuation");
+        const saved: unknown = JSON.parse(Buffer.from(input.cursor.slice("facebook-album-1.".length), "base64url").toString("utf8"));
+        if (!object(saved) || saved.scope !== scope || !object(saved.nativeCursor)) throw new Error("Facebook album continuation belongs to another source/target");
+        nativeCursor = saved.nativeCursor;
+      }
+      const acquired = await facebookGallery.acquire(input.url, { cursor: nativeCursor, limit: Math.min(limit, 10), signal: context.signal });
+      const albumCoverage = { ...coverage, limitations: [...coverage.limitations, "Facebook album photos only; wall posts, reels, complete history and outbound links not acquired."] };
+      if (!acquired.inventory) return failedDiscovery(acquired.access, albumCoverage);
+      const inventory = acquired.inventory;
+      const documents = facebookInventoryDocuments(inventory, acquired.access.checkedAt);
+      return { access: acquired.access, coverage: albumCoverage, records: documents.map((document, index) => ({
+        ...recordFor(document.url, target, "document", [], {
+          discoveredOn: inventory.sourceUrl, linkRelation: "facebook_album_photo",
+          profileInventory: { sourceUrl: inventory.sourceUrl, tool: inventory.tool, toolVersion: inventory.toolVersion, complete: false, scope: inventory.scope, sourceOrder: index },
+        }), document,
+      })), ...(inventory.nextCursor ? { nextCursor: `facebook-album-1.${Buffer.from(JSON.stringify({ scope, nativeCursor: inventory.nextCursor })).toString("base64url")}` } : {}) };
+    }
     if (input.url && isInstagramInventoryUrl(input.url) && !isInstagramPost(input.url) &&
       (process.env.INSTAGRAM_COOKIES_FILE || /\/(?:posts(?:\/|$)|stories\/)/u.test(new URL(input.url).pathname))) {
       if (!context?.permissions?.automatedCollection) return failedDiscovery(sourceAccess("permission_required", "Instagram collection is not permitted."), coverage);
@@ -747,7 +769,7 @@ async function fetchPage(record: SourceRecord, context?: ConnectorContext): Prom
     validatePublicUrl(record.url, undefined, LIMITS.maxUrlLength);
     if (record.document && (safeUrl(record.document.url) === safeUrl(record.url) ||
       googleDriveDownloadUrl(record.url) && safeUrl(record.document.requestedUrl) === safeUrl(record.url)) &&
-      (record.document.contentType === INSTAGRAM_POST_TYPE ||
+      (record.document.contentType === INSTAGRAM_POST_TYPE || record.document.contentType === FACEBOOK_PHOTO_TYPE ||
         PUBLIC_WEB_DOCUMENT_TYPES.includes(record.document.contentType.split(";")[0]!.trim().toLowerCase()))) {
       validatePublicUrl(record.document.url, undefined, LIMITS.maxUrlLength);
       const blocked = restriction(record.document);
@@ -854,6 +876,8 @@ function scopedProjectPages(normalized: NormalizedSourceRecord, target: SourceTa
 async function normalize(id: AdapterId, fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
   const sale = normalizeKrishaApartmentSale(fetched, id);
   if (sale) return sale;
+  const facebook = normalizeFacebookPhoto(id, fetched, context);
+  if (facebook) return facebook;
   // An absent source title must never be filled with the search-index title for identity/fact extraction.
   const normalized = await normalizeFetchedDocument(id, { ...fetched, record: { ...fetched.record, title: undefined } },
     fetched.document && capturedDocument(fetched.document) ? "document" : "project", context);

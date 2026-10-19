@@ -13,6 +13,7 @@ import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-fac
 import { readMetaAdMaterial } from "./meta-ad-material.js";
 import { readGoogleCreative } from "./google-ads.js";
 import { extractAdvertisementImageCandidates } from "./image-candidates.js";
+import { FACEBOOK_PHOTO_TYPE, readFacebookPhoto } from "./facebook-gallery.js";
 
 export const MATERIAL_CAPTURE_VERSION = "material-capture-4";
 
@@ -520,7 +521,20 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
     documentCapture(builder, input);
   } else {
     const text = decodeText(document.body);
-    if (mediaType === INSTAGRAM_POST_TYPE) {
+    if (mediaType === FACEBOOK_PHOTO_TYPE) {
+      const snapshot = readFacebookPhoto(document);
+      parserVersion += "/facebook-native-photo-1";
+      textOrigin = "publisher_body";
+      const locator = "tool:gallery-dl:photo";
+      builder.meta("acquisition", `gallery-dl ${snapshot.toolVersion}; album photo metadata, not wall post`, "tool:gallery-dl");
+      for (const field of ["id", "user_id", "set_id", "date"] as const) {
+        const value = snapshot.photo[field];
+        if (value !== null) builder.meta(`photo:${field}`, String(value), `${locator}/${field}`);
+      }
+      builder.block(snapshot.photo.caption, `${locator}/caption`, "paragraph", "photo");
+      builder.image(`${locator}/url`, [{ rawUrl: snapshot.photo.url, origin: "metadata" }], document.url, {});
+      builder.limit("Album photo and original image reference only; absent caption is not a missing image. Photo timestamp has no asserted timezone or wall-post date. Project identity, vision and semantics remain separate.");
+    } else if (mediaType === INSTAGRAM_POST_TYPE) {
       const post = await instagramPostExtraction(document);
       if (!post) throw new Error("Instagram tool snapshot could not be decoded");
       for (const header of ["x-saq-capture-origin", "x-saq-status-origin"] as const) {

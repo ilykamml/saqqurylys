@@ -12,6 +12,7 @@ import { advertisementCreativeImageIdentity } from "./advertising-image-identity
 import type { ConnectorContext, DiscoveryInput, FetchedDocument, SourceAdapter, SourceImageCandidate, SourceRecord } from "./types.js";
 import { findDirectPaymentOffer } from "../../analysis-contracts/src/offer-factors.js";
 import { readMetaAdMaterial } from "./meta-ad-material.js";
+import { nativeMetaAdvertiserProfile } from "./facebook-gallery.js";
 
 const transport = "meta-ready-collector";
 const coverage = sourceCoverage("Одна ограниченная страница публичной Meta Ads Library, country=KZ; продолжение использует курсор источника.", [
@@ -182,6 +183,7 @@ export function createMetaAdsAdapter(): SourceAdapter {
         dates, participants: facts.participants, geometries: [], provenance: [provenance], imageCandidates: images,
         ...(target ? { identity: matchSourceTarget(text, target, fetched.record.url, "publication") } : {}),
         metadata: { ...semantic, ...publicFacts, target: target ?? null, sourceUrl, adUrl: fetched.record.url, transport, collectorVersion: fetched.record.data?.collectorVersion,
+          advertiserProfile: nativeMetaAdvertiserProfile(fetched.document, ad.id) ?? null,
           verifiedFilters: { country: "KZ" }, identityVerification: identityConfirmed ? "confirmed_account" : "candidate", creativeTextStatus: text ? "source_text" : "not_extracted",
           creativeImageStatus: images.length ? "source_candidates" : "not_extracted", nativeCreativeTextProof: text ? { version: "native-creative-text-1", platform: "meta-ads", nativeId: ad.id,
             advertiserId: ad.page.id, country: "KZ", countryProof: "request:countries=[KZ]", transport, sourceUrl: fetched.record.url, captureUrl: sourceUrl,

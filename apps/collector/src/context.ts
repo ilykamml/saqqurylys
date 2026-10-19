@@ -13,9 +13,9 @@ import { confirmedMaterialRelevance, findNativeAdvertisementImageReview, loadMat
 import { storage } from '../../../packages/db/src/storage.js';
 import type { DurableJob, Source } from '../../../packages/domain/src/index.js';
 import { createJobInState } from '../../../packages/db/src/queue.js';
-import { mutateState } from '../../../packages/db/src/state.js';
+import { mutateState, readState, type StoreState } from '../../../packages/db/src/state.js';
 import { extractSocialProfiles, type SocialProfile } from '../../../packages/connectors/src/social-profiles.js';
-import { sourceCredentials, targetSubject } from './targets.js';
+import { projectTarget, sourceCredentials, targetSubject } from './targets.js';
 import { searchNativeWebUrls } from './native-web-search.js';
 import { loadTargetWebPresence } from '../../../packages/db/src/web-presence.js';
 import { loadProjectLocationWitnesses } from '../../../packages/db/src/project-location-witness.js';
@@ -27,6 +27,9 @@ import { prepareIdentityInput, resolveSourceIdentity } from '../../analysis/src/
 import { extractDocument } from '../../../packages/connectors/src/extraction.js';
 import { prepareImageForReview } from '../../../packages/images/src/index.js';
 import { reviewProjectImage } from '../../analysis/src/image-review.js';
+import { nativeMetaAdvertiserProfile } from '../../../packages/connectors/src/facebook-gallery.js';
+import type { IngestSourceResult } from '../../../packages/db/src/ingest.js';
+import { readJob } from '../../../packages/db/src/reads.js';
 
 const httpClient = new SafeHttpClient();
 
@@ -156,6 +159,79 @@ export async function enqueueLinkedInstagramProfiles(source: Source, context: Co
     }
   }, { scope: { sourceIds: [source.id], jobIds: [parent.id, parentId, ...plans.map(plan => `job-${sha256(plan.key).slice(0, 40)}`),
     ...(typeof parent.payload.researchRequestId === 'string' ? [parent.payload.researchRequestId] : [])] } });
+}
+
+type FacebookAlbumSeed = { parent: DurableJob; target: SourceTarget; materialId: string; sourceVersionId: string;
+  profile: NonNullable<ReturnType<typeof nativeMetaAdvertiserProfile>> };
+function facebookAlbumKey(input: FacebookAlbumSeed): string {
+  return `facebook-album-${sha256(canonicalJson({ root: input.parent.payload.researchRequestId ?? input.parent.id,
+    subject: targetSubject(input.target), profileId: input.profile.profileId }))}`;
+}
+/** Native advertiser association seeds acquisition, not company/project attribution. Called under the existing state lock. */
+export function enqueueMetaAdvertiserAlbumInState(state: StoreState, input: FacebookAlbumSeed): DurableJob | undefined {
+  if (!input.target.projectId && !input.target.companyId) return;
+  const parent = state.jobs.find(job => job.id === input.parent.id);
+  const rootId = input.parent.payload.researchRequestId;
+  const root = typeof rootId === 'string' ? state.jobs.find(job => job.id === rootId) : undefined;
+  if (!parent || parent.cancelRequested || parent.status === 'cancelled'
+    || typeof rootId === 'string' && (!root || root.cancelRequested || root.status === 'cancelled')) return;
+  if (input.target.projectId && typeof root?.payload.projectId === 'string' && root.payload.projectId !== input.target.projectId) return;
+  const project = input.target.projectId ? state.projects.find(project => project.id === input.target.projectId) : undefined;
+  if (input.target.projectId && (!project || project.archivedAt || project.redirectedTo)) return;
+  const source = state.sources.find(source => source.id === 'public-web-search' && source.adapterId === 'public-web-search');
+  if (!source?.enabled || !source.discoveryEnabled || source.config.automatedCollection !== true) return;
+  const material = state.materials.find(material => material.id === input.materialId && material.sourceId === 'meta-ads');
+  const version = material?.versions.find(version => version.sourceVersionId === input.sourceVersionId);
+  if (!version || !version.metadata?.advertiserProfile || version.rawHash !== input.profile.captureRawHash
+    || canonicalJson(version.metadata?.advertiserProfile) !== canonicalJson(input.profile)) return;
+  const url = `${input.profile.profileUrl}photos`;
+  const cursors = source.config.discoveryCursors;
+  const subject = targetSubject(input.target);
+  const cursor = cursors && typeof cursors === 'object' ? Reflect.get(cursors, `${subject.type}:${subject.id}:facebook:${url}`) : undefined;
+  return createJobInState(state, { kind: 'discovery', key: facebookAlbumKey(input), subject, sourceId: source.id, regionId: parent.regionId,
+    inputVersionIds: [input.sourceVersionId], payload: { target: input.target, url, limit: source.schedule.maxRequestsPerRun,
+      remaining: source.schedule.maxRequestsPerRun, facebookAlbumProfile: { ...input.profile, materialId: input.materialId, sourceVersionId: input.sourceVersionId },
+      socialDiscoveryKey: facebookAlbumKey(input), discoveryJobId: parent.id,
+      ...(typeof cursor === 'string' ? { cursor } : {}), ...(root ? { researchRequestId: root.id,
+        researchSourceJobId: parent.payload.researchSourceJobId ?? parent.id } : {}) } });
+}
+export async function enqueueMetaAdvertiserAlbum(input: { normalized: NormalizedSourceRecord; document: FetchedDocument;
+  saved: IngestSourceResult; parent: DurableJob; target: SourceTarget }): Promise<void> {
+  if (input.normalized.sourceId !== 'meta-ads' || input.normalized.metadata.transport !== 'meta-ready-collector') return;
+  const profile = nativeMetaAdvertiserProfile(input.document, input.normalized.externalId);
+  if (!profile || profile.captureRawHash !== input.normalized.rawHash) return;
+  let target = input.target;
+  if (!target.projectId && typeof input.parent.payload.researchRequestId === 'string') {
+    const root = await readJob(input.parent.payload.researchRequestId);
+    if (typeof root?.payload.projectId === 'string') {
+      const state = await readState({ collectionSubject: { type: 'project', id: root.payload.projectId } });
+      const project = state.projects.find(project => project.id === root.payload.projectId);
+      if (!project || project.archivedAt || project.redirectedTo) return;
+      // A root project is only the candidate for the child's own identity check.
+      target = projectTarget(project, state.companies);
+    }
+  }
+  if (!target.projectId && !target.companyId) return;
+  const seed: FacebookAlbumSeed = { ...input, target, materialId: input.saved.materialId, sourceVersionId: input.saved.sourceVersionId, profile };
+  await mutateState(state => { enqueueMetaAdvertiserAlbumInState(state, seed); }, { scope: {
+    sourceIds: ['public-web-search'], materialIds: [seed.materialId], projectIds: target.projectId ? [target.projectId] : [],
+    jobIds: [input.parent.id, `job-${sha256(facebookAlbumKey(seed)).slice(0, 40)}`,
+      ...(typeof input.parent.payload.researchRequestId === 'string' ? [input.parent.payload.researchRequestId] : [])] } });
+}
+/** Revalidate the immutable ad witness before any album request; it grants no target identity. */
+export async function facebookAlbumJobAllowed(job: DurableJob): Promise<boolean> {
+  const value = job.payload.facebookAlbumProfile;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const profile = value as Record<string, unknown>;
+  if (typeof profile.materialId !== 'string' || typeof profile.sourceVersionId !== 'string') return false;
+  const state = await readState({ materialIds: [profile.materialId], ...(job.subject?.type === 'project' ? { projectIds: [job.subject.id] } : {}) });
+  const project = job.subject?.type === 'project' ? state.projects.find(project => project.id === job.subject!.id) : undefined;
+  if (job.subject?.type === 'project' && (!project || project.archivedAt || project.redirectedTo)) return false;
+  const material = state.materials.find(material => material.id === profile.materialId && material.sourceId === 'meta-ads');
+  const version = material?.versions.find(version => version.sourceVersionId === profile.sourceVersionId);
+  const retained = version?.metadata?.advertiserProfile as Record<string, unknown> | undefined;
+  return !!retained && version?.rawHash === profile.captureRawHash && job.payload.url === `${retained.profileUrl}photos`
+    && ['pageId','profileId','profileUrl','nativeAdId','captureRawHash','provenance','pageIdProvenance'].every(key => canonicalJson(retained[key]) === canonicalJson(profile[key]));
 }
 
 /** Attribute only a native post and its own promotional passage through an already confirmed first-party website. */

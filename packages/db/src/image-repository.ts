@@ -11,6 +11,7 @@ import type { Actor, DurableJob, Material, MaterialVersion, Project, Source } fr
 import { computeImageFingerprint, findVisualMatches, verifyVisualDuplicate, type ImageFingerprint } from '../../images/src/index.js';
 import { getPool, transaction } from './client.js';
 import { storage } from './storage.js';
+import { FACEBOOK_PHOTO_TYPE, readFacebookPhoto } from '../../connectors/src/facebook-gallery.js';
 
 export interface ImageAsset {
   id: string;
@@ -83,9 +84,14 @@ export async function persistImageCandidateJob(input: {
   return transaction(async client => {
     const j = input.job;
     if(typeof j.payload.researchRequestId==='string'){
-      const root=await client.query<{cancel_requested:boolean;status:string}>(`SELECT cancel_requested,status FROM jobs
+      const root=await client.query<{cancel_requested:boolean;status:string;payload:DurableJob}>(`SELECT cancel_requested,status,payload FROM jobs
         WHERE dataset=${getActiveDatasetSql()} AND id=$1 FOR UPDATE`,[j.payload.researchRequestId]);
       if(!root.rows[0]||root.rows[0].cancel_requested||root.rows[0].status==='cancelled')return false;
+      if(j.payload.nativeFacebookPhoto===true&&root.rows[0].payload.payload.projectId!==input.projectId)return false;
+    }
+    if(j.payload.nativeFacebookPhoto===true){
+      const project=await client.query<{payload:Project}>(`SELECT payload FROM projects WHERE id=$1 AND dataset=${getActiveDatasetSql()} FOR UPDATE`,[input.projectId]);
+      if(!project.rows[0]||project.rows[0].payload.archivedAt||project.rows[0].payload.redirectedTo)return false;
     }
     // A later ambiguous pass can revoke this exact observation's publication grant.
     // Reconfirmation must fetch anonymously again, not reuse a terminal job's cached bytes.
@@ -834,4 +840,65 @@ export async function readPublicNativeAdImageQuotations(material: Material,versi
 export function filterNativeAdImageQuotationFragments(version: MaterialVersion,readings: readonly NativeAdImageOcrReading[]): MaterialVersion['fragments'] {
   return version.fragments.filter(fragment=>!fragment.locator?.startsWith(nativeImageQuotationPrefix)
     || readings.some(reading=>reading.quote?.text===fragment.text && fragment.locator===nativeAdImageQuotationLocator(reading)));
+}
+
+/** Staff-only exact native photo originals. No gallery/review/publication grant is implied. */
+async function staffFacebookPhotoRows(actor: Actor, materialId: string, versionId: string, imageId?: string) {
+  if (!actor?.id || !['admin','analyst'].includes(actor.role)) throw new Error('Staff account required');
+  const rows = (await getPool().query<{
+    image_id: string; width: number; height: number; storage_key: string; media_type: ImageAsset['mediaType']; byte_length: number;
+    observed_sha256: string; capture_sha256: string; capture_storage_key: string; source_url: string; image_url: string;
+    provenance: SourceImageCandidate['provenance'];
+  }>(`SELECT a.id AS image_id,COALESCE(variant.width,a.width) AS width,COALESCE(variant.height,a.height) AS height,
+      CASE WHEN origin.observed_sha256=a.sha256 THEN a.storage_key ELSE variant.storage_key END AS storage_key,
+      CASE WHEN origin.observed_sha256=a.sha256 THEN a.media_type ELSE variant.media_type END AS media_type,
+      CASE WHEN origin.observed_sha256=a.sha256 THEN a.byte_length ELSE variant.byte_length END AS byte_length,
+      origin.observed_sha256,mv.payload->>'rawHash' AS capture_sha256,mv.payload->>'storageKey' AS capture_storage_key,
+      m.payload->>'url' AS source_url,origin.image_url,origin.provenance
+    FROM materials m JOIN material_versions mv ON mv.material_id=m.id
+    JOIN source_versions version ON version.id=mv.source_version_id AND version.source_id=m.source_id
+    JOIN source_records record ON record.id=version.source_record_id AND record.material_id=m.id
+    JOIN sources source ON source.id=m.source_id
+    JOIN image_origins origin ON origin.source_version_id=version.id AND origin.source_id=m.source_id
+    JOIN image_assets a ON a.id=origin.asset_id
+    LEFT JOIN image_asset_hashes variant ON variant.asset_id=a.id AND variant.sha256=origin.observed_sha256
+    WHERE m.dataset=${getActiveDatasetSql()} AND m.id=$1 AND mv.id=$2
+      AND source.adapter_id='public-web-search' AND origin.placement='article'
+      AND mv.payload->>'contentType'=$3 AND origin.source_url=m.payload->>'url'
+      AND origin.observed_sha256 IS NOT NULL AND ($4::text IS NULL OR a.id=$4)
+      AND EXISTS(SELECT 1 FROM fetch_observations observation WHERE observation.source_record_id=record.id
+        AND observation.source_version_id=version.id AND observation.raw_hash=mv.payload->>'rawHash'
+        AND observation.status='available' AND observation.http_status BETWEEN 200 AND 299)
+    ORDER BY origin.observed_at DESC,origin.id LIMIT 100`,[materialId,versionId,FACEBOOK_PHOTO_TYPE,imageId??null])).rows;
+  const admitted: typeof rows = [];
+  const emitted = new Set<string>();
+  for (const row of rows) {
+    if (!row.storage_key || !row.capture_storage_key || !/^[a-f0-9]{64}$/u.test(row.observed_sha256)) continue;
+    const raw = await storage.get(row.capture_storage_key);
+    if (createHash('sha256').update(raw).digest('hex') !== row.capture_sha256) continue;
+    try {
+      const native = readFacebookPhoto({ body: raw,url: row.source_url,requestedUrl: row.source_url,contentType: FACEBOOK_PHOTO_TYPE,
+        fetchedAt: '',status: 200,headers: { 'x-saq-capture-origin': 'gallery-dl','x-saq-status-origin': 'tool-success-not-publisher-http' } });
+      if (native.photo.url !== row.image_url || row.provenance.sourceUrl !== row.source_url || row.provenance.quote !== row.image_url
+        || row.provenance.locator !== `tool:gallery-dl:photo/url:capture-sha256:${row.capture_sha256}`) continue;
+      if (!emitted.has(row.image_id)) {
+        emitted.add(row.image_id);
+        admitted.push(row);
+      }
+    } catch { /* A different capture/version/origin never grants this original. */ }
+  }
+  return admitted;
+}
+export async function listMaterialFacebookPhotos(actor: Actor, materialId: string, versionId: string) {
+  return (await staffFacebookPhotoRows(actor,materialId,versionId)).map(row=>({
+    imageId: row.image_id,width: row.width,height: row.height,
+    imageUrl: `/api/materials/${encodeURIComponent(materialId)}/facebook-photos/${encodeURIComponent(versionId)}/${encodeURIComponent(row.image_id)}`,
+  }));
+}
+export async function readMaterialFacebookPhoto(actor: Actor, materialId: string, versionId: string, imageId: string) {
+  const row=(await staffFacebookPhotoRows(actor,materialId,versionId,imageId))[0];
+  if(!row)return null;
+  const bytes=await storage.get(row.storage_key);
+  if(bytes.byteLength!==row.byte_length||createHash('sha256').update(bytes).digest('hex')!==row.observed_sha256)throw new Error('Native photo original SHA/length mismatch');
+  return {bytes,mediaType:row.media_type};
 }

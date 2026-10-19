@@ -23,7 +23,7 @@ import { confirmedMaterialRelevance, rejectedMaterialRelevance } from '../../../
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
-import { createConnectorContext, enqueueLinkedInstagramProfiles, linkedInstagramProfiles, processCollectedMaterial, withTargetWebPresence } from './context.js';
+import { createConnectorContext, enqueueLinkedInstagramProfiles, enqueueMetaAdvertiserAlbum, facebookAlbumJobAllowed, linkedInstagramProfiles, processCollectedMaterial, withTargetWebPresence } from './context.js';
 import { collectImageJob, enqueueImageCandidates, isImageCollectionJob, startImageWorker } from './images.js';
 import { prepareResearchNormalized, reconcileResearchRequests, runResearchCoordinator, runResearchSource, type ResearchIngestOptions } from './research-requests.js';
 import { createRegionalResearchRequest, isResearchRequest, recordResearchMaterial } from '../../../packages/db/src/research-requests.js';
@@ -40,6 +40,9 @@ function assertCollectionScheduleActive(state:StoreState,job:DurableJob):void{
   if(!current||current.cancelRequested||current.status==='cancelled'
     ||typeof rootId==='string'&&(!root||root.cancelRequested||root.status==='cancelled'))
     throw new Error('Исследование остановлено оператором');
+  if(job.payload.facebookAlbumProfile&&job.subject?.type==='project'
+    &&!state.projects.some(project=>project.id===job.subject!.id&&!project.archivedAt&&!project.redirectedTo))
+    throw new Error('Объект альбомного сбора архивирован или больше не доступен');
 }
 
 /** A captured article link is a new web/document candidate, not another entry in its parent's index. */
@@ -218,6 +221,11 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   const processed=await processCollectedMaterial({source,context,normalized,document:fetched.document,target:options.target,deferSemantics:true,persist});
   const saved=processed.saved;
   await options.researchSaved?.(saved);
+  const albumParentId=options.jobId??options.research?.sourceJobId;
+  if(source.id==='meta-ads'&&options.target&&fetched.document&&albumParentId){
+    const parent=await readJob(albumParentId);
+    if(parent)await enqueueMetaAdvertiserAlbum({normalized,document:fetched.document,saved,parent,target:options.target});
+  }
   // Commit acquisition and its cancellation lineage before starting independent reading work.
   await dispatchPendingJobs();
   await enqueueImageCandidates({normalized,saved,target:options.target,researchRequestId:options.research?.requestId});
@@ -351,7 +359,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     // Refresh only the same project scope. Request lineage does not turn a
     // company-only (or untargeted) acquisition into a root-project material.
     // Native cursors bind the frozen query target; fetch ingestion still refreshes actual identity separately.
-    if(typeof root.payload.projectId==='string'&&target?.projectId===root.payload.projectId&&!job.payload.linkedSocialProfile){
+    if(typeof root.payload.projectId==='string'&&target?.projectId===root.payload.projectId&&!job.payload.linkedSocialProfile&&!job.payload.facebookAlbumProfile){
       const current=await readState({collectionSubject:{type:'project',id:root.payload.projectId}});
       const project=current.projects.find(project=>project.id===root.payload.projectId);
       if(project)target=projectTarget(project,current.companies);
@@ -362,6 +370,11 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   const context=await withTargetWebPresence({...createConnectorContext(source,signal),...(job.kind==='extract'&&typeof job.payload.storageKey==='string'?{}:{extractMaterial:undefined})},source,target);
   const subject=job.subject??(target?targetSubject(target):undefined);
   if(['discovery','history','nightly'].includes(job.kind)){
+    if(job.payload.facebookAlbumProfile&&(!source.discoveryEnabled||source.config.automatedCollection!==true
+      ||!await facebookAlbumJobAllowed(job))){
+      const access:SourceAccess={status:'permission_required',message:'Native Meta profile witness or album collection permission is no longer current; no inventory requested',checkedAt:new Date().toISOString()};
+      await setJobState(job.id,{status:'needs_user_action',error:access.message,result:{access}});return {access};
+    }
     if(job.payload.linkedSocialProfile&&(!source.discoveryEnabled||source.config.automatedCollection!==true
       ||!linkedInstagramProfiles(context).some(profile=>input.url===`${profile.url}/posts`))){
       const access:SourceAccess={status:'permission_required',message:'Source-backed Instagram profile or collection permission is no longer current; no inventory requested',checkedAt:new Date().toISOString()};
@@ -384,7 +397,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     signal?.throwIfAborted();
     if((await readJob(jobId))?.cancelRequested)throw new Error('Задание остановлено оператором');
     // A native cursor starts after the acquired page: retain its entire bounded page, never discard its tail.
-    const discoveredRecords=job.payload.linkedSocialProfile?result.records:result.records.slice(0,discovery.limit);
+    const discoveredRecords=job.payload.linkedSocialProfile||job.payload.facebookAlbumProfile?result.records:result.records.slice(0,discovery.limit);
     const records=await serializeRecords(discoveredRecords.map(record=>({...targetRecord(record,target),data:{...record.data,...(target?{target}:{}),externalIds:discovery.externalIds,
       ...(job.payload.linkedSocialProfile?{linkedSocialProfile:job.payload.linkedSocialProfile}:{} )}})));
     const nextRemaining=remaining===undefined?undefined:remaining-Math.max(1,records.length);
@@ -396,6 +409,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       for(const {record,discoveryDocument} of records){
         createJobInState(current,{kind:'fetch',key:fetchKey(record),subject,sourceId:source.id,regionId:job.regionId,payload:{record,...(target?{target}:{}),externalIds:discovery.externalIds,...(discoveryDocument?{discoveryDocument}:{}),discoveryJobId:job.id,critical:job.payload.critical===true,
           ...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{}),
+          ...(job.payload.facebookAlbumProfile?{facebookAlbumProfile:job.payload.facebookAlbumProfile}:{}),
           ...(job.payload.linkedSocialProfile?{linkedSocialProfile:job.payload.linkedSocialProfile}:{} )},nextRunAt:new Date(Date.now()+current.jobs.filter(j=>j.sourceId===source.id&&j.status==='queued').length*source.schedule.minDelayMs).toISOString()});
       }
       if(continueDiscovery)createJobInState(current,{kind:job.kind,key:pageKey,subject,sourceId:source.id,regionId:job.regionId,payload:{...job.payload,...(target?{target}:{}),externalIds:discovery.externalIds,cursor:result.nextCursor,...(nextRemaining===undefined?{}:{remaining:nextRemaining})},nextRunAt:new Date(Date.now()+source.schedule.minDelayMs).toISOString()});
@@ -403,7 +417,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         const currentSource=current.sources.find(candidate=>candidate.id===source.id)!;
         const saved=currentSource.config.discoveryCursors;
         const cursors:Record<string,string>=saved&&typeof saved==='object'&&!Array.isArray(saved)?Object.fromEntries(Object.entries(saved).filter((entry):entry is [string,string]=>typeof entry[1]==='string')):{};
-        const cursorKey=`${subject.type}:${subject.id}${job.payload.linkedSocialProfile?`:instagram:${input.url}`:''}`;
+        const cursorKey=`${subject.type}:${subject.id}${job.payload.linkedSocialProfile?`:instagram:${input.url}`:job.payload.facebookAlbumProfile?`:facebook:${input.url}`:''}`;
         if(result.nextCursor&&result.nextCursor!==input.cursor)cursors[cursorKey]=result.nextCursor;
         else delete cursors[cursorKey];
         currentSource.config.discoveryCursors=cursors;
@@ -416,8 +430,8 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         currentSource.config.regionalDiscoveryCursors=cursors;
       }
       const currentRegion=current.regions.find(r=>r.id===job.regionId);if(currentRegion&&!target)currentRegion.fillStatus=continueDiscovery?'running':'partial';
-    },{scope:{sourceIds:[source.id],regionIds:job.regionId?[job.regionId]:[],
-      jobIds:[job.id,...(research?[research.requestId]:[]),...(job.payload.linkedSocialProfile
+    },{scope:{sourceIds:[source.id],regionIds:job.regionId?[job.regionId]:[],projectIds:target?.projectId?[target.projectId]:[],
+      jobIds:[job.id,...(research?[research.requestId]:[]),...(job.payload.linkedSocialProfile||job.payload.facebookAlbumProfile
         ?[...records.map(({record})=>fetchKey(record)),...(continueDiscovery?[pageKey]:[])].map(key=>`job-${createHash('sha256').update(key).digest('hex').slice(0,40)}`):[])]}});
     if(result.access.status==='rate_limited'){await setJobState(job.id,{status:'queued',error:result.access.message,nextRunAt:new Date(Date.now()+(result.access.retryAfterSeconds||60)*1000).toISOString(),result:{records:result.records.length,access:result.access,coverage:result.coverage}});throw new Error(`rate_limited: ${result.access.message}`);}
     const partial=result.access.status!=='available';

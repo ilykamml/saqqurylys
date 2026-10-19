@@ -6,6 +6,7 @@ export { ANALYSIS_QUEUE, COLLECTOR_QUEUE, IMAGES_QUEUE, getQueue, dispatchPendin
 export { analysisRepository, legalCorpusRepository, refreshProjectRisk } from './analysis-repository.js';
 export { ingestSourceRecord, recordSourceAccess, saveMaterialExtraction } from './ingest.js';
 export { listAcceptedProjectImages, readPublicProjectImage, listMaterialAdvertisementImages, readPublicMaterialAdvertisementImage } from './image-repository.js';
+export { listMaterialFacebookPhotos, readMaterialFacebookPhoto } from './image-repository.js';
 export type { AcceptedProjectImage } from './image-repository.js';
 export { readProjectNeighborhood } from './neighborhood.js';
 export type { NeighborhoodCategory, NeighborhoodPlace, NeighborhoodGroup, ProjectNeighborhood } from './neighborhood.js';
