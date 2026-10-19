@@ -8,6 +8,7 @@ import { scoreRisk } from '../../analysis-contracts/src/scoring.js';
 import { reportSchema } from '../../analysis-contracts/src/schema.js';
 import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
 import { deriveVerifiedLegalBasisFactors } from '../../analysis-contracts/src/legal-basis-factors.js';
+import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
 import type { Company, DurableJob, Material, MaterialVersion, Project, ReportBody, ReportVersion, RiskAssessment } from '../../domain/src/index.js';
 import { getConfig } from '../../config/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
@@ -209,8 +210,25 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     const source = sourceVersions.find(source => source.id === v.sourceVersionId && source.materialId === m.id);
     return source ? [{material:m,version:v,source}] : [];
   });
-  for (const factor of ['R2', 'R3']) if (factors.get(factor)?.verifiedBy === 'deterministic') factors.delete(factor);
-  for (const fact of deriveSelectedOfferFactors({selected:selectedCaptures,projects:involved,evidence,sourceFacts,readingContexts})) {
+  const selectedOfferFacts=deriveSelectedOfferFactors({selected:selectedCaptures,projects:involved,evidence,sourceFacts,readingContexts});
+  for (const factor of ['R2', 'R3']) {
+    const current = factors.get(factor);
+    if (!current) continue;
+    if (current.verifiedBy === 'deterministic') { factors.delete(factor); continue; }
+    if (current.state !== 'confirmed') continue; // A human's negative decision is not overturned by automatic reclassification.
+    // Stage or unrelated citations cannot rescue an old catalogue-as-ad interpretation.
+    const citesHousingPage=current.evidence.some(citation=>{
+      const fragment=evidence.find(fragment=>fragment.id===citation.evidenceId);
+      const material=fragment&&materials.find(material=>material.id===fragment.materialId);
+      return material&&krishaHousingPageKind(material.url);
+    });
+    if (citesHousingPage) {
+      const offer=selectedOfferFacts.find(fact=>fact.factor===factor)?.evidence[0];
+      if (!offer||!current.evidence.some(citation=>citation.evidenceId===offer.evidenceId&&citation.sourceVersionId===offer.sourceVersionId
+        &&citation.start===offer.start&&citation.end===offer.end&&citation.quote===offer.quote))factors.delete(factor);
+    }
+  }
+  for (const fact of selectedOfferFacts) {
     if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
   const appeals = deriveSelectedCollectiveAppealEvidence({selected:selectedCaptures,projects:involved,readingContexts,evidence});
@@ -221,7 +239,7 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
   const riskFacts=[...factors.values()];
-  return {subject,scope,projects,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,sourceFacts,registryChecks,readingContexts,riskQuotationSelections:appeals.selections,legalChunks:state.lawChunks,previousReport,materialReports,riskFacts,observationCutoffAt:cutoff};
+  return {subject,scope,projects,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:krishaHousingPageKind(m.url)==='catalogue'?'official_notice':m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,sourceFacts,registryChecks,readingContexts,riskQuotationSelections:appeals.selections,legalChunks:state.lawChunks,previousReport,materialReports,riskFacts,observationCutoffAt:cutoff};
 }
 
 function fingerprint(context:AnalysisContext):string {

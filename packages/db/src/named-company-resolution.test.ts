@@ -6,7 +6,7 @@ import { createDemoData, UNKNOWN_DATE } from '../../domain/src/demo.js';
 import { createJobInState } from './queue.js';
 import { emptyState } from './state.js';
 import { applySourceIdentity } from './source-links.js';
-import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, pendingNamedCompanies } from './named-company-resolution.js';
+import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, pendingNamedCompanies, projectDeveloperStatements } from './named-company-resolution.js';
 
 function fixture() {
   const state = emptyState('production');
@@ -149,4 +149,39 @@ test('only a current DOM-revalidated developer anchor can observe a self-name ou
       assert.deepEqual(claimEvidenceIds(material, claims[0]!), [], 'No synthetic public anchor fragment is created');
     }
   }
+});
+
+test('6104 a current confirmed non-KHC source displays its developer name and provenance without inventing a legal identity', () => {
+  const { state, project, material, version } = fixture();
+  const name = 'ATQ corporate', quote = `Застройщик: ${name}`;
+  const provenance = { sourceUrl: material.url!, locator: 'html:.developer-name', quote };
+  version.metadata = { namedParticipants: [{ name, bin: null, role: 'developer', provenance }] };
+  version.text = quote;
+  version.fragments[0]!.text = quote;
+  const legalBefore = structuredClone({ companyId: project.companyId, participants: project.participants, companies: state.companies });
+  const statements = projectDeveloperStatements(project.id, [material], true);
+  assert.equal(statements.length, 1);
+  assert.deepEqual({ name: statements[0]!.name, bin: statements[0]!.bin, status: statements[0]!.status },
+    { name, bin: null, status: 'source_reported' });
+  assert.equal(statements[0]!.materialVersionId, version.id);
+  assert.equal(statements[0]!.sourceVersionId, version.sourceVersionId);
+  assert.equal(statements[0]!.rawHash, version.rawHash);
+  assert.deepEqual(statements[0]!.provenance, provenance);
+  assert.deepEqual({ companyId: project.companyId, participants: project.participants, companies: state.companies }, legalBefore);
+  assert.deepEqual(projectDeveloperStatements(project.id, [material], false), [], 'A private original is not a public developer disclosure');
+  material.rights = 'public';
+  version.fragments[0]!.public = true;
+  assert.equal(projectDeveloperStatements(project.id, [material], false).length, 1);
+  material.links[0]!.confirmed = false;
+  assert.deepEqual(projectDeveloperStatements(project.id, [material], true), [], 'Unconfirmed project candidates remain candidates');
+  material.links[0]!.confirmed = true;
+  provenance.sourceUrl = 'https://other.example/project';
+  assert.deepEqual(projectDeveloperStatements(project.id, [material], true), [], 'A foreign source cannot supply this capture claim');
+  provenance.sourceUrl = material.url!;
+  version.text = 'Другой выбранный текст';
+  assert.deepEqual(projectDeveloperStatements(project.id, [material], true), [], 'A stale quotation cannot survive the current text');
+  version.text = quote;
+  material.metadata.namedParticipants = version.metadata.namedParticipants;
+  version.metadata = {};
+  assert.deepEqual(projectDeveloperStatements(project.id, [material], true), [], 'Mutable material metadata cannot replace a missing current-version assertion');
 });

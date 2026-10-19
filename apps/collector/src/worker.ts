@@ -638,16 +638,16 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const relevanceOnly=job.payload.purpose==='material_semantics'&&!!target&&!nativeIdentity
       &&!(job.payload.materialRelevanceChecked===true&&association);
     const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,relevanceOnly,confirmedOnly:!!target,
-      persist:async value=>{
+      persist:async (value,associationOnly)=>{
         await assertActive();
-        const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target,research,associationOnly:relevanceOnly});
+        const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target,research,associationOnly});
         if(research){
           const state=await readState({materialIds:[materialId]});
           const material=state.materials.find(item=>item.id===materialId);
           const selected=material?.versions.find(version=>version.id===material.currentVersionId);
           const attempted=value.metadata.pageReview as {fingerprint?:string}|undefined;
           const retained=selected?.metadata?.pageReview as {fingerprint?:string}|undefined;
-          if(relevanceOnly||selected?.id===saved.materialVersionId&&selected.rawHash===value.rawHash
+          if(associationOnly||selected?.id===saved.materialVersionId&&selected.rawHash===value.rawHash
             &&attempted?.fingerprint===retained?.fingerprint)await recordResearchMaterial(research.requestId,research.sourceJobId,{
               materialId,sourceVersionId,projectId:value.identity?.status==='matched'&&value.identity.subject?.type==='project'?value.identity.subject.id:null,
               changed:false,extractionChanged:saved.materialVersionId!==previous.id,analysisJobId:saved.analysisJobId,
@@ -655,7 +655,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         }
         return saved;
       }});
-    if(relevanceOnly){
+    if(reviewed.associationOnly){
       await assertActive();
       const matched=normalized.identity?.status==='matched'&&normalized.identity.subject?.id===(target?.projectId??target?.companyId);
       const unrelated=normalized.identity?.status==='unrelated';
@@ -672,7 +672,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         current.stage=matched?'material_semantics_pending':unrelated?'material_unrelated':'material_relevance_unconfirmed';
         current.progress=matched?25:100;
         current.finishedAt=matched?null:new Date().toISOString();
-        current.nextRunAt=new Date(Date.now()+1000).toISOString();
+        current.nextRunAt=new Date().toISOString();
         current.error=matched||unrelated?null:issue??'Недостаточно данных для подтверждения принадлежности материала. Оригинал сохранён; подробный разбор не запускался.';
         current.result=result;
       },{scope:{jobIds:[job.id,...(research?[research.requestId]:[])]}});
@@ -844,14 +844,12 @@ export async function scheduleDueJobs(now=new Date()):Promise<number>{
   },{scope:{schedulerAt:now.toISOString()}});
 }
 
-export async function startCollector():Promise<void>{
-  const config=getConfig();
-  const shutdown=new AbortController();
-  const connection=new Redis(requireRedisUrl(),{maxRetriesPerRequest:null});
-  const processJob:Processor<{jobId:string}>=async (queued,token)=>{
+/** One admission may complete quick association and one detailed pass, never an unbounded retry loop. */
+export function createCollectionProcessor(shutdownSignal:AbortSignal):Processor<{jobId:string}>{
+  return async (queued,token)=>{
     const id=String(queued.data.jobId);
     const controller=new AbortController();
-    const signal=AbortSignal.any([shutdown.signal,controller.signal]);
+    const signal=AbortSignal.any([shutdownSignal,controller.signal]);
     let poll:NodeJS.Timeout|undefined;
     let checking:Promise<void>|undefined;
     try{
@@ -864,8 +862,19 @@ export async function startCollector():Promise<void>{
           .catch(error=>controller.abort(error)).finally(()=>{checking=undefined;});
       },3000);
       poll.unref();
-      const result=await runCollectionJob(id,signal);
-      const current=await readJob(id);
+      let result=await runCollectionJob(id,signal);
+      let current=await readJob(id);
+      // Keep the acquired slot for the first confirmed detail pass. Requeueing here
+      // puts the same ID behind all priority-1 candidates (and new arrivals).
+      // Persisted association and ordinary runCollectionJob guards still precede detail.
+      if(stored?.kind==='extract'&&stored.payload.purpose==='material_semantics'
+        &&stored.payload.materialRelevanceChecked!==true
+        &&current?.status==='queued'&&!current.cancelRequested
+        &&current.payload.materialRelevanceChecked===true&&current.stage==='material_semantics_pending'){
+        signal.throwIfAborted();
+        result=await runCollectionJob(id,signal);
+        current=await readJob(id);
+      }
       if(current?.cancelRequested||current?.status==='cancelled'){await setJobState(id,{status:'cancelled'});return {cancelled:true};}
       if(current?.status==='queued'){
         await queued.moveToDelayed(Math.max(Date.parse(current.nextRunAt),Date.now()+1),token);
@@ -883,9 +892,16 @@ export async function startCollector():Promise<void>{
       throw error;
     }finally{clearInterval(poll);await checking;}
   };
+}
+
+export async function startCollector():Promise<void>{
+  const config=getConfig();
+  const shutdown=new AbortController();
+  const connection=new Redis(requireRedisUrl(),{maxRetriesPerRequest:null});
+  const processJob=createCollectionProcessor(shutdown.signal);
   const worker=new Worker(COLLECTOR_QUEUE,processJob,{connection,autorun:false,concurrency:config.collectorConcurrency,limiter:{max:1,duration:250},lockDuration:120_000});
-  // Reading capacity is independent of network crawl slots and their source-pass deadlines.
-  const readingWorker=new Worker(MATERIAL_READINGS_QUEUE,processJob,{connection,autorun:false,concurrency:2,lockDuration:120_000});
+  // Ten reading admissions are independent of network crawl slots; each runs at most quick + one detail.
+  const readingWorker=new Worker(MATERIAL_READINGS_QUEUE,processJob,{connection,autorun:false,concurrency:10,lockDuration:120_000});
   for(const consumer of [worker,readingWorker]){
     consumer.on('error',error=>console.error('Ошибка сборщика:',error.message));
     consumer.on('failed',(job,error)=>console.error(`Ошибка задания ${job?.id||''}: ${error.message}`));

@@ -3,6 +3,7 @@ import { GOOGLE_SEARCH_PAGE_HOSTS } from '../../../packages/connectors/src/adapt
 import type { ConnectorContext, DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
 import type { CaptureEvidence, MaterialCapture, PageReviewResult, SocialPromotionProof } from '../../../packages/connectors/src/page-review.js';
 import { reviewedMaterialKind, validateSocialPromotionProof } from '../../../packages/connectors/src/page-review.js';
+import { krishaHousingPageKind } from '../../../packages/analysis-contracts/src/offer-factors.js';
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
 import { canonicalJson, canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
 import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
@@ -284,8 +285,8 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
 /** Capture and persist a baseline first; durable extract jobs perform deferred semantics against the same acquired bytes. */
 export async function processCollectedMaterial<T>(input: {
   source: Source; context: ConnectorContext; normalized: NormalizedSourceRecord; document?: FetchedDocument;
-  extraction?: DocumentExtraction; target?: SourceTarget; deferSemantics?: boolean; relevanceOnly?: boolean; confirmedOnly?: boolean; persist: (normalized: NormalizedSourceRecord) => Promise<T>;
-}): Promise<{ saved: T; capture?: MaterialCapture; review?: PageReviewResult; attachments: SourceRecord[] }> {
+  extraction?: DocumentExtraction; target?: SourceTarget; deferSemantics?: boolean; relevanceOnly?: boolean; confirmedOnly?: boolean; persist: (normalized: NormalizedSourceRecord, associationOnly: boolean) => Promise<T>;
+}): Promise<{ saved: T; capture?: MaterialCapture; review?: PageReviewResult; associationOnly: boolean; attachments: SourceRecord[] }> {
   const { source, context, normalized, document, target } = input;
   normalized.metadata.materialReadingPending = false;
   delete normalized.metadata.socialPromotionProof;
@@ -297,7 +298,7 @@ export async function processCollectedMaterial<T>(input: {
     normalized.metadata.materialReadingApplicable = false;
     normalized.metadata.pageReview = null;
     delete normalized.metadata.materialInputStorageKey;
-    return { saved: await input.persist(normalized), attachments: [] };
+    return { saved: await input.persist(normalized, !!input.relevanceOnly), associationOnly: !!input.relevanceOnly, attachments: [] };
   }
   normalized.metadata.materialReadingApplicable = true;
   if (!document) {
@@ -308,7 +309,7 @@ export async function processCollectedMaterial<T>(input: {
     normalized.identityChecks = {};
     if (normalized.extractionStatus === 'ready') normalized.extractionStatus = 'partial';
     normalized.warnings.push('MATERIAL_ORIGINAL_UNAVAILABLE: сохранено только наблюдение адаптера, не полный захват оригинала.');
-    return { saved: await input.persist(normalized), attachments: [] };
+    return { saved: await input.persist(normalized, !!input.relevanceOnly), associationOnly: !!input.relevanceOnly, attachments: [] };
   }
   const previousMaterialRelevance = normalized.metadata.materialRelevance;
   delete normalized.metadata.materialRelevance;
@@ -345,11 +346,28 @@ export async function processCollectedMaterial<T>(input: {
   await storage.put(Buffer.from(JSON.stringify(capture), 'utf8'), 'private');
   normalized.metadata.materialRelevance = previousMaterialRelevance;
   const retainedRelevance = confirmedMaterialRelevance({ normalized, target, captureHash: capture.captureHash, capture });
-  if (!retainedRelevance) delete normalized.metadata.materialRelevance;
+  let relevance = rejectedMaterialRelevance({ capture, normalized, target });
+  if (!retainedRelevance && !relevance) delete normalized.metadata.materialRelevance;
+  // Resolve an already validated exact-capture reading before asking the short
+  // matcher again. Identity is still re-established from its evidence below.
+  let review: PageReviewResult | undefined;
+  if (!relevance && normalized.metadata.pageReview) {
+    try {
+      const value = normalized.metadata.pageReview as Record<string, unknown>;
+      if (typeof value.storageKey === 'string') {
+        review = validateStoredPageReview({ capture }, (await readArchivedMaterialReview(value)).review);
+      } else {
+        const { sourceUrl: _sourceUrl, rawHash: _rawHash, provenance: _provenance, ...semantic } = value;
+        review = validateStoredPageReview({ capture }, semantic);
+      }
+    }
+    catch { /* Target-bound or changed capture metadata cannot supply semantic evidence. */ }
+  }
+  if (!relevance && (!review || !canReusePageReview(review))) review = await findReusableMaterialReview(normalized, capture);
   const nativeIdentity = normalized.identity?.status === 'matched' && normalized.identity.method === 'programmatic'
     && normalized.identity.subject?.id === (target?.projectId ?? target?.companyId)
     && (normalized.metadata.nativeIdentityVerified === true || normalized.metadata.researchNativeIdentityConfirmed === true);
-  if (target && !retainedRelevance && !nativeIdentity && source.config.aiUse === true
+  if (target && !retainedRelevance && !relevance && (!review || !canReusePageReview(review)) && !nativeIdentity && source.config.aiUse === true
     && normalized.metadata.aiUsePermitted !== false && capture.text.trim().length >= 80
     && (input.relevanceOnly || visualDocument && !input.deferSemantics
       && capture.completeness.text === 'complete' && !capture.completeness.missingPages.length && !materialHasTargetSupport(capture, target))) {
@@ -371,21 +389,7 @@ export async function processCollectedMaterial<T>(input: {
       }
     }
   }
-  const relevance = rejectedMaterialRelevance({ capture, normalized, target });
-  let review: PageReviewResult | undefined;
-  if (!relevance && normalized.metadata.pageReview) {
-    try {
-      const value = normalized.metadata.pageReview as Record<string, unknown>;
-      if (typeof value.storageKey === 'string') {
-        review = validateStoredPageReview({ capture }, (await readArchivedMaterialReview(value)).review);
-      } else {
-        const { sourceUrl: _sourceUrl, rawHash: _rawHash, provenance: _provenance, ...semantic } = value;
-        review = validateStoredPageReview({ capture }, semantic);
-      }
-    }
-    catch { /* Target-bound or changed capture metadata cannot supply semantic evidence. */ }
-  }
-  if (!relevance && (!review || !canReusePageReview(review))) review = await findReusableMaterialReview(normalized, capture);
+  relevance = rejectedMaterialRelevance({ capture, normalized, target });
   if (relevance) review = unavailablePageReview({ capture }, 'Подробный разбор не выполнялся: сопоставление извлечённого текста установило явную постороннюю принадлежность. Оригинал сохранён.');
   if (!relevance && (!review || !canReusePageReview(review))) {
     if (source.config.aiUse !== true || normalized.metadata.aiUsePermitted === false) {
@@ -404,6 +408,9 @@ export async function processCollectedMaterial<T>(input: {
     }
   }
   if (!review) throw new Error('MATERIAL_REVIEW_OUTCOME_MISSING');
+  // A reusable semantic archive is already a full reading; re-establish this
+  // target's identity below, then save/finalize it rather than requeueing a quick phase.
+  const associationOnly = input.relevanceOnly === true && !canReusePageReview(review);
   context.signal?.throwIfAborted();
   const candidates = await loadMaterialIdentityCandidates(capture, review, normalized, target);
   const projectLocationWitnesses = await loadProjectLocationWitnesses(target);
@@ -417,7 +424,7 @@ export async function processCollectedMaterial<T>(input: {
     else delete normalized.metadata.materialRelevance;
   }
   let resolved = resolveMaterialIdentities({ capture, review, normalized, target, projectLocationWitnesses, ...candidates });
-  if (imageContext && !input.deferSemantics && !input.relevanceOnly && resolved.identity.status !== 'matched' && !nativeAdvertisementImageReview(imageInput)) {
+  if (imageContext && !input.deferSemantics && !associationOnly && resolved.identity.status !== 'matched' && !nativeAdvertisementImageReview(imageInput)) {
     try {
       let bytes: Uint8Array;
       try { bytes = await storage.get(`private/${imageContext.sha256.slice(0, 2)}/${imageContext.sha256}`); }
@@ -450,11 +457,11 @@ export async function processCollectedMaterial<T>(input: {
   }
   normalized.identity = resolved.identity;
   normalized.identityChecks = resolved.checks;
-  if (!input.deferSemantics&&!input.relevanceOnly) {
+  if (!input.deferSemantics&&!associationOnly) {
     const proof = await sourceBackedSocialPromotion(normalized,capture,review,target);
     if (proof) normalized.metadata.socialPromotionProof = proof;
   }
-  normalized.kind = reviewedMaterialKind(review,normalized.kind,target?.projectId
+  normalized.kind = krishaHousingPageKind(normalized.url) === 'catalogue' ? 'project' : reviewedMaterialKind(review,normalized.kind,target?.projectId
     ? {capture,scope:{projectId:target.projectId,partIds:[]},proof:normalized.metadata.socialPromotionProof}:undefined);
   // Reuse the mandatory reading's title; the source filename and original bytes stay unchanged.
   if (visualDocument && review.status !== 'unavailable' && review.material.title?.trim()) {
@@ -467,9 +474,9 @@ export async function processCollectedMaterial<T>(input: {
   delete retryInput.metadata.materialInputStorageKey;
   normalized.metadata.materialInputStorageKey = (await storage.put(Buffer.from(JSON.stringify(retryInput), 'utf8'), 'private')).key;
   // Semantic statements are claims, not structured deadlines, participant roles or risk facts.
-  const saved = await input.persist(normalized);
+  const saved = await input.persist(normalized, associationOnly);
   const attachments = collectedMaterialAttachments(source, capture, review, normalized, target);
-  return { saved, capture, review, attachments };
+  return { saved, capture, review, associationOnly, attachments };
 }
 
 /** The model selects observed resources; existing image jobs still download and visually verify them. */

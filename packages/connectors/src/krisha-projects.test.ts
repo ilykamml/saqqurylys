@@ -77,12 +77,13 @@ const PARAMETERS: ParameterFixture[] = [
   { key: "heating", label: "Отопление", value: "центральное" },
   { key: "lifts", label: "Лифт", value: "пассажирский" },
 ];
-interface CardDomOptions { parameters?: ParameterFixture[]; completion?: string | null; extraHtml?: string; contentHtml?: string; descriptionHtml?: string }
+interface CardDomOptions { parameters?: ParameterFixture[]; completion?: string | null; developer?: string; extraHtml?: string; contentHtml?: string; descriptionHtml?: string }
 interface ProjectedDomFact { key?: string; label: string; value: string; provenance: Provenance[] }
 interface ProjectedRange { min: number; max: number; unit: string; sampleCount: number; provenance: Provenance[] }
 interface ProjectedFacts {
   parameters?: ProjectedDomFact[];
   completion?: ProjectedDomFact;
+  developer?: ProjectedDomFact;
   layouts?: { sourceRowCount: number; square?: ProjectedRange; rooms?: ProjectedRange; price?: ProjectedRange };
   documents: { sourceBadge: string | null; sourceItems: string[] };
   paymentOffer?: { quote: string; provenance: Provenance };
@@ -130,7 +131,7 @@ function nativeCard(value: Record<string, unknown>, url: string, docs: Documents
       <ul>${docs.items.map(item => `<li class="complex-docs__list-item">${item}</li>`).join("")}</ul></div>
     ${parameterMarkup(parameters)}${options.contentHtml ?? ""}${options.descriptionHtml === undefined ? "" :
       `<div class="offer__description"><div class="text"><div class="a-text complex-text">${options.descriptionHtml}</div></div></div>`}</div>
-    <div class="offer__sidebar"><div class="complex__short-description">${completion ? completionMarkup(completion) : ""}</div></div>
+    <div class="offer__sidebar"><div class="complex__short-description">${completion ? completionMarkup(completion) : ""}${options.developer ? `<div class="complex__sidebar-info"><div class="complex__sidebar-info-label"><span class="complex__sidebar-info-title">Застройщик</span></div><p class="complex__sidebar-info-text">${htmlAttribute(options.developer)}</p></div>` : ""}</div></div>
     ${options.extraHtml ?? ""}
     <aside>Unrelated promotion and contact +7 777 000 00 00</aside></body></html>`;
 }
@@ -177,6 +178,26 @@ async function normalizeCard(cardHtml: string): Promise<NormalizedSourceRecord> 
   assert.equal(fetched.access.status, "available");
   return krishaProjectsAdapter.normalize(fetched);
 }
+
+test("6104 native developer is a quoted source claim with no invented BIN, even without a completion field", async () => {
+  const original = NATIVE_CARDS["20173115"]!, url = URLS["20173115"]!;
+  const normalized = await normalizeCard(nativeCard(original, url, undefined, { completion: null, developer: "ATQ corporate" }));
+  const developer = projectedFacts(normalized).developer!;
+  assert.equal(developer.value, "ATQ corporate");
+  assert.equal(developer.provenance[1]?.sourceUrl, url);
+  assert.equal(developer.provenance[1]?.quote, "ATQ corporate");
+  assert.match(developer.provenance[1]!.locator, /^html:\.offer__sidebar \.complex__short-description \.complex__sidebar-info:nth-child\(1\) \.complex__sidebar-info-text$/u);
+  assert.deepEqual(normalized.participants, [{ name: "ATQ corporate", bin: null, role: "developer", provenance: developer.provenance[1] }]);
+  assert.deepEqual(normalized.metadata.namedParticipants, normalized.participants);
+  assert.ok(normalized.text.includes("Застройщик по Krisha: ATQ corporate"));
+  assert.equal(normalized.identity?.status, "matched", "The developer claim does not replace the native project identity proof");
+  const changed = await normalizeCard(nativeCard(original, url, undefined, { completion: null, developer: "Другой застройщик" }));
+  assert.notEqual(normalized.normalizedHash, changed.normalizedHash);
+  assert.notEqual(normalized.significantHash, changed.significantHash);
+  const footer = await normalizeCard(nativeCard(original, url, undefined, { completion: null,
+    extraHtml: '<footer><span class="complex__sidebar-info-title">Застройщик</span><p class="complex__sidebar-info-text">ATQ corporate</p></footer>' }));
+  assert.deepEqual(footer.participants, [], "A footer or neighboring card cannot claim the current project's developer");
+});
 
 test("regional discovery needs only city and limit and resumes stable native IDs despite index reordering", async () => {
   const first = fixture();
@@ -663,14 +684,14 @@ test("each source parameter, its source label, the completion quarter and interi
 const NATIVE_PAYMENT_QUOTE = "При первоначальном взносе от 50% можно зафиксировать квартиру и её стоимость, а оставшуюся сумму не оплачивать ежемесячно — после сдачи объекта оформить ипотеку на остаток платежа.";
 function paymentFactors(normalized: NormalizedSourceRecord) {
   const projection = normalized.metadata.publicProjection as { text: string };
-  // ingest.ts deliberately maps a native Krisha project record to an advertisement material.
-  return deriveVerifiedOfferFactors({ materialKind: "advertisement", projectStage: normalized.project!.stage,
+  // A housing catalogue remains a factual project notice, not an advertising classification.
+  return deriveVerifiedOfferFactors({ materialKind: "official_notice", projectStage: normalized.project!.stage,
     bindingVerified: normalized.identity?.status === "matched", scope: { projectId: target().projectId!, partIds: [], companyBins: [] },
     fragments: [{ id: "native-payment-fragment", materialId: "native-payment-material", sourceVersionId: normalized.rawHash,
       text: projection.text, locator: "publicProjection", extractionVersion: normalized.parserVersion }] });
 }
 
-test("native current payment advertising survives factual projection with an exact owned-DOM citation", async () => {
+test("native catalogue payment language remains quoted factual information, not automatic R2 or R3", async () => {
   const descriptionHtml = `<p>Прочий рекламный текст. Отдел продаж +7 777 000 00 00.</p><p>Способы покупок</p><p>${NATIVE_PAYMENT_QUOTE}</p>`;
   const original = { ...NATIVE_CARDS["20173115"], isPublished: true, isSalesCompleted: false };
   const html = nativeCard(original, URLS["20173115"]!, undefined, { descriptionHtml });
@@ -696,19 +717,14 @@ test("native current payment advertising survives factual projection with an exa
   assert.doesNotMatch(projection.text, /Прочий рекламный|Отдел продаж|777 000/u);
   assert.ok(projection.provenance.every(entry => !entry.quote?.includes("Отдел продаж")));
   const factors = paymentFactors(normalized);
-  assert.deepEqual(factors.map(factor => factor.factor).sort(), ["R2", "R3"]);
-  for (const citation of factors.find(factor => factor.factor === "R2")!.evidence) {
-    assert.equal(projection.text.slice(citation.start, citation.end), citation.quote);
-    assert.ok(citation.quote.includes(NATIVE_PAYMENT_QUOTE));
-    assert.equal(citation.sourceVersionId, normalized.rawHash);
-  }
+  assert.deepEqual(factors, []);
   const changed = await normalizeCard(nativeCard(original, URLS["20173115"]!, undefined,
     { descriptionHtml: descriptionHtml.replace("от 50%", "от 30%") }));
   assert.notEqual(normalized.normalizedHash, changed.normalizedHash);
   assert.notEqual(normalized.significantHash, changed.significantHash);
 });
 
-test("native payment admission rejects inactive, zero, quoted and other-page offers without changing R3", async t => {
+test("native payment admission rejects inactive, zero, quoted and other-page offers without automatic catalogue factors", async t => {
   const active = { ...NATIVE_CARDS["20173115"], isPublished: true, isSalesCompleted: false };
   const ownDescription = `<p>${NATIVE_PAYMENT_QUOTE}</p>`;
   const otherDescription = `<div class="offer__description"><div class="text">${ownDescription}</div></div>`;
@@ -732,7 +748,7 @@ test("native payment admission rejects inactive, zero, quoted and other-page off
     const normalized = await normalizeCard(nativeCard(scenario.card ?? active, URLS["20173115"]!, undefined, scenario.options));
     assert.equal(normalized.kind, "project");
     assert.equal(projectedFacts(normalized).paymentOffer, undefined);
-    assert.deepEqual(paymentFactors(normalized).map(factor => factor.factor), ["R3"]);
+    assert.deepEqual(paymentFactors(normalized), []);
   });
 });
 
@@ -771,7 +787,7 @@ test("purchase and infrastructure containers do not suppress native parameters a
   const projection = normalized.metadata.publicProjection as { text: string };
   assert.doesNotMatch(projection.text, /Отбасы|Бессрочно|Видеонаблюдение/u, "Full private reading is not a public marketing copy");
   assert.equal(projectedFacts(normalized).paymentOffer, undefined);
-  assert.deepEqual(paymentFactors(normalized).map(factor => factor.factor), ["R3"], "Commercial blocks alone do not authorize R2");
+  assert.deepEqual(paymentFactors(normalized), [], "Catalogue commercial blocks do not automatically authorize R2 or R3");
   for (const fragment of normalized.pages[0]!.fragments) assert.equal(normalized.text.slice(fragment.start, fragment.end), fragment.text);
 });
 

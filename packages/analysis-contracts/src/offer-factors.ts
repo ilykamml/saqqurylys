@@ -2,6 +2,17 @@ import { RISK_CRITERIA } from "./scoring.js";
 import type { AnalysisScope, EvidenceCitation, EvidenceFragment, VerifiedRiskFact } from "./types.js";
 import { readStructuredFacts } from "./structured-facts.js";
 
+/** Source-page policy only, never proof that a listing belongs to a particular project. */
+export function krishaHousingPageKind(value: string | null): "catalogue" | "listing" | undefined {
+  if (!value) return;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || !["krisha.kz", "www.krisha.kz"].includes(url.hostname) || url.username || url.password) return;
+    if (/^\/(?:kz\/)?complex\/show\/[^/]+\/[^/]+\/?$/u.test(url.pathname)) return "catalogue";
+    if (/^\/a\/show\/[1-9]\d{0,11}\/?$/u.test(url.pathname)) return "listing";
+  } catch { /* A malformed URL is not native source evidence. */ }
+}
+
 /** A quoted zero is not payment merely because the clause also says "paid" or uses an imperative. */
 function hasNonzeroPaymentAmount(text: string): boolean {
   const amount = text.match(/(\d[\d\s.,]*)\s*(?:(?:тыс|млн|млрд)\.?\s*)?(?:₸|тенге|теңге|тг|kzt|%)/iu);

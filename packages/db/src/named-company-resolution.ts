@@ -30,6 +30,38 @@ export function namedCompanyClaims(job: DurableJob): NamedCompanyClaim[] {
   return (result?.namedCompanyClaims ?? []).flatMap(value => { const parsed = claimSchema.safeParse(value); return parsed.success ? [parsed.data] : []; });
 }
 
+export interface ProjectDeveloperStatement {
+  name: string; bin: string | null; status: 'source_reported'; sourceName: string; sourceUrl: string;
+  materialId: string; materialVersionId: string; sourceVersionId: string; rawHash: string; partIds: string[]; provenance: Provenance;
+}
+const participantStatementSchema = claimSchema.pick({ name: true, bin: true, role: true, provenance: true });
+
+/** Display a captured developer claim without manufacturing a legal entity, BIN or confirmed company relationship. */
+export function projectDeveloperStatements(projectId: string, materials: readonly Material[], internalReading: boolean): ProjectDeveloperStatement[] {
+  const statements: ProjectDeveloperStatement[] = [];
+  for (const material of materials) {
+    const links = material.links.filter(link => link.confirmed && link.subject.type === 'project');
+    const version = material.versions.find(version => version.id === material.currentVersionId);
+    if (links.length !== 1 || links[0]!.subject.id !== projectId || !version || !material.url ||
+      !version.rawHash || !/^[a-f0-9]{64}$/u.test(version.rawHash) || material.metadata.manual === true ||
+      !Array.isArray(version.metadata?.namedParticipants)) continue;
+    for (const raw of version.metadata.namedParticipants) {
+      const parsed = participantStatementSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      const participant = parsed.data, name = participant.name.trim(), provenance = participant.provenance;
+      if (participant.role !== 'developer' || !name || provenance.sourceUrl !== material.url ||
+        !provenance.quote?.includes(name) || !version.text.includes(provenance.quote) ||
+        !internalReading && (material.rights !== 'public' || !version.fragments.some(fragment =>
+          fragment.public && fragment.text.includes(provenance.quote!)))) continue;
+      statements.push({ name, bin: participant.bin && /^\d{12}$/u.test(participant.bin) ? participant.bin : null,
+        status: 'source_reported', sourceName: material.sourceName, sourceUrl: material.url,
+        materialId: material.id, materialVersionId: version.id, sourceVersionId: version.sourceVersionId,
+        rawHash: version.rawHash, partIds: [...links[0]!.partIds], provenance });
+    }
+  }
+  return statements;
+}
+
 /** Save target-local assertions while the normalized capture is still in this ingestion transaction. */
 export function observeNamedCompanies(state: StoreState, normalized: NormalizedSourceRecord, target: SourceTarget | undefined,
   research: { requestId: string; sourceJobId: string }, materialId: string, sourceVersionId: string): void {

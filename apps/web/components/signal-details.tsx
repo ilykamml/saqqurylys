@@ -48,6 +48,5 @@ export function SignalDetails({ signal, version, materials, lang }: { signal: Si
       <Metadata rows={[{ label: t.actor, value: decision.actorId }, { label: t.role, value: decision.actorRole === "admin" ? t.admin : t.analyst }, { label: t.time, value: date(decision.createdAt, lang) }, { label: t.version, value: decision.signalVersionId }]} />
       <p>{decision.reason}</p>
     </article>) : <p>{t.noEntries}</p>}</Panel>
-    <p className="notice">{t.signalDisclaimer}</p>
   </>;
 }

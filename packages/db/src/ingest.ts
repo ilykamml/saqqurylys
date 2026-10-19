@@ -534,7 +534,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const publicCopy=publication&&!hasNativeAdvertisementQuotationPurpose({metadata:normalized.metadata})?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public',
       !publication.textOnly&&normalized.kind==='document'&&normalized.metadata.publicDocument?{documentMaxBytes:raw.length}:undefined):null;
     if(!material){
-      material={id:`material-${createHash('sha256').update(previousMaterial?`${recordId}:public`:recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:previousMaterial?.id??null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};
+      material={id:`material-${createHash('sha256').update(previousMaterial?`${recordId}:public`:recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:previousMaterial?.id??null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};
       state.materials.push(material);
     }
     material.metadata={...material.metadata,...normalized.metadata,warnings:normalized.warnings,...(publication?{publicationBasis:publication.basis,publicTextOnly:publication.textOnly}:{}),...(previousMaterial?{originalMaterialId:previousMaterial.id}:{})};
@@ -600,7 +600,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     material.currentVersionId=versionId;material.title=normalized.title;
     }
     if(existingExtraction){material.currentVersionId=existingExtraction.id;material.title=existingExtraction.title;}
-    material.kind=normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind];
+    material.kind=KIND_MAP[normalized.kind];
     if(project && normalized.metadata.projectLocationScope !== 'project_media_only'){
       applySourceProjectFacts(state,project,material,normalized,sourceVersionId,evidence,!!input.document);
       for(const geo of normalized.geometries.filter(g=>g.validation==='valid')){
@@ -983,7 +983,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
         version.title=redactSensitiveText(verifiedReview.review.material.title.trim(),[]);
         material.title=version.title;
       }
-      material.kind=normalized.sourceId==='krisha-projects'&&normalized.kind==='project'?'advertisement':KIND_MAP[normalized.kind];
+      material.kind=KIND_MAP[normalized.kind];
       const previousLinks=structuredClone(material.links);
       if(materialIdentity)revalidateMaterialIdentity(state,material,materialIdentity);
       refreshNamedPublisherIdentity(state,material,normalized);

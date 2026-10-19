@@ -77,9 +77,10 @@ test('5993: guarded browser stop/archive, retained shared history, fresh native 
     const hook = registerHooks({ resolve(specifier, context, next) {
       return next(specifier, specifier === 'server-only' ? { ...context, conditions: [...context.conditions, 'react-server'] } : context);
     } });
-    const [{ POST: adminPost }, { POST: researchPost }, authApi, { isAdminHost }, { ProjectResearchControls }, { ingestSourceRecord }, { prepareResearchNormalized }] = await Promise.all([
+    const [{ POST: adminPost }, { POST: researchPost }, authApi, { isAdminHost }, { ProjectResearchControls }, { ingestSourceRecord }, { prepareResearchNormalized }, { SignalDetails }, { dictionary }] = await Promise.all([
       import('../app/api/admin/[action]/route.js'), import('../app/api/research/route.js'), import('./auth.js'), import('./host-policy.js'),
       import('../components/project-research-controls.js'), import('../../../packages/db/src/ingest.js'), import('../../collector/src/research-requests.js'),
+      import('../components/signal-details.js'), import('./i18n.js'),
     ]);
     let serverFailure: unknown;
     const stylesheet = await readFile(new URL('../app/globals.css', import.meta.url), 'utf8');
@@ -104,7 +105,7 @@ test('5993: guarded browser stop/archive, retained shared history, fresh native 
             new Response(`<!doctype html><html><head><style>${stylesheet}</style></head><body>${renderToStaticMarkup(createElement('main', { id: 'main', className: 'project-page' },
               createElement('h1', null, project.name), createElement(ProjectResearchControls, {
                 canManage: actor.role === 'admin' && isAdminHost(request.headers), csrf: actor.csrf, projectId: project.id,
-                archived: !!project.archivedAt, stopping: project.collectionStopping === true, returnTo: path, lang: 'ru',
+                archived: !!project.archivedAt, stopping: project.collectionStopping === true, returnTo: path, lang: 'ru', materialUrl: '/work/materials',
               })))}</body></html>`, { headers: { 'content-type': 'text/html; charset=utf-8' } });
         } else response = new Response('Not found', { status: 404 });
         outgoing.writeHead(response.status, Object.fromEntries(response.headers));
@@ -126,6 +127,14 @@ test('5993: guarded browser stop/archive, retained shared history, fresh native 
     const previousReact = Object.getOwnPropertyDescriptor(globalThis, 'React');
     Object.defineProperty(globalThis, 'React', { configurable: true, writable: true, value: React });
     try {
+      const demo = createDemoData();
+      for (const lang of ['ru', 'kz'] as const) {
+        const signal = demo.signals[0]!;
+        const markup = renderToStaticMarkup(createElement(SignalDetails, { signal, version: signal.versions[0]!, materials: demo.materials, lang }));
+        assert.equal('signalDisclaimer' in dictionary(lang), false);
+        assert.doesNotMatch(markup, /Подтверждение сигнала — решение|Автоматическая отправка государственным органам/u);
+        await writeFile(`.omp/research/fin-morning-5960/signal-details-6118-${lang}.html`, markup, { mode: 0o600 });
+      }
       worker = new Worker(queue.name, undefined, { connection: queue.opts.connection!, prefix: queue.opts.prefix, autorun: false, lockDuration: 120_000 });
       browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
       const submit = async (name: string) => {
@@ -207,10 +216,30 @@ test('5993: guarded browser stop/archive, retained shared history, fresh native 
       await page.screenshot({ path: '.omp/research/fin-morning-5960/project-controls-5993-before-stop.png', fullPage: true });
       await writeFile('.omp/research/fin-morning-5960/project-controls-5993-before-stop.html', sanitizedHtml, { mode: 0o600 });
       assert.equal(navigation?.status(), 200, serverFailure instanceof Error ? serverFailure.message : `Unexpected fixture response at ${new URL(page.url()).pathname}`);
-      assert.equal(await page.locator('form[action="/api/admin/project-stop"] [name="reason"]').count(), 1, 'The authorized admin component must render its actual ReasonField before fill');
-      await page.locator('[name="reason"]').fill('Остановка собственного исследования — изолированная проверка');
+      assert.equal(await page.locator('textarea[name="reason"]').count(), 0, 'Ordinary opening must not expose a large administrative textarea');
+      const stopReason = page.locator('form[action="/api/admin/project-stop"] input[name="reason"]');
+      const archiveReason = page.locator('form[action="/api/admin/project-archive"] input[name="reason"]');
+      assert.equal(await stopReason.isVisible(), false);
+      assert.equal(await archiveReason.isVisible(), false);
+      assert.equal(await page.getByRole('link', { name: 'Добавить материал', exact: true }).count(), 1);
+      const dock = await page.locator('.project-action-dock').boundingBox();
+      assert.ok(dock && dock.y > page.viewportSize()!.height / 2, 'Initial actions belong at the side/bottom, not above the overview');
+      await page.getByText('Убрать', { exact: true }).click();
+      assert.equal(await archiveReason.isVisible(), true);
+      await page.getByText('Пауза', { exact: true }).click();
+      assert.equal(await stopReason.isVisible(), true);
+      assert.equal(await archiveReason.isVisible(), false, 'Native exclusive disclosures must keep only the selected action open');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await stopReason.focus();
+      const mobileReason = await stopReason.boundingBox();
+      assert.ok(mobileReason && mobileReason.x >= 0 && mobileReason.x + mobileReason.width <= 390 &&
+        mobileReason.y + mobileReason.height < 422, 'A focused compact field stays in the upper half of a narrow viewport');
+      await page.screenshot({ path: '.omp/research/fin-morning-5960/project-controls-6114-mobile.png', fullPage: true });
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await stopReason.fill('Остановка собственного исследования — изолированная проверка');
       await Promise.all([page.waitForNavigation({ waitUntil: 'domcontentloaded' }), page.getByRole('button', { name: 'Остановить сбор', exact: true }).click()]);
       assert.equal(new URL(page.url()).searchParams.get('notice'), 'saved');
+      await page.getByText('Пауза', { exact: true }).click(); // A fresh SSR response intentionally collapses the action again.
       assert.equal(await page.getByRole('button', { name: 'Остановить сбор', exact: true }).isDisabled(), true);
       assert.match(await page.locator('[role="status"]').innerText(), /Остановка запрошена/);
       await page.screenshot({ path: '.omp/research/fin-morning-5960/project-controls-5993.png', fullPage: true });
@@ -233,7 +262,9 @@ test('5993: guarded browser stop/archive, retained shared history, fresh native 
       const catalogue = () => fixture.service.getCatalog({ q: 'Fixture Archive', includeHistory: true }, { includeDrafts: true });
       assert.ok((await catalogue()).items.some(project => project.id === accepted.projectId), 'The ordinary authenticated catalogue must contain the active project before archive');
       assert.ok((await fixture.service.getAdminProjects(actor)).items.some(project => project.id === accepted.projectId));
-      await page.reload(); await page.locator('[name="reason"]').fill('Мягкая архивация только текущего ЖК — изолированная проверка');
+      await page.reload();
+      await page.getByText('Убрать', { exact: true }).click();
+      await page.locator('form[action="/api/admin/project-archive"] input[name="reason"]').fill('Мягкая архивация только текущего ЖК — изолированная проверка');
       await Promise.all([page.waitForNavigation({ waitUntil: 'domcontentloaded' }), page.getByRole('button', { name: 'Убрать ЖК из каталога', exact: true }).click()]);
       assert.equal(new URL(page.url()).searchParams.get('notice'), 'saved');
       assert.ok((await fixture.getProject(accepted.projectId))?.archivedAt);

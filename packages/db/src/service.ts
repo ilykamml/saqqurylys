@@ -15,6 +15,8 @@ import { readCatalog, readCompany, readJob, readMaterial, readProject, readRefer
 import type { ProjectPhaseSource } from './project-location.js';
 import type { LegalChunk } from '../../analysis-contracts/src/types.js';
 import { recordOfferFactsInState } from './offer-facts.js';
+import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
+import { projectDeveloperStatements, type ProjectDeveloperStatement } from './named-company-resolution.js';
 import { refreshProjectRisk } from './analysis-repository.js';
 import { projectReport, type ReportProjectionSource } from './report-projection.js';
 import type { DurableJob } from '../../domain/src/index.js';
@@ -157,6 +159,7 @@ async function publicAdvertisementQuotations(material: Material): Promise<Map<st
 
 async function publicMaterial(material: Material, sources: StoreState['sources']): Promise<Material> {
   const result = structuredClone(material);
+  if(krishaHousingPageKind(material.url)==='catalogue')result.kind='official_notice';
   if(isHomeportalRegistryMaterial(material,sources.find(source=>source.id===material.sourceId)))result.url=HOMEPORTAL_REGISTRY_URL;
   const restrictions = await publicDocumentRestrictions(result);
   const nativeQuotations = await publicAdvertisementQuotations(result);
@@ -260,7 +263,7 @@ export async function getCatalog(filters: CatalogFilters = {}, options: { includ
 }
 
 /** Request acquisitions are a display-only list, not confirmed project evidence or report input. */
-export async function getProject(id: string, options?: {readingActor?:Actor}): Promise<(Project & { phaseSources?: ProjectPhaseSource[]; acquiredMaterialIds?: string[]; collectionActive?: boolean; collectionStopping?: boolean; materialProcessingStatuses?: Record<string, 'active' | 'failed' | 'completed'> }) | null> {
+export async function getProject(id: string, options?: {readingActor?:Actor}): Promise<(Project & { phaseSources?: ProjectPhaseSource[]; developerStatements?: ProjectDeveloperStatement[]; acquiredMaterialIds?: string[]; collectionActive?: boolean; collectionStopping?: boolean; materialProcessingStatuses?: Record<string, 'active' | 'failed' | 'completed'> }) | null> {
   if(options?.readingActor)authorize(options.readingActor);
   const project=await readProject(id);if(!project)return null;
   const visible=publicProject(project);
@@ -324,7 +327,10 @@ export async function getProject(id: string, options?: {readingActor?:Actor}): P
       AND latest.status IN ('queued','running','waiting','completed','failed')
       AND (NOT latest.cancel_requested OR latest.status IN ('completed','failed'))`,
   [[...new Set([...visible.materialIds,...acquiredMaterialIds])]]);
-  return {...visible,phaseSources:project.phaseSources,acquiredMaterialIds,collectionActive:current.active,collectionStopping:current.stopping,
+  const developerMaterials=await getPool().query<{payload:Material}>(`SELECT payload FROM materials
+    WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[])`,[[...new Set([...visible.materialIds,...acquiredMaterialIds])]]);
+  const developerStatements=projectDeveloperStatements(id,developerMaterials.rows.map(row=>row.payload),!!options?.readingActor);
+  return {...visible,phaseSources:project.phaseSources,developerStatements,acquiredMaterialIds,collectionActive:current.active,collectionStopping:current.stopping,
     materialProcessingStatuses:Object.fromEntries(processing.rows.map(row=>[row.id,row.status]))};
 }
 export async function getCompany(id: string): Promise<Company | null> {
@@ -344,6 +350,7 @@ export async function getCompany(id: string): Promise<Company | null> {
 /** Retained document labels are derived from the same exact-version reading as the material page. */
 async function staffMaterial(material: Material): Promise<Material> {
   const result = structuredClone(material);
+  if(krishaHousingPageKind(material.url)==='catalogue')result.kind='official_notice';
   await Promise.all(result.versions.map(async version => {
     if (result.sourceId === 'egkn') {
       const projection = version.metadata?.publicProjection;
@@ -446,7 +453,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     const nativeGoogleCapture = nativeGoogle && capture.parserVersion.endsWith('/google-native-material-1');
     if (capture.origin.textOrigin === 'api' || !nativeMeta && !nativeGoogleCapture && isStructuredFactInput({ sourceId: material.sourceId,
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
-    if (material.kind !== 'law' && material.kind !== 'observation') {
+    if (material.kind !== 'law' && material.kind !== 'observation' && krishaHousingPageKind(material.url) !== 'catalogue') {
       const promotion = socialPromotionProofSchema.safeParse(metadata.socialPromotionProof);
       const promotionLink = promotion.success ? material.links.find(link=>link.confirmed&&link.subject.type==='project'
         &&link.subject.id===promotion.data.scope.projectId):undefined;

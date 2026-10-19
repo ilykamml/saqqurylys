@@ -13,6 +13,8 @@ import { demoState } from './state.js';
 import type { StoreState } from './state.js';
 import { contextFromState, mayAnalyzeMaterialVersion } from './analysis-repository.js';
 import { nativeAdPublisherEvidence } from './native-ad-reading.js';
+import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
+import { normalizeKrishaApartmentSale } from '../../connectors/src/adapters/google-news.js';
 
 type AdvertisementFixture = { state: StoreState; project: Project; material: Material; link: MaterialLink };
 
@@ -80,7 +82,7 @@ function selectedCapture(fixture: AdvertisementFixture, id: string, capture: Nat
   material.id = id;
   material.sourceId = capture.sourceId;
   material.url = capture.url;
-  material.kind = capture.sourceId.startsWith('homeportal-') ? 'official_notice' : 'advertisement';
+  material.kind = capture.sourceId.startsWith('homeportal-') || krishaHousingPageKind(capture.url) === 'catalogue' ? 'official_notice' : 'advertisement';
   material.metadata = capture.metadata;
   material.links = [{ ...fixture.link, id: `${id}-link`, partIds: [...partIds] }];
   const version = { ...material.versions[0]!, id: `${id}-v1`, sourceVersionId: `${id}-sv1`,
@@ -103,6 +105,13 @@ function nativeStageCapture(fixture: AdvertisementFixture, id: string, stateText
   return selectedCapture(fixture, id, { sourceId: 'krisha-projects', url: `https://krisha.kz/complex/show/ust-kamenogorsk/${id}/`,
     text, parserVersion: 'krisha-native-fixture-1', fetchedAt: '2026-10-16T09:00:00Z',
     metadata: { publicTextOnly: true, nativeIdentityVerified: true, sourceReported: { stateText } } }, partIds);
+}
+
+/** An independent advertising capture, never an implicit reclassification of the stage catalogue. */
+function housingAdCapture(fixture: AdvertisementFixture, partIds: string[] = [], id = 'independent-housing-ad'): SelectedOfferSource {
+  return selectedCapture(fixture, id, { sourceId: 'document-import', url: `https://example.test/${id}`,
+    text: `Купите квартиру в ЖК ${fixture.project.name}.`, metadata: {}, parserVersion: 'housing-ad-fixture-1',
+    fetchedAt: '2026-10-16T09:00:00Z' }, partIds);
 }
 
 async function officialCapture(fixture: AdvertisementFixture, fields: Record<string, unknown>,
@@ -164,8 +173,8 @@ test('6069 does not turn an existing date, invalid field or unavailable record i
     const fixture = advertisementFixture();
     const official = await officialCapture(fixture, fields);
     const ad = nativeStageCapture(fixture, 'selected-ad', 'Сдан в эксплуатацию');
-    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [official, ad])), []);
-    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [ad])), [], 'No record is not an empty record field');
+    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [official, ad, housingAdCapture(fixture)])), []);
+    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [ad, housingAdCapture(fixture)])), [], 'No record is not an empty record field');
   });
   const adapter = new HomeportalAdapter('homeportal-search');
   for (const [name, status, body] of [
@@ -186,7 +195,7 @@ test('6069 requires exact selected card provenance, extraction, identity and quo
     'failed extraction', 'name fact missing', 'foreign material version', 'actual-date counterevidence'] as const) await t.test(invalid, async () => {
     const fixture = advertisementFixture();
     const official = await officialCapture(fixture, { act_date: '' });
-    const ad = nativeStageCapture(fixture, 'selected-ad', 'Сдан в эксплуатацию');
+    const ad = housingAdCapture(fixture);
     const input = selectedInput(fixture.project, [official, ad]);
     if (invalid === 'foreign object') {
       const card = official.version.metadata!.completionCard as { actualCompletion: { provenance: { sourceUrl: string } } };
@@ -217,17 +226,18 @@ test('6069 never transfers an object-card interpretation to another part or a wi
     const parts = (indexes: readonly number[]) => indexes.map(index => fixture.project.parts[index]!.id);
     const official = await officialCapture(fixture, { act_date: '' }, {}, parts(cardScope));
     const ad = nativeStageCapture(fixture, 'selected-ad', 'Сдан в эксплуатацию', parts(adScope));
-    const facts = deriveSelectedOfferFactors(selectedInput(fixture.project, [official, ad]));
+    const facts = deriveSelectedOfferFactors(selectedInput(fixture.project, [official, ad, housingAdCapture(fixture, parts(adScope))]));
     assert.equal(facts.some(fact => fact.factor === 'R3'), expected);
   });
 });
 
-test('6069 keeps one R3 weight for multiple ads and prefers its service interpretation over an advertising stage', async () => {
+test('6069 keeps one R3 weight for multiple independent ads and prefers its service interpretation over the native catalogue stage', async () => {
   const fixture = advertisementFixture();
   const official = await officialCapture(fixture, { act_date: '' });
-  const first = nativeStageCapture(fixture, 'selected-ad-A', 'Сдан в эксплуатацию');
-  const second = nativeStageCapture(fixture, 'selected-ad-B', 'Строящийся');
-  const facts = deriveSelectedOfferFactors(selectedInput(fixture.project, [first, second, official]));
+  const first = housingAdCapture(fixture, [], 'selected-ad-A');
+  const second = housingAdCapture(fixture, [], 'selected-ad-B');
+  const catalogue = nativeStageCapture(fixture, 'selected-native-stage', 'Строящийся');
+  const facts = deriveSelectedOfferFactors(selectedInput(fixture.project, [first, second, official, catalogue]));
   assert.equal(facts.filter(fact => fact.factor === 'R3').length, 1);
   assert.equal(facts.find(fact => fact.factor === 'R3')?.details?.projectStage, 'not_commissioned');
   assert.equal(scoreRisk(facts).score, 10, 'Two advertising grounds do not turn R3+10 into +20');
@@ -308,7 +318,7 @@ test('selected R3 honors native Homeportal act validation rather than an isolate
     const fixture = advertisementFixture();
     const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся');
     const official = await officialCapture(fixture, fields, extra, [], fetchedAt);
-    const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, official]));
+    const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, official, housingAdCapture(fixture)]));
     assert.equal(factors.some(fact => fact.factor === 'R3'), retained);
   });
 });
@@ -327,7 +337,7 @@ test('selected R3 respects retained act evidence across supported native capture
       sourceId: current.material.sourceId, url: current.material.url!, text: current.version.text,
       metadata, parserVersion, fetchedAt: current.version.fetchedAt,
     });
-    const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, retainedCapture]));
+    const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, retainedCapture, housingAdCapture(fixture)]));
     assert.equal(factors.some(fact => fact.factor === 'R3'), retained);
   });
 });
@@ -342,7 +352,7 @@ test('selected commissioning must cover the advertisement scope, not merely inte
       const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся', partIds);
       const commissioned = proof === 'native' ? nativeStageCapture(fixture, 'selected-commissioned', 'Сдан в эксплуатацию', [partA.id]) :
         await officialCapture(fixture, { act_number: 'Акт А', act_date: '2020-01-02' }, {}, [partA.id]);
-      const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, commissioned]));
+      const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, commissioned, housingAdCapture(fixture, partIds)]));
       assert.equal(factors.some(fact => fact.factor === 'R3'), scope !== 'A');
     });
   }
@@ -351,14 +361,14 @@ test('selected commissioning must cover the advertisement scope, not merely inte
   const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся', parts);
   const both = nativeStageCapture(fixture, 'selected-both', 'Сдан в эксплуатацию', parts);
   const whole = await officialCapture(fixture, { act_number: 'Акт всего объекта', act_date: '2020-01-02' });
-  for (const proof of [both, whole]) assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, proof]))
+  for (const proof of [both, whole]) assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, proof, housingAdCapture(fixture, parts)]))
     .some(fact => fact.factor === 'R3'), false, 'Both explicit parts or whole-project proof cover the part-scoped advertisement');
   const commissionedA = nativeStageCapture(fixture, 'selected-A', 'Сдан в эксплуатацию', [parts[0]!]);
   const commissionedB = await officialCapture(fixture, { act_number: 'Акт Б', act_date: '2020-01-02' }, {}, [parts[1]!]);
-  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, commissionedA, commissionedB]))
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [construction, commissionedA, commissionedB, housingAdCapture(fixture, parts)]))
     .some(fact => fact.factor === 'R3'), false, 'Independent selected proofs for A and B jointly cover an explicit A+B advertisement');
   const wholeAdvertisement = nativeStageCapture(fixture, 'selected-whole-construction', 'Строящийся');
-  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [wholeAdvertisement, commissionedA, commissionedB]))
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project, [wholeAdvertisement, commissionedA, commissionedB, housingAdCapture(fixture)]))
     .some(fact => fact.factor === 'R3'), true, 'Even every currently known part does not replace a whole-project commissioning proof');
 });
 
@@ -367,7 +377,7 @@ test('selected R3 ignores later mutable project and part stages but still requir
     const fixture = advertisementFixture();
     const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся',
       partScoped ? [fixture.project.parts[0]!.id] : []);
-    const input = selectedInput(fixture.project, [construction]);
+    const input = selectedInput(fixture.project, [construction, housingAdCapture(fixture, construction.source.scope.partIds)]);
     const before = deriveSelectedOfferFactors(input);
     assert.equal(before[0]?.factor, 'R3');
     fixture.project.stage = 'commissioned';
@@ -386,7 +396,7 @@ test('Homeportal metadata cannot withdraw R3 without its selected source identit
       const fixture = advertisementFixture();
       const construction = nativeStageCapture(fixture, 'selected-construction', 'Строящийся');
       const official = await officialCapture(fixture, { act_number: 'Акт 40', act_date: '2020-01-02' });
-      const input = selectedInput(fixture.project, [construction, official]);
+      const input = selectedInput(fixture.project, [construction, official, housingAdCapture(fixture)]);
       if (invalid === 'act-number fact missing') input.sourceFacts = input.sourceFacts.filter(fact => fact.key !== 'basicData.act_number');
       if (invalid === 'date from another source version') {
         const date = input.sourceFacts.find(fact => fact.key === 'commissioning_act_date')!;
@@ -510,4 +520,88 @@ test('project-media-only binding cannot produce cached or aggregate risk facts b
   assert.equal(leaf.materials.length, 1);
   assert.equal(leaf.sourceVersions[0]!.scope.projectId, null);
   assert.deepEqual(leaf.riskFacts, []);
+});
+
+test('6104 a native apartment sale produces only R2 from its bound public source, never a payment fact or catalogue R3', () => {
+  const fixture = advertisementFixture();
+  fixture.project.stage = 'unknown';
+  const url = 'https://krisha.kz/a/show/888888';
+  const native = { id: 888888, sectionAlias: 'prodazha', categoryAlias: 'kvartiry', storage: 'live', hasPrice: true, price: 30000000 };
+  const fetched = {
+    access: { status: 'available' as const, checkedAt: '2026-10-16T09:00:00Z', message: 'Offline native capture' },
+    record: { externalId: '888888', url, data: { target: { projectId: fixture.project.id, projectName: fixture.project.name, city: fixture.project.city, address: fixture.project.address } } },
+    document: { url, requestedUrl: url, contentType: 'text/html', fetchedAt: '2026-10-16T09:00:00Z', status: 200, headers: {},
+      body: Buffer.from(`<html><script>window.data=${JSON.stringify({ advert: native })};</script><h1>Продажа квартиры</h1><div class="offer__short-description">${fixture.project.city}, ${fixture.project.address}</div><div class="offer__price">30 000 000 ₸</div></html>`) },
+  };
+  const normalized = normalizeKrishaApartmentSale(fetched, 'krisha-projects')!;
+  assert.equal(normalized.identity?.status, 'matched', 'Native offer still needs exact project/address identity');
+  const projection = normalized.metadata.publicProjection as { text: string };
+  const capture = selectedCapture(fixture, 'native-sale', { ...normalized, text: projection.text });
+  const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [capture]));
+  assert.deepEqual(factors.map(factor => factor.factor), ['R2']);
+  assert.match(factors[0]!.explanation, /предложение продажи, не подтверждение внесения или получения денег/u);
+  assert.equal(factors[0]!.details?.nativeId, '888888');
+  assert.equal(factors[0]!.evidence[0]?.quote, url);
+  for (const invalid of ['inactive', 'rental', 'foreign-id', 'foreign-provenance', 'unconfirmed', 'foreign-version', 'private-fragment'] as const) {
+    const rejected = structuredClone(capture);
+    const sale = rejected.version.metadata!.krishaSale as Record<string, unknown>;
+    if (invalid === 'inactive') sale.active = false;
+    if (invalid === 'rental') sale.section = 'arenda';
+    if (invalid === 'foreign-id') sale.nativeId = '999999';
+    if (invalid === 'foreign-provenance') {
+      const listing = rejected.version.metadata!.saleListing;
+      assert.ok(listing && typeof listing === 'object' && 'provenance' in listing && Array.isArray(listing.provenance));
+      const entry = listing.provenance[0];
+      assert.ok(entry && typeof entry === 'object' && 'sourceUrl' in entry);
+      entry.sourceUrl = 'https://krisha.kz/a/show/999999';
+    }
+    if (invalid === 'unconfirmed') rejected.material.links[0]!.confirmed = false;
+    if (invalid === 'foreign-version') rejected.source.id = 'not-the-selected-source-version';
+    if (invalid === 'private-fragment') rejected.version.fragments[0]!.public = false;
+    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [rejected])), [], invalid);
+  }
+  const rental = { ...fetched, document: { ...fetched.document, body: Buffer.from(`<script>window.data=${JSON.stringify({ advert: { ...native, sectionAlias: 'arenda' } })};</script>`) } };
+  assert.equal(normalizeKrishaApartmentSale(rental, 'krisha-projects'), undefined, 'A rental does not enter the native sale contract');
+});
+
+test('6104 current recalculation excludes old catalogue R2/R3 interpretations without rewriting stored facts or snapshots', async () => {
+  for (const verifiedBy of ['deterministic', 'human'] as const) for (const mixed of ['none', 'official-stage', 'unrelated-news'] as const) {
+    const fixture = advertisementFixture();
+    const catalogue = nativeStageCapture(fixture, 'legacy-catalogue', 'Строящийся');
+    catalogue.material.kind = 'advertisement'; // Exact legacy persisted classification, deliberately not migrated in place.
+    const additional = mixed === 'none' ? null : mixed === 'official-stage' ? await officialCapture(fixture, { act_date: '' }) :
+      selectedCapture(fixture, 'unrelated-news', { sourceId: 'google-news', url: 'https://example.test/news',
+        text: 'Новость об объекте, не рекламное предложение.', metadata: {}, parserVersion: 'news-fixture-1', fetchedAt: catalogue.version.fetchedAt });
+    if (additional && mixed === 'unrelated-news') { additional.material.kind = 'news'; additional.source.kind = 'news'; }
+    const captures = additional ? [catalogue, additional] : [catalogue];
+    fixture.state.materials = captures.map(capture => capture.material);
+    fixture.state.projects = [fixture.project];
+    fixture.state.sourceVersions = [];
+    const fragment = catalogue.version.fragments[0]!;
+    fixture.state.riskFacts = (['R2', 'R3'] as const).map(factor => ({
+      id: `legacy-catalogue-${factor}`, subject: { type: 'material', id: catalogue.material.id }, sourceVersionIds: [catalogue.source.id],
+      fact: { factor, state: 'confirmed', verifiedBy, criterion: 'Old catalogue interpretation', scope: catalogue.source.scope,
+        explanation: 'Historical interpretation', evidence: [{ evidenceId: fragment.id, sourceVersionId: catalogue.source.id,
+          quote: fragment.text, start: 0, end: fragment.text.length }] },
+    }));
+    if (additional) for (const row of fixture.state.riskFacts) {
+      const extra = additional.version.fragments[0]!;
+      row.sourceVersionIds.push(additional.source.id);
+      row.fact.evidence.push({ evidenceId: extra.id, sourceVersionId: additional.source.id, quote: extra.text, start: 0, end: extra.text.length });
+    }
+    const requested = captures.map(capture => capture.source.id);
+    const before = structuredClone(fixture.state.riskFacts);
+    const context = await contextFromState(fixture.state, { type: 'project', id: fixture.project.id }, requested);
+    assert.deepEqual(context.riskFacts.filter(fact => fact.factor === 'R2' || fact.factor === 'R3'), []);
+    assert.equal(context.materials.find(material => material.id === catalogue.material.id)?.kind, 'official_notice');
+    assert.deepEqual(fixture.state.riskFacts, before, 'Old facts remain available as historical records');
+    assert.equal(catalogue.material.kind, 'advertisement', 'Read projection must not rewrite the legacy stored material');
+    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, captures)), []);
+    if (verifiedBy === 'human') {
+      for (const row of fixture.state.riskFacts) row.fact.state = 'not_confirmed';
+      const negative = await contextFromState(fixture.state, { type: 'project', id: fixture.project.id }, requested);
+      assert.deepEqual(negative.riskFacts.filter(fact => fact.factor === 'R2' || fact.factor === 'R3').map(fact => fact.state),
+        ['not_confirmed', 'not_confirmed'], 'An explicit negative human decision remains negative');
+    }
+  }
 });

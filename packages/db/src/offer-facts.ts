@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
+import { canonicalUrl } from '../../connectors/src/hash.js';
 import { deriveVerifiedOfferFactors, findDirectHousingOffer } from '../../analysis-contracts/src/index.js';
+import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
+import { RISK_CRITERIA } from '../../analysis-contracts/src/scoring.js';
 import type { EvidenceFragment, SourceFact, SourceReadingContext, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import type { Material, MaterialVersion, Project } from '../../domain/src/index.js';
 import type { StoreState } from './state.js';
@@ -9,6 +12,7 @@ import { nativeAdPublisherEvidence } from './native-ad-reading.js';
 export function recordOfferFactsInState(state:StoreState,material:Material):void{
   const prefix=`offer-${material.id}-`;
   state.riskFacts=state.riskFacts.filter(row=>!row.id.startsWith(prefix));
+  if(krishaHousingPageKind(material.url))return; // Native catalogues are not ads; listing offers require the selected capture below.
   if(material.metadata.projectLocationScope==='project_media_only'||material.versions.find(version=>version.id===material.currentVersionId)?.metadata?.projectLocationScope==='project_media_only')return;
   const links=material.links.filter(link=>link.confirmed&&link.subject.type==='project');if(links.length!==1)return;
   const link=links[0]!;const project=state.projects.find(p=>p.id===link.subject.id);const version=material.versions.find(v=>v.id===material.currentVersionId);if(!project||!version)return;
@@ -109,6 +113,31 @@ function nativeHomeportalNotCommissioned(selected: AdmittedOfferSource, facts: r
       ...(Object.hasOwn(provenance, 'quote') ? { quote: provenance.quote } : {}) } } };
 }
 
+/** Native sale metadata is useful only together with its admitted current capture and exact native field provenance. */
+function nativeApartmentSaleOffer(selected: AdmittedOfferSource): VerifiedRiskFact | undefined {
+  if (krishaHousingPageKind(selected.material.url) !== 'listing') return;
+  const sale = selected.version.metadata?.krishaSale, listing = selected.version.metadata?.saleListing;
+  if (!record(sale) || !record(listing) || sale.section !== 'prodazha' || sale.category !== 'kvartiry' ||
+    sale.active !== true || sale.storage !== 'live' || typeof listing.sourceUrl !== 'string' ||
+    krishaHousingPageKind(listing.sourceUrl) !== 'listing' || canonicalUrl(listing.sourceUrl) !== selected.source.sourceUrl ||
+    typeof sale.nativeId !== 'string' || new URL(selected.source.sourceUrl).pathname.replace(/\/$/u, '') !== `/a/show/${sale.nativeId}` ||
+    !Array.isArray(listing.provenance)) return;
+  const nativeUrl = listing.sourceUrl;
+  const nativeProvenance: unknown[] = listing.provenance;
+  const nativeFields = [['id', sale.nativeId], ['sectionAlias', 'prodazha'], ['categoryAlias', 'kvartiry']] as const;
+  if (!nativeFields.every(([key, value]) => nativeProvenance.some(entry => record(entry) &&
+    entry.sourceUrl === nativeUrl && entry.locator === `json:window.data.advert.${key}` && entry.quote === value))) return;
+  const fragment = selected.fragments.find(fragment => fragment.text.includes(nativeUrl));
+  if (!fragment) return;
+  const quote = nativeUrl, start = fragment.text.indexOf(quote);
+  return { factor: 'R2', state: 'confirmed', criterion: RISK_CRITERIA.R2, verifiedBy: 'deterministic', scope: selected.source.scope,
+    evidence: [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start, end: start + quote.length }],
+    explanation: 'Сохранено действующее нативное объявление о продаже квартиры, связанное с этим объектом. Это предложение продажи, не подтверждение внесения или получения денег.',
+    details: { verificationMethod: 'selected_native_apartment_sale_offer_v1', nativeId: sale.nativeId,
+      materialId: selected.material.id, materialVersionId: selected.version.id, sourceUrl: selected.source.sourceUrl,
+      section: 'prodazha', category: 'kvartiry', storage: 'live' } };
+}
+
 /** R2 and R3 use only the admitted selected snapshot; mutable project/part stages and cached offer facts are not evidence. */
 export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSource[]; projects: Project[];
   evidence: EvidenceFragment[]; sourceFacts: SourceFact[]; readingContexts: SourceReadingContext[] }): VerifiedRiskFact[] {
@@ -131,8 +160,8 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     const stage = nativeHomeportalNotCommissioned(selected, input.sourceFacts);
     return stage ? [stage] : [];
   });
-  // Prefer the independently acquired ad when native status and another advertising form coexist.
-  const ads = admitted.filter(selected => selected.material.kind === 'advertisement')
+  // Native housing catalogues and listings are not first-party developer advertising.
+  const ads = admitted.filter(selected => selected.material.kind === 'advertisement' && !krishaHousingPageKind(selected.material.url))
     .sort((left, right) => Number(left.material.sourceId === 'krisha-projects') - Number(right.material.sourceId === 'krisha-projects') ||
       left.material.id.localeCompare(right.material.id));
   const factors: VerifiedRiskFact[] = [];
@@ -141,6 +170,12 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     const payment = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'unknown', bindingVerified: true,
       scope: ad.source.scope, fragments: ad.fragments }).find(fact => fact.factor === 'R2');
     if (payment) { factors.push(payment); break; }
+  }
+  if (!factors.some(factor => factor.factor === 'R2')) {
+    for (const listing of admitted) {
+      const sale = nativeApartmentSaleOffer(listing);
+      if (sale) { factors.push(sale); break; }
+    }
   }
   for (const ad of ads) {
     if (coversScope(officialCommissionedScopes, ad.source.scope)) continue;
