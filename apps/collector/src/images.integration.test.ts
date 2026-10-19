@@ -116,7 +116,7 @@ test('image lifecycle preserves origins, verifies transformations before another
         state.sources.push(...createSources().filter(source => source.id === 'homeportal-detail').map(source => ({ ...source, coverage: [], config: { ...source.config, aiUse: true, publicDisplay: false, publicImages: false,
           credentialsEnv: { bearerToken: 'SAQ_IMAGE_FIXTURE_TOKEN',cookie: 'SAQ_IMAGE_FIXTURE_COOKIE' } } })));
       },{ forceDatabase: true });
-      const names = ['original','exact','mirror','crop','colour','beautiful','beautiful-tie','rejected','uncertain','failure','race-original','race-mirror'];
+      const names = ['original','exact','mirror','crop','colour','beautiful','beautiful-tie','rejected','uncertain','failure','quota','race-original','race-mirror'];
       const candidate = (name: string, locator = `gallery:${name}`): SourceImageCandidate => ({ url: `https://images.example.org/image-invariants/${name}.jpg`, placement: 'project_gallery',
         provenance: { sourceUrl: 'https://homeportal.kz/ru/projects/image-invariants?signature=synthetic-expiring-signature&ref=gallery', locator },
         caption: 'Закрытая подпись: synthetic-contact@example.org', author: 'Искусственный фотограф' });
@@ -135,6 +135,7 @@ test('image lifecycle preserves origins, verifies transformations before another
         ['original',7,'original'],['mirror',7,'mirror'],['crop',7,'crop'],['colour',7,'colour'],
         ['beautiful',31,'original'],['beautiful-tie',47,'original'],['rejected',59,'original'],['uncertain',71,'original'],['failure',83,'original'],
         ['race-original',97,'original'],['race-mirror',97,'mirror'],
+        ['quota',113,'original'],
       ] as const) {
         images[name] = (await execute('python3',['-c',fixtureImage,String(seed),transform],{ encoding: 'buffer', maxBuffer: 20*1024*1024 })).stdout;
       }
@@ -349,6 +350,39 @@ test('image lifecycle preserves origins, verifies transformations before another
         assert.equal((await listAcceptedProjectImages(projectId)).total,3);
         assert.equal((await getPool().query("SELECT status FROM image_origins WHERE job_id=$1",[byName.failure!.id])).rows[0]!.status,'failed');
       });
+      await t.test('provider quota blocks publication without losing bytes and permits only an operator retry', async () => {
+        const environment = { key: process.env.ANALYSIS_API_KEY,model: process.env.ANALYSIS_MODEL };
+        process.env.ANALYSIS_API_KEY = 'synthetic-offline-quota-key';
+        process.env.ANALYSIS_MODEL = IMAGE_REVIEW_MODEL;
+        const request = t.mock.method(SafeHttpClient.prototype,'request',async (url: string) => ({
+          access: { status: 'available' as const,message: 'Recorded synthetic image',checkedAt: new Date().toISOString() },
+          document: { url,requestedUrl: url,contentType: 'image/jpeg',body: images.quota!,fetchedAt: new Date().toISOString(),status: 200,headers: {} },
+        }));
+        const provider = t.mock.method(globalThis,'fetch',async () => new Response(JSON.stringify({
+          error: { type: 'usage_limit_reached',message: 'Recorded provider quota refusal' },
+        }),{ status: 429,headers: { 'content-type': 'application/json' } }));
+        try {
+          const result = await collectImageJob(byName.quota!) as { status: string;code: string;retryable: boolean };
+          assert.deepEqual(result,{ status: 'needs_configuration',code: 'model_provider_quota_exhausted',retryable: true });
+          const job = (await getPool().query('SELECT status,stage,error FROM jobs WHERE id=$1',[byName.quota!.id])).rows[0]!;
+          assert.equal(job.status,'needs_configuration'); assert.equal(job.stage,'image_provider_quota');
+          assert.match(job.error,/квота.*исчерпана/);
+          const origin = (await getPool().query('SELECT status,asset_id FROM image_origins WHERE job_id=$1',[byName.quota!.id])).rows[0]!;
+          assert.equal(origin.status,'blocked'); assert.ok(origin.asset_id);
+          const asset = (await getPool().query('SELECT storage_key FROM image_assets WHERE id=$1',[origin.asset_id])).rows[0]!;
+          assert.deepEqual(await storage.get(asset.storage_key),images.quota!,'The acquired original survives provider refusal');
+          assert.equal((await listAcceptedProjectImages(projectId)).total,3,'An unreviewed image never replaces the cover');
+          assert.equal(provider.mock.callCount(),1,'Quota refusal is not automatically retried');
+          const { retryJob } = await import('../../../packages/db/src/service.js');
+          await retryJob({ id: 'image-quota-test-operator',role: 'admin' },byName.quota!.id,'Provider access restored; operator retry');
+          assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1',[byName.quota!.id])).rows[0]!.status,'queued');
+          assert.equal(provider.mock.callCount(),1,'Requesting an operator retry does not itself call the model');
+        } finally {
+          request.mock.restore(); provider.mock.restore();
+          if (environment.key === undefined) delete process.env.ANALYSIS_API_KEY; else process.env.ANALYSIS_API_KEY = environment.key;
+          if (environment.model === undefined) delete process.env.ANALYSIS_MODEL; else process.env.ANALYSIS_MODEL = environment.model;
+        }
+      });
       await t.test('an ambiguous source can enqueue only for a real target, while known unrelated material cannot', async () => {
         const ambiguous = { ...normalized, identity: { status: 'ambiguous' as const, subject: null, method: 'programmatic' as const, evidence: [], reasons: ['Recorded uncertain source'] },
           imageCandidates: [candidate('ambiguous')] };
@@ -456,11 +490,14 @@ test('image lifecycle preserves origins, verifies transformations before another
             const pending = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1',[evidenceJob.id])).rows[0]!.payload;
             assert.equal(pending.status,'queued'); assert.equal(pending.cancelRequested,false);
           }
-          for (const refusal of [401,403,'quota'] as const) {
+          for (const refusal of [401,403] as const) {
             gatewayFailure = refusal;
             await assert.rejects(repeatCollection());
             assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1',[evidenceJob.id])).rows[0]!.status,'failed');
           }
+          gatewayFailure = 'quota';
+          assert.deepEqual(await repeatCollection(),{ status: 'needs_configuration',code: 'model_provider_quota_exhausted',retryable: true });
+          assert.equal((await getPool().query('SELECT status FROM jobs WHERE id=$1',[evidenceJob.id])).rows[0]!.status,'needs_configuration');
           gatewayFailure = undefined;
           gateway.mock.resetCalls();
           const baseline = await repeatCollection();

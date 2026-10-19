@@ -360,6 +360,13 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     const interrupted = signal?.aborted || imageDependencyUnavailable(error);
     if (review?.advertisementPreview) await failNativeAdPreviewReview(review.projectId,review.assetId,review.token,message);
     else if (review) await failImageReview(review.projectId,review.assetId,review.token,message);
+    if (!cancelled && !interrupted && /\bANALYSIS_PROVIDER_QUOTA\b/u.test(message)) {
+      const blocked = 'ANALYSIS_PROVIDER_QUOTA: квота заданной модели исчерпана. Изображение сохранено, но не проверено и не опубликовано. Повтор доступен оператору после восстановления квоты.';
+      if (job.payload.purpose !== 'image_policy_review') await setImageOriginStatus(job.id,'blocked',blocked);
+      const result = { status: 'needs_configuration',code: 'model_provider_quota_exhausted',retryable: true };
+      await setJobState(job.id,{ status: 'needs_configuration',stage: 'image_provider_quota',error: blocked,result });
+      return result;
+    }
     if ((!interrupted || cancelled) && job.payload.purpose !== 'image_policy_review') await setImageOriginStatus(job.id,'failed',message);
     await setJobState(job.id,{ status: cancelled ? 'cancelled' : interrupted ? 'queued' : 'failed', error: message,
       ...(interrupted && !cancelled ? { nextRunAt: new Date(Date.now()+15_000).toISOString() } : {}) });

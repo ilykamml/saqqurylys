@@ -94,7 +94,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
     normalized.identity = { status: 'ambiguous', subject: null, method: 'programmatic', evidence: normalized.provenance.filter(item => item.quote && normalized.text.includes(item.quote)), reasons: ['Карточка сохранена как кандидат: точное имя и город недостаточны при нескольких объектах/очередях; нужен единственный объект каталога либо его точный URL, кадастровый номер или адрес.'] };
     return options.target;
   }
-  const krisha = normalized.sourceId === 'krisha-projects';
+  const krisha = normalized.sourceId === 'krisha-projects' && normalized.kind === 'project' && !!normalized.project;
   if (krisha) {
     const identity = normalized.identity;
     if (!normalized.project || !krishaNativeMatchesTarget(normalized.metadata, normalized.externalId, normalized.project.name, options.target)

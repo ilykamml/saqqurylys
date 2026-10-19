@@ -19,7 +19,7 @@ import { refreshDueOverdueProjects } from '../../../packages/db/src/overdue-fact
 import { storage } from '../../../packages/db/src/storage.js';
 import { readCachedNativeAdImageOcr, readNativeAdImageOcrContexts } from '../../../packages/db/src/image-repository.js';
 import { enqueueSavedNativeGalleryPolicyReviews } from '../../../packages/db/src/image-review-scheduling.js';
-import { rejectedMaterialRelevance } from '../../../packages/db/src/source-links.js';
+import { confirmedMaterialRelevance, rejectedMaterialRelevance } from '../../../packages/db/src/source-links.js';
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
@@ -468,7 +468,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     // Reparsed HTML continues this job's acquisition witnesses, not that target's snapshot.
     const requestHtml=research&&document.contentType.split(';')[0]!.trim().toLowerCase()==='text/html'
       &&(['public-web-search','project-documents'].includes(source.adapterId)||previous.metadata?.materialContinuation===true||retainedPublisherHtml(acquisitionMetadata));
-    const snapshotKey=requestHtml
+    const snapshotKey=requestHtml||job.payload.materialRelevanceChecked===true
       ? job.payload.materialInputStorageKey??previous.metadata?.materialInputStorageKey
       : previous.metadata?.materialInputStorageKey??job.payload.materialInputStorageKey;
     let normalized:NormalizedSourceRecord=typeof snapshotKey==='string'
@@ -513,6 +513,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       normalized.normalizedHash=snapshot.normalizedHash;
       normalized.significantHash=snapshot.significantHash;
       if(snapshot.metadata.pageReview)normalized.metadata.pageReview=snapshot.metadata.pageReview;
+      if(snapshot.metadata.materialRelevance)normalized.metadata.materialRelevance=snapshot.metadata.materialRelevance;
       if(snapshot.metadata.materialContinuation===true)normalized.metadata.materialContinuation=true;
       if(newsSource){
         // The replay is not another index observation or publisher request.
@@ -602,17 +603,23 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       },target});
       await dispatchPendingJobs();
     }
-    const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,
+    const nativeIdentity=normalized.identity?.status==='matched'&&normalized.identity.method==='programmatic'
+      &&normalized.identity.subject?.id===(target?.projectId??target?.companyId)
+      &&(normalized.metadata.nativeIdentityVerified===true||normalized.metadata.researchNativeIdentityConfirmed===true);
+    const association=confirmedMaterialRelevance({normalized,target,captureHash:String(job.payload.materialRelevanceCaptureHash??'')});
+    const relevanceOnly=job.payload.purpose==='material_semantics'&&!!target&&!nativeIdentity
+      &&!(job.payload.materialRelevanceChecked===true&&association);
+    const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,relevanceOnly,confirmedOnly:!!target,
       persist:async value=>{
         await assertActive();
-        const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target,research});
+        const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target,research,associationOnly:relevanceOnly});
         if(research){
           const state=await readState({materialIds:[materialId]});
           const material=state.materials.find(item=>item.id===materialId);
           const selected=material?.versions.find(version=>version.id===material.currentVersionId);
           const attempted=value.metadata.pageReview as {fingerprint?:string}|undefined;
           const retained=selected?.metadata?.pageReview as {fingerprint?:string}|undefined;
-          if(selected?.id===saved.materialVersionId&&selected.rawHash===value.rawHash
+          if(relevanceOnly||selected?.id===saved.materialVersionId&&selected.rawHash===value.rawHash
             &&attempted?.fingerprint===retained?.fingerprint)await recordResearchMaterial(research.requestId,research.sourceJobId,{
               materialId,sourceVersionId,projectId:value.identity?.status==='matched'&&value.identity.subject?.type==='project'?value.identity.subject.id:null,
               changed:false,extractionChanged:saved.materialVersionId!==previous.id,analysisJobId:saved.analysisJobId,
@@ -620,6 +627,35 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         }
         return saved;
       }});
+    if(relevanceOnly){
+      await assertActive();
+      const matched=normalized.identity?.status==='matched'&&normalized.identity.subject?.id===(target?.projectId??target?.companyId);
+      const unrelated=normalized.identity?.status==='unrelated';
+      const issue=typeof normalized.metadata.materialRelevanceError==='string'?normalized.metadata.materialRelevanceError:undefined;
+      const result={...reviewed.saved,association:normalized.identity,readingDeferred:matched};
+      await mutateState(state=>{
+        const current=state.jobs.find(candidate=>candidate.id===job.id)!;
+        const root=research?state.jobs.find(candidate=>candidate.id===research.requestId):undefined;
+        if(current.cancelRequested||current.status==='cancelled'||research&&(!root||root.cancelRequested||root.status==='cancelled'))throw new Error('Исследование остановлено оператором');
+        current.payload.materialInputStorageKey=normalized.metadata.materialInputStorageKey;
+        current.payload.materialRelevanceChecked=matched;
+        current.payload.materialRelevanceCaptureHash=reviewed.capture?.captureHash;
+        current.status=matched?'queued':unrelated?'completed':issue&&/ANALYSIS_PROVIDER_QUOTA/u.test(issue)?'needs_configuration':'needs_user_action';
+        current.stage=matched?'material_semantics_pending':unrelated?'material_unrelated':'material_relevance_unconfirmed';
+        current.progress=matched?25:100;
+        current.finishedAt=matched?null:new Date().toISOString();
+        current.nextRunAt=new Date(Date.now()+1000).toISOString();
+        current.error=matched||unrelated?null:issue??'Недостаточно данных для подтверждения принадлежности материала. Оригинал сохранён; подробный разбор не запускался.';
+        current.result=result;
+      },{scope:{jobIds:[job.id,...(research?[research.requestId]:[])]}});
+      return result;
+    }
+    if(typeof normalized.metadata.materialRelevanceError==='string'&&normalized.identity?.status!=='matched'){
+      const issue=normalized.metadata.materialRelevanceError;
+      await setJobState(job.id,{status:/ANALYSIS_PROVIDER_QUOTA/u.test(issue)?'needs_configuration':'needs_user_action',
+        stage:'material_relevance_unconfirmed',progress:100,error:issue,result:reviewed.saved});
+      return reviewed.saved;
+    }
     // Reconcile semantic additions through the same idempotent policy-aware enqueue.
     await assertActive();
     await enqueueLinkedInstagramProfiles(source,await withTargetWebPresence(context,source,target),target,job);
@@ -799,7 +835,13 @@ export async function startCollector():Promise<void>{
           .catch(error=>controller.abort(error)).finally(()=>{checking=undefined;});
       },3000);
       poll.unref();
-      return await runCollectionJob(id,signal);
+      const result=await runCollectionJob(id,signal);
+      const current=await readJob(id);
+      if(current?.status==='queued'){
+        await queued.moveToDelayed(Math.max(Date.parse(current.nextRunAt),Date.now()+1),token);
+        throw new DelayedError();
+      }
+      return result;
     }catch(error){
       if(error instanceof DelayedError)throw error;
       const current=await readJob(id);

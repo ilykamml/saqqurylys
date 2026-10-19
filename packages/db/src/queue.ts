@@ -118,7 +118,8 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
         WHERE dependency.status IS DISTINCT FROM 'completed') AS blocked,
       CASE WHEN j.kind='project_overview' THEN 5
         WHEN j.kind='fetch' AND j.payload#>>'{payload,operation}'='image' AND j.payload#>>'{payload,purpose}'='document_preview' THEN 1
-        WHEN j.kind='extract' AND j.payload#>>'{payload,purpose}'='material_semantics' THEN 1
+        WHEN j.kind='extract' AND j.payload#>>'{payload,purpose}'='material_semantics' THEN
+          CASE WHEN j.payload#>'{payload,materialRelevanceChecked}'='true'::jsonb THEN 10 ELSE 1 END
         WHEN j.payload#>'{payload,critical}'='true'::jsonb THEN CASE WHEN j.payload#>>'{payload,operation}'='research-source' THEN
           CASE WHEN j.payload->>'sourceId' IN ('homeportal-search','public-web-search') THEN 1
             WHEN j.payload#>'{payload,fast}'='true'::jsonb THEN 2 ELSE 5 END ELSE 1 END

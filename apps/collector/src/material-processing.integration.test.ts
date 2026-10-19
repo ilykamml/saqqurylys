@@ -51,7 +51,7 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const { ingestSourceRecord, saveMaterialExtraction, readArchivedMaterialReview } = await import('../../../packages/db/src/ingest.js');
     const { storage } = await import('../../../packages/db/src/storage.js');
     const { getMaterial } = await import('../../../packages/db/src/service.js');
-    const { processCollectedMaterial, materialRelevanceMatcher } = await import('./context.js');
+    const { processCollectedMaterial, materialRelevanceMatcher, materialParser } = await import('./context.js');
     const { researchDetail } = await import('../../../packages/db/src/research-requests.js');
     const { runCollectionJob } = await import('./worker.js');
     const { createJobInState, closeQueues: closeQueueConnections } = await import('../../../packages/db/src/queue.js');
@@ -116,6 +116,25 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     const archived = await readArchivedMaterialReview(previousVersion.metadata!.pageReview);
     assert.equal(archived.capture.captureHash, first.capture.captureHash);
     assert.deepEqual(await storage.get(previousVersion.storageKey!), original.body);
+
+    await t.test('a repeated collection refreshes live projects without resolving a retained removed-project link', async () => {
+      const removedProjectId = 'removed-material-project';
+      await mutateState(state => {
+        state.materials.find(item => item.id === first.saved.materialId)!.links.push({
+          id: randomUUID(),subject: { type: 'project',id: removedProjectId },partIds: [],legalEntityId: null,
+          basis: 'Historical association retained after explicit project removal',confirmed: true,validFrom: null,validTo: null,
+        });
+      },{ scope: { materialIds: [first.saved.materialId] } });
+      const refreshed = await processCollectedMaterial({ source,context,normalized: structuredClone(normalized),document: original,target,
+        persist: value => ingestSourceRecord({ normalized: value,document: original,target }) });
+      assert.equal(refreshed.saved.materialId,first.saved.materialId);
+      const state = await readState({ materialIds: [first.saved.materialId],projectIds: [project.id,second.id,removedProjectId] });
+      assert.equal(state.projects.some(item => item.id === removedProjectId),false,'A historical link must not resurrect a removed project');
+      const retained = state.materials.find(item => item.id === first.saved.materialId)!;
+      assert.ok(retained.links.some(link => link.confirmed && link.subject.id === project.id),'The current collection remains associated with its live target');
+      assert.deepEqual(retained.versions.find(version => version.id === previousVersion.id),previousVersion,'The retained capture history is unchanged');
+      assert.equal(calls,1,'Reusing the capture does not invoke the model');
+    });
 
     await t.test('native Google JSON enters ordinary deferred reading without granting a project or gallery image', async () => {
       const google = createSources().find(item => item.id === 'google-ads')!;
@@ -247,6 +266,41 @@ test('material boundary retains unlinked captures, reuses target-free review, re
       }
     });
 
+    await t.test('one retained reading job checks association first then atomically continues detailed semantics with the same ID', async () => {
+      const body = `${text} Здесь описано строительство конкретного жилого комплекса и его собственного двора, а не соседнего объекта или совпавшего названия.`;
+      const acquired = document(`<main><p>${body}</p></main>`,'two-phase-association');
+      const candidate = normalize(acquired,body);
+      const saved = await processCollectedMaterial({ source,context,normalized: candidate,document: acquired,target,deferSemantics: true,
+        persist: value => ingestSourceRecord({ normalized: value,document: acquired,target }) });
+      const before = await readState({ materialIds: [saved.saved.materialId] });
+      const reading = before.jobs.find(job => job.kind === 'extract' && job.payload.purpose === 'material_semantics')!;
+      const versions = structuredClone(before.materials.find(item => item.id === saved.saved.materialId)!.versions);
+      const association = t.mock.method(materialRelevanceMatcher,'run',async (input: NormalizedSourceRecord) => ({
+        status: 'matched' as const,subject: { type: 'project' as const,id: project.id },method: 'model' as const,
+        evidence: [{ sourceUrl: acquired.url,locator: 'identity:recorded-passage',quote: input.text }],
+        reasons: ['Recorded exact source-local project and address association'],
+      }));
+      const parser = t.mock.method(materialParser,'run',extractMaterial);
+      try {
+        await runCollectionJob(reading.id);
+        const associated = await readState({ materialIds: [saved.saved.materialId],jobIds: [reading.id] });
+        const pending = associated.jobs.find(job => job.id === reading.id)!;
+        assert.equal(pending.status,'queued'); assert.equal(pending.finishedAt,null);
+        assert.equal(pending.payload.materialRelevanceChecked,true);
+        assert.equal(parser.mock.callCount(),0,'Association never performs the detailed reading');
+        assert.equal(association.mock.callCount(),1);
+        const linked = associated.materials.find(item => item.id === saved.saved.materialId)!;
+        assert.ok(linked.links.some(link => link.confirmed && link.subject.id === project.id));
+        assert.deepEqual(linked.versions,versions,'Association preserves the acquired version history');
+        assert.equal(associated.jobs.filter(job => job.kind === 'extract' && job.payload.materialId === saved.saved.materialId).length,1);
+        await runCollectionJob(reading.id);
+        const completed = await readState({ materialIds: [saved.saved.materialId],jobIds: [reading.id] });
+        assert.equal(completed.jobs.find(job => job.id === reading.id)!.status,'completed');
+        assert.equal(parser.mock.callCount(),1,'Detailed reading runs only in the next execution');
+        assert.equal(association.mock.callCount(),1,'The exact capture/target proof is reused');
+      } finally { association.mock.restore(); parser.mock.restore(); }
+    });
+
     const unlinkedDocument = document('<main><p>Независимый материал без установленного субъекта.</p></main>', 'unlinked');
     const unlinked = normalize(unlinkedDocument, 'Независимый материал без установленного субъекта.');
     const retained = await processCollectedMaterial({ source, context: { extractMaterial: async () => { throw new Error('Offline model unavailable'); } }, normalized: unlinked, document: unlinkedDocument, target,
@@ -260,8 +314,8 @@ test('material boundary retains unlinked captures, reuses target-free review, re
     await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = false; }, { scope: { sourceIds: [source.id] } });
     await runCollectionJob(retry.id);
     const retried = await readState({ jobIds: [retry.id], materialIds: [retained.saved.materialId] });
-    assert.equal(retried.jobs.find(job => job.id === retry.id)!.stage, 'material_semantics_pending');
-    assert.equal(retried.jobs.find(job => job.id === retry.id)!.status, 'queued', 'The consumer cannot fake successful parsing while unavailable');
+    assert.equal(retried.jobs.find(job => job.id === retry.id)!.stage, 'material_relevance_unconfirmed');
+    assert.equal(retried.jobs.find(job => job.id === retry.id)!.status, 'needs_user_action', 'Insufficient association data ends visibly without a fake pending reading');
     await mutateState(state => { state.sources.find(item => item.id === source.id)!.config.aiUse = true; }, { scope: { sourceIds: [source.id] } });
 
     await t.test('research semantic continuation preserves company-only acquisition scope', async () => {
@@ -295,8 +349,10 @@ test('material boundary retains unlinked captures, reuses target-free review, re
         const after = await readState({ materialIds: [companyCapture.saved.materialId] });
         const material = after.materials.find(item => item.id === companyCapture.saved.materialId)!;
         assert.deepEqual(material.versions.find(version => version.id === originalVersion.id), originalVersion, 'Acquisition remains immutable');
-        const current = material.versions.find(version => version.id === material.currentVersionId)!;
-        assert.deepEqual(current.metadata?.target, companyTarget, `Request ${rootId} cannot replace a company target with its project`);
+        const stopped = after.jobs.find(job => job.id === continuation.id)!;
+        assert.deepEqual(stopped.payload.target,companyTarget,`Request ${rootId} cannot replace a company target with its project`);
+        const retryInput = JSON.parse(Buffer.from(await storage.get(String(stopped.payload.materialInputStorageKey))).toString('utf8')) as NormalizedSourceRecord;
+        assert.deepEqual(retryInput.metadata.target,companyTarget,'The association snapshot retains the company-only acquisition scope');
         assert.equal(material.links.some(link => link.confirmed && link.subject.type === 'project'), false);
         const imageJobs = await getPool().query("SELECT id FROM jobs WHERE payload->'payload'->>'operation'='image' AND payload->'payload'->>'sourceVersionId'=$1", [companyCapture.saved.sourceVersionId]);
         assert.equal(imageJobs.rowCount, 0, 'Company-only candidate images cannot acquire the root project through continuation');

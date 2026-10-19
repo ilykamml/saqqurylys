@@ -45,6 +45,25 @@ test('archived project is not an identity candidate for a new research request',
   assert.equal(JSON.stringify(archived), before, 'Archival must not mutate preserved evidence or identity');
 });
 
+test('short association is bound to the exact capture, target and literal source evidence without pretending a detailed reading', async () => {
+  const f = await fixture();
+  const target = { projectId: f.first.id };
+  const decision = { status: 'matched', subject: { type: 'project', id: f.first.id }, method: 'model',
+    evidence: [{ sourceUrl: f.normalized.url, locator: 'identity:passage', quote: f.capture.text }], reasons: ['Recorded source-local identity'] };
+  f.normalized.metadata.materialRelevance = { captureHash: f.capture.captureHash,targetHash: sha256(canonicalJson(target)),decision };
+  const review = unavailablePageReview({capture:f.capture},'Detailed reading has not run');
+  const resolve = (currentTarget = target,capture = f.capture) => resolveMaterialIdentities({ ...f,review,target:currentTarget,capture,projects:[f.first,f.second],companies:[f.company] });
+  assert.equal(resolve().identity.subject?.id,f.first.id);
+  assert.equal(review.status,'unavailable','Association does not manufacture a complete reading');
+  assert.equal(resolve({projectId:f.second.id}).identity.subject,null,'A shared material cannot transfer a decision to another target');
+  assert.equal(resolve(target,{...f.capture,captureHash:'a'.repeat(64)}).identity.subject,null,'Changed acquired bytes invalidate the association');
+  decision.evidence[0]!.quote = 'An invented quote which is not present in this source';
+  assert.equal(resolve().identity.subject,null);
+  decision.evidence[0]!.quote = f.capture.text;
+  decision.evidence[0]!.sourceUrl = 'https://other.example/source';
+  assert.equal(resolve().identity.subject,null,'Neighboring source evidence is not this material');
+});
+
 test('only exact selected native Meta creative copy escapes neighboring-ad exclusion', async () => {
   const f = await fixture();
   const nativeId = '123456', siblingId = '654321', advertiserId = '987654';

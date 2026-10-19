@@ -461,6 +461,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
   const original=raw.length?await storage.put(raw,'private',input.document&&normalized.kind==='document'?{documentMaxBytes:raw.length}:undefined):null;
   const affectedProjectIds=new Set<string>();
   const result=await mutateState(async state=>{
+    // Retained links can name a removed project; only live scoped projects need a risk refresh.
     for(const project of state.projects)affectedProjectIds.add(project.id);
     const source=state.sources.find(s=>s.id===normalized.sourceId);if(!source)throw new Error(`Источник ${normalized.sourceId} отсутствует. Выполните db:seed.`);
     const recordId=input.recordId||state.records.find(r=>r.sourceId===normalized.sourceId&&r.externalId===normalized.externalId)?.id||`record-${createHash('sha256').update(`${state.dataset}:${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,40)}`;
@@ -517,7 +518,6 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const publishedPages=publication?.pages??normalized.pages;
     const publicExtractionVersion=materialReviewVersion(publicationExtractionVersion(normalized,publication?.extractionVersion??normalized.parserVersion,websiteAssociationChecked),semanticReview);
     const previousMaterial=material&&material.rights!=='public'&&publication?material:null;
-    for(const link of previousMaterial?.links??[])if(link.confirmed&&link.subject.type==='project')affectedProjectIds.add(link.subject.id);
     if(previousMaterial)material=state.materials.find(item=>item.id===`material-${createHash('sha256').update(`${recordId}:public`).digest('hex').slice(0,32)}`);
     const allowedAi=mayUseMaterialInAi(source,normalized.metadata);
     const publicCopy=publication&&!hasNativeAdvertisementQuotationPurpose({metadata:normalized.metadata})?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public',
@@ -535,7 +535,6 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       for(const job of state.jobs.filter(item=>item.kind==='analysis'&&item.subject?.type==='material'&&item.subject.id===previousMaterial.id&&!['completed','failed','cancelled'].includes(item.status))){job.cancelRequested=true;if(job.status!=='running')job.status='cancelled';}
     }
     const previousLinks=material.links;
-    for(const link of previousLinks)if(link.confirmed&&link.subject.type==='project')affectedProjectIds.add(link.subject.id);
     const currentCapture=material.versions.find(version=>version.id===material.currentVersionId);
     // A direct refresh of identical bytes retains its previously captured incoming-link proof.
     // Changed bytes require a fresh source-backed discovery rather than inherited domain trust.
@@ -555,7 +554,6 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const confirmedProjectLinks=normalized.identity?material.links.filter(link=>link.confirmed&&link.subject.type==='project'):null;
     const recordProjectId=confirmedProjectLinks?confirmedProjectLinks.length===1?confirmedProjectLinks[0]!.subject.id:null:project?.id??record?.projectId??null;
     const resultProjectId=project?.id??(input.target?.companyId?null:recordProjectId);
-    for(const link of material.links)if(link.confirmed&&link.subject.type==='project')affectedProjectIds.add(link.subject.id);
     const observedAt=input.observation?.checkedAt??normalized.fetchedAt;
     const publisherFailed=!!input.observation&&input.observation.status!=='available';
     if(!record){record={id:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,projectId:recordProjectId,materialId:material.id,firstSeenAt:normalized.fetchedAt,lastSeenAt:observedAt,lastSuccessfulCheckAt:publisherFailed?null:normalized.fetchedAt,metadata:{}};state.records.push(record);}else{record.lastSeenAt=observedAt;if(!publisherFailed)record.lastSuccessfulCheckAt=normalized.fetchedAt;record.projectId=recordProjectId;record.materialId=material.id;}
@@ -907,7 +905,7 @@ async function saveRetainedSourceDates(material:Material,current:Material['versi
   return id;
 }
 
-export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget;research?:IngestSourceInput['research']}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
+export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;associationOnly?:boolean;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget;research?:IngestSourceInput['research']}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
   const verifiedReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
   const semanticReview=verifiedReview?.pointer;
   const materialIdentity=verifiedReview&&input.normalized?{capture:verifiedReview.capture,review:verifiedReview.review,normalized:input.normalized,target:input.target,
@@ -916,13 +914,22 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
   const result=await mutateState(async state=>{
     const material=state.materials.find(m=>m.id===input.materialId);if(!material)throw new Error('Материал извлечения не найден');
     for(const project of state.projects)affectedProjectIds.add(project.id);
-    for(const link of material.links)if(link.subject.type==='project')affectedProjectIds.add(link.subject.id);
-    for(const check of [input.normalized?.identity,...Object.values(input.normalized?.identityChecks??{})])
-      if(check?.status==='matched'&&check.subject?.type==='project')affectedProjectIds.add(check.subject.id);
     if(input.nativeAdImage)return saveNativeAdImageExtraction(state,material,{...input,nativeAdImage:input.nativeAdImage});
     const previous=material.versions.filter(v=>v.sourceVersionId===input.sourceVersionId&&!v.metadata?.publicQuotation).at(-1);if(!previous)throw new Error('Исходная версия извлечения не найдена');
     if(input.normalized&&(input.normalized.rawHash!==previous.rawHash||input.normalized.sourceId!==material.sourceId))throw new Error('MATERIAL_EXTRACTION_CAPTURE_MISMATCH');
     const current=material.versions.find(version=>version.id===material.currentVersionId);
+    if(input.associationOnly){
+      if(!materialIdentity||!current||current.sourceVersionId!==input.sourceVersionId)throw new Error('MATERIAL_ASSOCIATION_CAPTURE_MISMATCH');
+      revalidateMaterialIdentity(state,material,materialIdentity);
+      const previousChecks=sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
+      materialIdentity.normalized.identityChecks={...(previousChecks.success?previousChecks.data:{}),...materialIdentity.normalized.identityChecks};
+      applySourceIdentity(state,material,materialIdentity.normalized,input.target);
+      synchronizeMaterialRecordProject(state,material);
+      material.metadata.materialRelevance=materialIdentity.normalized.metadata.materialRelevance;
+      material.metadata.materialInputStorageKey=materialIdentity.normalized.metadata.materialInputStorageKey;
+      material.metadata.materialReadingPending=materialIdentity.normalized.identity?.status==='matched';
+      return {materialVersionId:current.id,analysisJobId:null};
+    }
     const currentReview=current?.metadata?.pageReview;
     const inlineReview=currentReview&&typeof currentReview==='object'&&!Array.isArray(currentReview)
       ? currentReview as Record<string,unknown>:null;

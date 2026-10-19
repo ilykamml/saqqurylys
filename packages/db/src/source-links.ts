@@ -223,6 +223,27 @@ export function rejectedMaterialRelevance(input: {
   return decision;
 }
 
+/** A short association is independent of detailed reading and is valid only for these exact acquired bytes and target. */
+export function confirmedMaterialRelevance(input: {
+  normalized: NormalizedSourceRecord; target?: SourceTarget; captureHash: string; capture?: MaterialCapture;
+}): SourceIdentityMatch | undefined {
+  const saved = materialRelevanceSchema.safeParse(input.normalized.metadata.materialRelevance);
+  const subject = input.target?.projectId ? { type: 'project',id: input.target.projectId }
+    : input.target?.companyId ? { type: 'company',id: input.target.companyId } : undefined;
+  if (!subject || !saved.success || saved.data.image || saved.data.captureHash !== input.captureHash
+    || saved.data.targetHash !== sha256(canonicalJson(input.target))) return;
+  const decision = saved.data.decision;
+  const text = input.capture?.text ?? input.normalized.text;
+  if (decision.status !== 'matched' || decision.subject?.type !== subject.type || decision.subject.id !== subject.id
+    || !decision.evidence.length || !decision.evidence.every(proof => proof.sourceUrl === input.normalized.url
+      && !!proof.quote?.trim() && text.includes(proof.quote))
+    || input.capture?.origin.textOrigin === 'index_only' || input.normalized.metadata.articleTextAvailable === false) return;
+  const scoped = { ...input.normalized,identity: decision };
+  guardResearchPhase(scoped,input.target!);
+  return scoped.identity?.status === 'matched' ? scoped.identity : undefined;
+}
+
+
 /** Convert only exact validated UTF-16 source slices; generated prose never becomes evidence. */
 export function materialEvidence(capture: MaterialCapture, evidence: CaptureEvidence): Provenance | undefined {
   const block = evidence.kind === 'block' ? capture.blocks.find(block => block.index === evidence.index) : undefined;
@@ -375,7 +396,8 @@ export function resolveMaterialIdentities(input: {
       }
     }
   }
-  const nativeCard = ['krisha-projects', 'homeportal-search', 'homeportal-detail'].includes(normalized.sourceId);
+  const nativeCard = ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId)
+    || normalized.sourceId === 'krisha-projects' && !normalized.metadata.krishaSale;
   if (nativeCard) for (const key of Object.keys(checks)) if (key.startsWith('project:')) delete checks[key];
   // Existing verified native IDs, exact institutional BIN queries and parcel proofs remain independent of semantic availability; generic prose is not a second identity path.
   const native = normalized.sourceId === 'krisha-projects' && normalized.metadata.nativeIdentityVerified === true
@@ -389,6 +411,12 @@ export function resolveMaterialIdentities(input: {
     const proof = normalized.identity.evidence.filter(proof => !!proof.quote && (capture.text.includes(proof.quote) || capture.metadata.some(field => field.rawValue.includes(proof.quote!))));
     if (proof.length && (!nativeCompany || proof.some(entry => entry.locator.endsWith(':field:name'))))
       checks[`${normalized.identity.subject.type}:${normalized.identity.subject.id}`] = { ...normalized.identity, evidence: proof };
+  }
+  const association = confirmedMaterialRelevance({ capture,normalized,target,captureHash: capture.captureHash });
+  if (association?.subject && (association.subject.type === 'project'
+    ? input.projects.some(project => project.id === association.subject!.id && !project.archivedAt && !project.redirectedTo)
+    : input.companies.some(company => company.id === association.subject!.id))) {
+    checks[`${association.subject.type}:${association.subject.id}`] = association;
   }
   const key = target?.projectId ? `project:${target.projectId}` : target?.companyId ? `company:${target.companyId}` : undefined;
   const targetProject = target?.projectId ? input.projects.find(project => project.id === target.projectId) : undefined;

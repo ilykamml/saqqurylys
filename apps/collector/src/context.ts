@@ -9,7 +9,7 @@ import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../p
 import { projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { canReusePageReview, unavailablePageReview, validateStoredPageReview } from '../../analysis/src/page-review-contracts.js';
 import { archiveMaterialReview, findReusableMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
-import { findNativeAdvertisementImageReview, loadMaterialIdentityCandidates, materialEvidence, materialHasTargetSupport, nativeAdvertisementImageContext, nativeAdvertisementImageReview, rejectedMaterialRelevance, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
+import { confirmedMaterialRelevance, findNativeAdvertisementImageReview, loadMaterialIdentityCandidates, materialEvidence, materialHasTargetSupport, nativeAdvertisementImageContext, nativeAdvertisementImageReview, rejectedMaterialRelevance, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
 import { storage } from '../../../packages/db/src/storage.js';
 import type { DurableJob, Source } from '../../../packages/domain/src/index.js';
 import { createJobInState } from '../../../packages/db/src/queue.js';
@@ -161,7 +161,7 @@ export async function enqueueLinkedInstagramProfiles(source: Source, context: Co
 /** Capture and persist a baseline first; durable extract jobs perform deferred semantics against the same acquired bytes. */
 export async function processCollectedMaterial<T>(input: {
   source: Source; context: ConnectorContext; normalized: NormalizedSourceRecord; document?: FetchedDocument;
-  extraction?: DocumentExtraction; target?: SourceTarget; deferSemantics?: boolean; persist: (normalized: NormalizedSourceRecord) => Promise<T>;
+  extraction?: DocumentExtraction; target?: SourceTarget; deferSemantics?: boolean; relevanceOnly?: boolean; confirmedOnly?: boolean; persist: (normalized: NormalizedSourceRecord) => Promise<T>;
 }): Promise<{ saved: T; capture?: MaterialCapture; review?: PageReviewResult; attachments: SourceRecord[] }> {
   const { source, context, normalized, document, target } = input;
   normalized.metadata.materialReadingPending = false;
@@ -188,6 +188,7 @@ export async function processCollectedMaterial<T>(input: {
   }
   const previousMaterialRelevance = normalized.metadata.materialRelevance;
   delete normalized.metadata.materialRelevance;
+  delete normalized.metadata.materialRelevanceError;
   // Old retained captures can contain only the first pages. Reuse the ordinary
   // deterministic extractor before any negative decision, not a first-page guess.
   if (target && hasPdfSignature(document.body) && !input.deferSemantics
@@ -218,21 +219,32 @@ export async function processCollectedMaterial<T>(input: {
   // Retention precedes the paid model call, including for unlinked/unreadable material.
   if (document.body.length) await storage.put(document.body, 'private', visualDocument ? { documentMaxBytes: document.body.length } : undefined);
   await storage.put(Buffer.from(JSON.stringify(capture), 'utf8'), 'private');
-  if (target && visualDocument && !input.deferSemantics && source.config.aiUse === true
-    && normalized.metadata.aiUsePermitted !== false && capture.completeness.text === 'complete'
-    && !capture.completeness.missingPages.length && capture.text.trim().length >= 80
-    && !materialHasTargetSupport(capture, target)) {
+  normalized.metadata.materialRelevance = previousMaterialRelevance;
+  const retainedRelevance = confirmedMaterialRelevance({ normalized, target, captureHash: capture.captureHash });
+  if (!retainedRelevance) delete normalized.metadata.materialRelevance;
+  const nativeIdentity = normalized.identity?.status === 'matched' && normalized.identity.method === 'programmatic'
+    && normalized.identity.subject?.id === (target?.projectId ?? target?.companyId)
+    && (normalized.metadata.nativeIdentityVerified === true || normalized.metadata.researchNativeIdentityConfirmed === true);
+  if (target && !retainedRelevance && !nativeIdentity && source.config.aiUse === true
+    && normalized.metadata.aiUsePermitted !== false && capture.text.trim().length >= 80
+    && (input.relevanceOnly || visualDocument && !input.deferSemantics
+      && capture.completeness.text === 'complete' && !capture.completeness.missingPages.length && !materialHasTargetSupport(capture, target))) {
     const candidate = { ...normalized, text: capture.text,
       identity: { status: 'ambiguous' as const, method: 'programmatic' as const, subject: null, evidence: [],
         reasons: ['Принадлежность определяется до подробного разбора документа.'] },
       metadata: { ...normalized.metadata, textOrigin: capture.origin.textOrigin } };
     // A bounded prefix cannot establish that later pages contain no relevant subject.
-    if (prepareIdentityInput(candidate, target, RELEVANCE_LIMITS).source.textComplete) {
+    if (input.relevanceOnly || prepareIdentityInput(candidate, target, RELEVANCE_LIMITS).source.textComplete) {
       try {
-        const decision = await materialRelevanceMatcher.run(candidate, target, context.signal, RELEVANCE_LIMITS);
+        const signal = input.relevanceOnly
+          ? AbortSignal.any([...(context.signal ? [context.signal] : []), AbortSignal.timeout(20_000)]) : context.signal;
+        const decision = await materialRelevanceMatcher.run(candidate, target, signal, RELEVANCE_LIMITS);
         normalized.metadata.materialRelevance = { captureHash: capture.captureHash,
           targetHash: sha256(canonicalJson(target)), decision };
-      } catch { context.signal?.throwIfAborted(); /* Uncertainty follows the existing detailed reading path. */ }
+      } catch (error) {
+        context.signal?.throwIfAborted();
+        if (input.relevanceOnly) normalized.metadata.materialRelevanceError = error instanceof Error ? error.message : 'Сопоставление материала не завершено';
+      }
     }
   }
   const relevance = rejectedMaterialRelevance({ capture, normalized, target });
@@ -254,7 +266,10 @@ export async function processCollectedMaterial<T>(input: {
   if (!relevance && (!review || !canReusePageReview(review))) {
     if (source.config.aiUse !== true || normalized.metadata.aiUsePermitted === false) {
       review = unavailablePageReview({ capture }, 'Семантическое извлечение недоступно: разрешение источника на ИИ отсутствует.');
-    } else if (input.deferSemantics) {
+    } else if (input.confirmedOnly && !nativeIdentity && !confirmedMaterialRelevance({ normalized,target,captureHash: capture.captureHash,capture })) {
+      normalized.metadata.materialRelevanceError ??= 'Недостаточно данных для подтверждения принадлежности материала. Оригинал сохранён; подробный разбор не запускался.';
+      review = unavailablePageReview({ capture },String(normalized.metadata.materialRelevanceError));
+    } else if (input.deferSemantics || input.relevanceOnly) {
       normalized.metadata.materialReadingPending = true;
       review = unavailablePageReview({ capture }, 'Оригинал сохранён; смысловой разбор продолжится отдельным заданием извлечения.');
     } else if (!capture.blocks.length && !visualDocument) {
@@ -278,7 +293,7 @@ export async function processCollectedMaterial<T>(input: {
     else delete normalized.metadata.materialRelevance;
   }
   let resolved = resolveMaterialIdentities({ capture, review, normalized, target, projectLocationWitnesses, ...candidates });
-  if (imageContext && !input.deferSemantics && resolved.identity.status !== 'matched' && !nativeAdvertisementImageReview(imageInput)) {
+  if (imageContext && !input.deferSemantics && !input.relevanceOnly && resolved.identity.status !== 'matched' && !nativeAdvertisementImageReview(imageInput)) {
     try {
       let bytes: Uint8Array;
       try { bytes = await storage.get(`private/${imageContext.sha256.slice(0, 2)}/${imageContext.sha256}`); }
