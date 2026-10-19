@@ -27,6 +27,7 @@ export interface ResearchRequestSummary {
   createdAt: string; firstResultAt: string | null; finishedAt: string | null;
   projectId: string | null; projectUrl: string | null;
   sources: ResearchSourceSummary[]; materialCount: number; error?: string;
+  stopping?: boolean; archivedAt?: string | null;
 }
 export interface ResearchRequestDetail extends ResearchRequestSummary { materials: ResearchMaterialSummary[] }
 export interface ResearchRequestInput { name: string; cityId?: string; website?: string; knownFacts?: string }
@@ -74,7 +75,7 @@ function createResearchRequestInState(state: StoreState, actor: { id: string; ro
       description: 'Запрос исследования. Сведения и принадлежность устанавливаются только по сохраненным источникам.', parts: [], participants: [], geometries: [],
       deadlines: [], bases: [], materialIds: [], timeline: [], report: { status: 'missing', lastError: null, report: null, history: [] }, risk: null, sourceUrls: [],
       identityStatus: 'needs_review', redirectedTo: null, createdAt: now, updatedAt: now };
-    const existing = discovery?.projectId ? state.projects.find(project => project.id === discovery.projectId && project.cityId === city.id && !project.redirectedTo) : undefined;
+    const existing = discovery?.projectId ? state.projects.find(project => project.id === discovery.projectId && project.cityId === city.id && !project.archivedAt && !project.redirectedTo) : undefined;
     if (!existing) state.projects.push(project);
     const actualProjectId = existing?.id ?? projectId;
     const request: PersistedResearchInput = { ...input, cityId: city.id, city: city.name, actorId: actor.id };
@@ -106,14 +107,16 @@ export async function createRegionalResearchRequest(normalized: NormalizedSource
       || !cityAliases(city.name).some(alias => identityName(alias) === identityName(reported.data.region))) {
       throw new ResearchInputError('Региональное обнаружение источника недоступно для выбранного города');
     }
-    const previous = state.jobs.find(job => job.id === jobId);
+    const requests = state.jobs.filter(job => isResearchRequest(job) && (job.idempotencyKey === key || job.idempotencyKey.startsWith(`${key}:`)));
+    const previous = requests.find(job => state.projects.some(project => project.id === job.payload.projectId && !project.archivedAt && !project.redirectedTo));
     if (previous && typeof previous.payload.projectId === 'string') return { id: previous.id, projectId: previous.payload.projectId };
-    const records = state.records.filter(record => record.sourceId === normalized.sourceId && record.externalId === normalized.externalId && record.projectId);
+    const records = state.records.filter(record => record.sourceId === normalized.sourceId && record.externalId === normalized.externalId
+      && state.projects.some(project => project.id === record.projectId && !project.archivedAt && !project.redirectedTo));
     const projectIds = [...new Set(records.map(record => record.projectId!))];
     if (projectIds.length > 1) throw new ResearchInputError('Нативный ID уже связан с несколькими проектами');
     return createResearchRequestInState(state, { id: 'collector:regional-discovery', role: 'system' },
-      { name: reported.data.name, cityId: regionId }, { key, projectId: projectIds[0] });
-  }, { scope: { record: { sourceId: normalized.sourceId, externalId: normalized.externalId }, jobIds: [jobId], regionIds: [regionId] } });
+      { name: reported.data.name, cityId: regionId }, { key: requests.length ? `${key}:${randomUUID()}` : key, projectId: projectIds[0] });
+  }, { scope: { record: { sourceId: normalized.sourceId, externalId: normalized.externalId }, jobIds: [jobId], researchKey: key, regionIds: [regionId] } });
 }
 
 export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot | null> {
@@ -125,7 +128,9 @@ export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot
     const request = root.payload.request as PersistedResearchInput;
     const progress = researchProgress(root);
     const sourceJobIds = Array.isArray(root.payload.sourceJobIds) ? root.payload.sourceJobIds.filter((value): value is string => typeof value === 'string') : [];
-    const rows = await client.query<{ payload: DurableJob }>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[]) ORDER BY created_at,id`, [sourceJobIds]);
+    const rows = await client.query<{ payload: DurableJob }>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()}
+      AND id<>$2 AND (id=ANY($1::text[]) OR payload#>>'{payload,researchRequestId}'=$2 OR payload#>'{payload,researchRequestIds}' ? $2)
+      ORDER BY created_at,id`, [sourceJobIds,id]);
     const jobs = rows.rows.map(row => row.payload);
     const materialIds = [...new Set([...progress.materialIds, ...jobs.flatMap(job => {
       const result = job.result as { materials?: unknown; materialId?: unknown } | null;
@@ -242,6 +247,8 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
     firstResultAt: progress.firstResultAt, finishedAt: progress.finishedAt, projectId: project?.id ?? null,
     projectUrl: project ? `/projects/${encodeURIComponent(project.id)}` : null,
     sources, materialCount: materials.length,
+    stopping: root.cancelRequested && (root.status === 'running' || snapshot.jobs.some(job => job.cancelRequested && job.status === 'running')),
+    archivedAt: project?.archivedAt ?? null,
     ...(root.error ? { error: publicText(root.error, hidden) } : {}),
     materials: materials.map((material): ResearchMaterialSummary => {
       const version = material.versions.find(version => version.id === material.currentVersionId)!;

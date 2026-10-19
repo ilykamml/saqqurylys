@@ -17,6 +17,8 @@ export interface StateScope {
   materialIds?: string[];
   companyIds?: string[];
   jobIds?: string[];
+  researchProjectId?: string;
+  researchKey?: string;
   signalIds?: string[];
   sourceIds?: string[];
   regionIds?: string[];
@@ -42,6 +44,30 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   const state=emptyState(getActiveDataset());
   state.regions=(await client.query('SELECT payload FROM regions ORDER BY id')).rows.map(r=>r.payload);
   state.sources=(await client.query('SELECT payload FROM sources ORDER BY id')).rows.map(r=>r.payload);
+  if(scope.researchProjectId){
+    // Use the same root-before-leaf lock order as research saves and child scheduling.
+    const roots=await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs
+      WHERE dataset=${getActiveDatasetSql()} AND payload#>>'{payload,operation}'='research-request'
+        AND payload#>>'{payload,projectId}'=$1 ORDER BY id${write?' FOR UPDATE':''}`,[scope.researchProjectId]);
+    const rootIds=roots.rows.map(row=>row.payload.id);
+    const children=await client.query<{payload:DurableJob}>(`SELECT j.payload FROM jobs j
+      WHERE j.dataset=${getActiveDatasetSql()} AND j.status IN ('queued','running','waiting','needs_configuration','needs_user_action')
+        AND j.subject_type IS DISTINCT FROM 'company' AND j.payload#>>'{payload,operation}' IS DISTINCT FROM 'research-request'
+        AND j.payload#>>'{payload,purpose}' IS DISTINCT FROM 'native_ad_image_quotation'
+        AND (j.payload#>>'{payload,researchRequestId}'=ANY($2::text[])
+          OR jsonb_typeof(j.payload#>'{payload,researchRequestIds}')='array' AND j.payload#>'{payload,researchRequestIds}' ?| $2::text[]
+          OR j.subject_type='project' AND j.subject_id=$1 AND j.payload#>>'{payload,researchRequestId}' IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE
+          WHEN jsonb_typeof(j.payload#>'{payload,researchRequestIds}')='array' THEN j.payload#>'{payload,researchRequestIds}' ELSE '[]'::jsonb END) owner(id)
+          WHERE owner.id<>ALL($2::text[]))
+        AND NOT(j.kind='analysis' AND j.subject_type='material' AND EXISTS(
+          SELECT 1 FROM material_links link WHERE link.material_id=j.subject_id AND link.subject_type='project' AND link.subject_id<>$1))
+      ORDER BY j.id${write?' FOR UPDATE OF j':''}`,[scope.researchProjectId,rootIds]);
+    state.jobs=[...roots.rows,...children.rows].map(row=>row.payload);
+    state.projects=(await client.query<{payload:Project}>(`SELECT payload FROM projects WHERE dataset=${getActiveDatasetSql()}
+      AND id=$1${write?' FOR UPDATE':''}`,[scope.researchProjectId])).rows.map(row=>row.payload);
+    return state;
+  }
   if(write&&scope.regionIds?.length){const descendants=new Set(scope.regionIds);let added=true;while(added){added=false;for(const region of state.regions)if(region.parentId&&descendants.has(region.parentId)&&!descendants.has(region.id)){descendants.add(region.id);added=true;}}const rows=await client.query('SELECT payload FROM regions WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE',[[...descendants]]);for(const row of rows.rows){const index=state.regions.findIndex(r=>r.id===row.payload.id);state.regions[index]=row.payload;}}
   let sourceIds=scope.sourceIds||[];
   if(scope.record)sourceIds=[...new Set([...sourceIds,scope.record.sourceId])];
@@ -69,7 +95,10 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   if(scope.jobIds?.length||scope.runId||scope.runKey){
     const runs=await client.query<{payload:StoredAnalysisRun}>(`SELECT r.payload FROM analysis_runs r JOIN jobs j ON j.id=r.job_id WHERE j.dataset=${getActiveDatasetSql()} AND (r.id=$1 OR r.idempotency_key=$2 OR r.stages->>'__contextIdempotencyKey'=$2 OR r.job_id=ANY($3::text[]))`,[scope.runId||null,scope.runKey||null,scope.jobIds||[]]);state.runs=runs.rows.map(r=>r.payload);
     const ids=[...new Set([...(scope.jobIds||[]),...state.runs.map(r=>r.jobId)])];
-    state.jobs=(await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[])${write?' FOR UPDATE':''}`,[ids])).rows.map(r=>r.payload);
+    state.jobs=(await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()}
+      AND (id=ANY($1::text[]) OR $2::text IS NOT NULL AND payload#>>'{payload,operation}'='research-request'
+        AND (idempotency_key=$2 OR starts_with(idempotency_key,$2||':')))
+      ORDER BY (payload#>>'{payload,operation}' IS DISTINCT FROM 'research-request'),id${write?' FOR UPDATE':''}`,[ids,scope.researchKey??null])).rows.map(r=>r.payload);
     for(const job of state.jobs){if(job.subject?.type==='project')projectIds.add(job.subject.id);if(job.subject?.type==='material')materialIds.add(job.subject.id);if(job.subject?.type==='company')companyIds.add(job.subject.id);const projectId=job.payload.projectId;const materialId=job.payload.materialId;if(typeof projectId==='string')projectIds.add(projectId);if(typeof materialId==='string')materialIds.add(materialId);}
     for(const run of state.runs){if(run.subject.type==='project')projectIds.add(run.subject.id);if(run.subject.type==='material')materialIds.add(run.subject.id);if(run.subject.type==='company')companyIds.add(run.subject.id);}
   }

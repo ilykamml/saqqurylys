@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
+import { headers } from "next/headers";
 import { getProject, getReport, getSignals, readProjectNeighborhood } from "@saq/db";
 import { Badge, Metadata, Timeline } from "@saq/ui";
 import type { TimelineEvent } from "@saq/domain";
@@ -23,11 +24,15 @@ import { ProjectOverview } from "../../../components/project-overview";
 import { isStructuredMaterial, mapStructuredMaterialFields } from "../../../lib/structured-material";
 import { OpenedVersion } from "../../../components/opened-version";
 import { openedVersionToken } from "../../../lib/view-receipts";
+import { ProjectResearchControls } from "../../../components/project-research-controls";
+import { AdminNotice } from "../../../components/admin-fields";
+import { isAdminHost, webOrigins } from "../../../lib/host-policy";
 
 export default async function ProjectPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchValues> }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const lang = language(query.lang); const t = dictionary(lang);
   const staff = await currentStaff();
+  const canManage = staff?.role === "admin" && isAdminHost(await headers());
   const project = await getProject(id, staff ? { readingActor: staff } : undefined);
   if (!project) notFound();
   if (project.identityStatus !== "confirmed" && !staff) notFound();
@@ -133,12 +138,14 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
     ...project.parts.map(part => ({ href: href(path, lang, { part: part.id, ...(from ? { from: catalogueHref } : {}), ...(reportId ? { report: reportId } : {}) }), label: part.name, current: partId === part.id })),
   ] : [];
   return <main id="main" className="project-page" lang={lang === "kz" ? "kk" : "ru"}>
-    <CollectionRefresh active={project.collectionActive === true} />
+    <CollectionRefresh active={project.collectionActive === true || project.collectionStopping === true} />
     {staff && (selectedReport?.id ?? report?.id ?? project.risk?.id) && <OpenedVersion csrf={staff.csrf} token={openedVersionToken(staff, { kind: "assessment", subjectId: project.id, versionId: (selectedReport?.id ?? report?.id ?? project.risk?.id)! })} />}
     <ProjectReturnLink fallback={catalogueHref}>{t.catalogue}</ProjectReturnLink>
     {project.archivedAt && <p className="notice">{lang === "kz" ? "Каталогтан алынды. Материалдар мен тарих сақталған." : "Убран из каталога. Материалы и история сохранены."}</p>}
     <div className="page-heading"><div><h1>{project.name}</h1><div className="page-meta"><span>{project.address || project.city}</span>{project.companyId ? <Link href={href(`/companies/${encodeURIComponent(project.companyId)}`, lang, { from: projectHref })}>{project.companyName} →</Link> : project.companyName && <span>{project.companyName}</span>}{project.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div>{!project.archivedAt && project.identityStatus === "confirmed" && <CompareToggle id={project.id} name={project.name} lang={lang} />}</div>
     {staff && <div className="actions project-material-actions"><Link className="button" href={href("/work/materials", lang, { subject: project.id, subjectType: "project" })}>{t.addMaterial}</Link></div>}
+    {staff?.role === "admin" && <AdminNotice query={query} lang={lang} />}
+    {staff && <ProjectResearchControls canManage={canManage} managementUrl={staff.role === "admin" && !canManage ? new URL(liveHref, webOrigins().admin).href : undefined} csrf={staff.csrf} projectId={project.id} archived={!!project.archivedAt} stopping={project.collectionStopping === true} returnTo={liveHref} lang={lang} />}
     {selectedReport && <p className="notice">{lang === "kz" ? "Тарихи нұсқа төменде таңдалған. Нысан деректері мен жоғарғы бағалау ағымдағы бетке жатады." : "Ниже выбрана историческая версия. Сведения об объекте и оценка в шапке относятся к текущей странице."}</p>}
     <div className="project-hero"><ImageGallery projectId={project.id} name={project.name} initial={gallery} lang={lang} /><aside className="project-summary-card">
       {displayStage !== "unknown" && displayStage !== "commissioned" && <Badge>{label(displayStage, lang)}</Badge>}

@@ -11,7 +11,7 @@ import type { DurableJob, Source, Subject } from '../../../packages/domain/src/i
 import { preprocessDocument } from '../../analysis/src/preprocess.js';
 import { NativeAdImageOcrEngine, type OcrResult } from '../../analysis/src/ocr.js';
 import { ingestSourceRecord, readArchivedMaterialReview, RedirectedProjectError, recordSourceAccess, saveMaterialExtraction, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
-import { readState, mutateState } from '../../../packages/db/src/state.js';
+import { readState, mutateState, type StoreState } from '../../../packages/db/src/state.js';
 import { COLLECTOR_QUEUE, MATERIAL_READINGS_QUEUE, closeQueues, createJobInState, dispatchPendingJobs, setJobState } from '../../../packages/db/src/queue.js';
 import { closeDatabase, isDatabaseConnectionError } from '../../../packages/db/src/client.js';
 import { readJob } from '../../../packages/db/src/reads.js';
@@ -32,6 +32,15 @@ export type { AutomaticCollectionRequest, CollectionRequest } from './targets.js
 
 
 interface QueuedDiscoveryRecord { record:SourceRecord; discoveryDocument?:StoredDiscoveryDocument }
+
+function assertCollectionScheduleActive(state:StoreState,job:DurableJob):void{
+  const current=state.jobs.find(candidate=>candidate.id===job.id);
+  const rootId=job.payload.researchRequestId;
+  const root=typeof rootId==='string'?state.jobs.find(candidate=>candidate.id===rootId):undefined;
+  if(!current||current.cancelRequested||current.status==='cancelled'
+    ||typeof rootId==='string'&&(!root||root.cancelRequested||root.status==='cancelled'))
+    throw new Error('Исследование остановлено оператором');
+}
 
 /** A captured article link is a new web/document candidate, not another entry in its parent's index. */
 export function collectionRecordAdapter(sourceId:string,adapter:SourceAdapter,record:SourceRecord):SourceAdapter{
@@ -211,7 +220,7 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   await options.researchSaved?.(saved);
   // Commit acquisition and its cancellation lineage before starting independent reading work.
   await dispatchPendingJobs();
-  await enqueueImageCandidates({normalized,saved,target:options.target});
+  await enqueueImageCandidates({normalized,saved,target:options.target,researchRequestId:options.research?.requestId});
   const attachments=record.data?.materialContinuation===true?[]:processed.attachments;
   if(!options.research&&attachments.length)await mutateState(state=>{
     for(const attachment of attachments)createJobInState(state,{kind:'fetch',
@@ -261,7 +270,7 @@ export async function collectOnce(request:CollectionRequest,signal?:AbortSignal)
 export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise<unknown>{
   const state=await readState({jobIds:[jobId]});
   const job=state.jobs.find(j=>j.id===jobId);if(!job)throw new Error('Задание не найдено');
-  if(job.cancelRequested||job.status==='cancelled')return {cancelled:true};
+  if(job.cancelRequested||job.status==='cancelled'){await setJobState(job.id,{status:'cancelled'});return {cancelled:true};}
   if(job.status==='completed'&&!isImageCollectionJob(job))return job.result;
   if(isResearchRequest(job))return runResearchCoordinator(job);
   if(job.payload.operation==='research-source')return runResearchSource(job,async(source,context,record,research,recordSaved)=>{
@@ -383,6 +392,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const fetchKey=(record:SourceRecord)=>`discovered-${createHash('sha256').update(`${typeof job.payload.socialDiscoveryKey==='string'?job.payload.socialDiscoveryKey:job.id}:${record.externalId}`).digest('hex')}`;
     const pageKey=`page-${job.id}-${result.nextCursor}`;
     await mutateState(current=>{
+      assertCollectionScheduleActive(current,job);
       for(const {record,discoveryDocument} of records){
         createJobInState(current,{kind:'fetch',key:fetchKey(record),subject,sourceId:source.id,regionId:job.regionId,payload:{record,...(target?{target}:{}),externalIds:discovery.externalIds,...(discoveryDocument?{discoveryDocument}:{}),discoveryJobId:job.id,critical:job.payload.critical===true,
           ...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{}),
@@ -407,8 +417,8 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       }
       const currentRegion=current.regions.find(r=>r.id===job.regionId);if(currentRegion&&!target)currentRegion.fillStatus=continueDiscovery?'running':'partial';
     },{scope:{sourceIds:[source.id],regionIds:job.regionId?[job.regionId]:[],
-      ...(job.payload.linkedSocialProfile?{jobIds:[...records.map(({record})=>fetchKey(record)),...(continueDiscovery?[pageKey]:[])]
-        .map(key=>`job-${createHash('sha256').update(key).digest('hex').slice(0,40)}`)}:{})}});
+      jobIds:[job.id,...(research?[research.requestId]:[]),...(job.payload.linkedSocialProfile
+        ?[...records.map(({record})=>fetchKey(record)),...(continueDiscovery?[pageKey]:[])].map(key=>`job-${createHash('sha256').update(key).digest('hex').slice(0,40)}`):[])]}});
     if(result.access.status==='rate_limited'){await setJobState(job.id,{status:'queued',error:result.access.message,nextRunAt:new Date(Date.now()+(result.access.retryAfterSeconds||60)*1000).toISOString(),result:{records:result.records.length,access:result.access,coverage:result.coverage}});throw new Error(`rate_limited: ${result.access.message}`);}
     const partial=result.access.status!=='available';
     await setJobState(job.id,{status:partial?accessJobState(result.access):'completed',progress:100,error:partial?result.access.message:null,
@@ -600,7 +610,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         materialId,sourceVersionId,
         projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
         changed:false,extractionChanged:false,analysisJobId:null,
-      },target});
+      },target,researchRequestId:research?.requestId});
       await dispatchPendingJobs();
     }
     const nativeIdentity=normalized.identity?.status==='matched'&&normalized.identity.method==='programmatic'
@@ -663,14 +673,15 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       materialId,sourceVersionId,
       projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
       changed:false,extractionChanged:reviewed.saved.materialVersionId!==previous.id,analysisJobId:reviewed.saved.analysisJobId,
-    },target});
+    },target,researchRequestId:research?.requestId});
     await dispatchPendingJobs();
     if(reviewed.attachments.length&&normalized.metadata.materialContinuation!==true)await mutateState(state=>{
+      assertCollectionScheduleActive(state,job);
       for(const attachment of reviewed.attachments)createJobInState(state,{kind:'fetch',
         key:`material-document-${materialId}-${attachment.data?.parentCaptureHash}-${attachment.externalId}`,
         sourceId:source.id,regionId:job.regionId,subject:target?targetSubject(target):undefined,
         payload:{record:attachment,...(target?{target}:{}),...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{} )}});
-    },{scope:{sourceIds:[source.id]}});
+    },{scope:{sourceIds:[source.id],jobIds:[job.id,...(research?[research.requestId]:[])]}});
     const pointer=normalized.metadata.pageReview as {retryable?:boolean};
     const relevanceRejected=!!reviewed.capture&&!!rejectedMaterialRelevance({capture:reviewed.capture,normalized,target});
     const pendingOcr=!!processed?.ocrPendingPages.length;
@@ -837,6 +848,7 @@ export async function startCollector():Promise<void>{
       poll.unref();
       const result=await runCollectionJob(id,signal);
       const current=await readJob(id);
+      if(current?.cancelRequested||current?.status==='cancelled'){await setJobState(id,{status:'cancelled'});return {cancelled:true};}
       if(current?.status==='queued'){
         await queued.moveToDelayed(Math.max(Date.parse(current.nextRunAt),Date.now()+1),token);
         throw new DelayedError();
@@ -846,7 +858,7 @@ export async function startCollector():Promise<void>{
       if(error instanceof DelayedError)throw error;
       const current=await readJob(id);
       if(current?.status==='completed')return current.result;
-      if(current?.cancelRequested||current?.status==='cancelled')return {cancelled:true};
+      if(current?.cancelRequested||current?.status==='cancelled'){await setJobState(id,{status:'cancelled'});return {cancelled:true};}
       const interrupted=signal.aborted||isDatabaseConnectionError(error);
       await setJobState(id,{status:interrupted||queued.attemptsMade+1<(queued.opts.attempts||1)?'queued':'failed',error:error instanceof Error?error.message:String(error),
         ...(interrupted?{nextRunAt:new Date(Date.now()+5000).toISOString()}:{})});

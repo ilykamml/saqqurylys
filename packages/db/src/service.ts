@@ -260,12 +260,12 @@ export async function getCatalog(filters: CatalogFilters = {}, options: { includ
 }
 
 /** Request acquisitions are a display-only list, not confirmed project evidence or report input. */
-export async function getProject(id: string, options?: {readingActor?:Actor}): Promise<(Project & { phaseSources?: ProjectPhaseSource[]; acquiredMaterialIds?: string[]; collectionActive?: boolean; materialProcessingStatuses?: Record<string, 'active' | 'failed' | 'completed'> }) | null> {
+export async function getProject(id: string, options?: {readingActor?:Actor}): Promise<(Project & { phaseSources?: ProjectPhaseSource[]; acquiredMaterialIds?: string[]; collectionActive?: boolean; collectionStopping?: boolean; materialProcessingStatuses?: Record<string, 'active' | 'failed' | 'completed'> }) | null> {
   if(options?.readingActor)authorize(options.readingActor);
   const project=await readProject(id);if(!project)return null;
   const visible=publicProject(project);
   if(options?.readingActor){visible.overview=project.overview;visible.overviewInputFingerprint=project.overviewInputFingerprint;}
-  const acquired=await getPool().query<{materials:{id:string;url:string|null;title:string}[];active:boolean}>(`
+  const acquired=await getPool().query<{materials:{id:string;url:string|null;title:string}[];active:boolean;stopping:boolean}>(`
     WITH requests AS (
       SELECT dataset,payload,status,cancel_requested FROM jobs
       WHERE dataset=${getActiveDatasetSql()} AND payload#>>'{payload,operation}'='research-request'
@@ -302,7 +302,9 @@ export async function getProject(id: string, options?: {readingActor?:Actor}): P
     ) item),'[]'::jsonb) AS materials,(EXISTS(SELECT 1 FROM requests WHERE NOT cancel_requested
       AND status IN ('queued','running','waiting') AND payload#>>'{result,finishedAt}' IS NULL)
       OR EXISTS(SELECT 1 FROM jobs WHERE dataset=${getActiveDatasetSql()} AND kind='project_overview'
-        AND payload#>>'{subject,id}'=$1 AND NOT cancel_requested AND status IN ('queued','running','waiting'))) AS active`,[id]);
+        AND payload#>>'{subject,id}'=$1 AND NOT cancel_requested AND status IN ('queued','running','waiting'))) AS active,
+      EXISTS(SELECT 1 FROM jobs j WHERE j.dataset=${getActiveDatasetSql()} AND j.status='running' AND j.cancel_requested
+        AND (j.subject_type='project' AND j.subject_id=$1 OR j.payload#>>'{payload,researchRequestId}' IN (SELECT payload->>'id' FROM requests))) AS stopping`,[id]);
   const current=acquired.rows[0]!;
   const acquiredMaterialIds=current.materials.filter(material=>!visible.materialIds.includes(material.id)
     &&!isServiceNavigationLink(material.url??'',material.title)).map(material=>material.id);
@@ -322,7 +324,7 @@ export async function getProject(id: string, options?: {readingActor?:Actor}): P
       AND latest.status IN ('queued','running','waiting','completed','failed')
       AND (NOT latest.cancel_requested OR latest.status IN ('completed','failed'))`,
   [[...new Set([...visible.materialIds,...acquiredMaterialIds])]]);
-  return {...visible,phaseSources:project.phaseSources,acquiredMaterialIds,collectionActive:current.active,
+  return {...visible,phaseSources:project.phaseSources,acquiredMaterialIds,collectionActive:current.active,collectionStopping:current.stopping,
     materialProcessingStatuses:Object.fromEntries(processing.rows.map(row=>[row.id,row.status]))};
 }
 export async function getCompany(id: string): Promise<Company | null> {
@@ -855,6 +857,42 @@ export async function cancelJob(actor: Actor, value: string | {id?:string;jobId?
   if (queued && (await queued.getState())!=='active') await queued.remove();
   return result;
 }
+
+export async function controlProjectResearch(actor: Actor, input: { projectId: string; action: 'stop' | 'archive'; reason: string }) {
+  authorize(actor,true);
+  validateReason(input.reason);
+  if(!['stop','archive'].includes(input.action))throw new DataError('Неизвестное действие');
+  const result=await mutateState(state=>{
+    const project=state.projects.find(project=>project.id===input.projectId);
+    if(!project)throw new DataError('ЖК не найден',404);
+    const before={archivedAt:project.archivedAt??null,jobs:state.jobs.map(job=>({id:job.id,status:job.status,cancelRequested:job.cancelRequested}))};
+    const now=new Date().toISOString();
+    const pending=state.jobs.filter(job=>['queued','running','waiting','needs_configuration','needs_user_action'].includes(job.status));
+    const pendingJobs=new Set(pending);
+    const activeRoots=new Set(pending.flatMap(job=>[
+      ...(typeof job.payload.researchRequestId==='string'?[job.payload.researchRequestId]:[]),
+      ...(Array.isArray(job.payload.researchRequestIds)?job.payload.researchRequestIds.filter((id):id is string=>typeof id==='string'):[]),
+    ]));
+    for(const job of state.jobs){
+      if(!pendingJobs.has(job)&&!activeRoots.has(job.id))continue;
+      job.cancelRequested=true;
+      // An in-flight handler must acknowledge its existing cancellation fence.
+      if(job.status!=='running'&&pendingJobs.has(job)){job.status='cancelled';job.finishedAt=now;}
+    }
+    if(input.action==='archive'&&!project.archivedAt){project.archivedAt=now;project.updatedAt=now;}
+    audit(state,actor,input.action==='archive'?'archive_project':'stop_project_research',{type:'project',id:project.id},input.reason,before,
+      {archivedAt:project.archivedAt??null,jobs:state.jobs.map(job=>({id:job.id,status:job.status,cancelRequested:job.cancelRequested}))});
+    return {projectId:project.id,archivedAt:project.archivedAt??null,stopping:pending.some(job=>job.status==='running'),
+      cancelled:pending.filter(job=>job.status==='cancelled')};
+  },{scope:{researchProjectId:input.projectId}});
+  for(const job of result.cancelled){
+    const queued=await getQueue(job.kind==='analysis'?'analysis':job.payload.operation==='image'?'images':job.kind==='extract'&&job.payload.purpose==='material_semantics'?'readings':'collector').getJob(job.id);
+    if(!queued||(await queued.getState())==='active')continue;
+    try{await queued.remove();}
+    catch(error){const status=await queued.getState();if(status!=='active'&&status!=='unknown')throw error;}
+  }
+  return {projectId:result.projectId,archivedAt:result.archivedAt,stopping:result.stopping};
+}
 export async function reviewSignal(actor: Actor, input: ReviewSignalInput): Promise<Signal> {
   authorize(actor);
   validateReason(input.reason);
@@ -948,7 +986,7 @@ export const listJobs=getJobs;
 export const listSignals=getSignals;
 export const getAudit=getAuditEntries;
 export function getService() {
-  return { getCatalog,listProjects,getAdminProjects,getProject,getCompany,getMaterial,getReport,getMaterialsForReport,getPublicMaterialFile,compareProjects,getRegions,listRegions,getSources,listSources,getJob,getJobs,listJobs,getSignals,listSignals,getSignal,getAuditEntries,getAudit,getIdentityQueue,resolveIdentityCandidate,getLegalChunk,getAdminOverview,createProject,addProjectPart,createRegion,addMaterial,importMaterial:addMaterial,linkMaterial,updateRegion,enableAllKazakhstan,updateSource,requestRefresh,retryJob,cancelJob,reviewSignal,mergeProjects,splitProject,importGeometry };
+  return { getCatalog,listProjects,getAdminProjects,getProject,getCompany,getMaterial,getReport,getMaterialsForReport,getPublicMaterialFile,compareProjects,getRegions,listRegions,getSources,listSources,getJob,getJobs,listJobs,getSignals,listSignals,getSignal,getAuditEntries,getAudit,getIdentityQueue,resolveIdentityCandidate,getLegalChunk,getAdminOverview,createProject,addProjectPart,createRegion,addMaterial,importMaterial:addMaterial,linkMaterial,updateRegion,enableAllKazakhstan,updateSource,requestRefresh,retryJob,cancelJob,controlProjectResearch,reviewSignal,mergeProjects,splitProject,importGeometry };
 }
 
 export async function addProjectPart(actor:Actor,input:{projectId:string;name:string;stage?:Project['stage'];reason:string}):Promise<Project['parts'][number]>{

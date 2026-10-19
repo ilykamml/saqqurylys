@@ -83,7 +83,7 @@ export async function enqueueNativeAdImageOcr(materialId: string|null,sourceVers
 }
 
 /** Only enqueue SQL work here: collection never waits for binary derivatives or visual review. */
-export async function enqueueImageCandidates(input: { normalized: NormalizedSourceRecord; saved: IngestSourceResult; target?: SourceTarget }): Promise<number> {
+export async function enqueueImageCandidates(input: { normalized: NormalizedSourceRecord; saved: IngestSourceResult; target?: SourceTarget; researchRequestId?: string }): Promise<number> {
   const { normalized, saved, target } = input;
   if (normalized.identity?.status === 'unrelated') return 0;
   if ((normalized.kind === 'document' || normalized.metadata.publicDocument)) {
@@ -151,6 +151,7 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
     const key = `image-${createHash('sha256').update(JSON.stringify([imageCollectionVersion,saved.sourceVersionId,url,projectId,slot,identityStatus,nativeProjectGallery,aiUsePermitted,groupPublicDisplayPermitted,IMAGE_REVIEW_MODEL,reviewPolicy])).digest('hex')}`;
     const job = createJobInState(emptyState(getActiveDataset()), { kind: 'fetch', key, subject: { type: 'project', id: projectId }, sourceId: normalized.sourceId,
       regionId: context.project.cityId, inputVersionIds: [saved.sourceVersionId], payload: { operation: 'image', projectId, sourceVersionId: saved.sourceVersionId, imageUrl: url, collectionSlot: slot,
+        ...(input.researchRequestId ? { researchRequestId: input.researchRequestId } : {}),
         ...(advertisementPreview ? { reviewPurpose: 'advertisement_preview' } : {}) } });
     if (await persistImageCandidateJob({ job, projectId, sourceVersionId: saved.sourceVersionId, sourceUrl: normalized.url, candidates,
       identityStatus, nativeProjectGallery, aiUsePermitted, publicDisplayPermitted: groupPublicDisplayPermitted,

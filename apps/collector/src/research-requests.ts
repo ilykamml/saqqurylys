@@ -106,9 +106,9 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
     }
   }
   const root = await readJob(options.requestId);
-  if (!root || !isResearchRequest(root) || typeof root.payload.projectId !== 'string') throw new Error('Предмет исследования не найден');
+  if (!root || root.cancelRequested || root.status === 'cancelled' || !isResearchRequest(root) || typeof root.payload.projectId !== 'string') throw new Error('Исследование остановлено или его предмет не найден');
   const current = await readState({ collectionSubject: { type: 'project', id: root.payload.projectId } });
-  const currentProject = current.projects.find(project => project.id === root.payload.projectId && !project.redirectedTo);
+  const currentProject = current.projects.find(project => project.id === root.payload.projectId && !project.archivedAt && !project.redirectedTo);
   if (!currentProject) throw new Error('Текущий предмет исследования не найден');
   const withNativeName = (value: SourceTarget): SourceTarget => krisha
     && ![value.projectName, ...(value.projectAliases ?? [])].some(name => name && exactName(name) === exactName(normalized.project!.name))
@@ -129,7 +129,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
     return target;
   }
   const nativeSources = krisha ? ['krisha-projects'] : ['homeportal-search', 'homeportal-detail'];
-  const previous = await getPool().query<{ project_id: string }>("SELECT DISTINCT r.project_id FROM source_records r JOIN projects p ON p.id=r.project_id WHERE r.dataset=$4 AND p.dataset=$4 AND r.source_id=ANY($3::text[]) AND r.external_id=$1 AND p.city_id=$2 AND p.redirected_to IS NULL", [normalized.externalId, options.regionId, nativeSources, getActiveDataset()]);
+  const previous = await getPool().query<{ project_id: string }>("SELECT DISTINCT r.project_id FROM source_records r JOIN projects p ON p.id=r.project_id WHERE r.dataset=$4 AND p.dataset=$4 AND r.source_id=ANY($3::text[]) AND r.external_id=$1 AND p.city_id=$2 AND p.redirected_to IS NULL AND p.payload->>'archivedAt' IS NULL", [normalized.externalId, options.regionId, nativeSources, getActiveDataset()]);
   if (previous.rows.length === 1 && previous.rows[0]!.project_id !== target.projectId) {
     const canonicalId = previous.rows[0]!.project_id;
     const canonical = await readState({ collectionSubject: { type: 'project', id: canonicalId } });
@@ -140,6 +140,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
         const root = state.jobs.find(job => job.id === options.requestId)!;
         const pending = state.projects.find(project => project.id === currentProject.id);
         const actual = state.projects.find(project => project.id === canonicalId)!;
+        if(root.cancelRequested||root.status==='cancelled'||actual.archivedAt||pending?.archivedAt)throw new Error('Исследование остановлено или ЖК убран из каталога');
         root.payload.projectId = canonicalId;
         if (pending?.id.startsWith('project-research-')) {
           pending.redirectedTo = canonicalId;
@@ -221,6 +222,7 @@ export async function runResearchCoordinator(job: DurableJob): Promise<unknown> 
   await setJobState(job.id, { status: 'running', stage: 'research-planning', error: null });
   await mutateState(state => {
     const root = state.jobs.find(candidate => candidate.id === job.id)!;
+    if(root.cancelRequested||root.status==='cancelled')throw new Error('Исследование остановлено оператором');
     const progress = researchProgress(root);
     if (resuming) { progress.finishedAt = null; progress.status = 'collecting'; }
     if (!progress.planned) {
@@ -458,7 +460,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
           if (fetched.access.status !== 'available' || !fetched.document) { lookupProgress.complete = false; lookupProgress.pending = []; break; }
           const normalized = await adapter.normalize(fetched, context);
           const { saved } = await processCollectedMaterial({ source, context, normalized, document: fetched.document, deferSemantics: true,
-            persist: value => ingestSourceRecord({ normalized: value, document: fetched.document, regionId: city.id, immediateAnalysis: true }) });
+            persist: value => ingestSourceRecord({ normalized: value, document: fetched.document, regionId: city.id, immediateAnalysis: true, research: { requestId, sourceJobId: job.id } }) });
           await recordSaved(saved);
           // Registry JSON bypasses semantic reading, so it has no material retry
           // snapshot. The bounded lookup owns its durable normalized row input.

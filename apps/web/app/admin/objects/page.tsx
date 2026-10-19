@@ -19,7 +19,7 @@ export default async function ObjectsPage({ searchParams }: { searchParams: Prom
   return <main id="main" lang={lang === "kz" ? "kk" : "ru"}>
     <h1>{lang === "kz" ? "Агентке тапсырмалар" : "Поручения агенту"}</h1>
     <AdminNotice query={query} lang={lang} />
-    <ResearchIntake csrf={staff.csrf} initial={requests} cities={regions.filter(region => region.kind === "city" && region.discoveryEnabled && region.schedulesEnabled).map(region => ({ id: region.id, name: lang === "kz" ? region.nameKk : region.name }))} lang={lang} initialRequestId={one(query.request)} />
+    <ResearchIntake csrf={staff.csrf} initial={requests} cities={regions.filter(region => region.kind === "city" && region.discoveryEnabled && region.schedulesEnabled).map(region => ({ id: region.id, name: lang === "kz" ? region.nameKk : region.name }))} lang={lang} initialRequestId={one(query.request)} canManage />
     <details className="panel technical-tools"><summary>{lang === "kz" ? "Деректер құралдары" : "Инструменты данных"}</summary>
     <Panel title={t.identityQueue}>
       <p>{t.duplicateHint}</p>

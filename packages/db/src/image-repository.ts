@@ -82,6 +82,11 @@ export async function persistImageCandidateJob(input: {
 }): Promise<boolean> {
   return transaction(async client => {
     const j = input.job;
+    if(typeof j.payload.researchRequestId==='string'){
+      const root=await client.query<{cancel_requested:boolean;status:string}>(`SELECT cancel_requested,status FROM jobs
+        WHERE dataset=${getActiveDatasetSql()} AND id=$1 FOR UPDATE`,[j.payload.researchRequestId]);
+      if(!root.rows[0]||root.rows[0].cancel_requested||root.rows[0].status==='cancelled')return false;
+    }
     // A later ambiguous pass can revoke this exact observation's publication grant.
     // Reconfirmation must fetch anonymously again, not reuse a terminal job's cached bytes.
     const inserted = await client.query<{ reopened: boolean }>(`INSERT INTO jobs(id,dataset,kind,status,idempotency_key,subject_type,subject_id,source_id,region_id,input_version_ids,

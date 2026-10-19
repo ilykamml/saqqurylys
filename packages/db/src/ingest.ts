@@ -172,15 +172,16 @@ function identifyProject(state:StoreState,input:IngestSourceInput,recordId:strin
     if(input.projectId&&input.projectId!==identity.subject.id)throw new Error('Сопоставленный ЖК не совпадает с целью сохранения');
     const matched=state.projects.find(project=>project.id===identity.subject!.id);if(!matched)throw new Error('Подтверждённый ЖК не найден');
     if(matched.redirectedTo)throw new RedirectedProjectError(matched.id,matched.redirectedTo);
+    if(matched.archivedAt)throw new Error('ЖК убран из каталога. Для нового сбора создайте новое поручение.');
     return matched;
   }
-  if(input.projectId){const project=state.projects.find(p=>p.id===input.projectId);if(!project)throw new Error('Проект задания не найден');if(project.redirectedTo)throw new RedirectedProjectError(project.id,project.redirectedTo);return project;}
+  if(input.projectId){const project=state.projects.find(p=>p.id===input.projectId);if(!project)throw new Error('Проект задания не найден');if(project.archivedAt)throw new Error('ЖК убран из каталога. Для нового сбора создайте новое поручение.');if(project.redirectedTo)throw new RedirectedProjectError(project.id,project.redirectedTo);return project;}
   const existing=state.records.find(r=>r.id===recordId);
-  if(existing?.projectId){const project=state.projects.find(p=>p.id===existing.projectId);if(project?.redirectedTo)throw new RedirectedProjectError(project.id,project.redirectedTo);return project||null;}
+  if(existing?.projectId){const project=state.projects.find(p=>p.id===existing.projectId&&!p.archivedAt);if(project?.redirectedTo)throw new RedirectedProjectError(project.id,project.redirectedTo);if(project)return project;}
   const normalized=input.normalized;
   if(['homeportal-search','homeportal-detail'].includes(normalized.sourceId)){
     const same=state.records.find(r=>['homeportal-search','homeportal-detail'].includes(r.sourceId)&&r.externalId===normalized.externalId&&r.projectId);
-    if(same){const project=state.projects.find(p=>p.id===same.projectId);if(project?.redirectedTo)throw new RedirectedProjectError(project.id,project.redirectedTo);return project||null;}
+    if(same){const project=state.projects.find(p=>p.id===same.projectId&&!p.archivedAt);if(project?.redirectedTo)throw new RedirectedProjectError(project.id,project.redirectedTo);if(project)return project;}
   }
   if(!normalized.project)return null;
   const region=state.regions.find(r=>r.id===input.regionId);
@@ -192,7 +193,8 @@ function identifyProject(state:StoreState,input:IngestSourceInput,recordId:strin
   if(!city)return null;
   const area=state.regions.find(r=>r.id===city.parentId)||city;
   const now=new Date().toISOString();
-  const id=`project-${createHash('sha256').update(`${state.dataset==='demo'?'demo:':''}${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,32)}`;
+  const nativeId=`project-${createHash('sha256').update(`${state.dataset==='demo'?'demo:':''}${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,32)}`;
+  const id=state.projects.some(project=>project.id===nativeId&&project.archivedAt)?`${nativeId}-${randomUUID()}`:nativeId;
   const identityConfirmed=!!normalized.project.address&&['homeportal-search','homeportal-detail'].includes(normalized.sourceId);
   const stage:Project['stage']=identityConfirmed?(normalized.project.stage==='suspended'?'paused':normalized.project.stage):'unknown';
   const project:Project={id,name:normalized.project.name,formerNames:[],address:normalized.project.address||'Адрес не установлен',regionId:area.id,cityId:city.id,city:city.name,stage,companyId:null,companyName:'Компания не установлена',score:null,zone:null,unknownCount:6,highlights:['Новая находка источника. Отчет еще не подготовлен.'],reportAt:null,updateStatus:'missing',point:null,basisKinds:['unknown'],dataAvailability:'missing',synthetic:false,dataset:state.dataset,description:'Автоматически обнаруженная запись с сохраненным происхождением.',parts:normalized.project.parts.map((part,index)=>({id:`${id}-part-${createHash('sha256').update(part.externalId||part.name||String(index)).digest('hex').slice(0,16)}`,name:part.name,stage,deadlines:[],bases:[],geometries:[]})),participants:[],geometries:[],deadlines:[],bases:[],materialIds:[],timeline:[],report:{status:'missing',lastError:null,report:null,history:[]},risk:null,sourceUrls:[normalized.url],identityStatus:identityConfirmed?'confirmed':'needs_review',redirectedTo:null,createdAt:now,updatedAt:now};
@@ -449,6 +451,14 @@ function applySourceProjectFacts(state: StoreState, project: Project, material: 
       }
 }
 
+function assertActiveResearchSave(state:StoreState,research?:{requestId:string;sourceJobId:string}):void{
+  if(!research)return;
+  const root=state.jobs.find(job=>job.id===research.requestId);
+  const source=state.jobs.find(job=>job.id===research.sourceJobId);
+  if(!root||!source||root.cancelRequested||root.status==='cancelled'||source.cancelRequested||source.status==='cancelled')
+    throw new Error('Исследование остановлено оператором');
+}
+
 export async function ingestSourceRecord(input:IngestSourceInput):Promise<IngestSourceResult>{
   const normalized={...input.normalized,metadata:{...input.normalized.metadata}};
   const verifiedReview=await verifyMaterialReview(normalized);
@@ -461,6 +471,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
   const original=raw.length?await storage.put(raw,'private',input.document&&normalized.kind==='document'?{documentMaxBytes:raw.length}:undefined):null;
   const affectedProjectIds=new Set<string>();
   const result=await mutateState(async state=>{
+    assertActiveResearchSave(state,input.research);
     // Retained links can name a removed project; only live scoped projects need a risk refresh.
     for(const project of state.projects)affectedProjectIds.add(project.id);
     const source=state.sources.find(s=>s.id===normalized.sourceId);if(!source)throw new Error(`Источник ${normalized.sourceId} отсутствует. Выполните db:seed.`);
@@ -912,6 +923,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     projectLocationWitnesses:await loadProjectLocationWitnesses(input.target)}:undefined;
   const affectedProjectIds=new Set<string>();
   const result=await mutateState(async state=>{
+    assertActiveResearchSave(state,input.research);
     const material=state.materials.find(m=>m.id===input.materialId);if(!material)throw new Error('Материал извлечения не найден');
     for(const project of state.projects)affectedProjectIds.add(project.id);
     if(input.nativeAdImage)return saveNativeAdImageExtraction(state,material,{...input,nativeAdImage:input.nativeAdImage});
