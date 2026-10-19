@@ -1,4 +1,4 @@
-"""Instagram-only gallery-dl metadata acquisition; no downloads or automatic login."""
+"""Bounded Instagram gallery-dl metadata with an explicit private session and opt-in renewal."""
 import datetime
 import http.cookiejar
 import ipaddress
@@ -6,16 +6,16 @@ import json
 import os
 import re
 import socket
+import stat
 import sys
 from urllib.parse import urlsplit
 
 HOSTS = {"instagram.com", "www.instagram.com", "i.instagram.com"}
+STATIC_HOST = "static.cdninstagram.com"
+NETWORK_HOSTS = HOSTS | {STATIC_HOST}
 
 
 class PageBoundary(Exception):
-    pass
-
-class SessionInvalid(Exception):
     pass
 
 
@@ -24,7 +24,9 @@ def persist_cookies(extractor, path):
         raise ValueError("Non-Instagram cookie persistence refused")
     if os.path.lexists(path + ".tmp"):
         raise ValueError("Cookie temporary path already exists")
-    previous = os.stat(path)
+    previous = os.lstat(path)
+    if not stat.S_ISREG(previous.st_mode) or previous.st_uid != os.getuid() or previous.st_mode & 0o077:
+        raise ValueError("Cookie persistence requires a private owned regular file")
     extractor.cookies_file = path
     old_umask = os.umask(0o077)
     try:
@@ -49,33 +51,47 @@ def main():
     try:
         import requests
         from gallery_dl import config, version
+        from gallery_dl.exception import ControlException
+        from gallery_dl.job import Job
         from gallery_dl.extractor.instagram import InstagramPostExtractor, InstagramPostsExtractor, InstagramStoriesExtractor
         from gallery_dl.extractor.message import Message
     except ImportError:
         return {"status": "needs_configuration", "message": "Install gallery-dl==1.32.17 in INSTAGRAM_PYTHON_EXECUTABLE runtime"}
+
+    class SessionInvalid(ControlException):
+        """Pass through native lookup handlers so only login_required can renew."""
+
     try:
-        if not os.path.isabs(cookie_path) or os.path.getsize(cookie_path) > 1024 * 1024:
+        if not os.path.isabs(cookie_path):
             raise ValueError()
         from gallery_dl.util import cookiestxt_load
         cookies = http.cookiejar.CookieJar()
-        with open(cookie_path, encoding="utf-8") as fp:
-            for cookie in cookiestxt_load(fp):
-                cookies.set_cookie(cookie)
+        fd = os.open(cookie_path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size > 1024 * 1024):
+                raise ValueError()
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as fp:
+                for cookie in cookiestxt_load(fp):
+                    cookies.set_cookie(cookie)
+        finally:
+            os.close(fd)
         if not cookies or any(c.domain.lstrip(".").lower() not in HOSTS for c in cookies):
             raise ValueError()
         if not any(c.name == "sessionid" and c.value and (not c.is_expired() or request.get("credentialFile")) for c in cookies):
             raise ValueError()
     except (OSError, ValueError, http.cookiejar.LoadError):
-        return {"status": "needs_configuration", "message": "Instagram cookie file must be readable, absolute, <=1MiB, Instagram-only and contain sessionid; expired cookies require explicit credential-file configuration and a native login_required verdict before reauthentication"}
+        return {"status": "needs_configuration", "message": "Instagram cookie file must be absolute, private, owned, regular, <=1MiB, Instagram-only and contain sessionid; expired cookies require explicit credential-file configuration and a native login_required verdict before reauthentication"}
     pins = request.get("publicAddresses", {})
-    if set(pins) != HOSTS or any(not ipaddress.ip_address(a).is_global for a in pins.values()):
+    if set(pins) != NETWORK_HOSTS or any(not ipaddress.ip_address(a).is_global for a in pins.values()):
         raise ValueError("Instagram public DNS pins missing")
     if any(os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")):
         raise ValueError("Proxy routing cannot preserve Instagram pins")
     native_dns = socket.getaddrinfo
 
     def pinned_dns(host, port, *args, **kwargs):
-        if host not in HOSTS or str(port) != "443":
+        if host not in NETWORK_HOSTS or str(port) != "443":
             raise ValueError("Unadmitted Instagram socket")
         return native_dns(pins[host], port, *args, **kwargs)
 
@@ -85,9 +101,12 @@ def main():
 
     def bounded_send(session, prepared, **kwargs):
         u = urlsplit(prepared.url)
-        if (u.scheme != "https" or u.hostname not in HOSTS or u.port not in (None, 443)
-                or u.username or u.password or kwargs.get("proxies")):
+        if (u.scheme != "https" or u.hostname not in NETWORK_HOSTS or u.port not in (None, 443)
+                or u.username or u.password or kwargs.get("proxies")
+                or (u.hostname == STATIC_HOST and (not u.path.startswith("/rsrc.php/") or not u.path.endswith(".js")))):
             raise ValueError("Unadmitted Instagram metadata request")
+        if u.hostname == STATIC_HOST:
+            prepared.headers.pop("Cookie", None)
         budget["requests"] += 1
         if budget["requests"] > 12:
             raise ValueError("Instagram metadata request limit")
@@ -134,8 +153,10 @@ def main():
             source += "/posts"
         source += "/"
     extractor = cls.from_url(source)
+    Job(extractor)  # Native setup supplies the library's required logger adapter.
     extractor.initialize()
     extractor.cookies.update(cookies)
+    extractor.csrf_token = extractor.cookies.get("csrftoken", domain=".instagram.com") or extractor.csrf_token
     next_cursor = None
 
     def page_boundary(cursor):
@@ -171,9 +192,11 @@ def main():
                 current = None
                 next_cursor = None
                 extractor = cls.from_url(source)
+                Job(extractor)
                 extractor.initialize()
                 extractor.cookies.clear()
                 extractor.cookies.update(renewed)
+                extractor.csrf_token = extractor.cookies.get("csrftoken", domain=".instagram.com") or extractor.csrf_token
                 extractor._update_cursor = page_boundary
                 persist_cookies(extractor, cookie_path)
                 request["updateCookies"] = True

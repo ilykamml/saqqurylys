@@ -46,7 +46,7 @@ export async function acquireInstagramInventory(url: string, options: { cursor?:
   try {
     const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(45_000)]) : AbortSignal.timeout(45_000);
     signal.throwIfAborted();
-    const publicAddresses = Object.fromEntries(await Promise.all(["instagram.com", "www.instagram.com", "i.instagram.com"].map(async host =>
+    const publicAddresses = Object.fromEntries(await Promise.all(["instagram.com", "www.instagram.com", "i.instagram.com", "static.cdninstagram.com"].map(async host =>
       [host, (await resolvePublicAddresses(host, signal))[0]!.address])));
     const root = process.env.SAQ_ROOT_DIR || process.cwd();
     const child = spawn(process.env.INSTAGRAM_PYTHON_EXECUTABLE || process.env.HTML_PYTHON_EXECUTABLE || resolve(root, ".eve/html-venv/bin/python"),

@@ -1,4 +1,5 @@
 """Optional Instaloader reauthentication after a verified login_required response only."""
+import configparser
 import fcntl
 import http.cookiejar
 import json
@@ -20,7 +21,17 @@ def reauthenticate(credential_file, cookie_file):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 65536:
             raise OwnerAuthenticationRequired("Credential file must be private, owned, regular and <=64KiB")
         with os.fdopen(fd, encoding="utf-8", closefd=False) as stream:
-            credentials = json.load(stream)
+            content = stream.read()
+        if content.lstrip().startswith("{"):
+            credentials = json.loads(content)
+        else:
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read_string("[credentials]\n" + content)
+            values = dict(parser["credentials"])
+            if set(values) != {"mail", "pass"}:
+                raise OwnerAuthenticationRequired("Credential file must contain mail and pass")
+            credentials = {"username": values["mail"], "password": values["pass"]}
+        del content
     finally:
         os.close(fd)
     if (not isinstance(credentials, dict) or set(credentials) != {"username", "password"}
@@ -39,10 +50,16 @@ def reauthenticate(credential_file, cookie_file):
         loader = instaloader.Instaloader(quiet=True, sleep=False, max_connection_attempts=1, request_timeout=10)
         try:
             loader.login(credentials["username"], credentials["password"])
-            if (loader.test_login() or "").casefold() != credentials["username"].casefold():
+            verified = loader.test_login()
+            # Instagram accepts an email at login but returns the account's username.
+            if (not verified or ("@" not in credentials["username"]
+                    and verified.casefold() != credentials["username"].casefold())
+                    or str(loader.context.user_id) != loader.context.save_session().get("ds_user_id")):
                 raise OwnerAuthenticationRequired("Login identity was not verified")
         except (instaloader.TwoFactorAuthRequiredException, instaloader.BadCredentialsException, instaloader.LoginException) as exc:
             raise OwnerAuthenticationRequired(type(exc).__name__) from None
+        finally:
+            credentials.clear()
         session = loader.context.save_session()
         if not session.get("sessionid"):
             raise OwnerAuthenticationRequired("Library login did not return an authenticated session")
