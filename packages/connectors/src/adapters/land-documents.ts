@@ -11,6 +11,14 @@ import type { ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, Fe
 type LandSourceId = "gov-akimat" | "gosexpertiza" | "hearings" | "ecoportal" | "epsd";
 interface DocumentSource { id: LandSourceId; name: string; root: string; hosts: string[]; login: string }
 interface DocumentLink { url: string; title: string; locator: string }
+const configuredDocumentsCursor = z.object({
+  version: z.literal(1), scope: z.string().regex(/^[a-f0-9]{64}$/),
+  pending: z.array(z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("root"), url: z.string() }).strict(),
+    z.object({ kind: z.literal("attachment"), url: z.string(), parentUrl: z.string(), title: z.string(), locator: z.string() }).strict(),
+  ])).max(2_100),
+  seen: z.array(z.string()).max(2_100),
+}).strict();
 const SOURCES: DocumentSource[] = [
   { id: "gov-akimat", name: "GOV.KZ: документы акиматов и государственных органов", root: "https://www.gov.kz/", hosts: ["www.gov.kz", "gov.kz", "api.gov.kz"], login: "https://www.gov.kz/" },
   { id: "gosexpertiza", name: "Госэкспертиза: опубликованные проектные документы", root: "https://www.gosexpertiza.kz/", hosts: ["www.gosexpertiza.kz", "gosexpertiza.kz"], login: "https://www.gosexpertiza.kz/user" },
@@ -251,6 +259,98 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
       coverage: { ...coverage, limitations: [...coverage.limitations, ...failures.map((failure) => failure.message),
         ...(budgetLimited ? ["Достигнут бюджет acquisition GOV.KZ: часть карточек или приложений не проверена; поиск неполон."] : [])] } };
   }
+  async function configuredDocuments(records: SourceRecord[], input: DiscoveryInput, context?: ConnectorContext): Promise<DiscoveryResult> {
+    const output: SourceRecord[] = [];
+    try {
+      const limit = Math.min(5, Math.max(1, Math.trunc(input.limit ?? 5)));
+      const scope = sha256(canonicalJson({ source: source.id, urls: records.map(record => record.url),
+        input: { ...input, cursor: undefined }, cadastralNumber: input.externalIds?.cadastralNumber ?? context?.settings?.cadastralNumber ?? null }));
+      const roots = new Map<string, SourceRecord>();
+      for (const record of records) if (!roots.has(record.externalId)) roots.set(record.externalId, record);
+      let state: z.infer<typeof configuredDocumentsCursor> = { version: 1, scope,
+        pending: [...roots.values()].map(record => ({ kind: "root", url: record.url })), seen: [] };
+      if (input.cursor !== undefined) {
+        if (input.cursor.length > 2_000_000 || !/^[A-Za-z0-9_-]+$/.test(input.cursor)) throw new Error("Некорректный курсор настроенных документов.");
+        const envelope: unknown = JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8"));
+        const reference = z.object({ version: z.literal(1), scope: z.literal(scope), key: z.string() }).strict().safeParse(envelope);
+        state = configuredDocumentsCursor.parse(reference.success ? await context?.loadDiscoveryContinuation?.(reference.data.key) : envelope);
+        if (state.scope !== scope) throw new Error("Курсор не соответствует источнику, списку документов или цели.");
+      }
+      const seen = new Set<string>();
+      for (const url of state.seen) {
+        validatePublicUrl(url, source.hosts);
+        if (canonicalUrl(url) !== url || seen.has(url)) throw new Error("Некорректные выданные документы в курсоре.");
+        seen.add(url);
+      }
+      const queued = new Set(seen);
+      const remainingRoots: string[] = [];
+      for (const item of state.pending) {
+        validatePublicUrl(item.url, source.hosts);
+        const id = canonicalUrl(item.url);
+        if (queued.has(id)) throw new Error("Повтор документа в курсоре.");
+        queued.add(id);
+        if (item.kind === "root") {
+          if (roots.get(id)?.url !== item.url) throw new Error("Курсор содержит ненастроенный документ.");
+          remainingRoots.push(id);
+        } else if (roots.get(canonicalUrl(item.parentUrl))?.url !== item.parentUrl || !seen.has(canonicalUrl(item.parentUrl))) {
+          throw new Error("Вложение курсора не связано с прочитанным настроенным документом.");
+        }
+      }
+      if (canonicalJson(remainingRoots) !== canonicalJson([...roots.keys()].filter(id => !seen.has(id))) ||
+        state.pending.length + state.seen.length > roots.size * 21) throw new Error("Курсор потерял настроенный документ или превысил лимит.");
+      const session: GovDocumentSession = { requests: 0 };
+      let reservedAttachments = 0;
+      let failure: SourceAccess | undefined;
+      while (state.pending.length && output.length < limit) {
+        const item = state.pending[0]!;
+        const id = canonicalUrl(item.url);
+        if (item.kind === "root") {
+          if (source.id === "gov-akimat" && session.requests + reservedAttachments + 2 >= 12) break;
+          const candidate = roots.get(id)!;
+          try {
+            const fetched = await readRecord(candidate, context, session);
+            if (fetched.access.status !== "available" || !fetched.document) {
+              failure = fetched.access.status === "available" ? sourceAccess("error", "Настроенный документ не получен.") : fetched.access;
+              break;
+            }
+            const attachments = fetched.document.contentType.includes("json") && source.id === "gov-akimat"
+              ? govLinks(fetched.document, source) : documentLinks(fetched.document, source);
+            output.push({ ...candidate, document: fetched.document, data: { ...candidate.data, linkedDocuments: attachments.links,
+              ...(attachments.rejected.length ? { rejectedAttachmentUrls: attachments.rejected } : {}) } });
+            state.pending.shift();
+            for (const link of attachments.links.slice(0, 20)) {
+              const linkId = canonicalUrl(link.url);
+              if (queued.has(linkId)) continue;
+              queued.add(linkId);
+              state.pending.push({ kind: "attachment", ...link, parentUrl: candidate.url });
+            }
+          } catch {
+            failure = sourceAccess("error", "Не удалось получить или прочитать настроенный документ; продолжение сохранено на нём.");
+            break;
+          }
+        } else {
+          if (source.id === "gov-akimat" && session.requests + reservedAttachments + 1 > 12) break;
+          if (source.id === "gov-akimat") reservedAttachments += 1;
+          output.push({ externalId: id, url: item.url, title: item.title || undefined, kind: "document",
+            data: { target: input.target ?? null, cadastralNumber: input.externalIds?.cadastralNumber ?? context?.settings?.cadastralNumber ?? null,
+              discoveredOn: item.parentUrl, discoveryLocator: item.locator, parentExternalId: canonicalUrl(item.parentUrl) } });
+          state.pending.shift();
+        }
+        seen.add(id);
+        state.seen.push(id);
+      }
+      // Reuse the public-web continuation envelope; only metadata, never bodies or credentials, enters the snapshot.
+      const nextCursor = state.pending.length ? Buffer.from(JSON.stringify(context?.saveDiscoveryContinuation
+        ? { version: 1, scope, key: await context.saveDiscoveryContinuation(state) } : state)).toString("base64url") : undefined;
+      if (nextCursor && nextCursor.length > 2_000_000) throw new Error("Продолжение настроенных документов превысило ограниченный размер.");
+      return { access: failure ?? sourceAccess("available", `Получено настроенных документов и ссылок: ${output.length}; ${nextCursor ? "продолжение сохранено" : "настроенный список исчерпан"}.`),
+        records: output, ...(nextCursor ? { nextCursor } : {}), coverage: { ...coverage, limitations: [...coverage.limitations,
+          "Только до 100 настроенных URL, до 5 записей на ответ и до 20 опубликованных вложений на карточку; не полный поиск источника."] } };
+    } catch {
+      return { ...failedDiscovery(sourceAccess("error", "Некорректный курсор настроенных документов, область запроса или состояние продолжения."), coverage), records: output };
+    }
+  }
+
 
   return {
     id: source.id, name: source.name,
@@ -258,10 +358,10 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
       rights: { status: "not_confirmed", note: "Официальное происхождение фактов, права на оригинал и право показа персональных данных проверяются раздельно." }, limitations: coverage.limitations }),
     async discover(input: DiscoveryInput = {}, context?: ConnectorContext): Promise<DiscoveryResult> {
       if (input.limit !== undefined && (!Number.isFinite(input.limit) || input.limit < 1)) return failedDiscovery(sourceAccess("error", "limit должен быть положительным числом."), coverage);
-      if (input.cursor) return failedDiscovery(sourceAccess("unsupported", "Адаптер выполняет одну ограниченную выборку по цели; произвольный обход страниц отключен."), coverage);
+      const hasCursor = input.cursor !== undefined;
       const configured = context?.settings?.documentUrls;
-      if (configured !== undefined && (!Array.isArray(configured) || configured.some((url) => typeof url !== "string") || configured.length > 5)) {
-        return failedDiscovery(sourceAccess("error", "documentUrls должен содержать не более пяти публичных URL документов."), coverage);
+      if (configured !== undefined && (!Array.isArray(configured) || configured.some((url) => typeof url !== "string") || configured.length > 100)) {
+        return failedDiscovery(sourceAccess("error", "documentUrls должен содержать не более 100 публичных URL документов."), coverage);
       }
       const urls = input.url ? [input.url] : Array.isArray(configured) ? configured : [];
       if (urls.length) {
@@ -276,8 +376,9 @@ function createLandDocumentAdapter(source: DocumentSource): SourceAdapter {
               cadastralNumber: input.externalIds?.cadastralNumber ?? context?.settings?.cadastralNumber ?? null } });
           } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Недопустимый URL."), coverage); }
         }
-        return expand(records, input, context);
+        return configuredDocuments(records, input, context);
       }
+      if (hasCursor) return failedDiscovery(sourceAccess("unsupported", "Продолжение доступно только для настроенного списка прямых ссылок."), coverage);
       const address = input.target?.address;
       const house = address ? /(\d+[а-яa-z]?(?:\/\d+[а-яa-z]?)?)\s*$/iu.exec(address) : null;
       const street = house && address ? address.slice(0, house.index).match(/[\p{L}]{3,}/gu)?.at(-1) : undefined;

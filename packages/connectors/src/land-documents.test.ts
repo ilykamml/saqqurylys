@@ -345,6 +345,149 @@ test("known official PDF discovery keeps private cookies origin-scoped and does 
   assert.doesNotMatch(JSON.stringify(discovery.records[0]!.data), /private-test|session=/);
 });
 
+test("configured direct documents paginate originals without refetch and use the ordinary exported fetch/normalize path", async () => {
+  const adapter = source("epsd");
+  const urls = Array.from({ length: 12 }, (_, index) => `https://epsd.kz/documents/configured-${index}.txt`);
+  const calls: string[] = [];
+  const http: HttpClient = { async request(url) { calls.push(url); return response(url, "PARK LINE, Оскемен, пр. И. Есенберлина56", "text/plain"); } };
+  const context = { http, settings: { documentUrls: [...urls, urls[0]!] } };
+  const records = [];
+  const sizes: number[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await adapter.discover({ target, ...(cursor ? { cursor } : {}) }, context);
+    assert.equal(page.access.status, "available");
+    assert.equal(page.coverage.complete, false);
+    sizes.push(page.records.length);
+    for (const record of page.records) {
+      assert.deepEqual(record.data?.target, target);
+      const fetched = await adapter.fetch(record, context);
+      assert.equal(fetched.document, record.document, "Discovery's acquired body is reused by the ordinary fetch");
+    }
+    records.push(...page.records);
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(sizes, [5, 5, 2]);
+  assert.deepEqual(records.map(record => record.url), urls);
+  assert.deepEqual(calls, urls);
+  const normalized = await adapter.normalize(await adapter.fetch(records[0]!, context));
+  assert.match(normalized.text, /PARK LINE/);
+  assert.equal(normalized.sourceId, "epsd");
+});
+
+test("configured direct documents retain attachment tails, native provenance and the existing twenty-link cap", async () => {
+  const adapter = source("epsd");
+  const root = "https://epsd.kz/documents/card.html";
+  const other = "https://epsd.kz/documents/already-configured.pdf";
+  const links = Array.from({ length: 25 }, (_, index) => `https://epsd.kz/documents/attachment-${index}.pdf`);
+  const calls: string[] = [];
+  const http: HttpClient = { async request(url) {
+    calls.push(url);
+    if (url === other) return response(url, "Known document", "text/plain");
+    assert.equal(url, root, "Attachment URLs are returned, not fetched recursively during discovery");
+    return response(url, `<main>PARK LINE <a href="${other}">Already configured</a>${links.map((link, index) => `<a href="${link}">File ${index}</a>`).join("")}<a href="http://127.0.0.1/private.pdf">Rejected</a></main>`);
+  } };
+  const context = { http, settings: { documentUrls: [root, other] } };
+  const records = [];
+  let cursor: string | undefined;
+  do {
+    const page = await adapter.discover({ target, ...(cursor ? { cursor } : {}) }, context);
+    assert.equal(page.access.status, "available");
+    assert.ok(page.records.length <= 5);
+    assert.match(page.coverage.limitations.join(" "), /100.*5.*20/);
+    records.push(...page.records);
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(calls, [root, other]);
+  assert.equal(records.length, 21, "Two roots plus nineteen unique attachments within the twenty-link card cap");
+  assert.equal(new Set(records.map(record => record.externalId)).size, records.length);
+  assert.deepEqual(records.slice(2).map(record => record.url), links.slice(0, 19));
+  assert.equal((records[0]!.data?.linkedDocuments as unknown[]).length, 20);
+  assert.deepEqual(records[0]!.data?.rejectedAttachmentUrls, ["http://127.0.0.1/private.pdf"]);
+  for (const record of records.slice(2)) {
+    assert.deepEqual(record.data?.target, target);
+    assert.equal(record.data?.discoveredOn, root);
+    assert.equal(record.data?.parentExternalId, root);
+    assert.match(String(record.data?.discoveryLocator), /^html:a:\d+$/);
+  }
+});
+
+test("configured direct documents bind opaque continuation to source, ordered input and cadastral settings before HTTP", async () => {
+  const adapter = source("epsd");
+  const urls = Array.from({ length: 7 }, (_, index) => `https://epsd.kz/documents/bound-${index}.txt`);
+  const snapshots = new Map<string, unknown>();
+  let calls = 0;
+  const http: HttpClient = { async request(url) { calls += 1; return response(url, "PARK LINE", "text/plain", { "set-cookie": "not-snapshot-data" }); } };
+  const context = { http, credentials: { cookie: "private-fixture-session" }, settings: { documentUrls: urls, cadastralNumber: "05-085-001-042" },
+    async saveDiscoveryContinuation(value: unknown) { const text = JSON.stringify(value); const key = sha256(text); snapshots.set(key, JSON.parse(text)); return key; },
+    async loadDiscoveryContinuation(key: string) { return snapshots.get(key); } };
+  const first = await adapter.discover({ target }, context);
+  assert.equal(first.records.length, 5);
+  assert.ok(first.nextCursor);
+  const envelope = JSON.parse(Buffer.from(first.nextCursor, "base64url").toString("utf8"));
+  assert.deepEqual(Object.keys(envelope).sort(), ["key", "scope", "version"]);
+  assert.doesNotMatch(JSON.stringify([...snapshots.values()]), /private-fixture-session|not-snapshot-data|"body"|"document"/);
+  const forbiddenHttp: HttpClient = { async request() { assert.fail("Changed or corrupt cursors must fail before HTTP"); } };
+  const rejected = [
+    await adapter.discover({ target: { ...target, projectId: "other" }, cursor: first.nextCursor }, { ...context, http: forbiddenHttp }),
+    await adapter.discover({ target, limit: 2, cursor: first.nextCursor }, { ...context, http: forbiddenHttp }),
+    await adapter.discover({ target, cursor: first.nextCursor }, { ...context, http: forbiddenHttp, settings: { ...context.settings, documentUrls: [...urls].reverse() } }),
+    await adapter.discover({ target, cursor: first.nextCursor }, { ...context, http: forbiddenHttp, settings: { ...context.settings, cadastralNumber: "different" } }),
+    await source("ecoportal").discover({ target, cursor: first.nextCursor }, { ...context, http: forbiddenHttp }),
+    await adapter.discover({ target, cursor: "invalid!" }, { ...context, http: forbiddenHttp }),
+    await adapter.discover({ target }, { ...context, http: forbiddenHttp, settings: { documentUrls: Array.from({ length: 101 }, () => urls[0]!) } }),
+    await adapter.discover({ target }, { ...context, http: forbiddenHttp, settings: { documentUrls: [...urls, "http://127.0.0.1/private.pdf"] } }),
+  ];
+  const tampered = structuredClone(snapshots.get(envelope.key)) as { pending: { url: string }[] };
+  tampered.pending[0]!.url = "http://127.0.0.1/private.pdf";
+  rejected.push(await adapter.discover({ target, cursor: Buffer.from(JSON.stringify(tampered)).toString("base64url") }, { ...context, http: forbiddenHttp }));
+  for (const page of rejected) { assert.equal(page.access.status, "error"); assert.deepEqual(page.records, []); }
+  const last = await adapter.discover({ target, cursor: first.nextCursor }, context);
+  assert.equal(last.access.status, "available");
+  assert.deepEqual(last.records.map(record => record.url), urls.slice(5));
+  assert.equal(last.nextCursor, undefined);
+  assert.equal(calls, 7);
+  const hundred = await adapter.discover({ target }, { http, settings: { documentUrls: Array.from({ length: 100 }, (_, index) => `https://epsd.kz/documents/max-${index}.txt`) } });
+  assert.equal(hundred.access.status, "available");
+  assert.equal(hundred.records.length, 5);
+  assert.ok(hundred.nextCursor);
+});
+
+test("configured direct documents retain a failed head and successful records without skipping or refetching prior pages", async () => {
+  const adapter = source("epsd");
+  const urls = Array.from({ length: 4 }, (_, index) => `https://epsd.kz/documents/failure-${index}.txt`);
+  for (const throws of [false, true]) {
+    const calls: string[] = [];
+    let fail = true;
+    const http: HttpClient = { async request(url) {
+      calls.push(url);
+      if (url === urls[1] && fail) {
+        if (throws) throw new Error("Offline replay");
+        return { access: { status: "forbidden", message: "HTTP 403" } };
+      }
+      return response(url, "PARK LINE", "text/plain");
+    } };
+    const context = { http, settings: { documentUrls: urls } };
+    const first = await adapter.discover({ target }, context);
+    assert.equal(first.access.status, throws ? "error" : "forbidden");
+    assert.deepEqual(first.records.map(record => record.url), urls.slice(0, 1));
+    assert.ok(first.nextCursor);
+    const stopped = JSON.parse(Buffer.from(first.nextCursor, "base64url").toString("utf8"));
+    assert.equal(stopped.pending[0].url, urls[1]);
+    fail = false;
+    const rest = await adapter.discover({ target, cursor: first.nextCursor }, context);
+    assert.equal(rest.access.status, "available");
+    assert.deepEqual(rest.records.map(record => record.url), urls.slice(1));
+    assert.equal(rest.nextCursor, undefined);
+    assert.deepEqual(calls, [urls[0], urls[1], urls[1], urls[2], urls[3]]);
+    fail = true;
+    const emptyFailure = await adapter.discover({ target }, { http, settings: { documentUrls: [urls[1]!] } });
+    assert.equal(emptyFailure.access.status, throws ? "error" : "forbidden");
+    assert.deepEqual(emptyFailure.records, []);
+    assert.ok(emptyFailure.nextCursor);
+  }
+});
+
 test("EGKN queries real-estate street and house fields without calling them land parcels", async () => {
   const http: HttpClient = { async request(url, options) {
     const request = new URL(url).searchParams.get("request");
