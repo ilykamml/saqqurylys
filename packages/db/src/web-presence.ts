@@ -12,6 +12,9 @@ export interface TargetWebPresence {
   domains: string[]; socialProfiles: SocialProfile[]; websiteUrls: string[]; documentIdentifiers: string[]; nativeProjectContacts?: NativeProjectContact[];
   websiteCandidates?: { url: string; provenance: Provenance; sourceId: string; sourceVersionId: string; rawHash: string }[];
   projectLocationWitnesses?: ProjectLocationWitness[];
+  /** Current first-party website references; the immutable capture must still prove the exact outbound profile link. */
+  socialProfileSources?: { profile: SocialProfile; subject: { type: 'project' | 'company'; id: string };
+    sourceVersionId: string; rawHash: string; pageReview: unknown }[];
 }
 
 /** Reuse current, confirmed website sources for this subject; an article about it is not website ownership. */
@@ -22,10 +25,12 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
   if (!target.projectId && !companyIds.length) return { domains: [], socialProfiles: [], websiteUrls: [], documentIdentifiers: [] };
   const rows = await getPool().query<{ url: string; domains: unknown; links: unknown; proof: unknown; raw_hash: string; text_content: string;
     source_id: string; source_version_id: string; source_url: string; extraction_version: string; manual: boolean | null;
+    subject_type: 'project' | 'company'; subject_id: string; page_review: unknown;
     native_project_eligible: boolean | null; native_contacts: unknown; native_website: unknown; source_city: unknown }>(`
     SELECT DISTINCT m.id,m.url,m.source_id,sv.id AS source_version_id,sv.payload#>>'{metadata,provenance,0,sourceUrl}' AS source_url,
       s.payload->'config'->'confirmedDomains' AS domains,v.payload->'metadata'->'links' AS links,
       v.payload->'metadata'->'websitePresence' AS proof,v.payload->>'rawHash' AS raw_hash,v.text_content,
+      l.subject_type,l.subject_id,v.payload#>'{metadata,pageReview}' AS page_review,
       v.payload->>'extractionVersion' AS extraction_version,sv.payload#>>'{metadata,manual}'='true' AS manual,
       v.payload#>'{metadata,nativeProjectContacts}' AS native_contacts,v.payload#>'{metadata,nativeProjectWebsite}' AS native_website,
       v.payload#>'{metadata,sourceCity}' AS source_city,
@@ -79,6 +84,7 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
   }
   const domains = new Set<string>();
   const profiles = new Map<string, SocialProfile>();
+  const socialProfileSources: NonNullable<TargetWebPresence['socialProfileSources']> = [];
   const websites = new Set<string>();
   const documentIdentifiers = new Set<string>();
   for (const row of rows.rows) {
@@ -125,11 +131,17 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
       websites.add(website.toString());
       const links = Array.isArray(row.links) ? row.links.slice(0, 1_000).filter((link): link is { url: string; text: string; locator: string } =>
         !!link && typeof link === 'object' && typeof link.url === 'string' && typeof link.text === 'string' && typeof link.locator === 'string') : [];
-      for (const profile of extractSocialProfiles(links, row.url)) if (profiles.size < 32 && !profiles.has(profile.url)) profiles.set(profile.url, profile);
+      for (const profile of extractSocialProfiles(links,row.url)) {
+        if (profiles.size < 32 && !profiles.has(profile.url)) profiles.set(profile.url,profile);
+        if (socialProfileSources.length < 32 && row.page_review && /^[a-f0-9]{64}$/u.test(row.raw_hash)) socialProfileSources.push({
+          profile,subject:{type:row.subject_type,id:row.subject_id},sourceVersionId:row.source_version_id,rawHash:row.raw_hash,pageReview:row.page_review,
+        });
+      }
     } catch { /* Invalid or retired website metadata grants no domain or account trust. */ }
   }
   const projectLocationWitnesses = await loadProjectLocationWitnesses(target);
   return { domains: [...domains].sort(), socialProfiles: [...profiles.values()], websiteUrls: [...websites].sort(), documentIdentifiers: [...documentIdentifiers].sort(),
     ...(projectLocationWitnesses.length ? { projectLocationWitnesses } : {}),
+    ...(socialProfileSources.length ? {socialProfileSources} : {}),
     ...(nativeProjectContacts.length ? { nativeProjectContacts } : {}), ...(websiteCandidates.length ? { websiteCandidates } : {}) };
 }

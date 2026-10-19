@@ -357,7 +357,8 @@ export function resolveMaterialIdentities(input: {
       const scopes = [literal, ...blocks.map(index => { const block = capture.blocks.find(block => block.index === index)!; return capture.text.slice(block.start, block.end); })];
       // Validated news can identify its own named subject without claiming any street/house.
       // Only project cards, entity-scoped galleries or a literal own location need the location bridge.
-      const locationContext = ['project', 'advertisement'].includes(reviewedMaterialKind(review, normalized.kind))
+      const locationContext = ['project', 'advertisement'].includes(reviewedMaterialKind(review,normalized.kind,
+        {capture,scope:{projectId:project.id,partIds:[]},proof:normalized.metadata.socialPromotionProof}))
         || review.images.some(image => image.entityIndices.includes(entity.index) && /gallery/iu.test(image.role))
         || Boolean(entity.address && evidence.some(proof => proof.quote.includes(entity.address!)));
       // As in public-web normalization, an acquired own description can precede

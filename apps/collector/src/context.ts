@@ -1,8 +1,8 @@
 import { createPlaywrightBrowserBridge, DEFAULT_HTTP_LIMITS, documentByteLimit, SafeHttpClient } from '../../../packages/connectors/src/index.js';
 import { GOOGLE_SEARCH_PAGE_HOSTS } from '../../../packages/connectors/src/adapters/google-search.js';
 import type { ConnectorContext, DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
-import type { MaterialCapture, PageReviewResult } from '../../../packages/connectors/src/page-review.js';
-import { reviewedMaterialKind } from '../../../packages/connectors/src/page-review.js';
+import type { CaptureEvidence, MaterialCapture, PageReviewResult, SocialPromotionProof } from '../../../packages/connectors/src/page-review.js';
+import { reviewedMaterialKind, validateSocialPromotionProof } from '../../../packages/connectors/src/page-review.js';
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
 import { canonicalJson, canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
 import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
@@ -158,6 +158,52 @@ export async function enqueueLinkedInstagramProfiles(source: Source, context: Co
     ...(typeof parent.payload.researchRequestId === 'string' ? [parent.payload.researchRequestId] : [])] } });
 }
 
+/** Attribute only a native post and its own promotional passage through an already confirmed first-party website. */
+async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,capture: MaterialCapture,review: PageReviewResult,
+  target?: SourceTarget): Promise<SocialPromotionProof | undefined> {
+  if (!target?.projectId || normalized.identity?.status !== 'matched' || normalized.identity.subject?.type !== 'project'
+    || normalized.identity.subject.id !== target.projectId || capture.origin.contentType !== INSTAGRAM_POST_TYPE
+    || review.status === 'unavailable') return;
+  const names = new Set([target.projectName,...target.projectAliases??[]].filter((value):value is string=>!!value)
+    .map(value=>projectSearchName(value).normalize('NFKC').toLowerCase()));
+  const entities = review.entities.filter(entity=>['project','project_part'].includes(entity.kind)
+    &&names.has(projectSearchName(entity.name).normalize('NFKC').toLowerCase()));
+  const projectEvidence = entities.flatMap(entity=>entity.evidence).filter(proof=>materialEvidence(capture,proof));
+  if (!projectEvidence.length) return;
+  const entityIds = new Set(entities.map(entity=>entity.index));
+  const offers = review.statements.filter(statement=>statement.kind==='offer'&&statement.subjectEntityIndices.some(index=>entityIds.has(index)));
+  const roles = new Set(['promotion','promotional','advertisement','advertising','project_presentation','construction_progress','apartment_presentation']);
+  const presentationBlocks = new Set(review.contentGroups.filter(group=>roles.has(group.role.trim().toLowerCase().replace(/[\s-]+/gu,'_'))).flatMap(group=>group.blockIndices));
+  const promotionEvidence: CaptureEvidence[] = offers.length ? offers.flatMap(statement=>statement.evidence)
+    : projectEvidence.filter(proof=>proof.kind==='block'&&presentationBlocks.has(proof.index));
+  if (!promotionEvidence.length) return;
+  const publisher = capture.metadata.find(field=>field.key==='post:uploader'&&field.locator==='tool:gallery-dl:uploader'
+    || field.key==='post:uploaderId'&&field.locator==='tool:yt-dlp:uploader_id'&&!/^\d+$/u.test(field.rawValue));
+  const username = publisher?.rawValue.replace(/^@/u,'');
+  if (!publisher || !username || !/^[A-Za-z0-9_.]{1,30}$/u.test(username)) return;
+  const profileUrl = `https://instagram.com/${username.toLowerCase()}`;
+  const presence = await loadTargetWebPresence(target);
+  for (const source of presence.socialProfileSources??[]) {
+    if (source.profile.platform!=='instagram'||source.profile.url.toLowerCase()!==profileUrl) continue;
+    try {
+      const retained = await readArchivedMaterialReview(source.pageReview);
+      if (retained.capture.origin.rawHash!==source.rawHash||retained.capture.origin.sourceUrl!==source.profile.provenance.sourceUrl) continue;
+      const link = retained.capture.links.find(link=>
+        extractSocialProfiles([{url:link.resolvedUrl??link.rawUrl,text:link.text,locator:link.locator}],retained.capture.origin.sourceUrl)
+          .some(profile=>profile.platform==='instagram'&&profile.url.toLowerCase()===profileUrl));
+      if (!link) continue;
+      const proof: SocialPromotionProof = {version:1,captureHash:capture.captureHash,rawHash:capture.origin.rawHash,
+        scope:{projectId:target.projectId,partIds:[]},profileUrl,
+        account:{subject:source.subject,sourceVersionId:source.sourceVersionId,rawHash:source.rawHash,
+          provenance:{sourceUrl:retained.capture.origin.sourceUrl,locator:link.locator,quote:link.rawUrl}},
+        publisher:{sourceUrl:capture.origin.sourceUrl,locator:publisher.locator,quote:publisher.rawValue},
+        promotion:{kind:offers.length?'offer':'promotion',evidence:promotionEvidence},projectEvidence};
+      const validated = validateSocialPromotionProof(review,{capture,scope:proof.scope,proof});
+      if (validated) return validated;
+    } catch { /* A missing or changed immutable website capture cannot establish publisher attribution. */ }
+  }
+}
+
 /** Capture and persist a baseline first; durable extract jobs perform deferred semantics against the same acquired bytes. */
 export async function processCollectedMaterial<T>(input: {
   source: Source; context: ConnectorContext; normalized: NormalizedSourceRecord; document?: FetchedDocument;
@@ -165,6 +211,7 @@ export async function processCollectedMaterial<T>(input: {
 }): Promise<{ saved: T; capture?: MaterialCapture; review?: PageReviewResult; attachments: SourceRecord[] }> {
   const { source, context, normalized, document, target } = input;
   normalized.metadata.materialReadingPending = false;
+  delete normalized.metadata.socialPromotionProof;
   const mediaType = document?.contentType.split(';', 1)[0]?.trim().toLowerCase();
   const nativeAd = normalized.sourceId === 'meta-ads' && normalized.metadata.transport === 'meta-ready-collector'
     || normalized.sourceId === 'google-ads' && normalized.metadata.transport === 'google-native-http';
@@ -326,7 +373,12 @@ export async function processCollectedMaterial<T>(input: {
   }
   normalized.identity = resolved.identity;
   normalized.identityChecks = resolved.checks;
-  normalized.kind = reviewedMaterialKind(review, normalized.kind);
+  if (!input.deferSemantics&&!input.relevanceOnly) {
+    const proof = await sourceBackedSocialPromotion(normalized,capture,review,target);
+    if (proof) normalized.metadata.socialPromotionProof = proof;
+  }
+  normalized.kind = reviewedMaterialKind(review,normalized.kind,target?.projectId
+    ? {capture,scope:{projectId:target.projectId,partIds:[]},proof:normalized.metadata.socialPromotionProof}:undefined);
   // Reuse the mandatory reading's title; the source filename and original bytes stay unchanged.
   if (visualDocument && review.status !== 'unavailable' && review.material.title?.trim()) {
     normalized.title = redactSensitiveText(review.material.title.trim(), []);

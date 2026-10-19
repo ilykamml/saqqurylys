@@ -28,7 +28,7 @@ import { redactSensitiveText } from '../../analysis-contracts/src/validation.js'
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { isHomeportalRegistryMaterial } from './homeportal-registry.js';
 import { HOMEPORTAL_REGISTRY_URL } from '../../connectors/src/homeportal-registry.js';
-import { reviewedMaterialKind } from '../../connectors/src/page-review.js';
+import { reviewedMaterialKind, socialPromotionProofSchema } from '../../connectors/src/page-review.js';
 import { materialEvidence } from './source-links.js';
 import { readArchivedMaterialReview } from './ingest.js';
 import { nativeAdCreativeFields, nativeAdPublisherEvidence } from './native-ad-reading.js';
@@ -445,7 +445,11 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     if (capture.origin.textOrigin === 'api' || !nativeMeta && !nativeGoogleCapture && isStructuredFactInput({ sourceId: material.sourceId,
       contentType: capture.origin.contentType, extractionVersion: version.extractionVersion, text: capture.text })) return result;
     if (material.kind !== 'law' && material.kind !== 'observation') {
-      const reviewedKind = reviewedMaterialKind(review, material.kind === 'telegram' ? 'telegram_post' : material.kind);
+      const promotion = socialPromotionProofSchema.safeParse(metadata.socialPromotionProof);
+      const promotionLink = promotion.success ? material.links.find(link=>link.confirmed&&link.subject.type==='project'
+        &&link.subject.id===promotion.data.scope.projectId):undefined;
+      const reviewedKind = reviewedMaterialKind(review,material.kind==='telegram'?'telegram_post':material.kind,
+        promotionLink ? {capture,scope:{projectId:promotionLink.subject.id,partIds:promotionLink.partIds??[]},proof:metadata.socialPromotionProof}:undefined);
       result.kind = reviewedKind === 'telegram_post' ? 'telegram' : reviewedKind === 'project' || reviewedKind === 'geometry' ? material.kind : reviewedKind;
     }
     // Only the authorized reading projection may admit processed private capture blocks.
