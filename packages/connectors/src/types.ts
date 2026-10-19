@@ -239,13 +239,26 @@ export interface NormalizedSourceRecord {
   metadata: Record<string, unknown>;
   warnings: string[];
 }
+/** Observed public DOM item, not a confirmed project link or advertising verdict. */
+export interface BrowserFacebookPost {
+  id: string;
+  kind: "post" | "photo" | "video";
+  url: string;
+  text: string;
+  date: { raw: string; locator: string } | null;
+  media: { url: string; kind: "unverified_image" | "video" }[];
+  outboundUrls: string[];
+  provenance: Provenance;
+}
 export interface BrowserCaptureInput {
   url: string;
-  purpose: "advertisement" | "official_document";
+  purpose: "advertisement" | "official_document" | "facebook_wall";
   maxBytes: number;
   timeoutMs: number;
   /** Public Google advertiser-name search; candidates never confirm account ownership. */
   advertiserQuery?: string;
+  /** Anonymous bounded DOM observation only; never a complete profile history. */
+  facebookWall?: { maxPosts: number; maxScrolls: number };
   signal?: AbortSignal;
 }
 export interface BrowserCaptureResult {
@@ -257,6 +270,13 @@ export interface BrowserCaptureResult {
   advertiserSearch?: { query: string; candidateCount: number; selectedAdvertiserId?: string };
   /** True only when the source explicitly shows an empty result state, not merely when no cards were parsed. */
   emptyResultsVerified?: boolean;
+  facebookWall?: {
+    posts: BrowserFacebookPost[];
+    scrolls: number;
+    unidentifiedCards: number;
+    complete: false;
+    stopReason: "max_posts" | "max_scrolls" | "no_progress" | "login" | "challenge" | "consent" | "network_policy";
+  };
   access: SourceAccess;
 }
 /** Implementations must apply the same DNS, navigation and subresource policy as SafeHttpClient. */

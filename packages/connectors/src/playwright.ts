@@ -1,9 +1,9 @@
-import { chromium, type Route, type Request } from "playwright";
+import { chromium, type Page, type Route, type Request } from "playwright";
 import { load } from "cheerio";
 import { parseCookie } from "undici";
 import { SafeHttpClient, SourceHttpError, validatePublicUrl } from "./http.js";
 import { sourceAccess } from "./common.js";
-import type { BrowserBridge, BrowserCaptureResult, HttpClient, SourceAccess } from "./types.js";
+import type { BrowserBridge, BrowserCaptureResult, BrowserFacebookPost, HttpClient, SourceAccess } from "./types.js";
 import { recognizeAdvertisementImage } from "./advertising-ocr.js";
 import { withNativeGoogleAdsHttp } from "./google-native-http.js";
 
@@ -269,6 +269,99 @@ export function extractAdvertisingPage(isAdvertisement: boolean) {
     challenge, authentication, consent };
 }
 
+/** Runs in the source DOM. Selectors are observations, not proof of ownership or ad content. */
+function facebookWallSnapshot() {
+  const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(element => element.getClientRects().length > 0);
+  const articleSelector = document.querySelector('[role="article"]') ? '[role="article"]' : '[data-ft]';
+  const articles = [...document.querySelectorAll(articleSelector)]
+    .filter(element => !element.parentElement?.closest(articleSelector)).slice(0, 30);
+  const gate: "login" | "challenge" | "consent" | undefined =
+    /\/checkpoint(?:\/|$)/.test(location.pathname) || [...document.querySelectorAll('iframe[src*="captcha"],input[name*="captcha"]')].some(element => element.getClientRects().length > 0) ? "challenge" :
+    /\/login(?:\/|\.php|$)/.test(location.pathname) ||
+      dialogs.some(dialog => !!dialog.querySelector('input[type="password"],a[href*="/login"]')) ||
+      !articles.length && [...document.querySelectorAll('input[type="password"]')].some(element => element.getClientRects().length > 0) ? "login" :
+    dialogs.some(dialog => /cookie|файл[ыа]? cookie/i.test((dialog as HTMLElement).innerText)) ? "consent" : undefined;
+  const posts: BrowserFacebookPost[] = [];
+  let unidentifiedCards = 0;
+  for (const article of articles) {
+    if (!article.getClientRects().length) continue;
+    const anchors = [...article.querySelectorAll<HTMLAnchorElement>('a[href]')];
+    const candidates: { id: string; kind: BrowserFacebookPost["kind"]; url: string; anchor: HTMLAnchorElement }[] = [];
+    for (const anchor of anchors) {
+      const url = new URL(anchor.href, location.href);
+      if (url.protocol !== "https:" || !/^(?:www\.)?facebook\.com$/.test(url.hostname)) continue;
+      const post = /\/posts\/([^/?#]{1,200})\/?$/.exec(url.pathname);
+      const video = /\/videos\/(\d{1,30})\/?$/.exec(url.pathname);
+      const story = /\/(?:permalink|story)\.php$/.test(url.pathname) ? url.searchParams.get("story_fbid") : null;
+      const photo = /\/photo(?:\.php)?\/?$/.test(url.pathname) ? url.searchParams.get("fbid") : null;
+      const id = post?.[1] ?? story ?? video?.[1] ?? photo;
+      if (!id || !/^[\w.-]{1,200}$/.test(id)) continue;
+      const kind = post || story ? "post" : video ? "video" : "photo";
+      const canonical = new URL(url.pathname, "https://www.facebook.com");
+      if (story) { canonical.searchParams.set("story_fbid", story); const owner = url.searchParams.get("id"); if (owner) canonical.searchParams.set("id", owner); }
+      if (photo) canonical.searchParams.set("fbid", photo);
+      candidates.push({ id, kind, url: canonical.toString(), anchor });
+    }
+    const native = candidates.find(candidate => candidate.kind === "post") ?? candidates[0];
+    if (!native) { unidentifiedCards++; continue; }
+    const message = article.querySelector<HTMLElement>('[data-ad-preview="message"],[data-ad-comet-preview="message"]');
+    const time = article.querySelector('time[datetime],abbr[data-utime]');
+    const locator = time?.hasAttribute("datetime") ? "time@datetime" : time ? "abbr@data-utime" : "permalink@aria-label";
+    const rawDate = time?.getAttribute("datetime") ?? time?.getAttribute("data-utime") ?? native.anchor.getAttribute("aria-label");
+    const media: BrowserFacebookPost["media"] = [];
+    for (const image of [...article.querySelectorAll<HTMLImageElement>("img[src]")].slice(0, 20)) {
+      const box = image.getBoundingClientRect();
+      if (Math.max(image.naturalWidth, image.width, box.width) < 160 || Math.max(image.naturalHeight, image.height, box.height) < 120) continue;
+      const url = new URL(image.currentSrc || image.src, location.href);
+      if (url.protocol === "https:") media.push({ url: url.toString(), kind: "unverified_image" });
+    }
+    for (const video of [...article.querySelectorAll<HTMLVideoElement>("video[src]")].slice(0, 4)) {
+      const url = new URL(video.currentSrc || video.src, location.href);
+      if (url.protocol === "https:") media.push({ url: url.toString(), kind: "video" });
+    }
+    const outboundUrls: string[] = [];
+    for (const anchor of anchors.slice(0, 100)) {
+      let url = new URL(anchor.href, location.href);
+      if (url.hostname === "l.facebook.com" && url.pathname === "/l.php" && url.searchParams.get("u")) {
+        try { url = new URL(url.searchParams.get("u")!); } catch { continue; }
+      }
+      if (["http:", "https:"].includes(url.protocol) && !/(?:^|\.)facebook\.com$/.test(url.hostname) && !url.username && !url.password) outboundUrls.push(url.toString());
+    }
+    posts.push({ id: native.id, kind: native.kind, url: native.url,
+      text: (message?.innerText ?? (article as HTMLElement).innerText).trim().slice(0, 16_000),
+      date: rawDate && /\d|yesterday|today|вчера|сегодня/i.test(rawDate) ? { raw: rawDate, locator } : null,
+      media: media.slice(0, 12), outboundUrls: [...new Set(outboundUrls)],
+      provenance: { sourceUrl: location.href, locator: `dom:article:permalink:${native.url}`, quote: native.url } });
+  }
+  const signature = JSON.stringify([...document.querySelectorAll<HTMLAnchorElement>('[role="article"] a[href],[data-ft] a[href]')].slice(0, 100).map(anchor => anchor.href)) + document.body.scrollHeight;
+  return { posts, gate, unidentifiedCards, signature };
+}
+
+async function captureFacebookWall(page: Page, limits: { maxPosts: number; maxScrolls: number }): Promise<NonNullable<BrowserCaptureResult["facebookWall"]>> {
+  const posts = new Map<string, BrowserFacebookPost>();
+  let scrolls = 0, noGrowth = 0, unidentifiedCards = 0;
+  let stopReason: NonNullable<BrowserCaptureResult["facebookWall"]>["stopReason"] = "max_scrolls";
+  for (;;) {
+    const snapshot = await page.evaluate(facebookWallSnapshot);
+    unidentifiedCards = Math.max(unidentifiedCards, snapshot.unidentifiedCards);
+    const before = posts.size;
+    for (const post of snapshot.posts) {
+      if (posts.size >= limits.maxPosts) break;
+      posts.set(`${post.kind}:${post.url}`, post);
+    }
+    if (snapshot.gate) { stopReason = snapshot.gate; break; }
+    if (posts.size >= limits.maxPosts) { stopReason = "max_posts"; break; }
+    noGrowth = posts.size === before ? noGrowth + 1 : 0;
+    if (noGrowth >= 2) { stopReason = "no_progress"; break; }
+    if (scrolls >= limits.maxScrolls) break;
+    await page.evaluate(() => window.scrollBy(0, Math.max(1, window.innerHeight * 0.8)));
+    scrolls++;
+    await page.waitForFunction(previous => JSON.stringify([...document.querySelectorAll<HTMLAnchorElement>('[role="article"] a[href],[data-ft] a[href]')].slice(0, 100).map(anchor => anchor.href)) + document.body.scrollHeight !== previous,
+      snapshot.signature, { timeout: 1200 }).catch((error: unknown) => { if (!(error instanceof Error) || error.name !== "TimeoutError") throw error; });
+  }
+  return { posts: [...posts.values()], scrolls, unidentifiedCards, complete: false, stopReason };
+}
+
 /** General capture remains SafeHTTP-mediated; the separately opted-in Google HTTP scope uses pinned native HTTPS. */
 export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions = {}): BrowserBridge {
   const http = new SafeHttpClient();
@@ -280,12 +373,21 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
     } : {}),
     async capture(input) {
       const advertisement = input.purpose === "advertisement";
+      const facebookWall = input.purpose === "facebook_wall";
+      const sourceSession = advertisement || facebookWall;
+      const wallLimits = input.facebookWall ?? { maxPosts: 10, maxScrolls: 5 };
       const googleSearch = options.googleSearch === true;
       const pageHosts = googleSearch ? ["www.google.com", "google.com"] :
-        advertisement ? ["www.facebook.com", "facebook.com", "adstransparency.google.com"] : options.pageHosts;
+        facebookWall ? ["www.facebook.com", "facebook.com"] : advertisement ? ["www.facebook.com", "facebook.com", "adstransparency.google.com"] : options.pageHosts;
       if (!pageHosts?.length) return { finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
         access: sourceAccess("needs_configuration", "Для браузерной страницы нужны явно разрешенные pageHosts.") };
       const target = validatePublicUrl(input.url, pageHosts);
+      if (facebookWall && (target.protocol !== "https:" || target.search || target.hash || !/^\/[\w.]{1,100}\/?$/.test(target.pathname) ||
+        /^\/(?:login|checkpoint|ads|groups|watch|settings|photo\.php|permalink\.php|story\.php)\/?$/.test(target.pathname) ||
+        !Number.isInteger(wallLimits.maxPosts) || wallLimits.maxPosts < 1 || wallLimits.maxPosts > 10 ||
+        !Number.isInteger(wallLimits.maxScrolls) || wallLimits.maxScrolls < 0 || wallLimits.maxScrolls > 5)) return {
+        finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
+        access: sourceAccess("needs_configuration", "Facebook wall принимает HTTPS-профиль, максимум10 публикаций и5 прокруток.") };
       if (advertisement && target.protocol !== "https:") return { finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
         access: sourceAccess("needs_configuration", "Рекламный браузер принимает только явно разрешенный HTTPS-источник.") };
       if (googleSearch && (advertisement || target.origin !== "https://www.google.com" || target.pathname !== "/search")) return {
@@ -299,12 +401,12 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
         return { finalUrl: input.url, html: "", capturedAt: new Date().toISOString(), verifiedFilters: {},
           access: sourceAccess("needs_configuration", "Поиск рекламодателя принимает ограниченное имя и только главную страницу Google с region=KZ.") };
       }
-      const hosts = [...new Set([target.hostname, ...pageHosts, ...(advertisement ? [
-        "static.xx.fbcdn.net", "scontent.xx.fbcdn.net", "www.gstatic.com", "fonts.gstatic.com", "fonts.googleapis.com", "www.google.com",
+      const hosts = [...new Set([target.hostname, ...pageHosts, ...(sourceSession ? ["static.xx.fbcdn.net", "scontent.xx.fbcdn.net"] : []), ...(advertisement ? [
+        "www.gstatic.com", "fonts.gstatic.com", "fonts.googleapis.com", "www.google.com",
         ...(target.hostname === "adstransparency.google.com" ? ["displayads-formats.googleusercontent.com", "tpc.googlesyndication.com"] : []),
       ] : []), ...(options.resourceHosts ?? [])])];
       for (const host of hosts) validatePublicUrl(`https://${host}`);
-      const timeout = AbortSignal.timeout(Math.min(60_000, input.timeoutMs));
+      const timeout = AbortSignal.timeout(Math.min(facebookWall ? 45_000 : 60_000, input.timeoutMs));
       const lifetime = new AbortController();
       const signal = AbortSignal.any([timeout, lifetime.signal, ...(input.signal ? [input.signal] : [])]);
       let browser;
@@ -359,13 +461,13 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
               await route.abort("blockedbyclient").catch(() => {});
               return;
             }
-            const browserHeaders = advertisement ? await request.allHeaders() : request.headers();
+            const browserHeaders = sourceSession ? await request.allHeaders() : request.headers();
             const headers: Record<string, string> = {};
             for (const key of ["accept", "accept-language", "content-type", "origin", "referer", "x-fb-friendly-name", "x-asbd-id", "x-fb-lsd", "x-requested-with"]) {
               if (browserHeaders[key]) headers[key] = browserHeaders[key]!;
             }
             const result = await http.request(request.url(), { method: method as "GET" | "POST", body: request.postDataBuffer() ?? undefined, headers,
-              allowedHosts: hosts, ...(advertisement ? { browser: { origin: admittedUrl.origin, ...(browserHeaders.cookie ? { cookie: browserHeaders.cookie } : {}) } } : {}),
+              allowedHosts: hosts, ...(sourceSession ? { browser: { origin: admittedUrl.origin, ...(browserHeaders.cookie ? { cookie: browserHeaders.cookie } : {}) } } : {}),
               limits: { maxBytes: type === "document" ? input.maxBytes : type === "script" ? 8 * 1024 * 1024 : 4 * 1024 * 1024,
                 maxRedirects: primary ? Math.max(0, 3 - mainRedirects) : 3, timeoutMs: Math.min(20_000, input.timeoutMs), minIntervalMs: Math.max(250, options.minIntervalMs ?? 250) }, signal });
             if (primary) {
@@ -426,7 +528,7 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
             }
             const responseHeaders = { ...result.document.headers };
             for (const key of ["content-encoding", "content-length", "transfer-encoding", "connection", "set-cookie"]) delete responseHeaders[key];
-            if (advertisement && result.document.setCookieHeaders?.length) responseHeaders["set-cookie"] = result.document.setCookieHeaders.join("\n");
+            if (sourceSession && result.document.setCookieHeaders?.length) responseHeaders["set-cookie"] = result.document.setCookieHeaders.join("\n");
             const bootstrapUrl = metaLibrary && primary && method === "GET" && result.document.status === 403 ?
               metaAnonymousBootstrapUrl(result.document.body, admittedUrl) : undefined;
             const allowBootstrap = bootstrapUrl !== undefined && metaBootstrapUrl === undefined;
@@ -486,6 +588,25 @@ export function createPlaywrightBrowserBridge(options: PlaywrightBridgeOptions =
           }
         };
         await navigate(target.toString());
+        if (facebookWall) {
+          const wall = await captureFacebookWall(page, wallLimits);
+          const html = await page.content();
+          if (Buffer.byteLength(html) > Math.min(8 * 1024 * 1024, input.maxBytes)) throw new Error("Browser HTML exceeds capture byte limit");
+          const blocked = [...blockedHosts].sort();
+          const policyFailure = resourceAccess || resourceLimit || blocked.length > 0;
+          if (policyFailure && !wall.posts.length) wall.stopReason = "network_policy";
+          const diagnostic = [
+            blocked.length ? `Не разрешены узлы: ${blocked.join(", ")}.` : "",
+            resourceLimit ? "Достигнут прежний лимит ресурсов браузера." : "",
+            resourceAccess ? `Ресурс: ${resourceAccess.status}; ${resourceAccess.message}` : "",
+          ].filter(Boolean).join(" ");
+          const access = (primaryAccess ?? primaryAttemptAccess)?.status !== "available" ? primaryAccess ?? primaryAttemptAccess ?? sourceAccess("error", "Статус страницы не подтвержден.") :
+            wall.stopReason === "network_policy" ? sourceAccess("needs_configuration", diagnostic) :
+            wall.stopReason === "login" ? sourceAccess("needs_authentication", "Источник показал вход: нужна отдельная FB-сессия; личные и Instagram cookies не подключались.") :
+            wall.stopReason === "challenge" || wall.stopReason === "consent" ? sourceAccess("needs_user_action", `Источник требует действие: ${wall.stopReason}; обход не выполняется.`) :
+            sourceAccess("available", "Сохранены только наблюдавшиеся публичные DOM-публикации, не вся история. Media URLs не подтверждают рекламный баннер.", diagnostic ? { action: diagnostic } : {});
+          return { finalUrl: page.url(), html, capturedAt: new Date().toISOString(), verifiedFilters: {}, records: [], facebookWall: wall, access };
+        }
         const searchGate = advertisement ? await page.evaluate(extractAdvertisingPage, false) : undefined;
         if (input.advertiserQuery !== undefined && (primaryAccess ?? primaryAttemptAccess)?.status === "available" &&
           !searchGate?.challenge && !searchGate?.authentication && !searchGate?.consent) {

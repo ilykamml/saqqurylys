@@ -1267,3 +1267,47 @@ test("native Google Retry-After survives a new bridge and context without a seco
   assert.equal(fixture.proxyCloses, 2);
   assert.equal(fixture.launches.length, 2, "Queued contexts cannot dispatch, and the next scope cannot even initialize during Retry-After");
 });
+
+test("6083 bounded Facebook wall retains virtualized posts and distinguishes stop guards from blocked policy", async t => {
+  const { agent } = mockPublicHttp(t);
+  const url = `${metaOrigin}/123456789/`;
+  const card = (id: number) => `<div role="article"><a href="/test.page/posts/pfbid${id}/?tracking=ignored" aria-label="16 августа">Post</a>
+    <div data-ad-preview="message">Source text ${id}</div><img src="https://scontent.xx.fbcdn.net/photo.jpg" width="300" height="200">
+    <img src="https://scontent.xx.fbcdn.net/avatar.jpg" width="40" height="40"><a href="https://developer.example/doc">Document</a></div>`;
+  const virtual = `<!doctype html><body style="min-height:6000px"><div id="feed">${card(1)}</div><script>
+    let batch=1; window.addEventListener("scroll",()=>{batch++;document.querySelector("#feed").innerHTML=
+    '<div role="article"><a href="/test.page/posts/pfbid'+batch+'/" aria-label="16 августа">Post</a><div data-ad-preview="message">Source text '+batch+'</div></div>';});
+    </script></body>`;
+  const staticPage = `<!doctype html><body style="min-height:6000px">${card(1)}</body>`;
+  const login = '<!doctype html><body><div role="dialog"><a href="/login/">Log in</a></div></body>';
+  const cases = [
+    { html: virtual, maxPosts: 3, maxScrolls: 5, reason: "max_posts", count: 3, scrolls: 2, status: "available" },
+    { html: staticPage, maxPosts: 10, maxScrolls: 5, reason: "no_progress", count: 1, scrolls: 2, status: "available" },
+    { html: staticPage, maxPosts: 10, maxScrolls: 0, reason: "max_scrolls", count: 1, scrolls: 0, status: "available" },
+    { html: login, maxPosts: 10, maxScrolls: 5, reason: "login", count: 0, scrolls: 0, status: "needs_authentication" },
+    { html: login.replace("</body>", '<script src="https://unapproved.example/source.js"></script></body>'), maxPosts: 10, maxScrolls: 5, reason: "network_policy", count: 0, scrolls: 0, status: "needs_configuration" },
+  ];
+  for (const fixture of cases) {
+    agent.get(metaOrigin).intercept({ path: "/123456789/" }).reply(200, fixture.html, { headers: { "content-type": "text/html; charset=utf-8" } });
+    const result = await createPlaywrightBrowserBridge(bridgeOptions).capture({
+      url, purpose: "facebook_wall", maxBytes: 1024 * 1024, timeoutMs: 15_000,
+      facebookWall: { maxPosts: fixture.maxPosts, maxScrolls: fixture.maxScrolls },
+    });
+    assert.equal(result.access.status, fixture.status, JSON.stringify(result.access));
+    assert.equal(result.facebookWall?.stopReason, fixture.reason);
+    assert.equal(result.facebookWall?.complete, false);
+    assert.equal(result.facebookWall?.posts.length, fixture.count);
+    assert.equal(result.facebookWall?.scrolls, fixture.scrolls);
+    if (fixture.html === virtual) {
+      assert.deepEqual(result.facebookWall!.posts.map(post => post.id), ["pfbid1", "pfbid2", "pfbid3"], "Earlier detached articles remain retained");
+      assert.deepEqual(result.facebookWall!.posts.map(post => post.text), ["Source text 1", "Source text 2", "Source text 3"]);
+      assert.equal(result.facebookWall!.posts[0]!.url, `${metaOrigin}/test.page/posts/pfbid1/`);
+      assert.deepEqual(result.facebookWall!.posts[0]!.date, { raw: "16 августа", locator: "permalink@aria-label" });
+      assert.deepEqual(result.facebookWall!.posts[0]!.media, [{ url: "https://scontent.xx.fbcdn.net/photo.jpg", kind: "unverified_image" }], "Avatar excluded; observed image URL is not an admitted ad banner");
+      assert.deepEqual(result.facebookWall!.posts[0]!.outboundUrls, ["https://developer.example/doc"]);
+      assert.doesNotMatch(result.html, /pfbid1/, "Final virtualized DOM no longer contains the first post");
+    }
+    if (fixture.reason === "network_policy") assert.match(result.access.message, /unapproved\.example/);
+  }
+  agent.assertNoPendingInterceptors();
+});
