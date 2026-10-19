@@ -463,7 +463,7 @@ test("configured direct documents retain a failed head and successful records wi
       calls.push(url);
       if (url === urls[1] && fail) {
         if (throws) throw new Error("Offline replay");
-        return { access: { status: "forbidden", message: "HTTP 403" } };
+        return { access: { status: "forbidden", message: "HTTP 403", checkedAt: at, httpStatus: 403 } };
       }
       return response(url, "PARK LINE", "text/plain");
     } };
