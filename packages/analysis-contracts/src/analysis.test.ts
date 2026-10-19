@@ -36,6 +36,18 @@ test("literal paid advertising yields 35, unconfirmed links and quoted news yiel
   assert.deepEqual(negative.map((fact) => fact.factor), ["R3"]);
   assert.equal(scoreRisk(negative).score, 10);
 });
+test("service non-commissioned interpretation remains explicit and uses the existing R3 once", () => {
+  const input = { materialKind: "advertisement", projectStage: "not_commissioned", bindingVerified: true,
+    scope, fragments: [{ ...reportFixture().context.evidence[0]!, text: "Купите квартиру в готовом доме." }] };
+  const facts = deriveVerifiedOfferFactors(input);
+  assert.deepEqual(facts.map(fact => fact.factor), ["R3"]);
+  assert.equal(facts[0]?.details?.projectStage, "not_commissioned");
+  assert.match(facts[0]!.explanation, /По правилу сервиса: фактическая дата сдачи в КЖК не указана/u);
+  assert.equal(scoreRisk(facts).score, 10);
+  assert.throws(() => scoreRisk([...facts, ...facts]), /duplicate factor/u);
+  assert.deepEqual(deriveVerifiedOfferFactors({ ...input, bindingVerified: false }), []);
+  assert.deepEqual(deriveVerifiedOfferFactors({ ...input, materialKind: "news" }), []);
+});
 test("public JSON preserves a real payment clause without scoring price-only booking or unrelated prose", () => {
   const input = { materialKind: "advertisement", projectStage: "construction", bindingVerified: true, scope };
   const fragment = reportFixture().context.evidence[0]!;

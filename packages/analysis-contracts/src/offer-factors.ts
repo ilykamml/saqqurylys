@@ -87,7 +87,8 @@ export function findDirectHousingOffer(text: string): { quote: string; start: nu
       /(?:^|[^\p{L}])(?:не|нет|если|цитата|предупреждение|запрещено|жоқ)(?=$|[^\p{L}])|сатылмай|сатпай|алмай|тыйым|архивн|заверш[её]н|ист[её]к/iu.test(quote)) continue;
     const directSale = /(?:купите|приобретайте|прода[её]м|продажа)\s+(?:[\p{L}-]+\s+){0,2}квартир[\p{L}]*|квартир[\p{L}]*\s+(?:в\s+продаже|на\s+продажу)|открыт[\p{L}]*\s+продаж[\p{L}]*\s+квартир[\p{L}]*/iu.test(quote);
     const purchaseTerms = /услови[\p{L}]*\s+(?:покупк[\p{L}]*|приобретени[\p{L}]*)\s+квартир[\p{L}]*|пәтер[\p{L}]*\s+сатып\s+ал(?:удың|уға|у|ыңыз)(?!\p{L})/iu.test(quote);
-    if (!directSale && !(purchaseTerms && /узнайте|звоните|обращайтесь|хабарласыңыз/iu.test(quote))) continue;
+    const availability = /^доступны\s+квартиры(?=$|[^\p{L}])/iu.test(quote);
+    if (!directSale && !availability && !(purchaseTerms && /узнайте|звоните|обращайтесь|хабарласыңыз/iu.test(quote))) continue;
     const start = segment.index + segment.segment.indexOf(quote);
     return { quote, start, end: start + quote.length };
   }
@@ -100,13 +101,13 @@ export function deriveVerifiedOfferFactors(input: { materialKind: string; projec
   const first = input.fragments.find((fragment) => fragment.text.trim());
   if (!first) return [];
   const result: VerifiedRiskFact[] = [];
-  if (input.projectStage === "construction" || input.projectStage === "paused") {
+  if (input.projectStage === "construction" || input.projectStage === "paused" || input.projectStage === "not_commissioned") {
     const status = readStructuredFacts({ sourceId: "", contentType: "application/json", extractionVersion: first.extractionVersion, text: first.text })
       .flatMap(section => section.rows).find(row => row.key === "stateText");
     const statusStart = status ? first.text.indexOf(status.value) : -1;
     const start = statusStart >= 0 ? statusStart : first.text.search(/\S/u);
     const quote = statusStart >= 0 ? status!.value.slice(0, 500) : first.text.slice(start, Math.min(first.text.length, start + 500));
-    result.push({ factor: "R3", state: "confirmed", criterion: RISK_CRITERIA.R3, verifiedBy: "deterministic", scope: input.scope, evidence: [{ evidenceId: first.id, sourceVersionId: first.sourceVersionId, quote, start, end: start + quote.length }], explanation: "Сохранена реклама жилья, привязанная к подтвержденному объекту на стадии строительства или приостановки.", details: { materialKind: input.materialKind, projectStage: input.projectStage } });
+    result.push({ factor: "R3", state: "confirmed", criterion: RISK_CRITERIA.R3, verifiedBy: "deterministic", scope: input.scope, evidence: [{ evidenceId: first.id, sourceVersionId: first.sourceVersionId, quote, start, end: start + quote.length }], explanation: input.projectStage === "not_commissioned" ? "Сохранена реклама жилья. По правилу сервиса: фактическая дата сдачи в КЖК не указана; объект для оценки считается не сданным." : "Сохранена реклама жилья, привязанная к подтвержденному объекту на стадии строительства или приостановки.", details: { materialKind: input.materialKind, projectStage: input.projectStage } });
   }
   let offer: EvidenceCitation | undefined;
   for (const fragment of input.fragments) {

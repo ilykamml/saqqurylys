@@ -60,8 +60,10 @@ function quotedSourceFact(selected: AdmittedOfferSource, facts: readonly SourceF
         fragment.text.slice(citation.start, citation.end) === citation.quote)));
 }
 
-/** Reuse this capture's native Almaty-day, numbered, unflagged whole-card interpretation, not its date alone. */
-function nativeHomeportalCommissioned(selected: AdmittedOfferSource, facts: readonly SourceFact[]): boolean {
+/** Both interpretations belong to the same successfully normalized native object-card capture. */
+function nativeHomeportalCompletion(selected: AdmittedOfferSource): {
+  objectId: string; reported: Record<string, unknown>; actual: Record<string, unknown>; provenance: Record<string, unknown>;
+} | undefined {
   const metadata = selected.version.metadata;
   const reported = metadata?.sourceReported;
   const completion = metadata?.completionCard;
@@ -69,16 +71,42 @@ function nativeHomeportalCommissioned(selected: AdmittedOfferSource, facts: read
   if (!['homeportal-search', 'homeportal-detail'].includes(selected.material.sourceId) || !objectId ||
     !record(reported) || !['homeportal-json-4', 'homeportal-json-5', 'homeportal-json-6', 'homeportal-json-7'].includes(String(reported.parser)) ||
     (selected.version.extractionVersion !== reported.parser && !selected.version.extractionVersion.startsWith(`${reported.parser}:`)) ||
-    metadata?.sourceFlagged !== false || reported.flagged !== false || reported.stage !== 'commissioned' ||
-    !record(completion) || completion.scope !== 'object_card' || !record(completion.actualCompletion)) return false;
+    metadata?.sourceFlagged !== false || reported.flagged !== false ||
+    !record(completion) || completion.scope !== 'object_card' || !record(completion.actualCompletion)) return;
   const actual = completion.actualCompletion;
+  if (!record(actual.provenance) || actual.provenance.locator !== 'json:$.data.basicData.act_date' ||
+    actual.provenance.sourceUrl !== `https://api.homeportal.kz/api/v1/objects-detail/${objectId}`) return;
+  return { objectId, reported, actual, provenance: actual.provenance };
+}
+
+/** Reuse this capture's native Almaty-day, numbered, unflagged whole-card interpretation, not its date alone. */
+function nativeHomeportalCommissioned(selected: AdmittedOfferSource, facts: readonly SourceFact[]): boolean {
+  const native = nativeHomeportalCompletion(selected);
+  if (!native || native.reported.stage !== 'commissioned') return false;
+  const { actual, reported } = native;
   const number = typeof reported.actNumber === 'string' || typeof reported.actNumber === 'number' && Number.isFinite(reported.actNumber)
     ? String(reported.actNumber).trim() : '';
-  if (!number || actual.state !== 'present' || actual.precision !== 'day' || typeof actual.raw !== 'string' ||
-    !record(actual.provenance) || actual.provenance.locator !== 'json:$.data.basicData.act_date' ||
-    actual.provenance.sourceUrl !== `https://api.homeportal.kz/api/v1/objects-detail/${objectId}`) return false;
+  if (!number || actual.state !== 'present' || actual.precision !== 'day' || typeof actual.raw !== 'string') return false;
   return !!quotedSourceFact(selected, facts, 'basicData.act_number', number) &&
     !!quotedSourceFact(selected, facts, 'commissioning_act_date', actual.raw.trim());
+}
+
+/** Service rule6069 is not a source assertion about an act or the physical construction stage. */
+function nativeHomeportalNotCommissioned(selected: AdmittedOfferSource, facts: readonly SourceFact[]) {
+  const native = nativeHomeportalCompletion(selected);
+  if (!native) return;
+  const { actual, provenance, reported } = native;
+  const empty = actual.state === 'absent' && (actual.raw === null && provenance.quote === 'null' ||
+    typeof actual.raw === 'string' && !actual.raw.trim() && provenance.quote === actual.raw);
+  // A missing field in a successfully parsed basicData object is distinct from an unavailable lookup.
+  const omitted = actual.state === 'unavailable' && actual.raw === null && !Object.hasOwn(provenance, 'quote');
+  if ((!empty && !omitted) || actual.value !== null || actual.precision !== null || typeof reported.title !== 'string') return;
+  const fact = quotedSourceFact(selected, facts, 'basicData.name', reported.title);
+  if (!fact || facts.some(fact => fact.materialVersionId === selected.version.id && fact.sourceVersionId === selected.source.id &&
+    fact.key === 'commissioning_act_date')) return;
+  return { selected, fact, objectId: native.objectId, actual: { state: actual.state, raw: actual.raw, value: null, precision: null,
+    provenance: { sourceUrl: provenance.sourceUrl, locator: provenance.locator,
+      ...(Object.hasOwn(provenance, 'quote') ? { quote: provenance.quote } : {}) } } };
 }
 
 /** R2 and R3 use only the admitted selected snapshot; mutable project/part stages and cached offer facts are not evidence. */
@@ -95,10 +123,14 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     const fact = quotedSourceFact(selected, input.sourceFacts, 'stateText', reported.stateText);
     return fact ? [{ selected, fact }] : [];
   });
-  const commissionedScopes = [
-    ...nativeStages.filter(stage => stage.fact.value === 'Сдан в эксплуатацию').map(stage => stage.fact.scope),
-    ...admitted.filter(selected => nativeHomeportalCommissioned(selected, input.sourceFacts)).map(selected => selected.source.scope),
-  ];
+  const officialCommissionedScopes = admitted.filter(selected => nativeHomeportalCommissioned(selected, input.sourceFacts))
+    .map(selected => selected.source.scope);
+  const commissionedScopes = [...officialCommissionedScopes,
+    ...nativeStages.filter(stage => stage.fact.value === 'Сдан в эксплуатацию').map(stage => stage.fact.scope)];
+  const serviceStages = admitted.flatMap(selected => {
+    const stage = nativeHomeportalNotCommissioned(selected, input.sourceFacts);
+    return stage ? [stage] : [];
+  });
   // Prefer the independently acquired ad when native status and another advertising form coexist.
   const ads = admitted.filter(selected => selected.material.kind === 'advertisement')
     .sort((left, right) => Number(left.material.sourceId === 'krisha-projects') - Number(right.material.sourceId === 'krisha-projects') ||
@@ -111,8 +143,10 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     if (payment) { factors.push(payment); break; }
   }
   for (const ad of ads) {
-    if (coversScope(commissionedScopes, ad.source.scope)) continue;
-    const native = nativeStages.find(stage => sameProjectScope(stage.fact.scope, ad.source.scope) &&
+    if (coversScope(officialCommissionedScopes, ad.source.scope)) continue;
+    const serviceStage = serviceStages.find(stage => sameProjectScope(stage.selected.source.scope, ad.source.scope));
+    if (!serviceStage && coversScope(commissionedScopes, ad.source.scope)) continue;
+    const native = serviceStage ?? nativeStages.find(stage => sameProjectScope(stage.fact.scope, ad.source.scope) &&
       ['Строящийся', 'Приостановлен'].includes(stage.fact.value));
     if (!native) continue;
     // Native registry metadata proves neither an apartment offer nor the publisher's sales language.
@@ -121,18 +155,22 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     const nativeOffer = nativePublisher && findDirectHousingOffer(nativePublisher.text);
     if (ad.material.sourceId === 'meta-ads' && (!nativePublisher || !nativeOffer ||
       !ad.fragments.some(fragment => fragment.id === nativePublisher.id))) continue;
-    const factor = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'construction', bindingVerified: true,
+    const factor = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: serviceStage ? 'not_commissioned' : 'construction', bindingVerified: true,
       scope: ad.source.scope, fragments: nativePublisher ? [nativePublisher] : ad.fragments }).find(fact => fact.factor === 'R3');
     if (!factor) continue;
     if (nativePublisher && nativeOffer) factor.evidence = [{ evidenceId: nativePublisher.id,
       sourceVersionId: nativePublisher.sourceVersionId, ...nativeOffer }];
     for (const citation of native.fact.evidence) if (!factor.evidence.some(previous =>
       previous.evidenceId === citation.evidenceId && previous.start === citation.start && previous.end === citation.end)) factor.evidence.push(citation);
-    factor.explanation = 'Сохранена реклама жилья; выбранная карточка Krisha относит тот же объект к строящимся или приостановленным. Это заявление рекламного источника, а не независимое официальное подтверждение стадии.';
-    factor.details = { ...factor.details, verificationMethod: 'selected_native_advertising_stage_v1',
+    factor.explanation = serviceStage
+      ? 'Сохранена реклама жилья. По правилу сервиса: фактическая дата сдачи в КЖК не указана; объект для оценки считается не сданным. Это интерпретация сервиса по выбранной записи КЖК, не документ о вводе и не утверждение о физическом ходе строительства.'
+      : 'Сохранена реклама жилья; выбранная карточка Krisha относит тот же объект к строящимся или приостановленным. Это заявление рекламного источника, а не независимое официальное подтверждение стадии.';
+    factor.details = { ...factor.details, verificationMethod: serviceStage ? 'selected_khc_missing_actual_completion_6069' : 'selected_native_advertising_stage_v1',
       stageClaim: { materialId: native.selected.material.id, materialVersionId: native.selected.version.id,
         sourceVersionId: native.selected.source.id, extractionVersion: native.selected.version.extractionVersion,
-        rawHash: native.selected.version.rawHash, sourceUrl: native.selected.source.sourceUrl, stateText: native.fact.value } };
+        rawHash: native.selected.version.rawHash, sourceUrl: native.selected.source.sourceUrl,
+        ...(serviceStage ? { objectId: serviceStage.objectId, status: 'not_commissioned', origin: 'service_rule_6069',
+          actualCompletion: serviceStage.actual } : { stateText: native.fact.value }) } };
     factors.push(factor);
     break;
   }

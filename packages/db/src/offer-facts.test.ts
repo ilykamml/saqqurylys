@@ -126,6 +126,112 @@ function selectedInput(project: Project, selected: SelectedOfferSource[]) {
     extractionVersion: version.extractionVersion, text: version.text, metadata: version.metadata, scope: source.scope, evidence, companyBins: [] }));
   return { selected, projects: [project], evidence, sourceFacts, readingContexts: [] as SourceReadingContext[] };
 }
+test('6069 interprets an empty or omitted actual date only in the selected native object card', async t => {
+  for (const [name, fields] of [['empty', { act_date: '' }], ['null', { act_date: null }],
+    ['whitespace', { act_date: '  ' }], ['omitted', {}]] as const) await t.test(name, async () => {
+    const fixture = advertisementFixture();
+    fixture.project.stage = 'commissioned';
+    const official = await officialCapture(fixture, fields);
+    const ad = selectedCapture(fixture, 'selected-housing-ad', { sourceId: 'document-import',
+      url: 'https://example.test/ad', text: 'Купите квартиру в готовом доме.\nАдреса: Есенберлина 20/1 и 58.',
+      metadata: {}, parserVersion: 'housing-ad-1', fetchedAt: official.version.fetchedAt });
+    const input = selectedInput(fixture.project, [official, ad]);
+    const facts = deriveSelectedOfferFactors(input);
+    assert.deepEqual(facts.map(fact => fact.factor), ['R3']);
+    assert.equal(scoreRisk(facts).score, 10);
+    assert.equal(facts[0]?.details?.projectStage, 'not_commissioned');
+    assert.match(facts[0]!.explanation, /По правилу сервиса: фактическая дата сдачи в КЖК не указана/u);
+    const claim = facts[0]?.details?.stageClaim as Record<string, unknown>;
+    assert.equal(claim.objectId, '1505');
+    assert.equal(claim.origin, 'service_rule_6069');
+    assert.equal(claim.materialId, official.material.id);
+    assert.equal(claim.materialVersionId, official.version.id);
+    assert.equal(claim.sourceVersionId, official.source.id);
+    assert.equal(claim.rawHash, official.version.rawHash);
+    assert.equal(claim.sourceUrl, official.source.sourceUrl);
+    assert.equal(fixture.project.stage, 'commissioned', 'An interpretation must not rewrite mutable physical-stage fields');
+    for (const citation of facts[0]!.evidence) {
+      const fragment = input.evidence.find(fragment => fragment.id === citation.evidenceId)!;
+      assert.ok(citation.quote.length > 0, 'An absent field never fabricates an empty public quotation');
+      assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
+    }
+  });
+});
+
+test('6069 does not turn an existing date, invalid field or unavailable record into absent completion', async t => {
+  for (const fields of [{ act_date: '2020-01-02' }, { act_date: '2099-01-02' },
+    { act_date: 'неразборчивое значение' }, { act_date: 2020 }]) await t.test(JSON.stringify(fields), async () => {
+    const fixture = advertisementFixture();
+    const official = await officialCapture(fixture, fields);
+    const ad = nativeStageCapture(fixture, 'selected-ad', 'Сдан в эксплуатацию');
+    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [official, ad])), []);
+    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [ad])), [], 'No record is not an empty record field');
+  });
+  const adapter = new HomeportalAdapter('homeportal-search');
+  for (const [name, status, body] of [
+    ['failed access', 'error', { success: true, data: { basicData: { name: 'Дом', act_date: '' } } }],
+    ['failed native query', 'available', { success: false, data: { basicData: { name: 'Дом', act_date: '' } } }],
+    ['missing native record', 'available', { success: true, data: {} }],
+  ] as const) await t.test(name, async () => {
+    await assert.rejects(adapter.normalize({ access: { status, checkedAt: '2026-10-16T09:00:00Z', message: name },
+      record: { externalId: '1505', url: 'https://homeportal.kz/ru/projects/1505', kind: 'project' },
+      document: { url: 'https://api.homeportal.kz/api/v1/objects-detail/1505', requestedUrl: 'https://api.homeportal.kz/api/v1/objects-detail/1505',
+        contentType: 'application/json', fetchedAt: '2026-10-16T09:00:00Z', status: status === 'available' ? 200 : 500, headers: {},
+        body: new TextEncoder().encode(JSON.stringify(body)) } }));
+  });
+});
+
+test('6069 requires exact selected card provenance, extraction, identity and quotation', async t => {
+  for (const invalid of ['foreign object', 'foreign parser', 'flagged record', 'unverified identity',
+    'failed extraction', 'name fact missing', 'foreign material version', 'actual-date counterevidence'] as const) await t.test(invalid, async () => {
+    const fixture = advertisementFixture();
+    const official = await officialCapture(fixture, { act_date: '' });
+    const ad = nativeStageCapture(fixture, 'selected-ad', 'Сдан в эксплуатацию');
+    const input = selectedInput(fixture.project, [official, ad]);
+    if (invalid === 'foreign object') {
+      const card = official.version.metadata!.completionCard as { actualCompletion: { provenance: { sourceUrl: string } } };
+      card.actualCompletion.provenance.sourceUrl = 'https://api.homeportal.kz/api/v1/objects-detail/9999';
+    }
+    if (invalid === 'foreign parser') official.version.extractionVersion = 'other-parser-1';
+    if (invalid === 'flagged record') official.version.metadata!.sourceFlagged = true;
+    if (invalid === 'unverified identity') official.source.identityStatus = 'uncertain';
+    if (invalid === 'failed extraction') official.source.extractionStatus = 'unavailable';
+    if (invalid === 'name fact missing') input.sourceFacts = input.sourceFacts.filter(fact => fact.key !== 'basicData.name');
+    if (invalid === 'foreign material version') {
+      const fact = input.sourceFacts.find(fact => fact.key === 'basicData.name')!;
+      fact.materialVersionId = 'not-selected';
+    }
+    if (invalid === 'actual-date counterevidence') {
+      const name = input.sourceFacts.find(fact => fact.key === 'basicData.name')!;
+      input.sourceFacts.push({ ...name, key: 'commissioning_act_date', value: '2020-01-02' });
+    }
+    assert.deepEqual(deriveSelectedOfferFactors(input), []);
+  });
+});
+
+test('6069 never transfers an object-card interpretation to another part or a wider advertisement', async t => {
+  for (const [cardScope, adScope, expected] of [
+    [[], [], true], [[], [0], false], [[0], [], false], [[0], [1], false], [[0], [0], true], [[0], [0, 1], false],
+  ] as const) await t.test(`${cardScope.join('+') || 'whole'} -> ${adScope.join('+') || 'whole'}`, async () => {
+    const fixture = advertisementFixture();
+    const parts = (indexes: readonly number[]) => indexes.map(index => fixture.project.parts[index]!.id);
+    const official = await officialCapture(fixture, { act_date: '' }, {}, parts(cardScope));
+    const ad = nativeStageCapture(fixture, 'selected-ad', 'Сдан в эксплуатацию', parts(adScope));
+    const facts = deriveSelectedOfferFactors(selectedInput(fixture.project, [official, ad]));
+    assert.equal(facts.some(fact => fact.factor === 'R3'), expected);
+  });
+});
+
+test('6069 keeps one R3 weight for multiple ads and prefers its service interpretation over an advertising stage', async () => {
+  const fixture = advertisementFixture();
+  const official = await officialCapture(fixture, { act_date: '' });
+  const first = nativeStageCapture(fixture, 'selected-ad-A', 'Сдан в эксплуатацию');
+  const second = nativeStageCapture(fixture, 'selected-ad-B', 'Строящийся');
+  const facts = deriveSelectedOfferFactors(selectedInput(fixture.project, [first, second, official]));
+  assert.equal(facts.filter(fact => fact.factor === 'R3').length, 1);
+  assert.equal(facts.find(fact => fact.factor === 'R3')?.details?.projectStage, 'not_commissioned');
+  assert.equal(scoreRisk(facts).score, 10, 'Two advertising grounds do not turn R3+10 into +20');
+});
 
 test('native Meta R3 cites its exact private publisher sales invitation, never the public registry JSON or a foreign creative', () => {
   const fixture = advertisementFixture();
@@ -175,6 +281,7 @@ test('native Meta R3 cites its exact private publisher sales invitation, never t
 
 test('housing sales selection requires literal current apartment terms or direct payment, not technical or non-sales body', () => {
   for (const text of ['Узнайте условия покупки квартир по телефону 333.', 'Купите квартиру в новом доме.',
+    'Доступны квартиры в готовом доме.', 'Новый уровень жизни!\n\nДоступны квартиры в готовом доме.',
     'Пәтер сатып алудың шарттары туралы хабарласыңыз.', 'Первоначальный взнос: 20%.']) {
     const literal = findDirectHousingOffer(text);
     assert.ok(literal);
@@ -183,6 +290,8 @@ test('housing sales selection requires literal current apartment terms or direct
   for (const text of ['', '{"creativeId":"123456","country":"KZ"}', '{"body":"Купите квартиру."}',
     'ЖК предлагает современный образ жизни.', 'Условия покупки квартир обсуждали на уроке.',
     'Не продаём квартиры.', 'Если купите квартиру.', 'Архивное предложение: купите квартиру.',
+    'Раньше были доступны квартиры в готовом доме.', 'Если доступны квартиры, сообщите.',
+    'Доступны сведения о квартирах.', 'Доступны квартиры в архивном предложении.',
     'Пәтер сатып алмаймыз.']) assert.equal(findDirectHousingOffer(text), undefined, text);
 });
 
