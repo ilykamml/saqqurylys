@@ -583,7 +583,7 @@ async function fetchNews(record: SourceRecord, context?: ConnectorContext): Prom
   } catch (error) { return { access: sourceAccess("error", error instanceof Error ? error.message : "News fetch failed"), record }; }
 }
 
-async function normalizeNews(sourceId: string, fetched: FetchResult): Promise<NormalizedSourceRecord> {
+async function normalizeNews(sourceId: string, fetched: FetchResult, context?: ConnectorContext): Promise<NormalizedSourceRecord> {
   if (fetched.access.status !== "available" || !fetched.document) throw new Error(`Cannot normalize news access state ${fetched.access.status}`);
   const currentItem = itemFromRecord(fetched.record);
   const payload = fetched.payload;
@@ -664,12 +664,12 @@ async function normalizeNews(sourceId: string, fetched: FetchResult): Promise<No
         publisherAccess: retained.metadata.publisherAccess, resolutionMethod: retained.metadata.resolutionMethod } : null,
       latestIndexObservation: retained ? { observedAt: publisherAccess.checkedAt, indexUrl: currentItem.indexUrl, query: currentItem.query,
         title: currentItem.title, description: currentItem.description } : null,
-      ...(retained?.metadata.aiUsePermitted === false ? { aiUsePermitted: false } : {}),
+      ...(retained?.metadata.aiUsePermitted === false ? { aiUsePermitted: false } : context?.permissions?.aiUse !== undefined ? { aiUsePermitted: context.permissions.aiUse } : {}),
       ...(retained?.metadata.publicDisplayPermitted === false ? { publicDisplayPermitted: false } : {}),
       storyId: item.storyId, storyCandidateKey: sha256(storyTitle.toLowerCase().replace(/\s+/g, " ")), storyCandidateBasis: "normalized_index_title_not_confirmed_syndication",
       exactArticleTextHash: contentFingerprint, duplicateIdentity: canonicalUrl(url), separatePublisherRecord: true,
       language: hasArticle ? article!.extraction.language : item.language ?? detectLanguage(indexText), sourceCountry: item.sourceCountry,
-      copyright: item.copyright, publisherRights: "not_confirmed", publicDisplayPermission: false, aiUsePermission: false,
+      copyright: item.copyright, publisherRights: "not_confirmed", publicDisplayPermission: false,
       factScope: target ? "matched_identity_evidence_only" : "unscoped_source", unscopedMentionedDates: allFacts.dates, unscopedMentionedParticipants: allFacts.participants,
       ...(companyIdentity ? { companyIdentity } : {}), ...(publication ? { publicProjection: publication } : saleListing ? { publicProjection: null } : {}) },
     warnings: [...(article?.extraction.warnings ?? []),
@@ -684,7 +684,7 @@ function createNewsAdapter(id: "google-news" | "gdelt-news"): SourceAdapter {
       rights: { status: "not_confirmed", note: id === "google-news" ? `${RSS_TERMS} Optional SerpAPI API integration does not grant publisher rights: https://serpapi.com/legal` : "GDELT is free/open index data; original publisher copyright and personal-data rights remain separate: https://gdeltproject.org/" },
       limitations: ["No LLM parsing. Index snippets never become manufactured full text.", "Blocked/unsupported publishers remain explicit partial index records; CAPTCHA and access blocks are not bypassed."] }),
     discover(input = {}, context) { return discoverNews(id, input, context); }, fetch: fetchNews,
-    normalize(fetched) { return normalizeNews(id, fetched); },
+    normalize(fetched, context) { return normalizeNews(id, fetched, context); },
   };
 }
 

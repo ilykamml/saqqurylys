@@ -384,6 +384,56 @@ test('material boundary retains unlinked captures, reuses target-free review, re
         assert.equal(association.mock.callCount(),1,'The exact capture/target proof is reused');
       } finally { association.mock.restore(); parser.mock.restore(); }
     });
+    await t.test('retained semantic progress continues beyond the attempt cap and stops without new coverage', async () => {
+      const body = ['Первая сохранённая часть текста.','Вторая часть текста.','Третья часть текста.'].join('\n');
+      const acquired = document(`<main>${body.split('\n').map(line => `<p>${line}</p>`).join('')}</main>`,'partial-reading-continuation');
+      const candidate = normalize(acquired,body);
+      const deferred = await processCollectedMaterial({ source,context,normalized: candidate,document: acquired,deferSemantics: true,
+        persist: value => ingestSourceRecord({ normalized: value,document: acquired }) });
+      const initial = await readState({ materialIds: [deferred.saved.materialId] });
+      const reading = initial.jobs.find(job => job.kind === 'extract' && job.payload.purpose === 'material_semantics'
+        && job.payload.materialId === deferred.saved.materialId)!;
+      const partial = (input: PageReviewInput,covered: number): PageReviewResult => {
+        const review = unavailablePageReview(input,'Fixture leaves later text unread.');
+        review.status = 'partial'; review.modelObserved = PAGE_REVIEW_MODEL;
+        review.coverage = { blocks: input.capture.blocks.map((block,index) => ({ index: block.index,
+          status: index < covered ? 'processed' : 'unprocessed',reason: index < covered ? null : 'Fixture has not read this block.' })),
+        unprocessedLinkIndices: [],unprocessedImageIndices: [],unprocessedAttachmentIndices: [],limitations: [] };
+        return review;
+      };
+      const parser = t.mock.method(materialParser,'run',async (input: Parameters<typeof materialParser.run>[0]) => partial(input,1));
+      try {
+        await mutateState(state => { const job = state.jobs.find(item => item.id === reading.id)!; job.attempts = job.maxAttempts; },
+          { scope: { jobIds: [reading.id] } });
+        await runCollectionJob(reading.id);
+        const progress = await readState({ materialIds: [deferred.saved.materialId],jobIds: [reading.id] });
+        assert.equal(progress.jobs[0]!.status,'queued','A newly covered block permits continuation past the attempt cap');
+        const progressMaterial = progress.materials.find(item => item.id === deferred.saved.materialId)!;
+        const version = progressMaterial.versions.find(item => item.id === progressMaterial.currentVersionId)!;
+        const archive = await readArchivedMaterialReview(version.metadata!.pageReview);
+        assert.equal(archive.review.coverage.blocks.filter(block => block.status !== 'unprocessed').length,1);
+        await mutateState(state => { const job = state.jobs.find(item => item.id === reading.id)!; job.attempts = job.maxAttempts; },
+          { scope: { jobIds: [reading.id] } });
+        await runCollectionJob(reading.id);
+        const stalled = await readState({ jobIds: [reading.id] });
+        assert.equal(stalled.jobs[0]!.status,'failed','The same coverage at the cap does not retry indefinitely');
+      } finally { parser.mock.restore(); }
+    });
+
+    await t.test('cancelled retained semantic jobs do not enter continuation', async () => {
+      const body = 'Сохранённый материал для проверки отмены.';
+      const acquired = document(`<main><p>${body}</p></main>`,'cancelled-reading-continuation');
+      const candidate = normalize(acquired,body);
+      const deferred = await processCollectedMaterial({ source,context,normalized: candidate,document: acquired,deferSemantics: true,
+        persist: value => ingestSourceRecord({ normalized: value,document: acquired }) });
+      const initial = await readState({ materialIds: [deferred.saved.materialId] });
+      const reading = initial.jobs.find(job => job.kind === 'extract' && job.payload.purpose === 'material_semantics'
+        && job.payload.materialId === deferred.saved.materialId)!;
+      await mutateState(state => { state.jobs.find(item => item.id === reading.id)!.cancelRequested = true; },
+        { scope: { jobIds: [reading.id] } });
+      assert.deepEqual(await runCollectionJob(reading.id),{ cancelled: true });
+      assert.equal((await readState({ jobIds: [reading.id] })).jobs[0]!.status,'cancelled');
+    });
 
     await t.test('native projection reuses the exact archived-capture proof in the same reading job', async () => {
       const nativeSource = createSources().find(item => item.id === 'meta-ads')!;

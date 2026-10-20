@@ -96,7 +96,7 @@ test("native residential labels do not overconstrain discovery or turn uncorrobo
     assert.equal(normalized.identity?.status, "ambiguous");
     assert.equal(normalized.identity?.subject, null);
     assert.equal(normalized.metadata.publicDisplayPermission, false);
-    assert.equal(normalized.metadata.aiUsePermission, false);
+    assert.equal(normalized.metadata.aiUsePermitted, undefined);
   }
 });
 
@@ -125,7 +125,10 @@ test("publisher text is independently parsed with exact provenance, canonical UR
   assert.ok(normalized.provenance.every((entry) => entry.sourceUrl === publisher && normalized.text.includes(entry.quote!)));
   assert.deepEqual(sourceTargetFromRecord(fetched.record), target);
   assert.equal(normalized.metadata.publicDisplayPermission, false);
-  assert.equal(normalized.metadata.aiUsePermission, false);
+  assert.equal(normalized.metadata.aiUsePermitted, undefined);
+  const internallyAuthorized = await googleNewsAdapter.normalize(fetched, { permissions: { aiUse: true } });
+  assert.equal(internallyAuthorized.metadata.aiUsePermitted, true);
+  assert.equal(internallyAuthorized.metadata.publicDisplayPermission, false);
 });
 
 test("public projection is bounded exact informational quotation with author/source attribution, not article republication", async () => {
@@ -242,7 +245,7 @@ test("retained publisher bytes establish a new target independently of a later i
   assert.equal(index.metadata.articleTextAvailable, false);
   const payload = fetched.payload as Record<string, unknown>;
   const retained = await googleNewsAdapter.normalize({ ...fetched, document: full.fetched.document,
-    payload: { ...payload, transport: "publisher", retainedCapture: { sourceVersionId: "sv-retained-test", metadata: { ...full.normalized.metadata, aiUsePermitted: false } } } });
+    payload: { ...payload, transport: "publisher", retainedCapture: { sourceVersionId: "sv-retained-test", metadata: { ...full.normalized.metadata, aiUsePermitted: false } } } }, { permissions: { aiUse: true } });
   assert.equal(retained.text, body);
   assert.equal(retained.fetchedAt, full.normalized.fetchedAt);
   assert.equal(retained.rawHash, full.normalized.rawHash);
@@ -536,7 +539,7 @@ test("native Krisha sale found through Google News preserves exact fields, origi
   source.config.publicDisplay = true;
   assert.equal(prepareSourcePublication(source, normalized)?.text, projection.text, "A factual-price grant never publishes original HTML or seller prose");
   assert.equal(normalized.metadata.publicDisplayPermission, false);
-  assert.equal(normalized.metadata.aiUsePermission, false);
+  assert.equal(normalized.metadata.aiUsePermitted, undefined);
   assert.equal((await googleNewsAdapter.normalize(fetched, { ...context, permissions: { publicDisplay: false } })).metadata.publicFactsPermitted, true);
   const closedOriginal = await googleNewsAdapter.normalize({ ...fetched, payload: { ...fetched.payload,
     retainedCapture: { sourceVersionId: "retained-capture", metadata: { ...normalized.metadata, publicDisplayPermitted: false } },

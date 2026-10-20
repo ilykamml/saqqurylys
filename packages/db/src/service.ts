@@ -555,8 +555,43 @@ export async function getPublicMaterialFileMetadata(id: string, versionId?: stri
   const version = material.versions.find(v => v.id === (versionId || material.currentVersionId) || v.sourceVersionId === versionId);
   if (!version || !actor && (hasNativeAdvertisementQuotationPurpose(version) || hasNativeAdImageQuotationPurpose(version))) return null;
   const storageKey = actor ? version.storageKey : version.publicStorageKey;
-  const hash = storageKey?.match(actor ? /^private\/[a-f0-9]{2}\/([a-f0-9]{64})$/u : /^public\/[a-f0-9]{2}\/([a-f0-9]{64})$/u)?.[1];
-  if (!storageKey || !hash || hash !== version.rawHash) return null;
+  const hash = storageKey?.match(actor ? /^private\/([a-f0-9]{2})\/([a-f0-9]{64})$/u : /^public\/([a-f0-9]{2})\/([a-f0-9]{64})$/u)?.[2];
+  if (!storageKey || !hash || storageKey.split('/')[1] !== hash.slice(0, 2)) return null;
+  if (actor ? hash !== version.rawHash : version.metadata?.publicTextOnly === true || hash !== version.rawHash) {
+    const projection = version.metadata?.publicProjection;
+    const initialArticleProjection = !actor && material.kind === 'news' && version.metadata?.publicTextOnly === true
+      && version.metadata.textOrigin === 'publisher_article' && version.metadata.articleTextAvailable === true
+      && projection && typeof projection === 'object' && !Array.isArray(projection)
+      && 'kind' in projection && projection.kind === 'quotation'
+      && 'text' in projection && projection.text === version.text
+      && 'basis' in projection && typeof projection.basis === 'string' && !!projection.basis.trim()
+      && version.metadata.publicationBasis === projection.basis
+      && version.fragments.some(fragment => fragment.materialId === material.id && fragment.sourceVersionId === version.sourceVersionId
+        && fragment.extractionVersion === version.extractionVersion && fragment.public && fragment.text === version.text);
+    const binding = version.metadata?.publicQuotation;
+    const original = binding && typeof binding === 'object' && 'materialVersionId' in binding
+      ? material.versions.find(candidate => candidate.id === binding.materialVersionId) : undefined;
+    const reading = original?.metadata?.analysisInput;
+    const derivedArticleQuotation = !actor && material.kind === 'news' && version.metadata?.publicTextOnly === true && !!binding && typeof binding === 'object'
+      && !!version.text.trim()
+      && version.fragments.filter(fragment => fragment.materialId === material.id && fragment.sourceVersionId === version.sourceVersionId
+        && fragment.extractionVersion === version.extractionVersion && fragment.public).map(fragment => fragment.text).join('\n\n') === version.text
+      && 'materialVersionId' in binding && !!original && binding.materialVersionId === original.id
+      && 'sourceVersionId' in binding && binding.sourceVersionId === version.sourceVersionId && binding.sourceVersionId === original.sourceVersionId
+      && 'contentHash' in binding && typeof binding.contentHash === 'string' && /^[a-f0-9]{64}$/u.test(binding.contentHash)
+      && 'extractionVersion' in binding && typeof binding.extractionVersion === 'string'
+      && !!reading && typeof reading === 'object' && !Array.isArray(reading)
+      && 'storageKey' in reading && typeof reading.storageKey === 'string'
+      && 'contentHash' in reading && reading.contentHash === binding.contentHash
+      && 'sourceVersionId' in reading && reading.sourceVersionId === original.sourceVersionId
+      && 'rawHash' in reading && reading.rawHash === original.rawHash && original.rawHash === version.rawHash
+      && 'significantHash' in reading && reading.significantHash === original.significantHash && original.significantHash === version.significantHash
+      && 'extractionVersion' in reading && reading.extractionVersion === binding.extractionVersion
+      && reading.storageKey === `private/${binding.contentHash.slice(0, 2)}/${binding.contentHash}`
+      && original.extractionVersion.startsWith(`${binding.extractionVersion}:`)
+      && original.extractionVersion.endsWith(`:private-reading-1:${binding.contentHash}`);
+    if ((!initialArticleProjection && !derivedArticleQuotation) || createHash('sha256').update(version.text).digest('hex') !== hash) return null;
+  }
   if (!actor && (await publicDocumentRestrictions(material)).has(version.id)) return null;
   const capturedName = version.metadata?.filename;
   const filename = typeof capturedName === 'string' && capturedName.trim() && !/[\\/\u0000-\u001f\u007f]/u.test(capturedName)

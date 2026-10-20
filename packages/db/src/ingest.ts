@@ -40,6 +40,10 @@ import { shouldRetainMaterialReview } from './material-review-retention.js';
 export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
 
+function hasAuthorizedPublisherArticleText(normalized: NormalizedSourceRecord): boolean {
+  return normalized.metadata.articleTextAvailable === true && normalized.metadata.textOrigin === 'publisher_article';
+}
+
 export interface StoredMaterialReview {
   storageKey: string; sha256: string; fingerprint: string; captureHash: string; rawHash: string;
   parserVersion: string; contractVersion: string; modelRequested: string; modelObserved: string | null;
@@ -581,7 +585,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       const proof=normalized.metadata.websitePresence as {selfIdentification:Record<string,unknown>};
       proof.selfIdentification.sourceVersionId=sourceVersionId;
     }
-    const analysisInput=publication?.textOnly&&source.config.aiUse===true&&allowedAi&&normalized.text.trim()
+    const analysisInput=source.config.aiUse===true&&allowedAi&&(publication?.textOnly===true||hasAuthorizedPublisherArticleText(normalized))&&normalized.text.trim()
       ? await storeSourceReading({text:normalized.text,sourceVersionId,rawHash:normalized.rawHash,significantHash:normalized.significantHash,extractionVersion:publicExtractionVersion})
       : null;
     const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
@@ -600,7 +604,8 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const publicEvidence=publicDisplay&&material.rights==='public';
     const evidence:Evidence[]=existingExtraction?existingExtraction.fragments:publishedPages.flatMap(page=>page.fragments.length?page.fragments.map((fragment,index)=>({id:`${versionId}-p${page.number}-${index}`,materialId:material!.id,sourceVersionId,extractionVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:publicEvidence})):page.text?[{id:`${versionId}-p${page.number}-0`,materialId:material!.id,sourceVersionId,extractionVersion,page:page.number,locator:`page:${page.number}`,text:page.text,bbox:null,public:publicEvidence}]:[]);
     if(!evidence.length&&publishedText)evidence.push({id:`${versionId}-text`,materialId:material.id,sourceVersionId,extractionVersion,page:null,locator:'normalized:text',text:publishedText,public:publicEvidence});
-    const canAnalyze=allowedAi&&(!normalized.identity||normalized.identity.status==='matched')&&(material.rights==='public'||material.rights==='metadata_only')&&evidence.some(fragment=>fragment.public);
+    const canAnalyze=allowedAi&&(!normalized.identity||normalized.identity.status==='matched')&&(material.rights==='public'||material.rights==='metadata_only')
+      &&(evidence.some(fragment=>fragment.public)||!!analysisInput&&evidence.some(fragment=>!fragment.public));
     if(!existingExtraction){
     material.versions.push({id:versionId,sourceVersionId,version:versionNumber,title:normalized.title,text:publishedText,extractionVersion,extractionStatus:normalized.extractionStatus==='unsupported'?'failed':normalized.extractionStatus,fragments:evidence,createdAt:new Date().toISOString(),sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),fetchedAt:normalized.fetchedAt,storageKey:original?.key||null,publicStorageKey:publicCopy?.key||null,contentType:publication?.textOnly?'text/plain; charset=utf-8':contentType,rawHash:normalized.rawHash,significantHash:normalized.significantHash,metadata:{...structuredClone(normalized.metadata),...(publication?{publicationBasis:publication.basis,publicTextOnly:publication.textOnly}:{}),analysisInput:analysisInput??undefined},terms:[]});
     material.currentVersionId=versionId;material.title=normalized.title;

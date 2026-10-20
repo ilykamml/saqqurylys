@@ -33,6 +33,23 @@ function canReuseScopedBatch(result: PageReviewSemanticResult): boolean {
     && !result.coverage.limitations.includes('Some captured metadata remains unprocessed.');
 }
 
+function pageReviewTurnFailure(type: 'turn.failed' | 'session.failed', rawMessage: unknown): Error {
+  const message = typeof rawMessage === 'string' ? rawMessage : '';
+  if (/\bANALYSIS_PROVIDER_QUOTA\b|\b(?:usage_limit_reached|insufficient_quota|quota_exceeded)\b/u.test(message)) return new Error('ANALYSIS_PROVIDER_QUOTA: configured model provider reported quota exhaustion');
+  if (/\bANALYSIS_PROVIDER_UNAVAILABLE\b|\b(?:401|403)\b|auth_unavailable|unauthori[sz]ed|no auth|authentication|account.*not.*found|no available credentials|login required/iu.test(message)) {
+    return new Error('ANALYSIS_PROVIDER_UNAVAILABLE: configured model provider rejected or could not use its credentials');
+  }
+  if (/\bPAGE_REVIEW_CONTRACT_MISMATCH\b/iu.test(message)) return new Error('PAGE_REVIEW_CONTRACT_MISMATCH');
+  if (/\bANALYSIS_MODEL_MISMATCH\b|model.*(?:not found|not available|unsupported)|unsupported\.model|model_not_found|not.*access.*model/iu.test(message)) {
+    return new Error('ANALYSIS_MODEL_MISMATCH');
+  }
+  if (/\bANALYSIS_TIME_LIMIT\b|TIME_LIMIT|timeout|timed out/iu.test(message)) return new Error('ANALYSIS_TIME_LIMIT: configured model request exceeded its deadline');
+  if (/\bANALYSIS_LIMIT\b|token\.limit|cost\.limit|budget/iu.test(message)) {
+    return new Error('ANALYSIS_LIMIT: configured provider request limit was reached');
+  }
+  return new Error(`Material parsing ${type}`);
+}
+
 /** One ordinary capture is one tool-free parse; batches share one configured budget/deadline. */
 export async function runEvePageReview(input: PageReviewInput): Promise<PageReviewResult> {
   const startedAt = Date.now();
@@ -127,7 +144,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
           accounted = true;
           failedStreamUpperBound = undefined;
         }
-        if (event.type === 'turn.failed' || event.type === 'session.failed') throw new Error(/ANALYSIS_LIMIT|ANALYSIS_TIME_LIMIT|ANALYSIS_PROVIDER_QUOTA|ANALYSIS_PROVIDER_UNAVAILABLE|ANALYSIS_MODEL_MISMATCH|PAGE_REVIEW_CONTRACT_MISMATCH/.test(event.data.message) ? event.data.message : `Material parsing ${event.type}`);
+        if (event.type === 'turn.failed' || event.type === 'session.failed') throw pageReviewTurnFailure(event.type, event.data.message);
         if (event.type === 'turn.cancelled') throw new Error('Material parsing turn.cancelled');
         if (event.type === 'turn.completed') { completed = true; break; }
       }

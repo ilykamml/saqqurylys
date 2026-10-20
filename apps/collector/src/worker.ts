@@ -452,7 +452,8 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     }
     const bytes=await storage.get(job.payload.storageKey);
     if(createHash('sha256').update(bytes).digest('hex')!==previous.rawHash)throw new Error('MATERIAL_EXTRACTION_RAW_HASH_MISMATCH');
-    const retainedCapture=previous.metadata?.pageReview?(await readArchivedMaterialReview(previous.metadata.pageReview)).capture:undefined;
+    const retainedReview=previous.metadata?.pageReview?await readArchivedMaterialReview(previous.metadata.pageReview):undefined;
+    const retainedCapture=retainedReview?.capture;
     if(retainedCapture&&retainedCapture.origin.rawHash!==previous.rawHash)throw new Error('MATERIAL_EXTRACTION_CAPTURE_MISMATCH');
     const retainedHeaders=Object.fromEntries((retainedCapture?.metadata??[]).filter(field=>field.locator.startsWith('http:header:')).map(field=>[field.locator.slice('http:header:'.length),field.rawValue]));
     if(retainedCapture?.origin.textOrigin==='browser_dom')retainedHeaders['x-saq-capture-origin']='browser_dom';
@@ -709,10 +710,22 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     // Inventory omissions are honest partial readings, not transport failures. Repeating
     // the entire model call every minute does not constitute targeted continuation.
     const review=reviewed.review;
+    // Successful scoped batches are durable progress. Let them continue past the
+    // job's ordinary attempt cap, but stop once a pass adds no newly covered block.
+    const currentCoveredBlockIndices=new Set(review?.coverage.blocks.filter(block=>block.status!=='unprocessed').map(block=>block.index)??[]);
+    const previousCoveredBlockIndices=new Set(retainedReview?.review.coverage.blocks.filter(block=>block.status!=='unprocessed').map(block=>block.index)??[]);
+    const sameReadingBasis=!!review&&!!retainedReview&&review.captureHash===retainedReview.review.captureHash
+      &&review.contractVersion===retainedReview.review.contractVersion
+      &&review.modelRequested===retainedReview.review.modelRequested
+      &&review.instructionFingerprint===retainedReview.review.instructionFingerprint;
+    const progressAdvanced=!!review&&(!retainedReview
+      ?currentCoveredBlockIndices.size>0
+      :sameReadingBasis&&[...currentCoveredBlockIndices].some(index=>!previousCoveredBlockIndices.has(index)));
     // Unknown optional fields/resources are not unread captured text.
     const retryReading=!review||review.status==='unavailable'||review.coverage.blocks.some(block=>block.status==='unprocessed');
     // The running transition increments attempts after this job snapshot was read.
-    const retrySemantics=!relevanceRejected&&pointer.retryable===true&&!hasVisualReading&&retryReading&&job.attempts+1<job.maxAttempts;
+    const retrySemantics=!relevanceRejected&&pointer.retryable===true&&!hasVisualReading&&retryReading
+      &&(progressAdvanced||job.attempts+1<job.maxAttempts);
     const pending=!relevanceRejected&&(pendingOcr||retrySemantics);
     const incomplete=!relevanceRejected&&(pointer.retryable===true||review?.status==='partial'||extraction.needsOcrPages.length>0);
     const exhausted=!relevanceRejected&&retryReading&&pointer.retryable===true&&!hasVisualReading&&!pending;

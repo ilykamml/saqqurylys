@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -58,7 +58,7 @@ test('projected source keeps full private reading with immutable capture provena
     const { ingestSourceRecord, saveMaterialExtraction, recordSourceAccess } = await import('./ingest.js');
     const { analysisRepository } = await import('./analysis-repository.js');
     const { loadSourceReading } = await import('./analysis-input.js');
-    const { getMaterial, getPublicMaterialFile } = await import('./service.js');
+    const { getMaterial, getPublicMaterialFile, getPublicMaterialFileMetadata } = await import('./service.js');
     const { prepareAnalysis } = await import('../../../apps/analysis/src/preprocess.js');
     const { processAnalysisJob } = await import('../../../apps/analysis/src/pipeline.js');
     const { storage } = await import('./storage.js');
@@ -70,11 +70,12 @@ test('projected source keeps full private reading with immutable capture provena
       state.sources.push({ ...source, coverage: [] });
     }, { forceDatabase: true });
     const firstArticle = await article('persisted-article', 'А');
-    assert.ok(firstArticle.normalized.text.length >= 3530);
     assert.ok(firstArticle.quotation.length < firstArticle.normalized.text.length * 0.2);
     // Public projection creates a separate owner, not a rewrite of this private extraction.
     const privateArticle = { ...firstArticle, normalized: structuredClone(firstArticle.normalized) };
     delete privateArticle.normalized.metadata.publicProjection;
+    const internalArticle = await article('private-only-article', 'Б');
+    delete internalArticle.normalized.metadata.publicProjection;
     const privateCapture = await ingestSourceRecord(privateArticle);
     assert.equal((await ingestSourceRecord(privateArticle)).extractionChanged, false);
     const legacy = await ingestSourceRecord(firstArticle);
@@ -93,6 +94,15 @@ test('projected source keeps full private reading with immutable capture provena
     const originalVersion = structuredClone(before.versions[0]!);
     const sourceVersionBefore = (await getPool().query('SELECT payload FROM source_versions WHERE id=$1', [legacy.sourceVersionId])).rows;
     await mutateState(state => { state.sources.find(source => source.id === 'google-news')!.config.aiUse = true; }, { scope: { sourceIds: ['google-news'] } });
+    const internalCapture = await ingestSourceRecord({ ...internalArticle, immediateAnalysis: true });
+    assert.ok(internalCapture.analysisJobId);
+    const internalContext = await analysisRepository.readAnalysisContext({ type: 'material', id: internalCapture.materialId });
+    assert.equal(internalContext.readingContexts[0]!.text, internalArticle.normalized.text);
+    assert.equal(internalContext.readingContexts[0]!.sourceVersionId, internalCapture.sourceVersionId);
+    const internalStored = await getMaterial(internalCapture.materialId);
+    assert.ok(internalStored);
+    assert.equal(internalStored.rights, 'metadata_only');
+    assert.ok(internalStored.versions.find(version => version.id === internalStored.currentVersionId)!.fragments.every(fragment => !fragment.public));
     const reprocessed = await ingestSourceRecord({ ...firstArticle, immediateAnalysis: true });
     assert.equal(reprocessed.materialId, legacy.materialId);
     assert.equal(reprocessed.sourceVersionId, legacy.sourceVersionId);
@@ -148,7 +158,13 @@ test('projected source keeps full private reading with immutable capture provena
         assert.equal(version.storageKey, null);
         assert.equal(version.metadata?.analysisInput, undefined);
         const file = (await getPublicMaterialFile(api.id, version.id))!;
+        const expectedHash = createHash('sha256').update(firstArticle.quotation).digest('hex');
         assert.equal(Buffer.from(file.bytes).toString('utf8'), firstArticle.quotation);
+        assert.equal(createHash('sha256').update(file.bytes).digest('hex'), expectedHash);
+        assert.equal(file.contentType, 'text/plain; charset=utf-8');
+        const descriptor = await getPublicMaterialFileMetadata(api.id, version.id);
+        assert.equal(descriptor?.sha256, expectedHash);
+        assert.equal(descriptor?.contentType, file.contentType);
       }
       const serialized = JSON.stringify(api);
       for (const hidden of [firstArticle.normalized.text, 'ТОО «Подрядчик А»', 'person@example.test', '990101123456', 'private/']) assert.equal(serialized.includes(hidden), false);
@@ -209,7 +225,40 @@ test('projected source keeps full private reading with immutable capture provena
       assert.equal(publicVersion.text, selectedQuote);
       assert.equal(publicVersion.metadata?.publicQuotation, undefined);
       assert.equal(publicVersion.fragments[0]!.attribution!.publisher, 'Искусственное тестовое издание');
+      const file = await getPublicMaterialFile(api.id, selected.id);
+      assert.ok(file);
+      const quoteBytes = Buffer.from(selectedQuote, 'utf8');
+      const quoteHash = createHash('sha256').update(quoteBytes).digest('hex');
+      assert.equal(Buffer.from(file.bytes).toString('utf8'), selectedQuote);
+      assert.equal(createHash('sha256').update(file.bytes).digest('hex'), quoteHash);
+      assert.equal(file.contentType, 'text/plain; charset=utf-8');
+      assert.ok(file.filename && !/[\\/\u0000-\u001f\u007f]/u.test(file.filename));
+      const descriptor = await getPublicMaterialFileMetadata(api.id, selected.id);
+      assert.equal(descriptor?.sha256, quoteHash);
+      assert.equal(descriptor?.storageKey, selected.publicStorageKey);
+      assert.equal(descriptor?.contentType, file.contentType);
+      const wrongCopy = await storage.put(Buffer.from('unapproved quotation object', 'utf8'), 'public');
+      await assert.rejects(mutateState(state => {
+        state.materials.find(material => material.id === legacy.materialId)!.versions.find(version => version.id === selected.id)!.publicStorageKey = wrongCopy.key;
+      }, { scope: { materialIds: [legacy.materialId] } }));
       assert.equal(Buffer.from((await getPublicMaterialFile(api.id, selected.id))!.bytes).toString('utf8'), selectedQuote);
+      const publicPath = join(directory, selected.publicStorageKey!);
+      await writeFile(publicPath, Buffer.from('tampered public quotation', 'utf8'));
+      try {
+        await assert.rejects(getPublicMaterialFile(api.id, selected.id));
+      } finally {
+        await writeFile(publicPath, quoteBytes);
+      }
+      await rm(publicPath);
+      try {
+        await assert.rejects(getPublicMaterialFile(api.id, selected.id));
+      } finally {
+        await writeFile(publicPath, quoteBytes);
+      }
+      const originalFile = await getPublicMaterialFile(api.id, originalVersion.id, { id: 'source-reading-admin', role: 'admin' });
+      assert.ok(originalFile);
+      assert.equal(Buffer.from(originalFile.bytes).toString('utf8'), Buffer.from(firstArticle.document.body).toString('utf8'));
+      assert.equal(createHash('sha256').update(originalFile.bytes).digest('hex'), originalVersion.rawHash);
       for (const hidden of [firstArticle.normalized.text, 'person@example.test', '+7 777 123 45 67', '990101123456', 'private/']) assert.equal(JSON.stringify(api).includes(hidden), false);
       const repeated = await processAnalysisJob({ ...request, jobId: `repeated-quote-${randomUUID()}` }, { repository: analysisRepository, runner, model: 'gpt-6-luna', limits: recoveryLimits });
       assert.equal(repeated.status, 'already_published');
@@ -334,7 +383,7 @@ test('projected source keeps full private reading with immutable capture provena
         assert.equal(result.materialId, legacy.materialId);
         assert.equal(result.sourceVersionId, legacy.sourceVersionId);
         assert.equal(result.changed, false);
-        assert.equal(result.analysisJobId, null);
+        assert.equal(result.analysisJobId === null, result.extractionChanged === false);
       }
       assert.deepEqual(results.map(result => result.extractionChanged).sort(), [false, true]);
       const after = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload;
@@ -343,15 +392,15 @@ test('projected source keeps full private reading with immutable capture provena
       const current = after.versions.at(-1)!;
       assert.equal(current.id, `${legacy.materialId}-v${before.versions.length + 1}`);
       assert.equal(after.currentVersionId, current.id);
-      assert.equal(current.extractionVersion, privateArticle.normalized.parserVersion);
+      assert.ok(current.extractionVersion.startsWith(`${privateArticle.normalized.parserVersion}:private-reading-1:`));
       assert.equal(current.text, firstArticle.normalized.text);
       assert.ok(current.fragments.length > 0);
       assert.ok(current.fragments.every(fragment => !fragment.public && fragment.materialId === legacy.materialId));
       const owners = (await getPool().query<{ id: string; material_id: string }>(
-        'SELECT id,material_id FROM material_versions WHERE source_version_id=$1 AND extraction_version=$2 ORDER BY material_id',
-        [legacy.sourceVersionId, privateArticle.normalized.parserVersion],
+        'SELECT id,material_id FROM material_versions WHERE source_version_id=$1 AND extraction_version=$2 ORDER BY id',
+        [legacy.sourceVersionId, current.extractionVersion],
       )).rows;
-      assert.deepEqual(owners.map(owner => owner.material_id).sort(), [...materialIds].sort());
+      assert.deepEqual(owners.map(owner => owner.material_id), [legacy.materialId]);
       assert.ok(owners.some(owner => owner.id === current.id));
       const persistedFragments = (await getPool().query<{ id: string; text_content: string; public: boolean }>(
         'SELECT id,text_content,public FROM evidence_fragments WHERE material_version_id=$1 ORDER BY id', [current.id],
@@ -374,9 +423,10 @@ test('projected source keeps full private reading with immutable capture provena
       assert.equal(historicalApi.selectedVersionId, originalVersion.id);
       assert.deepEqual(historicalApi.versions.find(version => version.id === originalVersion.id)!.fragments.map(fragment => fragment.id), originalVersion.fragments.map(fragment => fragment.id));
       assert.equal(Buffer.from((await getPublicMaterialFile(api.id, originalVersion.id))!.bytes).toString('utf8'), firstArticle.quotation);
-      const privateContext = await analysisRepository.readAnalysisContext(subject);
+      const privateContext = await analysisRepository.readAnalysisContext({ type: 'material', id: api.id }, [legacy.sourceVersionId]);
       assert.deepEqual(privateContext.evidence, []);
-      assert.deepEqual(privateContext.readingContexts, []);
+      assert.equal(privateContext.readingContexts[0]!.text, firstArticle.normalized.text);
+      assert.equal(privateContext.readingContexts[0]!.sourceVersionId, legacy.sourceVersionId);
       for (const hidden of [firstArticle.normalized.text, 'person@example.test', '+7 777 123 45 67', '990101123456', 'private/']) {
         assert.equal(JSON.stringify([api, originalApi, historicalApi]).includes(hidden), false);
       }
