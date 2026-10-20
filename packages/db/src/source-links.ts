@@ -51,7 +51,7 @@ export function guardResearchPhase(normalized: Pick<NormalizedSourceRecord, 'ide
     const number = (declared[1] ?? declared[2])!.toUpperCase();
     return [romanPhases[number] ?? number];
   });
-  if (declaredPhases.some(number => number !== expected) || expected && !declaredPhases.includes(expected))
+  if (expected && (declaredPhases.some(number => number !== expected) || !declaredPhases.includes(expected)))
     normalized.identity = { ...normalized.identity, status: 'ambiguous', subject: null, reasons: [...normalized.identity.reasons, 'Источник относится к другой или отдельно названной очереди либо не подтверждает запрошенную очередь; совпадение общего названия не объединяет этапы.'] };
 }
 

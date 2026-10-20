@@ -77,10 +77,9 @@ test('ambiguous publisher context stays available for adjudication but explicit 
   assert.equal(unresolved.subject, null);
 });
 
-test('a model can resolve genuine cross-paragraph residential context without a generic matcher promotion', () => {
+test('model adjudication can resolve independent residential and location evidence across paragraphs', () => {
   const text = 'CEDAR CREST — проект, включающий три многоквартирных дома на 180 квартир.\n\nСтроительная площадка находится в Усть-Каменогорске, работы ведутся на основании проектной документации.';
   const normalized = article(text);
-  assert.equal(normalized.identity?.status, 'ambiguous');
   const input = prepareIdentityInput(normalized, target, limits);
   const decision = validateIdentityDecision(matched(text), input);
   assert.equal(decision.method, 'model');
@@ -95,7 +94,33 @@ test('a namesake corporate BIN cannot hide a non-residential object behind a bra
   assert.deepEqual(validateIdentityDecision(matched(body, 'p1', { type: 'company', id: 'builder' }), input).subject, { type: 'company', id: 'builder' });
 });
 
+test('retained ASYLTAS sources keep generic identity, recognize exact spaced spelling and reject near names or foreign cities', () => {
+  const asyltas: SourceTarget = { projectId: 'asyltas', projectName: 'ASYLTAS', city: 'Оскемен' };
+  const krisha = 'Жилой комплекс ASYLTAS — это дом клубного формата жизни.\n\n1 очередь\n\nВсего предусмотрено 60 квартир.';
+  const krishaInput = prepareIdentityInput({ ...article(krisha), kind: 'official_notice' }, asyltas, limits);
+  assert.deepEqual(validateIdentityDecision(matched(krisha, 'p1', { type: 'project', id: 'asyltas' }), krishaInput).subject, { type: 'project', id: 'asyltas' },
+    'An unphased project target must not be rejected because the same source describes a queue');
+
+  const gis = 'Asyl Tas\n\nСтроящийся жилой комплекс\n\nТОО AN Groups\n\nУлица Увалиева, 8/2\n\nКомбинат шёлковых тканей м-н, Усть-Каменогорск, 070016';
+  const gisSource = { ...article(gis), kind: 'project' as const, url: 'https://2gis.kz/ust-kamenogorsk/firm/70000001109604436' };
+  const gisInput = prepareIdentityInput(gisSource, asyltas, limits);
+  assert.deepEqual(validateIdentityDecision(matched(gis, 'p1', { type: 'project', id: 'asyltas' }), gisInput).subject, { type: 'project', id: 'asyltas' },
+    'Exact separated spelling of a distinctive project name plus its source-side locality identifies the project');
+
+  for (const text of [
+    'Asyl Tash — строящийся жилой комплекс в Усть-Каменогорске.',
+    'Asyl Tas — строящийся жилой комплекс в Алматы.',
+    'Asyl Tas2 — строящийся жилой комплекс в Усть-Каменогорске.',
+    '1Asyl Tas — строящийся жилой комплекс в Усть-Каменогорске.',
+  ]) {
+    const negativeInput = prepareIdentityInput({ ...article(text), kind: 'project' }, asyltas, limits);
+    assert.throws(() => validateIdentityDecision(matched(text, 'p1', { type: 'project', id: 'asyltas' }), negativeInput), /типу или идентификаторам/,
+      'Similar compound spelling and a same-name project in a foreign city remain rejected');
+  }
+});
+
 test('model project-card verdicts retain the page location boundary and exact phase scope, never restricting company-only evidence', () => {
+
   const local = { ...target, address: 'ул. Абая, 10' };
   const text = 'ЖК «CEDAR CREST» в Усть-Каменогорске, ул. Другая, 99. ТОО «Cedar Builder».';
   const normalized = { ...article(text), kind: 'project' as const };

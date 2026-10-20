@@ -154,6 +154,69 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
     await migrate();
     assert.equal((await getPool().query<{ name: string }>('SELECT current_database() AS name')).rows[0]!.name, databaseName);
     await mutateState(state => { state.sources.push(source('recovery-document')); }, { forceDatabase: true });
+    await t.test('fast research continuations yield to first passes but outrank auxiliary first passes', async () => {
+      const suffix = randomUUID().replaceAll('-', '');
+      const fixture = await mutateState(state => {
+        const sourceIds = ['fast-continuation', 'fast-first', 'auxiliary-first', 'orphan-continuation', 'cancelled-continuation']
+          .map(id => `queue-fairness-${suffix}-${id}`);
+        state.sources.push(...sourceIds.map(source));
+        const root = createJobInState(state, { kind: 'discovery', key: `queue-fairness-root-${suffix}`,
+          payload: { operation: 'research-request', critical: true, sourceJobIds: [] } });
+        root.status = 'waiting';
+        const child = (id: string, sourceId: string, fields: { critical: boolean; fast: boolean; continuation?: boolean; researchRequestId?: string }) => {
+          const job = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-${id}`, sourceId,
+            payload: { operation: 'research-source', researchRequestId: fields.researchRequestId ?? root.id,
+              critical: fields.critical, ...(fields.fast ? { fast: true } : {}) } });
+          if (fields.continuation) job.stage = 'source-pagination';
+          return job;
+        };
+        const continuation = child('continuation', sourceIds[0]!, { critical: false, fast: true, continuation: true });
+        const fastFirst = child('fast-first', sourceIds[1]!, { critical: true, fast: true });
+        const auxiliaryFirst = child('auxiliary-first', sourceIds[2]!, { critical: true, fast: false });
+        root.payload.sourceJobIds = [continuation.id, fastFirst.id, auxiliaryFirst.id];
+        const orphan = child('orphan', sourceIds[3]!, { critical: false, fast: true, continuation: true, researchRequestId: `missing-${suffix}` });
+        const cancelledRoot = createJobInState(state, { kind: 'discovery', key: `queue-fairness-cancelled-root-${suffix}`,
+          payload: { operation: 'research-request', critical: true, sourceJobIds: [] } });
+        cancelledRoot.status = 'cancelled'; cancelledRoot.cancelRequested = true;
+        const cancelled = child('cancelled', sourceIds[4]!, { critical: false, fast: true, continuation: true, researchRequestId: cancelledRoot.id });
+        cancelledRoot.payload.sourceJobIds = [cancelled.id];
+        return { jobs: [continuation, fastFirst, auxiliaryFirst, orphan, cancelled], root, cancelledRoot };
+      }, { forceDatabase: true });
+      const queue = getQueue('collector');
+      const consumerConnection = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
+      const consumer = new Worker(COLLECTOR_QUEUE, async () => undefined,
+        { connection: consumerConnection, concurrency: 1, autorun: false });
+      const token = `queue-fairness-${suffix}`;
+      try {
+        await dispatchPendingJobs();
+        const dequeued: string[] = [];
+        for (let index = 0; index < fixture.jobs.length; index++) {
+          const active = await consumer.getNextJob(token);
+          assert.ok(active, 'The isolated consumer should receive every source fixture job');
+          dequeued.push(active.id!);
+          try { await active.moveToCompleted(undefined, token, false); }
+          catch (error) {
+            await active.moveToFailed(new Error('Queue fairness regression cleanup'), token, false);
+            throw error;
+          }
+        }
+        assert.deepEqual(dequeued.slice(0, 3), [fixture.jobs[1]!.id, fixture.jobs[0]!.id, fixture.jobs[2]!.id],
+          'Fast first pass runs before its fast continuation, which runs before auxiliary first passes');
+        assert.deepEqual(new Set(dequeued.slice(3)), new Set([fixture.jobs[3]!.id, fixture.jobs[4]!.id]),
+          'Orphan and cancelled-root continuations receive no continuation priority');
+      } finally {
+        await consumer.close();
+        consumerConnection.disconnect();
+        for (const job of [...fixture.jobs, fixture.root, fixture.cancelledRoot]) await (await queue.getJob(job.id))?.remove();
+        await mutateState(state => {
+          for (const job of [...fixture.jobs, fixture.root, fixture.cancelledRoot]) {
+            const current = state.jobs.find(candidate => candidate.id === job.id);
+            if (current) { current.status = 'cancelled'; current.cancelRequested = true; }
+          }
+        }, { forceDatabase: true });
+      }
+    });
+
 
     await t.test('an existing dispatcher and consumer recover from late Redis and a later connection loss', async () => {
       const redisUrl = process.env.REDIS_URL!;

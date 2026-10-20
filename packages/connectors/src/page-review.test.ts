@@ -149,3 +149,23 @@ test('linked candidate without website-version attribution is not an ownership p
   proof.account.provenance.sourceUrl = 'https://www.instagram.com/developer.fixture/';
   assert.equal(validateSocialPromotionProof(review, context), undefined);
 });
+test('a partial review can classify explicit third-party project advertising without account-ownership proof', () => {
+  const { review } = fixture();
+  const quote = 'Эксклюзивные условия на старте продаж';
+  review.status = 'partial';
+  review.material.kind = 'публикация в Instagram';
+  review.contentGroups = [{ label: 'Подпись публикации', role: 'основное рекламное содержание', blockIndices: [0] }];
+  review.entities = [{ index: 0, kind: 'project', name: 'ЖК Север', identifiers: [], city: null, address: null,
+    evidence: [{ kind: 'block', index: 0, start: 0, end: quote.length, quote }] }];
+  review.statements = [{ index: 0, kind: 'offer', text: quote, subjectEntityIndices: [0], objectEntityIndices: [],
+    attributedToEntityIndex: 1, dateIndices: [], evidence: [{ kind: 'block', index: 0, start: 0, end: quote.length, quote }] }];
+  assert.equal(reviewedMaterialKind(review, 'official_notice'), 'advertisement');
+  assert.equal(reviewedMaterialKind({ ...review,
+    contentGroups: [{ label: 'Sidebar ad', role: 'основное рекламное содержание', blockIndices: [1] }],
+    coverage: { ...review.coverage, blocks: [...review.coverage.blocks, { index: 1, status: 'processed', reason: null }] } },
+  'official_notice'), 'official_notice');
+  assert.equal(reviewedMaterialKind({ ...review,
+    contentGroups: [{ label: 'Новости', role: 'news', blockIndices: [0] }] }, 'official_notice'), 'official_notice');
+  assert.equal(reviewedMaterialKind({ ...review,
+    statements: [{ ...review.statements[0]!, attributedToEntityIndex: null }] }, 'official_notice'), 'official_notice');
+});

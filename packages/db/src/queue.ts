@@ -125,6 +125,15 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
         WHEN j.payload#>'{payload,critical}'='true'::jsonb THEN CASE WHEN j.payload#>>'{payload,operation}'='research-source' THEN
           CASE WHEN j.payload->>'sourceId' IN ('homeportal-search','public-web-search') THEN 1
             WHEN j.payload#>'{payload,fast}'='true'::jsonb THEN 2 ELSE 5 END ELSE 1 END
+        WHEN j.kind='discovery' AND j.payload#>>'{payload,operation}'='research-source'
+          AND j.payload#>'{payload,critical}'='false'::jsonb
+          AND j.payload#>'{payload,fast}'='true'::jsonb AND j.payload->>'stage'='source-pagination'
+          AND EXISTS (SELECT 1 FROM jobs root JOIN sources source ON source.id=j.payload->>'sourceId'
+            WHERE root.dataset=j.dataset AND root.id=j.payload#>>'{payload,researchRequestId}'
+              AND root.kind='discovery' AND root.status IN ('queued','running','waiting') AND NOT root.cancel_requested
+              AND root.payload#>>'{payload,operation}'='research-request'
+              AND root.payload#>'{payload,critical}'='true'::jsonb AND root.payload#>'{payload,sourceJobIds}' ? j.id)
+          THEN 4
         WHEN j.id=ANY($1::text[]) THEN 5 WHEN j.id=ANY($2::text[]) THEN 10 ELSE 100 END AS priority
     FROM jobs j WHERE j.dataset=${getActiveDatasetSql()} AND j.status IN ('queued','running') AND NOT j.cancel_requested
       AND NOT (j.kind='analysis' AND j.payload#>>'{subject,type}'='project')

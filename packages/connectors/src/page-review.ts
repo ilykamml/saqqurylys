@@ -301,12 +301,26 @@ const reviewedKinds: Readonly<Record<string, MaterialKind>> = {
   court_act: 'court_act', telegram_post: 'telegram_post',
 };
 
+function explicitlyReviewedAdvertisement(review: PageReviewResult): boolean {
+  const advertisingBlocks = new Set(review.contentGroups
+    .filter(group => ['advertising_content', 'основное рекламное содержание'].includes(group.role.trim().toLowerCase()))
+    .flatMap(group => group.blockIndices.filter(index =>
+      review.coverage.blocks.some(block => block.index === index && block.status === 'processed'))));
+  if (!advertisingBlocks.size) return false;
+  return review.statements.some(statement => statement.kind === 'offer'
+    && statement.subjectEntityIndices.some(index =>
+      review.entities.some(entity => entity.index === index && (entity.kind === 'project' || entity.kind === 'project_part')))
+    && statement.evidence.some(evidence => evidence.kind === 'block' && advertisingBlocks.has(evidence.index))
+    && statement.attributedToEntityIndex !== null);
+}
+
 /** Project a validated capture review, never the connector's operator/source category. */
 export function reviewedMaterialKind(review: PageReviewResult, fallback: MaterialKind,
   promotion?: SocialPromotionContext | SocialProfilePromotionContext): MaterialKind {
   if (promotion && 'profile' in promotion && validateSocialProfilePromotion(review, promotion)) return 'advertisement';
   if (promotion && 'proof' in promotion && validateSocialPromotionProof(review, promotion)) return 'advertisement';
   if (review.status === 'unavailable' || !review.modelObserved) return fallback;
+  if (explicitlyReviewedAdvertisement(review)) return 'advertisement';
   const kind = review.material.kind.trim().toLowerCase().replace(/[\s-]+/gu, '_');
   return Object.hasOwn(reviewedKinds, kind) ? reviewedKinds[kind]! : fallback;
 }

@@ -95,6 +95,30 @@ export function cityAliases(city: string | undefined): string[] {
 function allSpans(haystack: Token[], names: string[]): Span[] {
   return names.flatMap((name) => phrases(haystack, name));
 }
+function projectNameSpans(text: string, haystack: Token[], names: string[]): Span[] {
+  const exact = allSpans(haystack, names);
+  for (const name of names) {
+    const target = tokens(name);
+    if (target.length !== 1 || !/^\p{L}{6,}$/u.test(target[0]!.value)) continue;
+    for (let start = 0; start < haystack.length; start += 1) {
+      let joined = "";
+      for (let end = start; end < haystack.length && end < start + target[0]!.value.length; end += 1) {
+        const token = haystack[end]!;
+        if (!/^\p{L}+$/u.test(token.value) || end > start && !/^[^\S\r\n]+$/u.test(text.slice(haystack[end - 1]!.end, token.start))) break;
+        joined += token.value;
+        if (joined.length > target[0]!.value.length) break;
+        if (end > start && joined === target[0]!.value) {
+          const previous = haystack[start - 1];
+          const next = haystack[end + 1];
+          if ((!previous || previous.end !== haystack[start]!.start) && (!next || token.end !== next.start))
+            exact.push({ start: haystack[start]!.start, end: token.end });
+        }
+      }
+    }
+  }
+  return exact;
+}
+
 
 function citySpans(text: string, haystack: Token[], names: string[]): Span[] {
   // Case-folded aliases can also be ordinary prose words. Lowercase mentions need a locality cue.
@@ -270,7 +294,7 @@ export function matchSourceTarget(text: string, input: SourceTarget, sourceUrl: 
   const haystack = tokens(text);
   const names = [...new Set([target.projectName, ...(target.projectAliases ?? [])]
     .filter((name): name is string => Boolean(name)).flatMap((name) => [name, projectSearchName(name)]).filter(Boolean))];
-  const projectMentions = allSpans(haystack, names);
+  const projectMentions = projectNameSpans(text, haystack, names);
   const cities = cityAliases(target.city);
   const targetCities = citySpans(text, haystack, cities);
   const otherCities = target.city ? CITY_GROUPS.filter((group) => !group.some((name) => cities.includes(name))).flatMap((group) => citySpans(text, haystack, group)) : [];
