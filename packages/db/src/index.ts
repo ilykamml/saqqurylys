@@ -14,7 +14,7 @@ export { getPublicDocumentPreview, readPublicDocumentPreviewPage, getDocumentPre
 export type { PublicDocumentPreview } from './document-previews.js';
 export { getUnseenProjectUpdates, recordViewedVersion } from './view-receipts.js';
 export type { ViewTarget, UnseenUpdates } from './view-receipts.js';
-export { buildProjectOverviewInput, readProjectOverviewInput, readProjectOverviewJobInput, publishProjectOverview } from './project-overview.js';
+export { buildProjectOverviewInput, readProjectOverviewInput, claimProjectOverviewJobInput, publishProjectOverview } from './project-overview.js';
 export { getDemoVisibility, setDemoVisibility } from './demo-visibility.js';
 export {
   appendResidentMessage, cancelResidentDraft, chooseResidentProject, finishResidentSubmission, finishResidentUpdate,

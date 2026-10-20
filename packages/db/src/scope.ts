@@ -207,7 +207,15 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   const entitySubjects=[...state.projects.map(p=>({type:'project',id:p.id})),...state.companies.map(c=>({type:'company',id:c.id})),...state.materials.map(m=>({type:'material',id:m.id}))];
   if(entitySubjects.length){
     const types=entitySubjects.map(s=>s.type);const ids=entitySubjects.map(s=>s.id);
-    const jobs=await client.query<{payload:DurableJob}>(`SELECT j.payload FROM jobs j JOIN unnest($1::text[],$2::text[]) target(type,id) ON j.subject_type=target.type AND j.subject_id=target.id WHERE j.dataset=${getActiveDatasetSql()}`,[types,ids]);state.jobs=[...new Map([...state.jobs,...jobs.rows.map(r=>r.payload)].map(j=>[j.id,j])).values()];
+    const jobs=await client.query<{payload:DurableJob}>(`SELECT j.payload FROM jobs j JOIN unnest($1::text[],$2::text[]) target(type,id) ON j.subject_type=target.type AND j.subject_id=target.id WHERE j.dataset=${getActiveDatasetSql()} ORDER BY j.id`,[types,ids]);state.jobs=[...new Map([...state.jobs,...jobs.rows.map(r=>r.payload)].map(j=>[j.id,j])).values()];
+    if(write&&scope.projectOverview){
+      const overviewProjectIds=[...new Set([...(scope.projectIds??[]),...subjects.filter(subject=>subject.type==='project').map(subject=>subject.id)])];
+      if(overviewProjectIds.length){
+        const overviewJobs=await client.query<{payload:DurableJob}>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()}
+          AND payload->>'kind'='project_overview' AND subject_type='project' AND subject_id=ANY($1::text[]) ORDER BY id FOR UPDATE`,[overviewProjectIds]);
+        state.jobs=[...new Map([...state.jobs,...overviewJobs.rows.map(row=>row.payload)].map(job=>[job.id,job])).values()];
+      }
+    }
     const signals=await client.query('SELECT payload FROM signals WHERE project_id=ANY($1::text[])',[state.projects.map(p=>p.id)]);state.signals=[...new Map([...state.signals,...signals.rows.map(r=>r.payload)].map(s=>[s.id,s])).values()];
     const audits=await client.query<{payload:StoreState['audit'][number]}>(`SELECT payload FROM audit_entries WHERE dataset=${getActiveDatasetSql()} AND ((subject_type='project' AND subject_id=ANY($1::text[])) OR (subject_type='material' AND subject_id=ANY($2::text[]))) ORDER BY created_at,id`,[state.projects.map(project=>project.id),loadedMaterialIds]);state.audit=audits.rows.map(row=>row.payload);
   }

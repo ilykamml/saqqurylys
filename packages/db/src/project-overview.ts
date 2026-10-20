@@ -14,9 +14,6 @@ import { legalNameKey } from '../../connectors/src/legal-identity.js';
 type OverviewAdditiveProof = {
   contextHash: string;
   bindings: Record<string, string>;
-  sourcePayloads: Record<string, string[]>;
-  materialLabels: Record<string, string>;
-  gaps: string[];
 };
 type CapturedOverviewInput = { input: ProjectOverviewInput; proof: OverviewAdditiveProof };
 type OverviewSnapshotReference = { key: string; sha256: string };
@@ -183,23 +180,11 @@ async function buildProjectOverviewSnapshot(state: StoreState, projectId: string
       .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))), identityStatus: project.identityStatus } };
   const fingerprint = createHash('sha256').update(canonicalJson({ ...projectContext, bindings, sources, gaps: uniqueGaps })).digest('hex');
   const input: ProjectOverviewInput = { projectId, projectName: project.name, parts, fingerprint, sources, gaps: uniqueGaps };
-  const sourcePayloads: Record<string, string[]> = {};
-  for (const source of sources) {
-    const { reference: _reference, ...payload } = source;
-    (sourcePayloads[source.materialId] ??= []).push(canonicalJson(payload));
-  }
-  for (const values of Object.values(sourcePayloads)) values.sort();
-  const additiveContext = { projectContext, city: project.city, address: project.address,
-    formerNames: [...project.formerNames].sort(), risk: project.risk && { rulesVersion: project.risk.rulesVersion, score: project.risk.score,
-      zone: project.risk.zone, factors: project.risk.factors, unknownCount: project.risk.unknownCount, scope: project.risk.scope },
-    projectRiskFacts: state.riskFacts.filter(fact => fact.subject.type === 'project' && fact.subject.id === projectId)
-      .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))) };
+  const additiveContext = { projectContext, city: project.city, address: project.address, formerNames: [...project.formerNames].sort() };
   const contextHash = createHash('sha256').update(canonicalJson(additiveContext)).digest('hex');
   const proof: OverviewAdditiveProof = { contextHash,
-    bindings: Object.fromEntries(bindings.map(binding => [binding.materialId, createHash('sha256').update(canonicalJson(binding)).digest('hex')] as const)),
-    sourcePayloads, materialLabels: Object.fromEntries(materials.map(material => [material.id,
-      `«${material.versions.find(version => version.id === material.currentVersionId)?.title || material.title || material.sourceName}» (${material.sourceName})`] as const)),
-    gaps: uniqueGaps };
+    bindings: Object.fromEntries(bindings.map(({ riskFacts: _riskFacts, ...binding }) =>
+      [binding.materialId as string, createHash('sha256').update(canonicalJson(binding)).digest('hex')] as const)) };
   return { input, proof };
 }
 
@@ -207,24 +192,18 @@ export async function buildProjectOverviewInput(state: StoreState, projectId: st
   return (await buildProjectOverviewSnapshot(state, projectId)).input;
 }
 
-function isStrictlyAdditive(previous: OverviewAdditiveProof, current: OverviewAdditiveProof): boolean {
-  if (previous.contextHash !== current.contextHash) return false;
-  const previousMaterials = Object.keys(previous.bindings);
-  const currentMaterials = Object.keys(current.bindings);
-  const addedMaterials = new Set(currentMaterials.filter(id => !(id in previous.bindings)));
-  if (!addedMaterials.size || currentMaterials.length <= previousMaterials.length) return false;
-  if (previousMaterials.some(id => current.bindings[id] !== previous.bindings[id])) return false;
-  for (const id of previousMaterials) {
-    const oldSources = previous.sourcePayloads[id] ?? [];
-    const newSources = current.sourcePayloads[id] ?? [];
-    if (canonicalJson(oldSources) !== canonicalJson(newSources)) return false;
-  }
-  const addedSources = Object.keys(current.sourcePayloads).filter(id => !(id in previous.sourcePayloads));
-  if (!addedSources.length || addedSources.some(id => !addedMaterials.has(id) || !(current.sourcePayloads[id]?.length))) return false;
-  const previousGaps = new Set(previous.gaps);
-  if (previous.gaps.some(gap => !current.gaps.includes(gap))) return false;
-  const addedLabels = [...addedMaterials].map(id => current.materialLabels[id]).filter((label): label is string => !!label);
-  return current.gaps.filter(gap => !previousGaps.has(gap)).every(gap => addedLabels.some(label => gap.startsWith(label)));
+function sameSourcePayload(left: ProjectOverviewInput['sources'][number], right: ProjectOverviewInput['sources'][number]): boolean {
+  const { reference: _leftReference, ...leftPayload } = left;
+  const { reference: _rightReference, ...rightPayload } = right;
+  return canonicalJson(leftPayload) === canonicalJson(rightPayload);
+}
+function canPublishIntermediate(previous: CapturedOverviewInput, current: CapturedOverviewInput, overview: ProjectOverview): boolean {
+  if (previous.proof.contextHash !== current.proof.contextHash) return false;
+  const cited = [...overview.sections.flatMap(section => section.claims), ...overview.contradictions]
+    .flatMap(claim => claim.sources);
+  return cited.every(source => previous.input.sources.some(candidate => sameSourcePayload(source, candidate))
+    && current.input.sources.some(candidate => sameSourcePayload(source, candidate))
+    && previous.proof.bindings[source.materialId] === current.proof.bindings[source.materialId]);
 }
 function isSameOverviewSnapshot(left: OverviewAdditiveProof, right: OverviewAdditiveProof): boolean {
   return canonicalJson(left) === canonicalJson(right);
@@ -252,28 +231,46 @@ async function persistOverviewSnapshot(snapshot: CapturedOverviewInput): Promise
   return { key: stored.key, sha256: stored.hash };
 }
 
-async function currentOverviewSnapshot(projectId: string): Promise<CapturedOverviewInput> {
-  const state = await readState({ subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], expandSubjects: true, projectOverview: true });
-  return buildProjectOverviewSnapshot(state, projectId);
-}
 
 export async function enqueueProjectOverviewInState(state: StoreState, projectId: string): Promise<void> {
   const snapshot = await buildProjectOverviewSnapshot(state, projectId);
   const input = snapshot.input;
   const project = state.projects.find(project => project.id === projectId)!;
   project.overviewInputFingerprint = input.fingerprint;
-  for (const job of state.jobs) if (job.kind === 'project_overview' && job.subject?.id === projectId
-    && job.payload.fingerprint !== input.fingerprint && ['queued', 'waiting'].includes(job.status)) {
+  const pending = state.jobs.filter(job => job.kind === 'project_overview' && job.subject?.id === projectId
+    && !job.cancelRequested && ['queued', 'waiting'].includes(job.status))
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
+  const supersede = (job: (typeof pending)[number]) => {
     job.status = 'cancelled'; job.cancelRequested = true; job.stage = 'superseded'; job.finishedAt = new Date().toISOString();
+  };
+  if (project.overview?.fingerprint === input.fingerprint || !input.sources.length) {
+    for (const job of pending) supersede(job);
+    return;
   }
-  if (project.overview?.fingerprint === input.fingerprint || !input.sources.length) return;
+  const currentReference = (job: (typeof pending)[number]) => job.payload.fingerprint === input.fingerprint
+    ? overviewSnapshotReference(job.payload.overviewSnapshot) : null;
+  const updatePending = async (job: (typeof pending)[number]) => {
+    const reference = currentReference(job) ?? await persistOverviewSnapshot(snapshot);
+    job.payload = { ...job.payload, fingerprint: input.fingerprint, overviewSnapshot: reference };
+    job.inputVersionIds = [...new Set(input.sources.map(source => source.sourceVersionId))].sort();
+    if (job.status === 'waiting' && !job.dependencies.length) {
+      job.status = 'queued'; job.finishedAt = null; job.nextRunAt = new Date().toISOString();
+    }
+  };
+  if (pending.length) {
+    await updatePending(pending[0]!);
+    for (const duplicate of pending.slice(1)) supersede(duplicate);
+    return;
+  }
   const key = `project-overview-${projectId}-${input.fingerprint}`;
   const existing = state.jobs.find(job => job.idempotencyKey === key);
+  if (existing?.status === 'running') return;
   const reference = overviewSnapshotReference(existing?.payload.overviewSnapshot) ?? await persistOverviewSnapshot(snapshot);
   const job = createJobInState(state, { kind: 'project_overview', key,
     subject: { type: 'project', id: projectId }, inputVersionIds: input.sources.map(source => source.sourceVersionId),
     payload: { fingerprint: input.fingerprint, overviewSnapshot: reference } });
   job.payload = { ...job.payload, fingerprint: input.fingerprint, overviewSnapshot: reference };
+  job.inputVersionIds = [...new Set(input.sources.map(source => source.sourceVersionId))].sort();
   if (job.status === 'cancelled' && job.stage === 'superseded' || job.status === 'completed' && !job.cancelRequested) {
     job.status = 'queued'; job.cancelRequested = false; job.finishedAt = null; job.startedAt = null;
     job.stage = null; job.progress = 0; job.error = null; job.result = null; job.costUsd = null; job.attempts = 0; job.nextRunAt = new Date().toISOString();
@@ -284,19 +281,51 @@ export async function readProjectOverviewInput(projectId: string): Promise<Proje
   return buildProjectOverviewInput(await readState({ subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], expandSubjects: true, projectOverview: true }), projectId);
 }
 
-/** Load the immutable queued input, admitting only unchanged context plus source additions. */
-export async function readProjectOverviewJobInput(jobId: string): Promise<ProjectOverviewInput | null> {
-  const state = await readState({ jobIds: [jobId] });
-  const job = state.jobs.find(candidate => candidate.id === jobId);
-  if (!job || job.kind !== 'project_overview' || job.subject?.type !== 'project') throw new Error('Overview job not found');
-  const captured = await readCapturedOverview(job);
-  const current = await currentOverviewSnapshot(job.subject.id);
-  if (!captured) return current.input.fingerprint === job.payload.fingerprint ? current.input : null;
-  if (captured.input.fingerprint !== job.payload.fingerprint) return null;
-  if ((current.input.fingerprint === captured.input.fingerprint && isSameOverviewSnapshot(captured.proof, current.proof))
-    || isStrictlyAdditive(captured.proof, current.proof)) return captured.input;
-  return null;
+/** Claim the latest queued snapshot and transition to running under the project lock. Retries keep their immutable generation. */
+export async function claimProjectOverviewJobInput(jobId: string): Promise<ProjectOverviewInput | 'deferred' | null> {
+  const initial = await readState({ jobIds: [jobId] });
+  const initialJob = initial.jobs.find(job => job.id === jobId);
+  if (!initialJob || initialJob.kind !== 'project_overview' || initialJob.subject?.type !== 'project') throw new Error('Overview job not found');
+  const projectId = initialJob.subject.id;
+  return mutateState(async state => {
+    const job = state.jobs.find(candidate => candidate.id === jobId);
+    const project = state.projects.find(candidate => candidate.id === projectId);
+    if (!job || job.kind !== 'project_overview' || job.subject?.type !== 'project' || !project) throw new Error('Overview job not found');
+    if (job.cancelRequested || job.status === 'cancelled') return null;
+    if (!['queued', 'waiting', 'running', 'failed'].includes(job.status)) return null;
+    if (state.jobs.some(candidate => candidate.id !== jobId && candidate.kind === 'project_overview'
+      && candidate.subject?.id === projectId && candidate.status === 'running' && !candidate.cancelRequested)) return 'deferred';
+    const current = await buildProjectOverviewSnapshot(state, projectId);
+    project.overviewInputFingerprint = current.input.fingerprint;
+    if (project.overview?.fingerprint === current.input.fingerprint || !current.input.sources.length) {
+      await enqueueProjectOverviewInState(state, projectId);
+      return null;
+    }
+    let input: ProjectOverviewInput;
+    if (job.status === 'queued' || job.status === 'waiting') {
+      const captured = job.payload.fingerprint === current.input.fingerprint ? await readCapturedOverview(job) : null;
+      const capturedReference = captured && isSameOverviewSnapshot(captured.proof, current.proof)
+        ? overviewSnapshotReference(job.payload.overviewSnapshot) : null;
+      const reference = capturedReference ?? await persistOverviewSnapshot(current);
+      job.payload = { ...job.payload, fingerprint: current.input.fingerprint, overviewSnapshot: reference };
+      input = current.input;
+    } else {
+      const captured = await readCapturedOverview(job);
+      const capturedMatches = captured
+        ? captured.input.fingerprint === job.payload.fingerprint && captured.proof.contextHash === current.proof.contextHash
+        : current.input.fingerprint === job.payload.fingerprint;
+      if (!capturedMatches) {
+        await enqueueProjectOverviewInState(state, projectId);
+        return null;
+      }
+      input = captured?.input ?? current.input;
+    }
+    job.status = 'running'; job.attempts++; job.startedAt ||= new Date().toISOString();
+    job.progress = 5; job.stage = 'analysis'; job.error = null; job.finishedAt = null;
+    return input;
+  }, { scope: { subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], expandSubjects: true, projectOverview: true } });
 }
+
 
 /** Recompute under the normal project lock. No stale generation can overwrite the current overview. */
 export async function publishProjectOverview(jobId: string, overview: ProjectOverview): Promise<{ status: 'published' | 'superseded' | 'cancelled' }> {
@@ -312,12 +341,14 @@ export async function publishProjectOverview(jobId: string, overview: ProjectOve
     const fingerprint = captured?.input.fingerprint ?? currentJob.payload.fingerprint;
     const canPublishCurrent = current.input.fingerprint === fingerprint
       && (!captured || isSameOverviewSnapshot(captured.proof, current.proof));
-    const canPublishAdditive = !!captured && isStrictlyAdditive(captured.proof, current.proof);
+    const canPublishWithCitedSources = !!captured && canPublishIntermediate(captured, current, overview);
     if (currentJob.payload.fingerprint !== overview.fingerprint || fingerprint !== overview.fingerprint
-      || (!canPublishCurrent && !canPublishAdditive) || overview.policyVersion !== PROJECT_OVERVIEW_POLICY_VERSION)
+      || (!canPublishCurrent && !canPublishWithCitedSources) || overview.policyVersion !== PROJECT_OVERVIEW_POLICY_VERSION) {
+      await enqueueProjectOverviewInState(state, projectId);
       return { status: 'superseded' as const };
+    }
     state.projects.find(project => project.id === projectId)!.overview = structuredClone(overview);
     await enqueueProjectOverviewInState(state, projectId);
     return { status: 'published' as const };
-  }, { scope: { subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], jobIds: [jobId], expandSubjects: true, projectOverview: true } });
+  }, { scope: { subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], expandSubjects: true, projectOverview: true } });
 }

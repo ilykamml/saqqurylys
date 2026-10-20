@@ -1,6 +1,6 @@
 import { Worker } from "bullmq";
 import Redis from "ioredis";
-import { ANALYSIS_QUEUE, analysisRepository, closeDatabase, closeQueues, dispatchPendingJobs, getJob, setJobState, readProjectOverviewJobInput, publishProjectOverview } from "../../../packages/db/src/index.js";
+import { ANALYSIS_QUEUE, analysisRepository, closeDatabase, closeQueues, dispatchPendingJobs, getJob, setJobState, claimProjectOverviewJobInput, publishProjectOverview } from "../../../packages/db/src/index.js";
 import { requireRedisUrl } from "../../../packages/config/src/index.js";
 import { subjectSchema } from "../../../packages/analysis-contracts/src/index.js";
 import type { AnalysisRequest, AnalysisRunner } from "../../../packages/analysis-contracts/src/index.js";
@@ -33,7 +33,7 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
       signal.throwIfAborted();
       const durable = await getJob(input.jobId);
       if (!durable || durable.cancelRequested || durable.status === "cancelled") return { status: "cancelled" };
-      await setJobState(input.jobId, { status: "running", stage: "analysis", progress: 5, error: null });
+      if (!overviewJob) await setJobState(input.jobId, { status: "running", stage: "analysis", progress: 5, error: null });
       monitor = setInterval(() => {
         if (checking) return;
         checking = (async () => {
@@ -45,7 +45,8 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
       }, 2_000);
       monitor.unref();
       if (overviewJob) {
-        const overviewInput = await readProjectOverviewJobInput(input.jobId);
+        const overviewInput = await claimProjectOverviewJobInput(input.jobId);
+        if (overviewInput === 'deferred') return { status: "waiting" };
         if (!overviewInput) {
           const result = { status: "superseded" };
           await setJobState(input.jobId, { status: "completed", stage: result.status, progress: 100, result });
