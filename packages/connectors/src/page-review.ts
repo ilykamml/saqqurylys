@@ -266,7 +266,7 @@ export function validateSocialPromotionProof(review: PageReviewResult, context: 
     proof.projectEvidence.some(project => project.kind === 'block' && project.index === promotion.index))) return;
   return proof;
 }
-function validateSocialProfilePromotion(review: PageReviewResult, context: SocialProfilePromotionContext): boolean {
+export function validateSocialProfilePromotion(review: PageReviewResult, context: SocialProfilePromotionContext): boolean {
   const { capture, scope, profile } = context;
   const presentation = review.contentGroups.some(group => group.role === 'project_presentation'
     && group.blockIndices.some(index => review.coverage.blocks.some(block => block.index === index && block.status === 'processed')));

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '../../connectors/src/hash.js';
+import type { MaterialCapture, PageReviewResult, SocialProfilePromotionContext } from '../../connectors/src/page-review.js';
 import { MAX_ARTICLE_QUOTATION_CHARACTERS } from '../../analysis-contracts/src/types.js';
 import type { AnalysisContext, AnalysisJobClaim, AnalysisReport, AnalysisRepository, ArticleQuotationSelection, EvidenceCitation, EvidenceFragment, HomeportalRegistryCheck, LegalChunk, SourceReadingContext, SourceVersionInput, Subject } from '../../analysis-contracts/src/types.js';
 import { articleQuotationSpan, validateEvidenceCitation, validateReport } from '../../analysis-contracts/src/validation.js';
@@ -21,7 +22,7 @@ import { loadSourceReading } from './analysis-input.js';
 import { articleQuotationPolicy, quotationPublicationSize } from './publication.js';
 import { storage } from './storage.js';
 import { calendarAssessmentDay, refreshOverdueFactsInState } from './overdue-facts.js';
-import { readArchivedMaterialReview } from './ingest.js';
+import { currentSocialProfilePromotion, readArchivedMaterialReview } from './ingest.js';
 import { deriveSelectedCollectiveAppealEvidence } from './collective-appeal-risk-facts.js';
 import { deriveSelectedProgressFactors } from './progress-risk-facts.js';
 import { deriveSelectedOfferFactors } from './offer-facts.js';
@@ -67,6 +68,20 @@ export function mayAnalyzeMaterialVersion(state: StoreState, material: Material,
 }
 const riskEvidenceByContext = new WeakMap<AnalysisContext, EvidenceFragment[]>();
 const riskSourceVersionsByContext = new WeakMap<AnalysisContext, SourceVersionInput[]>();
+async function selectedSocialPromotion(state:StoreState,material:Material,version:MaterialVersion,source:SourceVersionInput):
+  Promise<{socialReview?:{capture:MaterialCapture;review:PageReviewResult};socialProfilePromotion?:SocialProfilePromotionContext}>{
+  if(material.kind!=='advertisement'||!version.metadata?.pageReview
+    ||(!version.metadata.socialPromotionProof&&version.metadata.linkRelation!=='instagram_post'))return {};
+  try{
+    const archived=await readArchivedMaterialReview(version.metadata.pageReview);
+    if(archived.capture.origin.rawHash!==version.rawHash||archived.capture.origin.sourceUrl!==source.sourceUrl)return {};
+    const project=state.projects.find(candidate=>candidate.id===source.scope.projectId);
+    const socialProfilePromotion=project?await currentSocialProfilePromotion(state,material,version,{metadata:version.metadata},archived.capture,archived.review,{
+      projectId:project.id,projectName:project.name,projectAliases:project.formerNames,city:project.city,address:project.address,
+    }):undefined;
+    return {socialReview:{capture:archived.capture,review:archived.review},...(socialProfilePromotion?{socialProfilePromotion}:{})};
+  }catch{return {};}
+}
 
 export async function contextFromState(state: StoreState,subject:Subject,requested?:string[],registrySelection?:HomeportalRegistryCheck[]):Promise<AnalysisContext> {
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
@@ -247,29 +262,15 @@ export async function contextFromState(state: StoreState,subject:Subject,request
   const selectedCaptures = (await Promise.all(selected.map(async ({m,v}) => {
     const source = sourceVersions.find(source => source.id === v.sourceVersionId && source.materialId === m.id);
     if (!source) return [];
-    let socialReview;
-    if (m.kind === 'advertisement' && v.metadata?.socialPromotionProof && v.metadata.pageReview) {
-      try {
-        const archived = await readArchivedMaterialReview(v.metadata.pageReview);
-        if (archived.capture.origin.rawHash === v.rawHash && archived.capture.origin.sourceUrl === source.sourceUrl)
-          socialReview = { capture: archived.capture, review: archived.review };
-      } catch { /* A missing or mismatched retained review cannot support automatic risk evidence. */ }
-    }
-    return [{material:m,version:v,source,...(socialReview?{socialReview}:{})}];
+    const socialPromotion=await selectedSocialPromotion(state,m,v,source);
+    return [{material:m,version:v,source,...socialPromotion}];
   }))).flat();
   const riskOnlyCaptures=(await Promise.all(riskSelected.filter(({m,v})=>!selected.some(item=>item.m.id===m.id&&item.v.id===v.id))
     .map(async ({m,v})=>{
       const source=riskSourceVersions.find(source=>source.id===v.sourceVersionId&&source.materialId===m.id);
       if(!source)return [];
-      let socialReview;
-      if(m.kind==='advertisement'&&v.metadata?.socialPromotionProof&&v.metadata.pageReview){
-        try{
-          const archived=await readArchivedMaterialReview(v.metadata.pageReview);
-          if(archived.capture.origin.rawHash===v.rawHash&&archived.capture.origin.sourceUrl===source.sourceUrl)
-            socialReview={capture:archived.capture,review:archived.review};
-        }catch{/* A missing or mismatched retained review cannot support automatic risk evidence. */}
-      }
-      return [{material:m,version:v,source,...(socialReview?{socialReview}:{})}];
+      const socialPromotion=await selectedSocialPromotion(state,m,v,source);
+      return [{material:m,version:v,source,...socialPromotion}];
     }))).flat();
   const selectedOfferFacts=filterRejectedFacts(deriveSelectedOfferFactors({selected:[...selectedCaptures,...riskOnlyCaptures],projects:involved,evidence:riskEvidence,sourceFacts:riskSourceFacts,readingContexts}));
   for (const factor of ['R2', 'R3']) {

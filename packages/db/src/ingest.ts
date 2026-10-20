@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord, SourceAccess, SourceDate, SourceParticipant, SourceTarget } from '../../connectors/src/types.js';
 import type { MaterialCapture, PageReviewResult } from '../../connectors/src/page-review.js';
+import { reviewedMaterialKind, type SocialProfilePromotionContext } from '../../connectors/src/page-review.js';
 import { canReusePageReview, validateArchivedPageReview, validateMaterialCapture, validateStoredPageReview } from '../../../apps/analysis/src/page-review-contracts.js';
 import type { Company, Evidence, Geometry, LegalEntity, Material, MaterialKind, Project, Source, SourcedDate, Subject } from '../../domain/src/index.js';
 import { UNKNOWN_DATE } from '../../domain/src/demo.js';
@@ -32,6 +33,10 @@ import { loadProjectLocationWitnesses } from './project-location-witness.js';
 import { hasNativeAdvertisementQuotationPurpose, prepareNativeAdvertisementQuotation } from './advertisement-text-publication.js';
 import { findDirectPaymentOffer } from '../../analysis-contracts/src/offer-factors.js';
 import { redactSensitiveText } from '../../analysis-contracts/src/validation.js';
+import { instagramPostLinkMatches } from '../../connectors/src/instagram-post.js';
+import { socialPromotionProofSchema } from '../../connectors/src/page-review.js';
+import { isInstagramInventoryUrl } from '../../connectors/src/instagram-gallery.js';
+import { INSTAGRAM_POST_TYPE } from '../../analysis-contracts/src/structured-facts.js';
 import { IMAGE_REVIEW_MODEL } from '../../../apps/analysis/src/image-review-contracts.js';
 import { filterNativeAdImageQuotationFragments, nativeAdImageOcrReadings, nativeAdImageQuotationBounds,
   nativeAdImageQuotationLocator, NATIVE_AD_IMAGE_QUOTATION_POLICY, readNativeAdImageOcrContexts, readPublicNativeAdImageQuotations,
@@ -536,13 +541,29 @@ function assertActiveResearchSave(state:StoreState,research?:{requestId:string;s
 export async function ingestSourceRecord(input:IngestSourceInput):Promise<IngestSourceResult>{
   const normalized={...input.normalized,metadata:{...input.normalized.metadata}};
   const verifiedReview=await verifyMaterialReview(normalized);
-  const semanticReview=verifiedReview?.pointer;
-  const materialIdentity=verifiedReview?{capture:verifiedReview.capture,review:verifiedReview.review,normalized,target:input.target,
+  let semanticReview=verifiedReview?.pointer;
+  let materialIdentity=verifiedReview?{capture:verifiedReview.capture,review:verifiedReview.review,normalized,target:input.target,
     projectLocationWitnesses:await loadProjectLocationWitnesses(input.target)}:undefined;
+  let classificationReview=verifiedReview;
   if(!/^[a-f0-9]{64}$/.test(normalized.rawHash)||!/^[a-f0-9]{64}$/.test(normalized.significantHash)||!/^[a-f0-9]{64}$/.test(normalized.normalizedHash))throw new Error('Адаптер должен вернуть SHA-256 исходного и значимого содержимого');
   const contentType=normalized.kind==='document'&&input.document&&isPdfDocument(input.document)?'application/pdf':input.document?.contentType||'text/plain; charset=utf-8';
   const raw=input.document?.body||(normalized.metadata.materialCaptureStatus==='unavailable'?new Uint8Array():Buffer.from(normalized.text,'utf8'));
   const original=raw.length?await storage.put(raw,'private',input.document&&normalized.kind==='document'?{documentMaxBytes:raw.length}:undefined):null;
+  const discoveredProfileUrl=normalized.metadata.discoveredOn;
+  const profileInventory=normalized.metadata.profileInventory;
+  let socialProfileMaterialIds:string[]=[];
+  if(!input.residentSubmission&&verifiedReview?.capture.origin.contentType===INSTAGRAM_POST_TYPE
+    &&normalized.metadata.linkRelation==='instagram_post'&&typeof discoveredProfileUrl==='string'
+    &&profileInventory&&typeof profileInventory==='object'&&!Array.isArray(profileInventory)
+    &&(profileInventory as Record<string,unknown>).sourceUrl===discoveredProfileUrl){
+    let validInstagramProfileUrl=false;
+    try{validInstagramProfileUrl=isInstagramInventoryUrl(discoveredProfileUrl);}catch{/* Invalid discovery metadata cannot select a profile dependency. */}
+    if(validInstagramProfileUrl){
+      socialProfileMaterialIds=(await getPool().query<{id:string}>(
+        `SELECT id FROM materials WHERE dataset=${getActiveDatasetSql()} AND source_id=$1 AND payload->>'url'=$2 ORDER BY id`,
+        [normalized.sourceId,discoveredProfileUrl])).rows.map(row=>row.id);
+    }
+  }
   const affectedProjectIds=new Set<string>();
   const result=await mutateState(async state=>{
     assertActiveResearchSave(state,input.research);
@@ -552,10 +573,24 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const recordId=input.recordId||state.records.find(r=>r.sourceId===normalized.sourceId&&r.externalId===normalized.externalId)?.id||`record-${createHash('sha256').update(`${state.dataset}:${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,40)}`;
     let record=state.records.find(r=>r.id===recordId);
     const newRecord=!record;
-    if(!input.residentSubmission&&materialIdentity)revalidateMaterialIdentity(state,state.materials.find(material=>material.id===(input.materialId||record?.materialId)),materialIdentity);
+    let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
+    if(!input.residentSubmission&&verifiedReview&&material){
+      const current=material.versions.find(version=>version.id===material!.currentVersionId);
+      if(current?.rawHash===normalized.rawHash){
+        try{
+          const retained=await readArchivedMaterialReview(current.metadata?.pageReview);
+          if(shouldRetainMaterialReview(retained,verifiedReview)){
+            classificationReview=retained;
+            semanticReview=retained.pointer;
+            normalized.metadata.pageReview=retained.pointer;
+            if(materialIdentity)materialIdentity={...materialIdentity,capture:retained.capture,review:retained.review};
+          }
+        }catch{/* A missing or invalid prior archive cannot support retained classification. */}
+      }
+    }
+    if(!input.residentSubmission&&materialIdentity)revalidateMaterialIdentity(state,material,materialIdentity);
     const project=input.residentSubmission?null:identifyProject(state,{...input,normalized},recordId);
     if(project)affectedProjectIds.add(project.id);
-    let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
     const priorVersionId=material?.currentVersionId;
     const priorDocument=material?.versions.find(version=>version.id===priorVersionId);
     const websiteAssociationChecked=!input.residentSubmission&&!!input.document&&!!input.target?.projectId&&input.document.contentType.includes('html')
@@ -698,7 +733,10 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     if(project&&!input.residentSubmission&&!project.redirectedTo&&(matchedProjectIdentity||exactHomeportalIdentity)&&sourceVersion){
       applySourceProjectFacts(state,project,material,normalized,sourceVersionId,sourceVersion.fragments,!!sourceVersion.storageKey);
     }
-    material.kind=input.residentReport?'observation':input.residentSubmission?material.kind:KIND_MAP[normalized.kind];
+    material.kind=input.residentReport?'observation':input.residentSubmission?material.kind
+      :classificationReview&&materialIdentity&&sourceVersion&&material.currentVersionId===sourceVersion.id
+        ?await persistedMaterialKind(state,material,sourceVersion,normalized,classificationReview.capture,classificationReview.review,input.target)
+        :KIND_MAP[normalized.kind];
     if(project && normalized.metadata.projectLocationScope !== 'project_media_only'){
       for(const geo of normalized.geometries.filter(g=>g.validation==='valid')){
         const id=`geometry-${createHash('sha256').update(`${sourceVersionId}:${JSON.stringify(geo.geometry)}:${geo.kind}`).digest('hex').slice(0,40)}`;
@@ -748,6 +786,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     source.recordsCount+=newRecord?1:0;source.versionsCount+=existing?0:1;
     return {sourceVersionId,materialId:material.id,projectId:resultProjectId,changed:!existing,extractionChanged:true,analysisJobId:job?.id||null};
   },{scope:{record:{sourceId:normalized.sourceId,externalId:normalized.externalId,recordId:input.recordId||undefined,projectId:input.projectId??input.target?.projectId,materialId:input.materialId},
+    materialIds:socialProfileMaterialIds,
     projectIds:Object.values(normalized.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='project'?[check.subject.id]:[]),
     companyIds:[...new Set([...(normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='company'?[normalized.identity.subject.id]:[]),
       ...Object.values(normalized.identityChecks??{}).flatMap(check=>check.status==='matched'&&check.subject?.type==='company'?[check.subject.id]:[])])],
@@ -1016,6 +1055,107 @@ async function saveRetainedSourceDates(material:Material,current:Material['versi
   return id;
 }
 
+export async function currentSocialProfilePromotion(state: StoreState, material: Material, version: Material['versions'][number],
+  normalized: Pick<NormalizedSourceRecord, 'metadata'>, capture: MaterialCapture, review: PageReviewResult, target?: SourceTarget): Promise<SocialProfilePromotionContext | undefined> {
+  const projectId = target?.projectId;
+  const metadata = normalized.metadata;
+  const profileUrl = metadata.discoveredOn;
+  const inventory = metadata.profileInventory;
+  const postChecks = material.metadata.identityChecks && typeof material.metadata.identityChecks === 'object'
+    && !Array.isArray(material.metadata.identityChecks) ? material.metadata.identityChecks as Record<string, unknown> : undefined;
+  const postIdentity = projectId ? postChecks?.[`project:${projectId}`] as Record<string, unknown> | undefined : undefined;
+  const postEvidence = postIdentity?.evidence;
+  const postPointer = version.metadata?.pageReview as Record<string, unknown> | undefined;
+  if (!projectId || capture.origin.contentType !== INSTAGRAM_POST_TYPE
+    || metadata.linkRelation !== 'instagram_post' || typeof profileUrl !== 'string' || material.url !== capture.origin.sourceUrl
+    || !inventory || typeof inventory !== 'object' || Array.isArray(inventory)
+    || (inventory as Record<string, unknown>).sourceUrl !== profileUrl
+    || postIdentity?.status !== 'matched' || !postIdentity.subject || typeof postIdentity.subject !== 'object'
+    || (postIdentity.subject as Record<string, unknown>).type !== 'project'
+    || (postIdentity.subject as Record<string, unknown>).id !== projectId
+    || !Array.isArray(postEvidence) || !postEvidence.length
+    || !postEvidence.every(item => !!item && typeof item === 'object' && !Array.isArray(item)
+      && (item as Record<string, unknown>).sourceUrl === capture.origin.sourceUrl
+      && typeof (item as Record<string, unknown>).quote === 'string'
+      && !!(item as Record<string, string>).quote && capture.text.includes((item as Record<string, string>).quote))
+    || material.metadata.identityContentHash !== version.significantHash
+    || material.metadata.identityCaptureHash !== capture.captureHash
+    || postPointer?.fingerprint !== material.metadata.identityReviewFingerprint) return undefined;
+  const projectLink = material.links.find(link => link.confirmed && link.subject.type === 'project'
+    && link.subject.id === projectId && link.partIds.length === 0);
+  if (!projectLink) return undefined;
+  const profile = state.materials.find(candidate => candidate.sourceId === material.sourceId && candidate.url === profileUrl);
+  const profileVersion = profile?.versions.find(candidate => candidate.id === profile.currentVersionId);
+  if (!profile || !profileVersion || !isInstagramInventoryUrl(profileUrl)) return undefined;
+  const parsedProfile = new URL(profileUrl);
+  if (!/^\/[A-Za-z0-9_.]+\/?$/u.test(parsedProfile.pathname)) return undefined;
+  const accountLink = profile.links.find(link => link.confirmed && link.subject.type === 'project'
+    && link.subject.id === projectId && link.partIds.length === 0);
+  const accountChecks = profile.metadata.identityChecks && typeof profile.metadata.identityChecks === 'object'
+    && !Array.isArray(profile.metadata.identityChecks) ? profile.metadata.identityChecks as Record<string, unknown> : undefined;
+  const accountIdentity = accountChecks?.[`project:${projectId}`];
+  const pointer = profileVersion.metadata?.pageReview;
+  if (!accountLink || !pointer || typeof pointer !== 'object' || Array.isArray(pointer)
+    || !accountIdentity || typeof accountIdentity !== 'object' || Array.isArray(accountIdentity)) return undefined;
+  const accountIdentityRecord = accountIdentity as Record<string, unknown>;
+  const accountEvidence = accountIdentityRecord.evidence;
+  try {
+    const retained = await readArchivedMaterialReview(pointer);
+    const evidence = Array.isArray(accountEvidence) ? accountEvidence.filter((item): item is { sourceUrl: string; quote: string } =>
+      !!item && typeof item === 'object' && !Array.isArray(item)
+      && (item as Record<string, unknown>).sourceUrl === profileUrl
+      && typeof (item as Record<string, unknown>).quote === 'string'
+      && !!(item as Record<string, string>).quote
+      && retained.capture.text.includes((item as Record<string, string>).quote)) : [];
+    if (accountIdentityRecord.status !== 'matched' || !accountIdentityRecord.subject
+      || typeof accountIdentityRecord.subject !== 'object'
+      || (accountIdentityRecord.subject as Record<string, unknown>).type !== 'project'
+      || (accountIdentityRecord.subject as Record<string, unknown>).id !== projectId
+      || !Array.isArray(accountEvidence) || !evidence.length || evidence.length !== accountEvidence.length
+      || retained.capture.origin.sourceUrl !== profileUrl || retained.capture.origin.rawHash !== profileVersion.rawHash
+      || retained.pointer.captureHash !== retained.capture.captureHash
+      || profile.metadata.identityContentHash !== profileVersion.significantHash
+      || profile.metadata.identityCaptureHash !== retained.capture.captureHash
+      || profile.metadata.identityReviewFingerprint !== retained.pointer.fingerprint) return undefined;
+    const links = retained.capture.links.filter(link => link.fetchAllowed && link.resolvedUrl
+      && instagramPostLinkMatches(capture.origin.sourceUrl, link.resolvedUrl, profileUrl));
+    if (links.length !== 1) return undefined;
+    const link = links[0]!;
+    return { capture, scope: { projectId, partIds: [] }, profile: {
+      materialId: profile.id, materialVersionId: profileVersion.id, sourceVersionId: profileVersion.sourceVersionId,
+      rawHash: profileVersion.rawHash, url: profileUrl, capture: retained.capture, review: retained.review,
+      reviewFingerprint: retained.pointer.fingerprint,
+      identityProof: { captureHash: retained.capture.captureHash, reviewFingerprint: retained.pointer.fingerprint,
+        subjectId: projectId, evidence },
+      confirmedProjectLink: { id: accountLink.id, subjectId: projectId, confirmed: true, basis: accountLink.basis, partIds: [] },
+      postLink: { sourceUrl: profileUrl, locator: link.locator, quote: link.text, url: capture.origin.sourceUrl },
+    } };
+  } catch { return undefined; }
+}
+
+async function persistedMaterialKind(state: StoreState, material: Material, version: Material['versions'][number],
+  normalized: NormalizedSourceRecord, capture: MaterialCapture, review: PageReviewResult, target?: SourceTarget): Promise<MaterialKind> {
+  const websiteProof = socialPromotionProofSchema.safeParse(normalized.metadata.socialPromotionProof);
+  const websiteLink = websiteProof.success ? material.links.find(link => link.confirmed
+    && link.subject.type === 'project' && link.subject.id === websiteProof.data.scope.projectId) : undefined;
+  if (websiteProof.success && websiteLink && reviewedMaterialKind(review, normalized.kind,
+    { capture, scope: { projectId: websiteLink.subject.id, partIds: websiteLink.partIds }, proof: websiteProof.data }) === 'advertisement') {
+    return 'advertisement';
+  }
+  const projectIds = new Set(material.links.filter(link => link.confirmed && link.subject.type === 'project' && link.partIds.length === 0)
+    .map(link => link.subject.id));
+  for (const projectId of projectIds) {
+    const project = state.projects.find(candidate => candidate.id === projectId);
+    const profileTarget: SourceTarget | undefined = target?.projectId === projectId ? target : project ? {
+      projectId, projectName: project.name, projectAliases: project.formerNames, city: project.city, address: project.address,
+    } : undefined;
+    if (!profileTarget) continue;
+    const context = await currentSocialProfilePromotion(state, material, version, normalized, capture, review, profileTarget);
+    if (context && reviewedMaterialKind(review, normalized.kind, context) === 'advertisement') return 'advertisement';
+  }
+  return KIND_MAP[normalized.kind];
+}
+
 export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;associationOnly?:boolean;residentSubmission?:boolean;residentReport?:boolean;residentSubmissionId?:string;residentSubmissionItemId?:string;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget;research?:IngestSourceInput['research']}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
   const verifiedReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
   const semanticReview=verifiedReview?.pointer;
@@ -1086,13 +1226,19 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
           for(const id of invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized:materialIdentity.normalized}))affectedProjectIds.add(id);
           recordOfferFactsInState(state,material);
         }
+        if (input.normalized && materialIdentity) {
+          material.kind = await persistedMaterialKind(state, material, current, input.normalized,
+            retained.capture, retained.review, input.target);
+          recordOfferFactsInState(state, material);
+        }
+
         // Keep the failed/incomparable attempt's archive and job diagnostics separate;
         // do not replace current facts or verified links with less source coverage.
         const dated=input.normalized?await saveRetainedSourceDates(material,current,input.normalized,attempted.capture):null;
         return {materialVersionId:dated??current.id,analysisJobId:null};
       }
     }
-    const continueCurrent = (version: Material['versions'][number]): void => {
+    const continueCurrent = async (version: Material['versions'][number]): Promise<void> => {
       const normalized=input.normalized;
       if(!normalized||material.currentVersionId!==version.id||version.rawHash!==normalized.rawHash)return;
       if(verifiedReview?.review.status!=='unavailable'&&verifiedReview?.review.material.title?.trim()
@@ -1116,11 +1262,14 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
         material.metadata.materialInputStorageKey=normalized.metadata.materialInputStorageKey;
         return;
       }
-      material.kind=KIND_MAP[normalized.kind];
+      
       const previousLinks=structuredClone(material.links);
       if(materialIdentity)revalidateMaterialIdentity(state,material,materialIdentity);
       refreshNamedPublisherIdentity(state,material,normalized);
-      applySourceIdentity(state,material,normalized,input.target);
+      if (materialIdentity) applySourceIdentity(state,material,normalized,input.target);
+      material.kind = verifiedReview && materialIdentity
+        ? await persistedMaterialKind(state, material, version, normalized, verifiedReview.capture, verifiedReview.review, input.target)
+        : KIND_MAP[normalized.kind];
       synchronizeMaterialRecordProject(state,material);
       const projectId=normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'
         ? normalized.identity.subject.id:undefined;
@@ -1171,7 +1320,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
         // A date-only revision retains this exact extraction; never return its undated ancestor.
         if(current.metadata?.sourceDateBaseExtractionVersion===existing.extractionVersion)return {materialVersionId:current.id,analysisJobId:null};
       }
-      continueCurrent(existing);
+      await continueCurrent(existing);
       const analysisJob=allowedAi&&material.currentVersionId===existing.id&&(input.residentSubmission||input.residentReport)
         ?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;
       return {materialVersionId:existing.id,analysisJobId:analysisJob?.id||null};
@@ -1192,7 +1341,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
       metadata:{...previous.metadata,...input.normalized?.metadata,analysisInput:analysisInput??undefined,extractionWarnings:extraction.warnings,
       ...(semanticReview?{pageReview:semanticReview,materialReadingPending:input.normalized?.metadata.materialReadingPending===true,materialInputStorageKey:input.normalized?.metadata.materialInputStorageKey}:{})}});
     if(material.currentVersionId===previous.id)material.currentVersionId=id;
-    continueCurrent(material.versions.at(-1)!);
+    await continueCurrent(material.versions.at(-1)!);
     if(material.currentVersionId===id&&!input.normalized&&!input.residentSubmission&&!input.residentReport)recordOfferFactsInState(state,material);
     const job=allowedAi&&material.currentVersionId===id&&(input.residentSubmission||input.residentReport||fragments.some(fragment=>fragment.public))?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
   },{scope:{materialIds:[input.materialId],expandSubjects:true,

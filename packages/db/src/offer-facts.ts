@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalUrl, normalizeText } from '../../connectors/src/hash.js';
 import { projectSearchName } from '../../connectors/src/entity-match.js';
-import { validateSocialPromotionProof, type MaterialCapture, type PageReviewResult } from '../../connectors/src/page-review.js';
+import { validateSocialProfilePromotion, validateSocialPromotionProof, type MaterialCapture, type PageReviewResult, type SocialProfilePromotionContext } from '../../connectors/src/page-review.js';
 import { deriveVerifiedOfferFactors, findDirectHousingOffer } from '../../analysis-contracts/src/index.js';
 import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
 import { isNativeHousingCatalogueCard } from '../../connectors/src/adapters/project-page-facts.js';
@@ -28,7 +28,7 @@ export function recordOfferFactsInState(state:StoreState,material:Material):void
   for(const fact of facts)state.riskFacts.push({id:`${prefix}${fact.factor}-${createHash('sha256').update(project.id).digest('hex').slice(0,16)}`,subject:{type:'material',id:material.id},sourceVersionIds:[version.sourceVersionId],fact});
 }
 
-export type SelectedOfferSource = { material: Material; version: MaterialVersion; source: SourceVersionInput; socialReview?: RetainedSocialReview };
+export type SelectedOfferSource = { material: Material; version: MaterialVersion; source: SourceVersionInput; socialReview?: RetainedSocialReview; socialProfilePromotion?: SocialProfilePromotionContext };
 type AdmittedOfferSource = SelectedOfferSource & { fragments: EvidenceFragment[] };
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const sameParts = (left: readonly string[], right: readonly string[]) => left.length === right.length && new Set(left).size === left.length && left.every(id => right.includes(id));
@@ -39,18 +39,24 @@ const coversScope = (proofs: readonly SourceVersionInput['scope'][], advertising
     proofs.some(proof => proof.projectId === advertising.projectId && proof.partIds.includes(id)));
 
 function retainedSocialConstruction(selected: AdmittedOfferSource, projects: readonly Project[]): EvidenceCitation[] {
-  const { material, version, source, socialReview } = selected;
-  if (!socialReview || source.scope.partIds.length !== 0) return [];
+  const { material, version, source, socialReview, socialProfilePromotion } = selected;
+  if (!socialReview || source.scope.partIds.length !== 0 || source.scope.projectId === null) return [];
   const { capture, review } = socialReview;
+  const projectId = source.scope.projectId;
   const links = material.links.filter(link => link.confirmed && link.subject.type === 'project');
-  const project = projects.find(project => project.id === source.scope.projectId && project.identityStatus === 'confirmed' && !project.redirectedTo);
+  const project = projects.find(project => project.id === projectId && project.identityStatus === 'confirmed' && !project.redirectedTo);
+  const websitePromotion = !!version.metadata?.socialPromotionProof && validateSocialPromotionProof(review, {
+    capture, scope: { projectId, partIds: source.scope.partIds }, proof: version.metadata.socialPromotionProof,
+  });
+  const profilePromotion = !!socialProfilePromotion && socialProfilePromotion.scope.projectId === projectId
+    && sameParts(socialProfilePromotion.scope.partIds, source.scope.partIds)
+    && socialProfilePromotion.capture.captureHash === capture.captureHash
+    && validateSocialProfilePromotion(review, socialProfilePromotion);
   if (!project || links.length !== 1 || links[0]!.subject.id !== project.id || !sameParts(links[0]!.partIds, source.scope.partIds) ||
-    capture.origin.rawHash !== version.rawHash || capture.origin.sourceUrl !== source.sourceUrl ||
-    !validateSocialPromotionProof(review, { capture, scope: { projectId: project.id, partIds: source.scope.partIds },
-      proof: version.metadata?.socialPromotionProof })) return [];
+    capture.origin.rawHash !== version.rawHash || capture.origin.sourceUrl !== source.sourceUrl || (!websitePromotion && !profilePromotion)) return [];
   const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
   const activeConstruction = /(?:продолжа(?:ется|ются)|вед(?:ется|утся)|стро(?:ится|ятся)|устанавлива(?:ется|ются)|жүргізілуде|жалғасуда)/iu;
-  const activeConstructionClause = (verb: string) => new RegExp(`${verb}\\s+[^.!?\\n]{1,180}`, 'iu');
+  const activeConstructionClause = (verb: string) => new RegExp(`${verb}[,;:]?\\s+[^.!?\\n]{1,180}`, 'iu');
   const projectNames = [project.name, ...project.formerNames].map(name => projectSearchName(name).normalize('NFKC').trim().toLocaleLowerCase('ru'));
   return review.statements.flatMap(statement => {
     if (statement.kind !== 'status' || !activeConstruction.test(statement.text) ||

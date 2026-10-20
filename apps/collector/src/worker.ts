@@ -23,7 +23,7 @@ import { confirmedMaterialRelevance, rejectedMaterialRelevance } from '../../../
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
-import { createConnectorContext, enqueueLinkedInstagramProfiles, enqueueMetaAdvertiserAlbum, facebookAlbumJobAllowed, linkedInstagramProfiles, processCollectedMaterial, withTargetWebPresence } from './context.js';
+import { confirmedInstagramProfileJobAllowed, createConnectorContext, enqueueConfirmedInstagramProfile, enqueueLinkedInstagramProfiles, enqueueMetaAdvertiserAlbum, facebookAlbumJobAllowed, linkedInstagramProfiles, processCollectedMaterial, withTargetWebPresence } from './context.js';
 import { collectImageJob, enqueueImageCandidates, isImageCollectionJob, startImageWorker } from './images.js';
 import { prepareResearchNormalized, reconcileResearchRequests, runResearchCoordinator, runResearchSource, type ResearchIngestOptions } from './research-requests.js';
 import { createRegionalResearchRequest, isResearchRequest, recordResearchMaterial } from '../../../packages/db/src/research-requests.js';
@@ -393,7 +393,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     // Fetch ingestion revalidates the same saved bytes against the refreshed target.
     const rootProjectId=typeof root.payload.projectId==='string'?root.payload.projectId:undefined;
     const frozenProjectId=target?.projectId;
-    if(rootProjectId&&frozenProjectId&&!job.payload.linkedSocialProfile&&!job.payload.facebookAlbumProfile){
+    if(rootProjectId&&frozenProjectId&&!job.payload.linkedSocialProfile&&!job.payload.facebookAlbumProfile&&!job.payload.instagramProfileMaterial){
       let followsRoot=frozenProjectId===rootProjectId;
       if(!followsRoot){
         const priorState=await readState({projectIds:[frozenProjectId]});
@@ -415,6 +415,11 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     if(job.payload.facebookAlbumProfile&&(!source.discoveryEnabled||source.config.automatedCollection!==true
       ||!await facebookAlbumJobAllowed(job))){
       const access:SourceAccess={status:'permission_required',message:'Native Meta profile witness or album collection permission is no longer current; no inventory requested',checkedAt:new Date().toISOString()};
+      await setJobState(job.id,{status:'needs_user_action',error:access.message,result:{access}});return {access};
+    }
+    if(job.payload.instagramProfileMaterial&&(!source.enabled||!source.discoveryEnabled||source.config.automatedCollection!==true
+      ||source.config.aiUse!==true||!await confirmedInstagramProfileJobAllowed(job))){
+      const access:SourceAccess={status:'permission_required',message:'Current confirmed Instagram profile identity or collection permission is no longer valid; no inventory requested',checkedAt:new Date().toISOString()};
       await setJobState(job.id,{status:'needs_user_action',error:access.message,result:{access}});return {access};
     }
     if(job.payload.linkedSocialProfile&&(!source.discoveryEnabled||source.config.automatedCollection!==true
@@ -439,9 +444,11 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     signal?.throwIfAborted();
     if((await readJob(jobId))?.cancelRequested)throw new Error('Задание остановлено оператором');
     // A native cursor starts after the acquired page: retain its entire bounded page, never discard its tail.
-    const discoveredRecords=job.payload.linkedSocialProfile||job.payload.facebookAlbumProfile?result.records:result.records.slice(0,discovery.limit);
+    const nativeInstagramProfile=!!job.payload.instagramProfileMaterial;
+    const discoveredRecords=job.payload.linkedSocialProfile||job.payload.facebookAlbumProfile||nativeInstagramProfile?result.records:result.records.slice(0,discovery.limit);
     const records=await serializeRecords(discoveredRecords.map(record=>({...targetRecord(record,target),data:{...record.data,...(target?{target}:{}),externalIds:discovery.externalIds,
-      ...(job.payload.linkedSocialProfile?{linkedSocialProfile:job.payload.linkedSocialProfile}:{} )}})));
+      ...(job.payload.linkedSocialProfile?{linkedSocialProfile:job.payload.linkedSocialProfile}:{}),
+      ...(nativeInstagramProfile?{instagramProfileMaterial:job.payload.instagramProfileMaterial}:{})}})));
     const nextRemaining=remaining===undefined?undefined:remaining-Math.max(1,records.length);
     const continueDiscovery=job.payload.regionalDiscovery!==true&&result.access.status==='available'&&!!result.nextCursor&&result.nextCursor!==input.cursor&&(nextRemaining===undefined||nextRemaining>0);
     const fetchKey=(record:SourceRecord)=>`discovered-${createHash('sha256').update(`${typeof job.payload.socialDiscoveryKey==='string'?job.payload.socialDiscoveryKey:job.id}:${record.externalId}`).digest('hex')}`;
@@ -451,7 +458,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       for(const {record,discoveryDocument} of records){
         createJobInState(current,{kind:'fetch',key:fetchKey(record),subject,sourceId:source.id,regionId:job.regionId,payload:{record,...(target?{target}:{}),externalIds:discovery.externalIds,...(discoveryDocument?{discoveryDocument}:{}),discoveryJobId:job.id,critical:job.payload.critical===true,
           ...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{}),
-          ...(job.payload.facebookAlbumProfile?{facebookAlbumProfile:job.payload.facebookAlbumProfile}:{}),
+          ...(job.payload.instagramProfileMaterial?{instagramProfileMaterial:job.payload.instagramProfileMaterial}:{}),
           ...(job.payload.linkedSocialProfile?{linkedSocialProfile:job.payload.linkedSocialProfile}:{} )},nextRunAt:new Date(Date.now()+current.jobs.filter(j=>j.sourceId===source.id&&j.status==='queued').length*source.schedule.minDelayMs).toISOString()});
       }
       if(continueDiscovery)createJobInState(current,{kind:job.kind,key:pageKey,subject,sourceId:source.id,regionId:job.regionId,payload:{...job.payload,...(target?{target}:{}),externalIds:discovery.externalIds,cursor:result.nextCursor,...(nextRemaining===undefined?{}:{remaining:nextRemaining})},nextRunAt:new Date(Date.now()+source.schedule.minDelayMs).toISOString()});
@@ -459,7 +466,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         const currentSource=current.sources.find(candidate=>candidate.id===source.id)!;
         const saved=currentSource.config.discoveryCursors;
         const cursors:Record<string,string>=saved&&typeof saved==='object'&&!Array.isArray(saved)?Object.fromEntries(Object.entries(saved).filter((entry):entry is [string,string]=>typeof entry[1]==='string')):{};
-        const cursorKey=`${subject.type}:${subject.id}${job.payload.linkedSocialProfile?`:instagram:${input.url}`:job.payload.facebookAlbumProfile?`:facebook:${input.url}`:''}`;
+        const cursorKey=`${subject.type}:${subject.id}${job.payload.linkedSocialProfile||job.payload.instagramProfileMaterial?`:instagram:${input.url}`:job.payload.facebookAlbumProfile?`:facebook:${input.url}`:''}`;
         if(result.nextCursor&&result.nextCursor!==input.cursor)cursors[cursorKey]=result.nextCursor;
         else delete cursors[cursorKey];
         currentSource.config.discoveryCursors=cursors;
@@ -473,7 +480,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       }
       const currentRegion=current.regions.find(r=>r.id===job.regionId);if(currentRegion&&!target)currentRegion.fillStatus=continueDiscovery?'running':'partial';
     },{scope:{sourceIds:[source.id],regionIds:job.regionId?[job.regionId]:[],projectIds:target?.projectId?[target.projectId]:[],
-      jobIds:[job.id,...(research?[research.requestId]:[]),...(job.payload.linkedSocialProfile||job.payload.facebookAlbumProfile
+      jobIds:[job.id,...(research?[research.requestId]:[]),...(job.payload.linkedSocialProfile||job.payload.facebookAlbumProfile||nativeInstagramProfile
         ?[...records.map(({record})=>fetchKey(record)),...(continueDiscovery?[pageKey]:[])].map(key=>`job-${createHash('sha256').update(key).digest('hex').slice(0,40)}`):[])]}});
     if(result.access.status==='rate_limited'){await setJobState(job.id,{status:'queued',error:result.access.message,nextRunAt:new Date(Date.now()+(result.access.retryAfterSeconds||60)*1000).toISOString(),result:{records:result.records.length,access:result.access,coverage:result.coverage}});throw new Error(`rate_limited: ${result.access.message}`);}
     const partial=result.access.status!=='available';
@@ -743,6 +750,11 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     if(!residentSubmission){
       // Reconcile semantic additions through the same idempotent policy-aware enqueue.
       await assertActive();
+      if(target&&source.adapterId==='public-web-search'
+        &&normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'
+        &&normalized.identity.subject.id===target.projectId&&reviewed.capture){
+        await enqueueConfirmedInstagramProfile(source,target,job,{materialId,sourceVersionId,profileUrl:normalized.url});
+      }
       await enqueueLinkedInstagramProfiles(source,await withTargetWebPresence(context,source,target),target,job);
       await enqueueImageCandidates({normalized,saved:{
         materialId,sourceVersionId,
