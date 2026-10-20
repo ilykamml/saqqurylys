@@ -76,12 +76,18 @@ function fixture(input: Fixture) {
   } };
   return { http, requests };
 }
-test("Instagram profile HTML yields only observed canonical post candidates with partial inventory provenance", async () => {
+test("Instagram profile HTML yields only observed canonical post candidates with partial inventory provenance", async t => {
   const profile = "https://www.instagram.com/an.groups/";
   const html = '<title>AN GROUPS</title><a href="/an.groups/reel/Dd8h2pksDI3/">Clip</a>'
     + '<a href="/reel/Dd8h2pksDI3/">Same post</a><a href="/an.groups/p/Carousel123/">Carousel</a>'
     + '<a href="/another/reel/Foreign123/">Other account</a><a href="/stories/an.groups/">Stories</a>';
   const f = fixture({ pages: { [profile]: { body: html } } });
+  const instagramCookiesFile = process.env.INSTAGRAM_COOKIES_FILE;
+  process.env.INSTAGRAM_COOKIES_FILE = "";
+  t.after(() => {
+    if (instagramCookiesFile === undefined) delete process.env.INSTAGRAM_COOKIES_FILE;
+    else process.env.INSTAGRAM_COOKIES_FILE = instagramCookiesFile;
+  });
   const discovered = await publicWebSearchAdapter.discover({ url: profile, target, limit: 20 }, {
     http: f.http, permissions: { automatedCollection: true, aiUse: true },
     settings: { maxLandingPages: 1, maxLinkedPages: 0 },

@@ -233,11 +233,6 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     requireTargetRelevance:options.residentSubmission===true,persist});
   const saved=processed.saved;
   await options.researchSaved?.(saved);
-  const albumParentId=options.jobId??options.research?.sourceJobId;
-  if(source.id==='meta-ads'&&options.target&&fetched.document&&albumParentId){
-    const parent=await readJob(albumParentId);
-    if(parent)await enqueueMetaAdvertiserAlbum({normalized,document:fetched.document,saved,parent,target:options.target});
-  }
   // Commit acquisition and its cancellation lineage before starting independent reading work.
   await dispatchPendingJobs();
   if(!options.residentSubmission){
@@ -701,14 +696,12 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       }});
     if(reviewed.associationOnly){
       await assertActive();
-      const matched=residentSubmission
-        ?!!reviewed.capture&&!!target&&!!confirmedMaterialRelevance({normalized,target,captureHash:reviewed.capture.captureHash,capture:reviewed.capture})
-        :normalized.identity?.status==='matched'&&normalized.identity.subject?.id===(target?.projectId??target?.companyId);
-      const unrelated=residentSubmission
-        ?!!reviewed.capture&&!!rejectedMaterialRelevance({capture:reviewed.capture,normalized,target})
-        :normalized.identity?.status==='unrelated';
+      const match=reviewed.capture&&target?confirmedMaterialRelevance({normalized,target,captureHash:reviewed.capture.captureHash,capture:reviewed.capture}):undefined;
+      const rejection=reviewed.capture&&target?rejectedMaterialRelevance({capture:reviewed.capture,normalized,target}):undefined;
+      const matched=!!match;
+      const unrelated=!!rejection;
       const issue=typeof normalized.metadata.materialRelevanceError==='string'?normalized.metadata.materialRelevanceError:undefined;
-      const result={...reviewed.saved,association:residentSubmission?normalized.metadata.materialRelevance:normalized.identity,readingDeferred:matched};
+      const result={...reviewed.saved,association:match??rejection??normalized.identity,readingDeferred:matched};
       await mutateState(state=>{
         const current=state.jobs.find(candidate=>candidate.id===job.id)!;
         const root=research?state.jobs.find(candidate=>candidate.id===research.requestId):undefined;
@@ -724,6 +717,9 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         current.error=matched||unrelated?null:issue??'Недостаточно данных для подтверждения принадлежности материала. Оригинал сохранён; подробный разбор не запускался.';
         current.result=result;
       },{scope:{jobIds:[job.id,...(research?[research.requestId]:[])]}});
+      if(matched&&source.id==='meta-ads'&&target&&document){
+        await enqueueMetaAdvertiserAlbum({normalized,document,materialId,sourceVersionId,parent:job,target});
+      }
       return result;
     }
     if(typeof normalized.metadata.materialRelevanceError==='string'&&

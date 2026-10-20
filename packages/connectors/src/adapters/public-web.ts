@@ -52,7 +52,7 @@ interface SearchReference {
   destinationResolution?: "href" | "http-redirect";
 }
 interface SearchHit { url: string; reference: SearchReference; document?: FetchedDocument }
-interface SearchAttempt { provider: SearchReference["provider"]; indexUrl: string | null; query: string; access: SourceAccess; candidates: number; limitations?: string[] }
+interface SearchAttempt { provider: SearchReference["provider"]; indexUrl: string | null; query: string; access: SourceAccess; returned?: number; candidates: number; limitations?: string[] }
 interface IndexResult { access: SourceAccess; hits: SearchHit[]; indexUrl: string; limitations?: string[] }
 interface PublisherIdentification { name: string; bin: string | null; provenance: Provenance; rawHash: string; fetchedAt: string; requestedUrl: string }
 
@@ -530,7 +530,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
           const excess = records.size + new Set(candidates.map(({ hit }) => hit.url).filter(url => !records.has(url))).size - 80;
           if (excess > 0) result.limitations = [...(result.limitations ?? []),
             `Discovery inventory limit (80 candidates) reached: ${excess} additional URLs from this query were not retained; search is incomplete.`];
-          attempts.push({ provider, indexUrl: result.indexUrl, query, access: result.access, candidates: candidates.length,
+          attempts.push({ provider, indexUrl: result.indexUrl, query, access: result.access, returned: result.hits.length, candidates: candidates.length,
             ...(result.limitations?.length ? { limitations: result.limitations } : {}) });
           if (result.access.status !== "available") disabled.add(provider); // Never retry a CAPTCHA/rate limit within this discovery.
           for (const { hit } of candidates) add(hit);
@@ -714,6 +714,9 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     }
     const failures = attempts.filter(attempt => attempt.access.status !== "available");
     const resultCoverage = { ...coverage, limitations: [...coverage.limitations,
+      ...attempts.map(attempt => `${attempt.provider}: ${attempt.access.status}; ${attempt.returned === 0 ? "empty result" :
+        attempt.returned === undefined ? `${attempt.candidates} target candidates retained` :
+          `${attempt.returned} URLs returned, ${attempt.candidates} target candidates retained`}.`),
       ...attempts.flatMap(attempt => attempt.limitations ?? []),
       ...failures.map(attempt => `${attempt.provider}: ${attempt.access.status} — ${attempt.access.message}`), ...fallbackLimitations, ...landingFailures] };
     const selected = [...records.values()].filter(record => record.data?.serviceNavigation !== true &&
@@ -739,8 +742,17 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     for (const record of selected) record.data!.searchAttempts = attempts;
     if (!selected.length) {
       if (context?.signal?.aborted) return failedDiscovery(sourceAccess("unavailable", "Публичный поиск остановлен по сигналу; отсутствие источников не установлено."), resultCoverage);
-      const failed = failures[0]?.access;
-      return failedDiscovery(failed ? { ...failed, message: `${failed.message} Поиск неполон; отсутствие страниц или разрешений не установлено.` } :
+      const firstFailure = failures[0];
+      const failed = firstFailure?.access;
+      const outcomes = [...new Set(attempts.map(attempt => {
+        const returned = attempt.returned === undefined ? "returned URL count unknown" : `${attempt.returned} URLs returned`;
+        const detail = attempt === firstFailure ? "" : ` — ${attempt.access.message
+          .replaceAll(attempt.query, "[query omitted]").replaceAll(encodeURIComponent(attempt.query), "[query omitted]")
+          .replace(/((?:api[_-]?key|token|secret|password|authorization)\s*["']?\s*[:=]\s*["']?)[^"',\s}]+/giu, "$1[redacted]")
+          .slice(0, 300)}`;
+        return `${attempt.provider}: ${attempt.access.status} (${returned}, ${attempt.candidates} target candidates retained)${detail}`;
+      }))].join("; ").slice(0, 1_200);
+      return failedDiscovery(failed ? { ...failed, message: `${failed.message} Provider outcomes: ${outcomes}. Поиск неполон; отсутствие страниц или разрешений не установлено.` } :
         sourceAccess("no_coverage", "Ограниченные поисковые запросы не дали подходящих кандидатов; отсутствие документов или разрешений не установлено."), resultCoverage);
     }
     const providers = unique(selected.flatMap(record => references(record).map(ref => ref.provider)));

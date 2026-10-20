@@ -15,6 +15,7 @@ import { createInternalAuthFixture } from '../../../packages/db/src/test-support
 import { facebookGallery, nativeMetaAdvertiserProfile, type FacebookInventory } from '../../../packages/connectors/src/facebook-gallery.js';
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
 import type { FetchedDocument, SourceRecord } from '../../../packages/connectors/src/types.js';
+import { projectTarget } from './targets.js';
 
 const execute=promisify(execFile);
 const digest=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
@@ -64,8 +65,20 @@ test('6073: native Meta advertiser -> bounded album batches -> retained original
     t.mock.method(meta,'discover',async()=>({records:[record],access:{status:'available' as const,message:'Authored native saved response',checkedAt:document.fetchedAt},coverage:{complete:false as const,description:meta.capabilities.coverage,limitations:[]}}));
     await f.runCollectionJob(jobs[0]!.payload.id);
     let state=await snapshot();
+    assert.equal(state.jobs.filter(job=>job.payload.facebookAlbumProfile).length,0,'Native advertiser cannot start follow-up before relevance is accepted');
+    const ad=state.materials.find(material=>material.sourceId==='meta-ads')!;
+    const target=projectTarget(state.projects.find(project=>project.id===accepted.projectId)!,state.companies);
+    await f.mutateState(current=>{
+      current.materials.find(material=>material.id===ad.id)!.links.push({id:'accepted-relevance-fixture',
+        subject:{type:'project',id:accepted.projectId},partIds:[],legalEntityId:null,basis:'Fixture accepted material relevance',
+        confirmed:true,validFrom:null,validTo:null});
+    },{scope:{materialIds:[ad.id],projectIds:[accepted.projectId]}});
+    const normalizedAd=await meta.normalize({record,document,access:{status:'available',message:'retained native input',checkedAt:document.fetchedAt}},
+      {permissions:{automatedCollection:true,aiUse:false,publicDisplay:false}});
+    await enqueueMetaAdvertiserAlbum({normalized:normalizedAd,document,materialId:ad.id,sourceVersionId:ad.versions[0]!.sourceVersionId,parent:jobs[0]!.payload,target});
+    state=await snapshot();
     const children=state.jobs.filter(job=>job.payload.facebookAlbumProfile);
-    assert.equal(children.length,1,'Native advertiser automatically seeds ordinary child discovery');
+    assert.equal(children.length,1,'Accepted material relevance enables ordinary child discovery');
     const child=children[0]!;
     assert.equal(child.payload.researchRequestId,accepted.id);
     assert.equal(child.payload.url,'https://www.facebook.com/123456789/photos');
@@ -182,13 +195,10 @@ test('6073: native Meta advertiser -> bounded album batches -> retained original
       WHERE source_version_id=$1 AND asset_id=$2 ORDER BY id`,[version.sourceVersionId,images[0]!.imageId])).rows,originRows.rows,'Reading/deduplicating never deletes origin history');
 
     const profile=nativeMetaAdvertiserProfile(document,adId)!;
-    const ad=state.materials.find(material=>material.sourceId==='meta-ads')!;
     const seed={parent:jobs[0]!.payload,target:child.payload.target as import('../../../packages/connectors/src/types.js').SourceTarget,
       materialId:ad.id,sourceVersionId:ad.versions[0]!.sourceVersionId,profile};
     assert.equal(enqueueMetaAdvertiserAlbumInState(state,seed)?.id,child.id,'Per-root/profile idempotency');
-    const normalizedAd=await meta.normalize({record,document,access:{status:'available',message:'retained native input',checkedAt:document.fetchedAt}},{permissions:{automatedCollection:true,aiUse:false,publicDisplay:false}});
-    await enqueueMetaAdvertiserAlbum({normalized:normalizedAd,document,parent:seed.parent,target:{companyId:'fixture-company',developerNames:['Fixture publisher']},
-      saved:{materialId:seed.materialId,sourceVersionId:seed.sourceVersionId,projectId:null,changed:false,extractionChanged:false,analysisJobId:null}});
+    await enqueueMetaAdvertiserAlbum({normalized:normalizedAd,document,materialId:seed.materialId,sourceVersionId:seed.sourceVersionId,parent:seed.parent,target:{companyId:'fixture-company',developerNames:['Fixture publisher']}});
     assert.equal((await snapshot()).jobs.filter(job=>job.kind==='discovery'&&job.payload.facebookAlbumProfile).length,2,'Company-only source task reuses root project as candidate, not a second invented project/company association');
     const cancelled=structuredClone(state);cancelled.jobs.find(job=>job.id===accepted.id)!.cancelRequested=true;
     assert.equal(enqueueMetaAdvertiserAlbumInState(cancelled,seed),undefined);
@@ -257,6 +267,13 @@ test('6073: native Meta advertiser -> bounded album batches -> retained original
     let raceState=await snapshot();
     const raceSource=raceState.jobs.find(job=>job.sourceId==='meta-ads'&&job.payload.researchRequestId===race.id)!;
     await f.runCollectionJob(raceSource.id);
+    await f.mutateState(current=>{
+      current.materials.find(material=>material.id===ad.id)!.links.push({id:'race-accepted-relevance-fixture',
+        subject:{type:'project',id:race.projectId},partIds:[],legalEntityId:null,basis:'Fixture accepted material relevance',
+        confirmed:true,validFrom:null,validTo:null});
+    },{scope:{materialIds:[ad.id],projectIds:[race.projectId]}});
+    const raceTarget=projectTarget(raceState.projects.find(project=>project.id===race.projectId)!,raceState.companies);
+    await enqueueMetaAdvertiserAlbum({normalized:normalizedAd,document,materialId:ad.id,sourceVersionId:ad.versions[0]!.sourceVersionId,parent:raceSource,target:raceTarget});
     raceState=await snapshot();
     const raceAlbum=raceState.jobs.find(job=>job.payload.facebookAlbumProfile&&job.payload.researchRequestId===race.id)!;
     assert.ok(raceAlbum);
