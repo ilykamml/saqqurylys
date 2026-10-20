@@ -5,6 +5,7 @@ import { buildMaterialCapture } from "./material-capture.js";
 import type { MaterialCapture } from "./page-review.js";
 import type { DocumentExtraction, FetchedDocument, NormalizedSourceRecord } from "./types.js";
 import { getAdapter } from "./registry.js";
+import { facebookInventoryDocuments } from "./facebook-gallery.js";
 import { sha256 } from "./hash.js";
 
 function document(body: string, contentType = "text/html"): FetchedDocument {
@@ -97,6 +98,18 @@ test("Google reading accepts only the selected native copy and image provenance,
   const wrongMedia = structuredClone(selected);
   wrongMedia.metadata.googleNative = { ...record.data.googleNative, media: [record.data.googleNative.media[1]!] };
   await assert.rejects(buildMaterialCapture({ document: original, normalized: wrongMedia }), /text proof/);
+});
+
+test("Facebook photo capture retains native tool provenance for later extraction", async () => {
+  const [photo] = facebookInventoryDocuments({ schema: "facebook-album-1", tool: "gallery-dl", toolVersion: "1.32.17",
+    sourceUrl: "https://www.facebook.com/123/photos", profileId: "123",
+    photos: [{ id: "456", set_id: "set.123.456", user_id: "123", caption: "Photo caption", date: null,
+      url: "https://scontent.xx.fbcdn.net/image.jpg", next_photo_id: "" }],
+    nextCursor: null, complete: false, scope: "album photos only", requests: 1 }, "2026-10-20T00:00:00.000Z");
+  const capture = await buildMaterialCapture({ document: photo! });
+  for (const header of ["x-saq-capture-origin", "x-saq-status-origin"]) {
+    assert.ok(capture.metadata.some(item => item.key === `http:${header}` && item.locator === `http:header:${header}`));
+  }
 });
 
 test("HTML inventories omit technical resources and browser metadata but retain semantic sources and attachments", async () => {

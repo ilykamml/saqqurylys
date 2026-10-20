@@ -653,6 +653,9 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
     if (mediaType === FACEBOOK_PHOTO_TYPE) {
       const snapshot = readFacebookPhoto(document);
       parserVersion += "/facebook-native-photo-1";
+      for (const header of ["x-saq-capture-origin", "x-saq-status-origin"] as const) {
+        builder.meta(`http:${header}`, document.headers[header]!, `http:header:${header}`);
+      }
       textOrigin = "publisher_body";
       const locator = "tool:gallery-dl:photo";
       builder.meta("acquisition", `gallery-dl ${snapshot.toolVersion}; album photo metadata, not wall post`, "tool:gallery-dl");

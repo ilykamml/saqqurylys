@@ -537,7 +537,7 @@ export function pageReviewFailureReason(error: unknown, phase: string, batchInde
 export function unavailablePageReview(input: PageReviewInput, reason: string): PageReviewResult {
   if (!reason.trim()) fail('unavailable result requires a meaningful reason');
   return { status: 'unavailable', reason, material: { kind: 'unknown', subtype: null, title: null, language: null, summary: '', publisher: null, authors: [] }, contentGroups: [], entities: [], mentions: [], dates: [], statements: [], links: [], images: [], attachments: [],
-    coverage: { blocks: input.capture.blocks.map(block => ({ index: block.index, status: 'unprocessed', reason })), unprocessedLinkIndices: input.capture.links.map(item => item.index), unprocessedImageIndices: input.capture.images.map(item => item.index), unprocessedAttachmentIndices: input.capture.attachments.map(item => item.index), limitations: [...new Set([...input.capture.completeness.limitations, reason])] }, unknowns: [],
+    coverage: { blocks: input.capture.blocks.map(block => ({ index: block.index, status: 'unprocessed', reason })), unprocessedLinkIndices: fullPageReviewScope(input.capture).linkIndices, unprocessedImageIndices: input.capture.images.map(item => item.index), unprocessedAttachmentIndices: input.capture.attachments.map(item => item.index), limitations: [...new Set([...input.capture.completeness.limitations, reason])] }, unknowns: [],
     contractVersion: PAGE_REVIEW_VERSION, captureHash: input.capture.captureHash, modelRequested: PAGE_REVIEW_MODEL, modelObserved: null, parsedAt: new Date().toISOString(), usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0, toolCalls: 0, accounting: 'provider' }, instructionFingerprint: PAGE_REVIEW_INSTRUCTION_FINGERPRINT };
 }
 

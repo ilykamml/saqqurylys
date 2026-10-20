@@ -132,6 +132,16 @@ test('partial transport, index-only text and omitted inventory never claim compl
   assert.equal(validateStoredPageReview(input, unavailable).coverage.blocks[0]!.status, 'unprocessed');
 });
 
+test('unavailable HTML review covers only links in its semantic review scope', () => {
+  const input = fixture();
+  input.capture.links = [{ index: 0, rawUrl: '/article', resolvedUrl: 'https://publisher.example/article', text: 'Article',
+    locator: 'html:a:0', blockIndices: [], fetchAllowed: true }];
+  const unavailable = unavailablePageReview(input, 'Provider temporarily unavailable');
+  assert.deepEqual(fullPageReviewScope(input.capture).linkIndices, []);
+  assert.deepEqual(unavailable.coverage.unprocessedLinkIndices, []);
+  assert.equal(validateStoredPageReview(input, unavailable).status, 'unavailable');
+});
+
 test('cache identity and stored validation are target-free, immutable and exact-model bound', () => {
   const input = fixture();
   const first = pageReviewCacheKey({ ...input, signal: new AbortController().signal });
