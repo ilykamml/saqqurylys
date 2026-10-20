@@ -11,7 +11,8 @@ export async function readProject(id:string):Promise<(Project & { phaseSources?:
   const visible=dataset!=='demo'||await getDemoVisibility();
   const result=await getPool().query<{payload:Project;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM projects e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2 AND ($3::boolean OR COALESCE(e.payload->>'synthetic','false') <> 'true')",[id,dataset,visible]);
   const row=result.rows[0];if(!row)return null;
-  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
+  const currentSources=row.payload.report.report?await readReferenceRows('sources'):undefined;
+  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,currentSources);
   const location=(await selectProjectLocations([row.payload])).get(row.payload.id)!;
   row.payload.point=location.point;
   if(location.calculatedMarker)row.payload.geometries.push(location.calculatedMarker);
@@ -22,7 +23,8 @@ export async function readCompany(id:string):Promise<Company|null>{
   const visible=dataset!=='demo'||await getDemoVisibility();
   const result=await getPool().query<{payload:Company;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM companies e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2 AND ($3::boolean OR COALESCE(e.payload->>'synthetic','false') <> 'true')",[id,dataset,visible]);
   const row=result.rows[0];if(!row)return null;
-  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
+  const currentSources=row.payload.report.report?await readReferenceRows('sources'):undefined;
+  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,currentSources);
   return row.payload;
 }
 export async function readMaterial(id:string):Promise<Material|null>{
@@ -34,12 +36,13 @@ export async function readMaterials(ids:string[]):Promise<Material[]>{
   const dataset=getActiveDataset();
   const visible=dataset!=='demo'||await getDemoVisibility();
   const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT e.id,e.payload,r.analysis_body FROM materials e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=ANY($1::text[]) AND e.dataset=$2 AND ($3::boolean OR COALESCE(e.payload->>'synthetic','false') <> 'true')",[ids,dataset,visible]);
+  const currentSources=result.rows.some(row=>!!row.payload.report.report)?await readReferenceRows('sources'):undefined;
   return result.rows.map(row=>{
-    if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
+    if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,currentSources);
     return row.payload;
   });
 }
-export async function readReport(id:string):Promise<ReportVersion|null>{
+export async function readReport(id:string,currentSources?:readonly Source[]|null):Promise<ReportVersion|null>{
   const dataset=getActiveDataset();
   const visible=dataset!=='demo'||await getDemoVisibility();
   const result=await getPool().query<{payload:ReportVersion;analysis_body:ReportProjectionSource|null}>(
@@ -48,7 +51,10 @@ export async function readReport(id:string):Promise<ReportVersion|null>{
       OR (r.subject_type='company' AND EXISTS(SELECT 1 FROM companies c WHERE c.id=r.subject_id AND c.dataset=r.dataset AND COALESCE(c.payload->>'synthetic','false')='true'))
       OR (r.subject_type='material' AND EXISTS(SELECT 1 FROM materials m WHERE m.id=r.subject_id AND m.dataset=r.dataset AND COALESCE(m.payload->>'synthetic','false')='true'))
     ))`,[id,dataset,visible]);
-  const row=result.rows[0];return row?projectReport(row.payload,row.analysis_body):null;
+  const row=result.rows[0];
+  if(!row)return null;
+  const sources=currentSources===undefined?await readReferenceRows('sources'):currentSources??undefined;
+  return projectReport(row.payload,row.analysis_body,sources);
 }
 export async function readJob(id:string):Promise<DurableJob|null>{
   const result=await getPool().query<{payload:DurableJob}>('SELECT payload FROM jobs WHERE id=$1 AND dataset=$2',[id,getActiveDataset()]);

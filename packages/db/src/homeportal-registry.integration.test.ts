@@ -5,6 +5,7 @@ import type { HomeportalRegistryCheck } from '../../analysis-contracts/src/types
 import { validateReport } from '../../analysis-contracts/src/validation.js';
 import { mockPublicHttp } from '../../connectors/src/test-support/http.js';
 import type { Material, SourceVersion } from '../../domain/src/index.js';
+import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import { recordMaterialReading, withRiskE2e } from './test-support/risk-e2e-fixture.js';
 
 
@@ -13,7 +14,12 @@ test('registry absence is provenance-backed, unscored, machine-only and version-
   skip: process.env.SAQ_REGISTRY_CHECK_E2E_INTEGRATION !== '1', timeout: 180_000,
 }, async t => {
   await withRiskE2e('registry_check', ['homeportal-search', 'gov-publications'], async f => {
+    const developerName = 'ТОО «Синтетический застройщик»';
+    const developerBin = '240140001299';
+    const authorizedName = 'ТОО «Синтетический уполномоченный»';
+    const authorizedBin = '050140003099';
     await recordMaterialReading(t, [{ kind: 'project', name: 'Синтетическая Проверка Реестра' }]);
+    const { materialRelevanceMatcher } = await import('../../../apps/collector/src/context.js');
     const { agent } = mockPublicHttp(t);
     let mode: 'found' | 'empty' | 'incomplete' | 'blocked' | 'http404' | 'wrong-city' = 'found';
     const requests: { search?: string; city_id: number }[] = [];
@@ -30,7 +36,9 @@ test('registry absence is provenance-backed, unscored, machine-only and version-
     api.intercept({ path: /^\/api\/v1\/objects-detail\/988000[12]$/ }).reply(200, options => {
       const otherCity = options.path.endsWith('2');
       return JSON.stringify({ data: { basicData: { name: 'ЖК «Синтетическая Проверка Реестра»', address: 'ул. Проверочная, 123',
-        city: { id: otherCity ? 1 : 73, name: otherCity ? 'Алматы' : 'Оскемен' } }, apartmentData: [], companyData: {}, objectData: {}, locationData: {} } });
+        city: { id: otherCity ? 1 : 73, name: otherCity ? 'Алматы' : 'Оскемен' } }, apartmentData: [],
+        companyData: { developerData: { name: developerName, bin: developerBin },
+          authorizedData: { name: authorizedName, bin: authorizedBin } }, objectData: {}, locationData: {} } });
     }, { headers: { 'content-type': 'application/json' } }).persist();
     api.intercept({ path: /^\/api\/v1\/public\/objects\/988000[12]\/reports\/files$/ }).reply(200, { data: [] }, { headers: { 'content-type': 'application/json' } }).persist();
     const day = (time: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Almaty', year: 'numeric', month: '2-digit', day: '2-digit' }).format(time);
@@ -47,6 +55,19 @@ test('registry absence is provenance-backed, unscored, machine-only and version-
     assert.equal(initial.discovered, 1);
     const projectId = (await f.getPool().query<{ project_id: string }>("SELECT project_id FROM source_records WHERE source_id='homeportal-search' AND external_id='9880001'", [])).rows[0]!.project_id;
     assert.ok(projectId);
+    const initialProject = await f.getProject(projectId);
+    assert.ok(initialProject);
+    assert.equal(initialProject.address, 'ул. Проверочная, 123');
+    const developer = initialProject.participants.find(participant => participant.role === 'developer');
+    const authorized = initialProject.participants.find(participant => participant.role === 'authorized_company');
+    assert.equal(developer?.legalEntityName, developerName);
+    assert.equal(developer?.bin, developerBin);
+    assert.equal(authorized?.legalEntityName, authorizedName);
+    assert.equal(authorized?.bin, authorizedBin);
+    assert.ok(developer?.evidenceIds.length, 'The developer role cites this native record');
+    assert.ok(authorized?.evidenceIds.length, 'The authorized-company role cites this native record');
+    assert.equal(initialProject.companyName, developerName);
+    assert.ok(initialProject.companyId, 'Only the developer BIN establishes the project company');
     const baseline = await f.publishProject(projectId);
     assert.equal(baseline.report.body.registryChecks?.[0]?.state, 'found');
     assert.equal(baseline.report.body.riskAssessment?.score, 0);
@@ -105,6 +126,13 @@ test('registry absence is provenance-backed, unscored, machine-only and version-
       assert.equal(result.report.body.riskAssessment?.zone, 'green');
     }
     mode = 'found';
+    t.mock.method(materialRelevanceMatcher, 'run', async (candidate: NormalizedSourceRecord) => {
+      assert.ok(candidate.text.includes('Синтетическая Проверка Реестра'));
+      assert.ok(candidate.text.includes('ул. Проверочная, 123'));
+      return { status: 'matched', subject: { type: 'project', id: projectId }, method: 'model',
+        evidence: [{ sourceUrl: candidate.url, locator: 'html:synthetic-project-address', quote: candidate.text }],
+        reasons: ['The acquired synthetic publication names this project and address.'] };
+    });
     const alias = await f.createResearchRequest({ id: 'registry-test-admin', role: 'admin' }, { name: 'Синтетическая Проверка Реестра', cityId: 'oskemen' });
     const aliasBefore = await f.research.loadResearchSnapshot(alias.id);
     assert.ok(aliasBefore?.project);
@@ -133,9 +161,11 @@ test('registry absence is provenance-backed, unscored, machine-only and version-
     await f.collectOnce({ sourceId: 'homeportal-search', projectId, limit: 1, immediateAnalysis: true });
     const official = await f.collectOnce({ sourceId: 'gov-publications', projectId, limit: 1, immediateAnalysis: true });
     assert.equal(official.discovered, 1);
-    const extractions = await f.getPool().query<{ id: string }>(
-      "SELECT id FROM jobs WHERE kind='extract' AND status='queued' AND subject_type='material' AND subject_id=ANY($1::text[]) AND payload#>>'{payload,purpose}'='material_semantics'", [official.materials]);
-    for (const extraction of extractions.rows) await f.runCollectionJob(extraction.id);
+    for (let pass = 0; pass < 2; pass += 1) {
+      const extractions = await f.getPool().query<{ id: string }>(
+        "SELECT id FROM jobs WHERE kind='extract' AND status='queued' AND subject_type='material' AND subject_id=ANY($1::text[]) AND payload#>>'{payload,purpose}'='material_semantics'", [official.materials]);
+      for (const extraction of extractions.rows) await f.runCollectionJob(extraction.id);
+    }
     const confirmed = await f.publishProject(projectId);
     assert.equal(confirmed.report.body.registryChecks?.[0]?.state, 'not_found');
     assert.equal(confirmed.report.body.riskAssessment?.score, 35, 'The preliminary observation must not duplicate a legally confirmed R1');

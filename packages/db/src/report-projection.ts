@@ -1,4 +1,4 @@
-import type { ReportBody, ReportVersion } from '../../domain/src/index.js';
+import type { ReportBody, ReportVersion, Source } from '../../domain/src/index.js';
 import { homeportalRegistryCheckSchema } from '../../analysis-contracts/src/schema.js';
 import type { StoreState } from './state.js';
 
@@ -9,8 +9,9 @@ export interface ReportProjectionSource {
   findings?: { id: string; scope: { projectId: string | null }; evidence?: ReportBody['findings'][number]['evidenceCitations'] }[] | null;
 }
 
+
 /** Restore immutable analysis links/scopes and canonicalize legacy strings only in the read projection. */
-export function projectReport(report: ReportVersion, analysis: ReportProjectionSource | null | undefined): ReportVersion {
+export function projectReport(report: ReportVersion, analysis: ReportProjectionSource | null | undefined, currentSources?: readonly Source[]): ReportVersion {
   const savedFindings = analysis?.findings ? new Map(analysis.findings.map(finding => [finding.id, finding])) : null;
   let changedScopes = false;
   const findings = report.body.findings.map(finding => {
@@ -27,7 +28,9 @@ export function projectReport(report: ReportVersion, analysis: ReportProjectionS
   const sourceFacts = analysis?.source_facts ?? report.body.sourceFacts;
   const changedFacts = JSON.stringify(sourceFacts) !== JSON.stringify(report.body.sourceFacts);
   const savedChecks = analysis?.registry_checks ?? report.body.registryChecks;
-  const registryChecks = savedChecks?.map(check => homeportalRegistryCheckSchema.parse(check));
+  const canPublishRegistryChecks = currentSources === undefined || currentSources.some(source =>
+    source.id === 'homeportal-search' && source.adapterId === 'homeportal-search' && source.config.publicFacts === true);
+  const registryChecks = canPublishRegistryChecks ? savedChecks?.map(check => homeportalRegistryCheckSchema.parse(check)) : undefined;
   const changedChecks = JSON.stringify(registryChecks) !== JSON.stringify(report.body.registryChecks);
   if (!changedScopes && !changedFacts && !changedChecks && unknowns === report.body.unknowns) return report;
   const body = { ...report.body, findings: changedScopes ? findings : report.body.findings, unknowns,

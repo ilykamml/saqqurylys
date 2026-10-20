@@ -548,12 +548,12 @@ export async function getMaterials(ids: string[], options?: {readingActor?:Actor
 export async function getReport(id: string) { const report=await readReport(id);if(report?.body.projectSnapshot)redactGeometryOriginals(report.body.projectSnapshot);return report; }
 export async function getMaterialsForReport(reportId: string,actor?: Actor): Promise<Material[]> {
   if (actor) authorize(actor);
-  const report=await readReport(reportId);if(!report)return [];
+  const sources=await readReferenceRows('sources');
+  const report=await readReport(reportId,actor?null:sources);if(!report)return [];
   const versions=[...new Set([...report.inputVersionIds,...report.body.source_versions])];
   const evidence=report.body.findings.flatMap(f=>f.evidenceIds);
-  const sources=await readReferenceRows('sources');
   const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>(`SELECT DISTINCT m.payload,r.analysis_body FROM materials m JOIN material_versions v ON v.material_id=m.id LEFT JOIN evidence_fragments e ON e.material_version_id=v.id LEFT JOIN report_versions r ON r.id=m.payload#>>'{report,report,id}' AND r.dataset=m.dataset WHERE m.dataset=${getActiveDatasetSql()} AND (v.source_version_id=ANY($1::text[]) OR e.id=ANY($2::text[]))`,[versions,evidence]);
-  return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);return actor ? staffMaterial(row.payload) : publicMaterial(row.payload,sources);}));
+  return Promise.all(result.rows.map(row=>{if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body,actor?undefined:sources);return actor ? staffMaterial(row.payload) : publicMaterial(row.payload,sources);}));
 }
 /** Server-only admission descriptor. Never serialize its storage key into a public DTO. */
 export async function getPublicMaterialFileMetadata(id: string, versionId?: string,actor?: Actor): Promise<{

@@ -182,8 +182,9 @@ test('saved machine facts project without depending on narrative and never rewri
   assert.equal(JSON.stringify(report), original);
 });
 
-test('registry projection preserves a frozen observation independently of current publication policy', () => {
-  const report = createDemoData().projects[0]!.report.report!;
+test('registry projection restores frozen snapshots only while the current source permits public facts', () => {
+  const data = createDemoData();
+  const report = data.projects[0]!.report.report!;
   const check: HomeportalRegistryCheck = {
     registry: 'khc_housing_portal', projectId: report.subject.id, state: 'not_found',
     checkedAt: report.observationCutoffAt, sourceUrl: 'https://homeportal.kz/ru/projects', query: 'Старый поисковый запрос', cityId: '73',
@@ -192,16 +193,31 @@ test('registry projection preserves a frozen observation independently of curren
     },
   };
   const analysis = { registry_checks: [check] };
-  const before = JSON.stringify({ report, analysis });
-  const visible = projectReport(report, analysis);
-  assert.deepEqual(visible.body.registryChecks, [check]);
-  assert.equal(visible.body.riskAssessment, report.body.riskAssessment);
-  assert.equal(visible.observationCutoffAt, report.observationCutoffAt);
-  assert.equal(JSON.stringify({ report, analysis }), before);
-  assert.deepEqual(projectReport(visible, analysis).body.registryChecks, [check]);
-  assert.deepEqual(projectReport(visible, undefined).body.registryChecks, [check]);
-  assert.equal(projectReport(report, undefined).body.registryChecks, undefined, 'Old reports do not acquire a live registry state');
-  const changedPayload = structuredClone(visible);
+  const source = data.sources.find(item => item.id === 'homeportal-search')!;
+  const allowed = [{ ...source, adapterId: 'homeportal-search', config: { ...source.config, publicFacts: true } }];
+  const revoked = [{ ...source, adapterId: 'homeportal-search', config: { ...source.config, publicFacts: false } }];
+  const wrongAdapter = [{ ...source, adapterId: 'homeportal-detail', config: { ...source.config, publicFacts: true } }];
+  const wrongSource = [{ ...source, id: 'other-homeportal', adapterId: 'homeportal-search', config: { ...source.config, publicFacts: true } }];
+  const before = JSON.stringify({ report, analysis, allowed, revoked });
+  const analysisOnly = projectReport(report, analysis, allowed);
+  assert.deepEqual(analysisOnly.body.registryChecks, [check]);
+  assert.equal(projectReport(report, analysis, revoked).body.registryChecks, undefined);
+  assert.deepEqual(projectReport(report, analysis, allowed).body.registryChecks, [check], 'A later permission grant restores the saved snapshot');
+  assert.equal(projectReport(report, analysis, []).body.registryChecks, undefined);
+  assert.equal(projectReport(report, analysis, wrongAdapter).body.registryChecks, undefined);
+  assert.equal(projectReport(report, analysis, wrongSource).body.registryChecks, undefined);
+
+  const payloadOnly = structuredClone(report);
+  payloadOnly.body.registryChecks = [check];
+  assert.deepEqual(projectReport(payloadOnly, undefined, allowed).body.registryChecks, [check]);
+  assert.equal(projectReport(payloadOnly, undefined, revoked).body.registryChecks, undefined);
+  assert.deepEqual(projectReport(payloadOnly, undefined, allowed).body.registryChecks, [check]);
+  assert.deepEqual(projectReport(report, analysis).body.registryChecks, [check], 'Without live context, archive projection remains frozen');
+
+  assert.equal(analysisOnly.body.riskAssessment, report.body.riskAssessment);
+  assert.equal(analysisOnly.observationCutoffAt, report.observationCutoffAt);
+  assert.equal(JSON.stringify({ report, analysis, allowed, revoked }), before, 'Projection never mutates payloads, analysis, or current permissions');
+  const changedPayload = structuredClone(analysisOnly);
   changedPayload.body.registryChecks![0]!.state = 'found';
-  assert.deepEqual(projectReport(changedPayload, analysis).body.registryChecks, [check], 'Only the saved analysis snapshot is authoritative');
+  assert.deepEqual(projectReport(changedPayload, analysis, allowed).body.registryChecks, [check], 'Saved analysis remains authoritative');
 });
