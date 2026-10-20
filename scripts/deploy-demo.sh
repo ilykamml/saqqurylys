@@ -23,7 +23,7 @@ switched=false
 candidate=false
 revision() { if [[ -f $1/REVISION ]]; then cat "$1/REVISION"; else echo archive; fi; }
 link_release() { ln -sfn "$1" "$ROOT/$2.new"; mv -Tf "$ROOT/$2.new" "$ROOT/$2"; }
-smoke() { runuser -u saq-demo -- "$NODE" "$SMOKE" "$1" "$2"; }
+smoke() { runuser -u saq-demo -- /usr/bin/env "PLAYWRIGHT_BROWSERS_PATH=$1/.eve/browsers" "$NODE" "$SMOKE" "$1" "$2"; }
 runtime_units=(saq-demo.service saq-demo-collector.service saq-demo-analysis.service saq-demo-analysis-eve.service)
 stack_preflight() {
   local release=$1
@@ -72,6 +72,7 @@ check_candidate() {
   candidate=true
   systemd-run --quiet --collect --unit=saq-demo-candidate --uid=saq-demo --gid=saq-demo \
     --property="WorkingDirectory=$release" --property=EnvironmentFile=/etc/saq-demo.env \
+    --property="Environment=PLAYWRIGHT_BROWSERS_PATH=$release/.eve/browsers" \
     --property=MemoryMax=768M --property=RuntimeMaxSec=180 --property=NoNewPrivileges=true \
     /usr/bin/env DEMO_MODE=true \
     "$NODE" "$release/scripts/web.mjs" start --port 18081 --experimental-next-config-strip-types
@@ -79,6 +80,39 @@ check_candidate() {
   smoke "$release" 18081
   systemctl stop saq-demo-candidate.service
   candidate=false
+}
+install_runtime_integration() {
+  local release=$1 dropin=/etc/systemd/system/saq-demo.service.d
+  local sudoers_stage
+  install -d -o root -g root -m 0755 /usr/local/lib/saq-demo "$dropin" /etc/sudoers.d
+  install -o root -g root -m 0755 "$release/scripts/deploy-demo.sh" /usr/local/sbin/saq-demo-deploy.new
+  bash -n /usr/local/sbin/saq-demo-deploy.new
+  install -o root -g root -m 0644 "$release/scripts/deploy-demo-smoke.mjs" /usr/local/lib/saq-demo/deploy-demo-smoke.mjs.new
+  install -o root -g root -m 0644 "$release/infra/systemd/saq-demo-git.conf" "$dropin/git.conf.new"
+  sudoers_stage=$(mktemp /run/saq-demo-web-update.XXXXXX)
+  install -o root -g root -m 0440 "$release/infra/sudoers/saq-demo-web-update" "$sudoers_stage"
+  visudo -cf "$sudoers_stage"
+  install -o root -g root -m 0440 "$sudoers_stage" /etc/sudoers.d/saq-demo-web-update
+  visudo -c
+  mv -f /usr/local/sbin/saq-demo-deploy.new /usr/local/sbin/saq-demo-deploy
+  mv -f /usr/local/lib/saq-demo/deploy-demo-smoke.mjs.new /usr/local/lib/saq-demo/deploy-demo-smoke.mjs
+  mv -f "$dropin/git.conf.new" "$dropin/git.conf"
+  rm -f "$sudoers_stage"
+  systemctl daemon-reload
+}
+ensure_pdf_signing_identity() {
+  local release=$1 signing_key=$STORAGE_DIR/private/pdf-signing/service-key.pem
+  local certificate=$STORAGE_DIR/private/pdf-signing/service-cert.pem stamp_key=$STORAGE_DIR/private/report-stamp-hmac.key
+  if [[ -e $signing_key || -e $certificate || -e $stamp_key ]]; then
+    [[ -f $signing_key && ! -L $signing_key && -s $signing_key &&
+       -f $certificate && ! -L $certificate && -s $certificate &&
+       -f $stamp_key && ! -L $stamp_key && -s $stamp_key ]] || {
+      echo 'Persistent PDF signing identity is incomplete; refusing to rotate or replace existing files' >&2
+      return 1
+    }
+  else
+    runuser -u saq-demo -- /usr/bin/env "STORAGE_DIR=$STORAGE_DIR" /bin/sh "$release/scripts/setup-pdf-signing-certificate.sh"
+  fi
 }
 cleanup() { if $candidate; then systemctl stop saq-demo-candidate.service || true; fi; }
 failed() {
@@ -222,17 +256,22 @@ else
   # Transient build service provides a deadline and resource ceiling, without stopping the public service.
   # Use the required host Node 24; skip only the duplicate npm-packaged Node bootstrap.
   systemd-run --quiet --wait --collect --unit=saq-demo-build --uid=saq-demo --gid=saq-demo \
-    --property="WorkingDirectory=$release" --property=MemoryMax=1400M --property=MemorySwapMax=0 \
+    --property="WorkingDirectory=$release" --property=MemoryMax=1900M --property=MemorySwapMax=0 \
     --property=OOMPolicy=kill --property=CPUQuota=120% --property=Nice=10 \
     --property=IOWeight=10 --property=RuntimeMaxSec=1200 \
     /usr/bin/env -i HOME="$HOME_DIR" PATH="$PATH" NODE_ENV=production DEMO_MODE=true \
-    NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=768 CIRCLE_NODE_TOTAL=2 \
+    NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=1024 CIRCLE_NODE_TOTAL=2 \
     APP_ORIGIN="$APP_ORIGIN" ADMIN_ORIGIN="$ADMIN_ORIGIN" STORAGE_DIR="$STORAGE_DIR" \
     DATABASE_URL="$DATABASE_URL" REDIS_URL="$REDIS_URL" \
     INTERNAL_DB_PATH="$INTERNAL_DB_PATH" \
-    /bin/bash -ec '[[ $(node --version) == v24.* ]] || { echo "Deployment requires existing Node 24" >&2; exit 1; }; python3 -m venv .eve/html-venv && .eve/html-venv/bin/python -m pip install --no-cache-dir -r packages/connectors/requirements.txt && .eve/html-venv/bin/python -m pip check && python3 -m venv .eve/images-venv && .eve/images-venv/bin/python -m pip install --no-cache-dir -r packages/images/requirements.txt && .eve/images-venv/bin/python -m pip check && npm pkg set allowScripts.node=false --json && npm ci --include=dev --no-audit --no-fund && PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm exec -- playwright install chromium && npm run analysis:eve -- build && npm run build -- --experimental-next-config-strip-types'
+    /bin/bash -ec '[[ $(node --version) == v24.* ]] || { echo "Deployment requires existing Node 24" >&2; exit 1; }; python3 -m venv .eve/html-venv && .eve/html-venv/bin/python -m pip install --no-cache-dir -r packages/connectors/requirements.txt && .eve/html-venv/bin/python -m pip check && python3 -m venv .eve/images-venv && .eve/images-venv/bin/python -m pip install --no-cache-dir -r packages/images/requirements.txt && .eve/images-venv/bin/python -m pip check && python3 -m venv .eve/pdf-signature-venv && .eve/pdf-signature-venv/bin/python -m pip install --no-cache-dir -r packages/pdf-signature/requirements.txt && .eve/pdf-signature-venv/bin/python -m pip check && npm pkg set allowScripts.node=false --json && npm ci --include=dev --no-audit --no-fund && PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm exec -- playwright install chromium && npm run analysis:eve -- build && npm run build -- --experimental-next-config-strip-types'
 fi
+systemd-run --quiet --wait --collect --unit=saq-demo-playwright-deps \
+  --property="WorkingDirectory=$release" --property=RuntimeMaxSec=600 \
+  "$NODE" "$release/node_modules/playwright/cli.js" install-deps chromium
+ensure_pdf_signing_identity "$release"
 check_candidate "$release"
+install_runtime_integration "$release"
 switched=true
 systemctl stop "${runtime_units[@]}"
 link_release "$release" current
