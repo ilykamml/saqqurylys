@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createDemoData } from "../../../packages/domain/src/demo";
+import type { Material, ReportVersion } from "@saq/domain";
 import { snapshotSourceFacts } from "../../../packages/analysis-contracts/src/structured-facts";
 import { reportSourceFactViews } from "./report-source-facts";
+type SavedReportFixture = { material: Material; report: ReportVersion; version: Material["versions"][number] };
 
-function savedReport(data: unknown, sourceId = "egkn") {
+function savedReport(data: unknown, sourceId = "egkn"): SavedReportFixture {
   const material = structuredClone(createDemoData().materials[0]!);
   material.id = "source-material";
   material.sourceId = sourceId;
@@ -24,6 +26,23 @@ function savedReport(data: unknown, sourceId = "egkn") {
     materialId: material.id, materialVersionId: version.id, sourceVersionId: version.sourceVersionId, scope: { projectId: "project", partIds: ["building-a"], companyBins: [] }, companyBins: [], evidence: version.fragments });
   return { material, report, version };
 }
+
+test("a saved permit number is available separately from an unknown R1 assessment", () => {
+  const permitNumber = "KZ25PDD00004205";
+  const withPermit = savedReport({
+    basicData: { name: "ЖК «Сынақ»", warranty_number: permitNumber, authority: { name: "Разрешение МИО" } },
+  }, "homeportal-detail");
+  const withoutPermit = savedReport({ basicData: { name: "ЖК «Сынақ»" } }, "homeportal-detail");
+  const permitViews = reportSourceFactViews(withPermit.report, [withPermit.material], "ru", undefined, undefined, ["basicData.warranty_number"]);
+  const permitRows = permitViews.flatMap(group => group.sections.flatMap(section => section.rows));
+  assert.deepEqual(permitRows.map(row => row.value), [permitNumber]);
+  assert.ok(permitViews[0]!.href.includes("version=used-material-v1"));
+  assert.deepEqual(
+    reportSourceFactViews(withoutPermit.report, [withoutPermit.material], "ru", undefined, undefined, ["basicData.warranty_number"]),
+    [],
+  );
+});
+
 
 test("land purpose and distinct area labels remain visible despite an unrelated prose summary, and open the exact used version", () => {
   const { material, report } = savedReport({ features: [{ layerRole: "land_parcel", address: "Есенберлина, 56", purpose: "Для строительства жилого комплекса", purposeKk: "Тұрғын үй кешенін салу үшін", statedAreaM2: 5045, polygonAreaM2: 5041 }] });

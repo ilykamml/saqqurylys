@@ -1,6 +1,6 @@
 import { Worker } from "bullmq";
 import Redis from "ioredis";
-import { ANALYSIS_QUEUE, analysisRepository, closeDatabase, closeQueues, dispatchPendingJobs, getJob, setJobState, readProjectOverviewInput, publishProjectOverview } from "../../../packages/db/src/index.js";
+import { ANALYSIS_QUEUE, analysisRepository, closeDatabase, closeQueues, dispatchPendingJobs, getJob, setJobState, readProjectOverviewJobInput, publishProjectOverview } from "../../../packages/db/src/index.js";
 import { requireRedisUrl } from "../../../packages/config/src/index.js";
 import { subjectSchema } from "../../../packages/analysis-contracts/src/index.js";
 import type { AnalysisRequest, AnalysisRunner } from "../../../packages/analysis-contracts/src/index.js";
@@ -45,8 +45,8 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
       }, 2_000);
       monitor.unref();
       if (overviewJob) {
-        const overviewInput = await readProjectOverviewInput(input.subject.id);
-        if (overviewInput.fingerprint !== durable.payload.fingerprint) {
+        const overviewInput = await readProjectOverviewJobInput(input.jobId);
+        if (!overviewInput) {
           const result = { status: "superseded" };
           await setJobState(input.jobId, { status: "completed", stage: result.status, progress: 100, result });
           return result;

@@ -11,8 +11,18 @@ import { storage } from './storage.js';
 import { projectSearchName } from '../../connectors/src/entity-match.js';
 import { legalNameKey } from '../../connectors/src/legal-identity.js';
 
+type OverviewAdditiveProof = {
+  contextHash: string;
+  bindings: Record<string, string>;
+  sourcePayloads: Record<string, string[]>;
+  materialLabels: Record<string, string>;
+  gaps: string[];
+};
+type CapturedOverviewInput = { input: ProjectOverviewInput; proof: OverviewAdditiveProof };
+type OverviewSnapshotReference = { key: string; sha256: string };
+
 /** Current saved readings only: unresolved acquisitions are coverage gaps, never evidence. */
-export async function buildProjectOverviewInput(state: StoreState, projectId: string): Promise<ProjectOverviewInput> {
+async function buildProjectOverviewSnapshot(state: StoreState, projectId: string): Promise<CapturedOverviewInput> {
   const project = state.projects.find(project => project.id === projectId);
   if (!project || project.redirectedTo) throw new Error('Проект не найден');
   const sources: ProjectOverviewInput['sources'] = [];
@@ -24,7 +34,7 @@ export async function buildProjectOverviewInput(state: StoreState, projectId: st
   for (const material of state.materials) if (!materials.includes(material) && !material.metadata.supersededByMaterialId
     && (acquired.has(material.id) || material.links.some(link => link.subject.type === 'project' && link.subject.id === projectId && !link.confirmed)))
     gaps.push(`«${material.versions.find(version => version.id === material.currentVersionId)?.title || material.title || material.sourceName}» (${material.sourceName}): связь с проектом не подтверждена; содержание не использовано.`);
-  const bindings: unknown[] = [];
+  const bindings: { materialId: string; [key: string]: unknown }[] = [];
   for (const material of materials) {
     const version = material.versions.find(version => version.id === material.currentVersionId);
     const materialLabel = `«${version?.title || material.title || material.sourceName}» (${material.sourceName})`;
@@ -34,8 +44,12 @@ export async function buildProjectOverviewInput(state: StoreState, projectId: st
     const reading = version?.metadata?.pageReview as { fingerprint?: string; captureHash?: string } | undefined;
     bindings.push({ materialId: material.id, sourceId: material.sourceId, materialVersionId: version?.id,
       sourceVersionId: version?.sourceVersionId, rawHash: version?.rawHash, significantHash: version?.significantHash,
-      extractionVersion: version?.extractionVersion, permitted, readingFingerprint: reading?.fingerprint, captureHash: reading?.captureHash,
+      extractionVersion: version?.extractionVersion, permitted, materialRights: material.rights,
+      aiUsePermitted: material.metadata.aiUsePermitted, sourceAiUse: source?.config.aiUse,
+      readingFingerprint: reading?.fingerprint, captureHash: reading?.captureHash,
       pending: version?.metadata?.materialReadingPending === true,
+      riskFacts: state.riskFacts.filter(fact => fact.subject.type === 'material' && fact.subject.id === material.id)
+        .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))),
       links: material.links.map(link => ({ subject: link.subject, partIds: [...link.partIds].sort(), legalEntityId: link.legalEntityId,
         confirmed: link.confirmed, validFrom: link.validFrom, validTo: link.validTo })).sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))) });
     if (!version || !source || !permitted) {
@@ -162,18 +176,90 @@ export async function buildProjectOverviewInput(state: StoreState, projectId: st
   sources.sort((a, b) => a.materialId.localeCompare(b.materialId) || a.materialVersionId.localeCompare(b.materialVersionId)
     || a.kind.localeCompare(b.kind) || a.text.localeCompare(b.text) || canonicalJson(a.evidence).localeCompare(canonicalJson(b.evidence)));
   for (let index = 0; index < sources.length; index++) sources[index]!.reference = `s${index + 1}`;
-  const fingerprint = createHash('sha256').update(canonicalJson({ policy: PROJECT_OVERVIEW_POLICY_VERSION,
-    model: process.env.ANALYSIS_MODEL || 'gpt-6-luna', project: { id: project.id, name: project.name,
-      parts,
-      participants: project.participants.map(({ legalEntityId, legalEntityName, bin, role, partIds, validFrom, validTo, confirmed }) =>
+  const projectContext = { policy: PROJECT_OVERVIEW_POLICY_VERSION, model: process.env.ANALYSIS_MODEL || 'gpt-6-luna',
+    project: { id: project.id, name: project.name, parts, participants: project.participants
+      .map(({ legalEntityId, legalEntityName, bin, role, partIds, validFrom, validTo, confirmed }) =>
         ({ legalEntityId, legalEntityName, bin, role, partIds: [...partIds].sort(), validFrom, validTo, confirmed }))
-        .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))), identityStatus: project.identityStatus },
-    bindings, sources, gaps: uniqueGaps })).digest('hex');
-  return { projectId, projectName: project.name, parts, fingerprint, sources, gaps: uniqueGaps };
+      .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))), identityStatus: project.identityStatus } };
+  const fingerprint = createHash('sha256').update(canonicalJson({ ...projectContext, bindings, sources, gaps: uniqueGaps })).digest('hex');
+  const input: ProjectOverviewInput = { projectId, projectName: project.name, parts, fingerprint, sources, gaps: uniqueGaps };
+  const sourcePayloads: Record<string, string[]> = {};
+  for (const source of sources) {
+    const { reference: _reference, ...payload } = source;
+    (sourcePayloads[source.materialId] ??= []).push(canonicalJson(payload));
+  }
+  for (const values of Object.values(sourcePayloads)) values.sort();
+  const additiveContext = { projectContext, city: project.city, address: project.address,
+    formerNames: [...project.formerNames].sort(), risk: project.risk && { rulesVersion: project.risk.rulesVersion, score: project.risk.score,
+      zone: project.risk.zone, factors: project.risk.factors, unknownCount: project.risk.unknownCount, scope: project.risk.scope },
+    projectRiskFacts: state.riskFacts.filter(fact => fact.subject.type === 'project' && fact.subject.id === projectId)
+      .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))) };
+  const contextHash = createHash('sha256').update(canonicalJson(additiveContext)).digest('hex');
+  const proof: OverviewAdditiveProof = { contextHash,
+    bindings: Object.fromEntries(bindings.map(binding => [binding.materialId, createHash('sha256').update(canonicalJson(binding)).digest('hex')] as const)),
+    sourcePayloads, materialLabels: Object.fromEntries(materials.map(material => [material.id,
+      `«${material.versions.find(version => version.id === material.currentVersionId)?.title || material.title || material.sourceName}» (${material.sourceName})`] as const)),
+    gaps: uniqueGaps };
+  return { input, proof };
+}
+
+export async function buildProjectOverviewInput(state: StoreState, projectId: string): Promise<ProjectOverviewInput> {
+  return (await buildProjectOverviewSnapshot(state, projectId)).input;
+}
+
+function isStrictlyAdditive(previous: OverviewAdditiveProof, current: OverviewAdditiveProof): boolean {
+  if (previous.contextHash !== current.contextHash) return false;
+  const previousMaterials = Object.keys(previous.bindings);
+  const currentMaterials = Object.keys(current.bindings);
+  const addedMaterials = new Set(currentMaterials.filter(id => !(id in previous.bindings)));
+  if (!addedMaterials.size || currentMaterials.length <= previousMaterials.length) return false;
+  if (previousMaterials.some(id => current.bindings[id] !== previous.bindings[id])) return false;
+  for (const id of previousMaterials) {
+    const oldSources = previous.sourcePayloads[id] ?? [];
+    const newSources = current.sourcePayloads[id] ?? [];
+    if (canonicalJson(oldSources) !== canonicalJson(newSources)) return false;
+  }
+  const addedSources = Object.keys(current.sourcePayloads).filter(id => !(id in previous.sourcePayloads));
+  if (!addedSources.length || addedSources.some(id => !addedMaterials.has(id) || !(current.sourcePayloads[id]?.length))) return false;
+  const previousGaps = new Set(previous.gaps);
+  if (previous.gaps.some(gap => !current.gaps.includes(gap))) return false;
+  const addedLabels = [...addedMaterials].map(id => current.materialLabels[id]).filter((label): label is string => !!label);
+  return current.gaps.filter(gap => !previousGaps.has(gap)).every(gap => addedLabels.some(label => gap.startsWith(label)));
+}
+function isSameOverviewSnapshot(left: OverviewAdditiveProof, right: OverviewAdditiveProof): boolean {
+  return canonicalJson(left) === canonicalJson(right);
+}
+
+function overviewSnapshotReference(value: unknown): OverviewSnapshotReference | null {
+  if (!value || typeof value !== 'object' || !('key' in value) || !('sha256' in value)
+    || typeof value.key !== 'string' || typeof value.sha256 !== 'string') return null;
+  return { key: value.key, sha256: value.sha256 };
+}
+
+async function readCapturedOverview(job: { payload: Record<string, unknown> }): Promise<CapturedOverviewInput | null> {
+  const reference = overviewSnapshotReference(job.payload.overviewSnapshot);
+  if (!reference) return null;
+  const bytes = await storage.get(reference.key);
+  if (createHash('sha256').update(bytes).digest('hex') !== reference.sha256) throw new Error('PROJECT_OVERVIEW_SNAPSHOT_HASH_MISMATCH');
+  const snapshot = JSON.parse(Buffer.from(bytes).toString('utf8')) as CapturedOverviewInput;
+  if (!snapshot?.input || !snapshot?.proof || typeof snapshot.input.fingerprint !== 'string') throw new Error('PROJECT_OVERVIEW_SNAPSHOT_INVALID');
+  return snapshot;
+}
+
+async function persistOverviewSnapshot(snapshot: CapturedOverviewInput): Promise<OverviewSnapshotReference> {
+  const bytes = Buffer.from(JSON.stringify(snapshot), 'utf8');
+  const stored = await storage.put(bytes, 'private');
+  return { key: stored.key, sha256: stored.hash };
+}
+
+async function currentOverviewSnapshot(projectId: string): Promise<CapturedOverviewInput> {
+  const state = await readState({ subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], expandSubjects: true, projectOverview: true });
+  return buildProjectOverviewSnapshot(state, projectId);
 }
 
 export async function enqueueProjectOverviewInState(state: StoreState, projectId: string): Promise<void> {
-  const input = await buildProjectOverviewInput(state, projectId);
+  const snapshot = await buildProjectOverviewSnapshot(state, projectId);
+  const input = snapshot.input;
   const project = state.projects.find(project => project.id === projectId)!;
   project.overviewInputFingerprint = input.fingerprint;
   for (const job of state.jobs) if (job.kind === 'project_overview' && job.subject?.id === projectId
@@ -181,8 +267,13 @@ export async function enqueueProjectOverviewInState(state: StoreState, projectId
     job.status = 'cancelled'; job.cancelRequested = true; job.stage = 'superseded'; job.finishedAt = new Date().toISOString();
   }
   if (project.overview?.fingerprint === input.fingerprint || !input.sources.length) return;
-  const job = createJobInState(state, { kind: 'project_overview', key: `project-overview-${projectId}-${input.fingerprint}`,
-    subject: { type: 'project', id: projectId }, inputVersionIds: input.sources.map(source => source.sourceVersionId), payload: { fingerprint: input.fingerprint } });
+  const key = `project-overview-${projectId}-${input.fingerprint}`;
+  const existing = state.jobs.find(job => job.idempotencyKey === key);
+  const reference = overviewSnapshotReference(existing?.payload.overviewSnapshot) ?? await persistOverviewSnapshot(snapshot);
+  const job = createJobInState(state, { kind: 'project_overview', key,
+    subject: { type: 'project', id: projectId }, inputVersionIds: input.sources.map(source => source.sourceVersionId),
+    payload: { fingerprint: input.fingerprint, overviewSnapshot: reference } });
+  job.payload = { ...job.payload, fingerprint: input.fingerprint, overviewSnapshot: reference };
   if (job.status === 'cancelled' && job.stage === 'superseded' || job.status === 'completed' && !job.cancelRequested) {
     job.status = 'queued'; job.cancelRequested = false; job.finishedAt = null; job.startedAt = null;
     job.stage = null; job.progress = 0; job.error = null; job.result = null; job.costUsd = null; job.attempts = 0; job.nextRunAt = new Date().toISOString();
@@ -191,6 +282,20 @@ export async function enqueueProjectOverviewInState(state: StoreState, projectId
 
 export async function readProjectOverviewInput(projectId: string): Promise<ProjectOverviewInput> {
   return buildProjectOverviewInput(await readState({ subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], expandSubjects: true, projectOverview: true }), projectId);
+}
+
+/** Load the immutable queued input, admitting only unchanged context plus source additions. */
+export async function readProjectOverviewJobInput(jobId: string): Promise<ProjectOverviewInput | null> {
+  const state = await readState({ jobIds: [jobId] });
+  const job = state.jobs.find(candidate => candidate.id === jobId);
+  if (!job || job.kind !== 'project_overview' || job.subject?.type !== 'project') throw new Error('Overview job not found');
+  const captured = await readCapturedOverview(job);
+  const current = await currentOverviewSnapshot(job.subject.id);
+  if (!captured) return current.input.fingerprint === job.payload.fingerprint ? current.input : null;
+  if (captured.input.fingerprint !== job.payload.fingerprint) return null;
+  if ((current.input.fingerprint === captured.input.fingerprint && isSameOverviewSnapshot(captured.proof, current.proof))
+    || isStrictlyAdditive(captured.proof, current.proof)) return captured.input;
+  return null;
 }
 
 /** Recompute under the normal project lock. No stale generation can overwrite the current overview. */
@@ -202,10 +307,17 @@ export async function publishProjectOverview(jobId: string, overview: ProjectOve
   return mutateState(async state => {
     const currentJob = state.jobs.find(job => job.id === jobId);
     if (!currentJob || currentJob.cancelRequested || currentJob.status === 'cancelled') return { status: 'cancelled' as const };
-    const input = await buildProjectOverviewInput(state, projectId);
-    if (currentJob.payload.fingerprint !== overview.fingerprint || input.fingerprint !== overview.fingerprint
-      || overview.policyVersion !== PROJECT_OVERVIEW_POLICY_VERSION) return { status: 'superseded' as const };
+    const captured = await readCapturedOverview(currentJob);
+    const current = await buildProjectOverviewSnapshot(state, projectId);
+    const fingerprint = captured?.input.fingerprint ?? currentJob.payload.fingerprint;
+    const canPublishCurrent = current.input.fingerprint === fingerprint
+      && (!captured || isSameOverviewSnapshot(captured.proof, current.proof));
+    const canPublishAdditive = !!captured && isStrictlyAdditive(captured.proof, current.proof);
+    if (currentJob.payload.fingerprint !== overview.fingerprint || fingerprint !== overview.fingerprint
+      || (!canPublishCurrent && !canPublishAdditive) || overview.policyVersion !== PROJECT_OVERVIEW_POLICY_VERSION)
+      return { status: 'superseded' as const };
     state.projects.find(project => project.id === projectId)!.overview = structuredClone(overview);
+    await enqueueProjectOverviewInState(state, projectId);
     return { status: 'published' as const };
   }, { scope: { subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], jobIds: [jobId], expandSubjects: true, projectOverview: true } });
 }

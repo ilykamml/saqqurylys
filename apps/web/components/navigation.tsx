@@ -44,7 +44,7 @@ export function Navigation({ staff, adminHost }: { staff: Pick<AccessIdentity, "
   const links = [
     { path: "/", title: lang === "kz" ? "Тұрғын үй кешендері" : "Жилые комплексы" },
     { path: "/methodology", title: lang === "kz" ? "Әдістеме" : "Методика" },
-    ...(staff ? [{ path: "/work/materials", title: t.materials }, { path: "/work/signals", title: t.signals }, { path: "/research", title: lang === "kz" ? "Зерттеу" : "Исследование" }] : []),
+    ...(staff ? [{ path: "/work/materials", title: t.materials }, { path: "/research", title: lang === "kz" ? "Зерттеу" : "Исследование" }] : []),
   ];
   const adminLinks = [
     { path: "/admin/jobs", title: lang === "kz" ? "Агент жұмысы" : "Работа агента" },

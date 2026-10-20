@@ -474,10 +474,11 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
         links:material.links,rights:material.rights,metadata:material.metadata})).sort((a,b)=>a.id.localeCompare(b.id)),
     })).digest('hex');
     const analysisVersion=`${PROJECT_RISK_CHECKPOINT_VERSION}:${checkpointFingerprint}`;
-    if(options?.enqueueOverview!==false)await enqueueProjectOverviewInState(state, projectId);
     const current=project.report.report;
-    if(current?.runnerVersion===PROJECT_RISK_CHECKPOINT_VERSION&&state.analysisBodies[current.id]?.analysis_version===analysisVersion)
+    if(current?.runnerVersion===PROJECT_RISK_CHECKPOINT_VERSION&&state.analysisBodies[current.id]?.analysis_version===analysisVersion) {
+      if(options?.enqueueOverview!==false)await enqueueProjectOverviewInState(state, projectId);
       return {changed:false,checkpointId:current.id};
+    }
     const now=new Date().toISOString();
     const version=Math.max(0,...state.reportArchive.filter(report=>report.subject.type==='project'&&report.subject.id===projectId).map(report=>report.version))+1;
     const citedRiskSourceIds=new Set(context.riskFacts.flatMap(fact=>fact.evidence.map(citation=>citation.sourceVersionId)));
@@ -514,6 +515,7 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
     state.reportArchive.push(report);state.analysisBodies[report.id]=body;
     project.report={status:'ready',lastError:null,report,history:[...project.report.history,{id:report.id,version,publishedAt:now}]};
     project.risk=risk;project.score=risk.score;project.zone=risk.zone;project.unknownCount=risk.unknownCount;
+    if(options?.enqueueOverview!==false)await enqueueProjectOverviewInState(state, projectId);
     project.reportAt=now;project.updatedAt=now;project.updateStatus='ready';project.dataAvailability='partial';
     project.highlights=body.unknowns.map(statement=>statement.text).slice(0,3);
     const signal=state.signals.find(signal=>signal.projectId===projectId);

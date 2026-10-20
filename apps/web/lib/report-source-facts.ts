@@ -15,11 +15,12 @@ export interface ReportSourceFactView {
 }
 
 /** Display the saved machine snapshot, not reparsed current data or a model's selected prose. */
-export function reportSourceFactViews(report: ReportVersion, materials: readonly Material[], lang: Language, partId?: string, from?: string): ReportSourceFactView[] {
+export function reportSourceFactViews(report: ReportVersion, materials: readonly Material[], lang: Language, partId?: string, from?: string, keys?: readonly string[]): ReportSourceFactView[] {
   const language = lang === "kz" ? "kk" : "ru";
+  const keyFilter = keys ? new Set(keys) : null;
   const groups = new Map<string, { view: ReportSourceFactView; facts: Map<string, SourceFact[]> }>();
   for (const fact of report.body.sourceFacts ?? []) {
-    if (!isReportFactKey(fact.key) || !report.inputVersionIds.includes(fact.sourceVersionId)
+    if (!isReportFactKey(fact.key) || keyFilter && !keyFilter.has(fact.key) || !report.inputVersionIds.includes(fact.sourceVersionId)
       || partId && fact.scope.partIds.length && !fact.scope.partIds.includes(partId)) continue;
     const material = materials.find(material => material.id === fact.materialId && material.sourceId === fact.sourceId);
     const version = material?.versions.find(version => version.id === fact.materialVersionId

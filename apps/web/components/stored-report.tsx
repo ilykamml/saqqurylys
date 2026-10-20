@@ -1,6 +1,7 @@
 import Link from "next/link";
-import type { Material, Project, ReportState, ReportVersion } from "@saq/domain";
-import { Badge, Metadata, Timeline, type FindingView } from "@saq/ui";
+import type { Material, Project, ReportState, ReportVersion, Signal } from "@saq/domain";
+import { AdminForm, Badge, Metadata, Timeline, type FindingView } from "@saq/ui";
+import { ReasonField } from "./admin-fields";
 import { date, dictionary, href, label, type Language } from "../lib/i18n";
 import { evidenceViews, externalUrl, preliminaryRegistryChecks, reportView, sourcedDate } from "../lib/present";
 import { Bases, Deadlines } from "./project-details";
@@ -10,22 +11,40 @@ import { reportSourceFactViews, type ReportSourceFactView } from "../lib/report-
 import { reportRiskViews } from "../lib/report-risk";
 import { isStructuredMaterial, mapStructuredMaterialFields } from "../lib/structured-material";
 
-export function ProjectRiskEvidence({ report, risk, materials, lang, from }: { report: ReportVersion | null; risk?: Project["risk"]; materials: Material[]; lang: Language; from?: string }) {
-  return <RiskBreakdown report={report} risk={risk} materials={materials} lang={lang} from={from} />;
+export function ProjectRiskEvidence({ report, risk, materials, lang, from, signal, csrf, returnTo, projectParts }: {
+  report: ReportVersion | null; risk?: Project["risk"]; materials: Material[]; lang: Language; from?: string;
+  signal?: Signal; csrf?: string; returnTo?: string; projectParts?: Project["parts"];
+}) {
+  return <RiskBreakdown report={report} risk={risk} materials={materials} lang={lang} from={from} signal={signal} csrf={csrf} returnTo={returnTo} projectParts={projectParts} />;
 }
 
-function RiskBreakdown({ report, risk, materials, lang, from }: { report: ReportVersion | null; risk?: Project["risk"]; materials: Material[]; lang: Language; from?: string }) {
+function RiskBreakdown({ report, risk, materials, lang, from, signal, csrf, returnTo, projectParts }: {
+  report: ReportVersion | null; risk?: Project["risk"]; materials: Material[]; lang: Language; from?: string;
+  signal?: Signal; csrf?: string; returnTo?: string; projectParts?: Project["parts"];
+}) {
   const factors = reportRiskViews(report, materials, lang, from, risk);
+  const sourceNumbers = report ? reportSourceFactViews(report, materials, lang, undefined, from, ["basicData.warranty_number"]) : [];
   const registryChecks = report ? preliminaryRegistryChecks(report) : [];
+  const signalVersion = signal?.versions.find(version => version.id === signal.currentVersionId);
+  const decisions = signalVersion ? signal?.decisions.filter(decision => decision.signalVersionId === signalVersion.id) ?? [] : [];
+  const latestDecision = decisions.at(-1);
   if (!factors.length) return null;
   return <section className="report-risk">
     <h2>{report?.subject.type === "material" ? (lang === "kz" ? "Материал бойынша баллдар" : "Баллы по материалу") : (lang === "kz" ? "Балл негіздемесі" : "Обоснование баллов")}</h2>
     <div className="report-risk-list">{factors.map(factor => <article className="report-risk-factor" data-risk-code={factor.code} data-risk-state={factor.state} key={factor.code}>
-      {factor.state === "unknown" ? <div className="report-risk-row">
-        <strong className="report-risk-code">{factor.code}</strong>
-        <span className="report-risk-copy">{factor.title}</span>
-        <span className="report-risk-status">{factor.microReason}</span>
-      </div> : <details>
+      {factor.state === "unknown" ? <>
+        <div className="report-risk-row">
+          <strong className="report-risk-code">{factor.code}</strong>
+          <span className="report-risk-copy">{factor.title}</span>
+          <span className="report-risk-status">{factor.microReason}</span>
+        </div>
+        {factor.code === "R1" && sourceNumbers.flatMap(source => source.sections.flatMap(section => section.rows.map(row =>
+          <p className="muted" key={`${source.id}:${row.label}:${row.value}`}>
+            {lang === "kz" ? "Дереккөздегі нөмір:" : "Номер в источнике:"}{" "}
+            <Link href={source.href}>{row.value}</Link> — {source.title}, {source.publisher}
+          </p>,
+        )))}
+      </> : <details>
         <summary className="report-risk-row">
           <strong className="report-risk-code">{factor.code}</strong>
           <span className="report-risk-copy"><span className="report-risk-title">{factor.title}</span><span className="report-risk-reason">{factor.microReason}</span></span>
@@ -59,6 +78,33 @@ function RiskBreakdown({ report, risk, materials, lang, from }: { report: Report
         <div className="actions">{sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">{lang === "kz" ? "Тексеру дереккөзі" : "Источник проверки"} ↗</a>}{check.provenance && <Link href={href(`/materials/${encodeURIComponent(check.provenance.materialId)}`, lang, { version: check.provenance.materialVersionId, report: report?.id, from })}>{lang === "kz" ? "Сақталған дереккөз нұсқасы" : "Сохранённая версия источника"} →</Link>}</div>
       </details>; })}
     </article>)}</div>
+    {signal && signalVersion && csrf && returnTo && <section className="project-decision-actions" data-signal-version={signalVersion.id}>
+      <h3>{dictionary(lang).action}</h3>
+      <Metadata rows={[
+        { label: dictionary(lang).version, value: `${signalVersion.version} — ${signalVersion.id}` },
+        { label: dictionary(lang).scope, value: signalVersion.risk.scope.partIds.map(id => projectParts?.find(part => part.id === id)?.name ?? report?.body.projectSnapshot?.parts.find(part => part.id === id)?.name ?? id).join(", ") || dictionary(lang).project },
+        { label: dictionary(lang).status, value: label(latestDecision ? latestDecision.action === "confirm" ? "confirmed" : "returned" : "new", lang) },
+      ]} />
+      {decisions.map(decision => <article className="finding" key={decision.id}>
+        <h4>{decision.action === "confirm" ? dictionary(lang).confirm : dictionary(lang).return}</h4>
+        <Metadata rows={[
+          { label: dictionary(lang).actor, value: decision.actorId },
+          { label: dictionary(lang).role, value: decision.actorRole === "admin" ? dictionary(lang).admin : dictionary(lang).analyst },
+          { label: dictionary(lang).time, value: date(decision.createdAt, lang) },
+          { label: dictionary(lang).version, value: decision.signalVersionId },
+        ]} />
+        <p>{decision.reason}</p>
+      </article>)}
+      <AdminForm endpoint="/api/work" action="signal-review" csrf={csrf} returnTo={returnTo} lang={lang}>
+        <input type="hidden" name="signalId" value={signal.id} />
+        <input type="hidden" name="versionId" value={signalVersion.id} />
+        <ReasonField lang={lang} label={dictionary(lang).reviewReason} />
+        <div className="actions">
+          <button name="decision" value="confirm">{dictionary(lang).confirm}</button>
+          <button name="decision" value="return" className="secondary">{dictionary(lang).return}</button>
+        </div>
+      </AdminForm>
+    </section>}
   </section>;
 }
 

@@ -43,7 +43,7 @@ function pageReviewTurnFailure(type: 'turn.failed' | 'session.failed', rawMessag
   if (/\bANALYSIS_MODEL_MISMATCH\b|model.*(?:not found|not available|unsupported)|unsupported\.model|model_not_found|not.*access.*model/iu.test(message)) {
     return new Error('ANALYSIS_MODEL_MISMATCH');
   }
-  if (/\bANALYSIS_TIME_LIMIT\b|TIME_LIMIT|timeout|timed out/iu.test(message)) return new Error('ANALYSIS_TIME_LIMIT: configured model request exceeded its deadline');
+  if (/\bANALYSIS_TIME_LIMIT\b|duration exhausted|TIME_LIMIT|timeout|timed out/iu.test(message)) return new Error('ANALYSIS_TIME_LIMIT: configured model request exceeded its deadline');
   if (/\bANALYSIS_LIMIT\b|token\.limit|cost\.limit|budget/iu.test(message)) {
     return new Error('ANALYSIS_LIMIT: configured provider request limit was reached');
   }

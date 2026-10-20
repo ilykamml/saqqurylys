@@ -6,6 +6,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 RUN npm ci
+# Install one local PDF engine and its system libraries; the runtime node user must not download browsers.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+RUN npx playwright install --with-deps chromium \
+    && chmod -R a+rX /opt/playwright \
+    && rm -rf /var/lib/apt/lists/*
 COPY packages/images/requirements.txt /tmp/saq-image-requirements.txt
 RUN python3 -m venv /app/.eve/images-venv \
     && /app/.eve/images-venv/bin/python -m pip install --no-cache-dir -r /tmp/saq-image-requirements.txt

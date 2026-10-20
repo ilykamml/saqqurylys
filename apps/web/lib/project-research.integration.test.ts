@@ -77,10 +77,9 @@ test('5993: guarded browser stop/archive, retained shared history, fresh native 
     const hook = registerHooks({ resolve(specifier, context, next) {
       return next(specifier, specifier === 'server-only' ? { ...context, conditions: [...context.conditions, 'react-server'] } : context);
     } });
-    const [{ POST: adminPost }, { POST: researchPost }, authApi, { isAdminHost }, { ProjectResearchControls }, { ingestSourceRecord }, { prepareResearchNormalized }, { SignalDetails }, { dictionary }] = await Promise.all([
+    const [{ POST: adminPost }, { POST: researchPost }, authApi, { isAdminHost }, { ProjectResearchControls }, { ingestSourceRecord }, { prepareResearchNormalized }] = await Promise.all([
       import('../app/api/admin/[action]/route.js'), import('../app/api/research/route.js'), import('./auth.js'), import('./host-policy.js'),
       import('../components/project-research-controls.js'), import('../../../packages/db/src/ingest.js'), import('../../collector/src/research-requests.js'),
-      import('../components/signal-details.js'), import('./i18n.js'),
     ]);
     let serverFailure: unknown;
     const stylesheet = await readFile(new URL('../app/globals.css', import.meta.url), 'utf8');
@@ -127,14 +126,6 @@ test('5993: guarded browser stop/archive, retained shared history, fresh native 
     const previousReact = Object.getOwnPropertyDescriptor(globalThis, 'React');
     Object.defineProperty(globalThis, 'React', { configurable: true, writable: true, value: React });
     try {
-      const demo = createDemoData();
-      for (const lang of ['ru', 'kz'] as const) {
-        const signal = demo.signals[0]!;
-        const markup = renderToStaticMarkup(createElement(SignalDetails, { signal, version: signal.versions[0]!, materials: demo.materials, lang }));
-        assert.equal('signalDisclaimer' in dictionary(lang), false);
-        assert.doesNotMatch(markup, /Подтверждение сигнала — решение|Автоматическая отправка государственным органам/u);
-        await writeFile(`.omp/research/fin-morning-5960/signal-details-6118-${lang}.html`, markup, { mode: 0o600 });
-      }
       worker = new Worker(queue.name, undefined, { connection: queue.opts.connection!, prefix: queue.opts.prefix, autorun: false, lockDuration: 120_000 });
       browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
       const submit = async (name: string) => {

@@ -332,7 +332,7 @@ test("private auth executes real registration/login, atomic invitations, managem
     devCookie = cookiePair(loggedIn, "session");
     devCsrf = (await (await sessionRoute.GET(get("/api/auth/session", devCookie, appHeaders))).json()).identity.csrf;
     assert.equal((await auth.readRequestSession(get("/", devCookie, appHeaders)))?.role, "analyst");
-    for (const path of ["/?lang=ru&view=catalogue", "/api/public/projects", "/api/images/image", "/api/materials/material/file", "/account/passkeys", "/work/materials", "/work/signals", "/work/signals/signal/print", "/research", "/api/research", "/api/work/refresh"]) {
+    for (const path of ["/?lang=ru&view=catalogue", "/api/public/projects", "/api/images/image", "/api/materials/material/file", "/account/passkeys", "/work/materials", "/research", "/api/research", "/api/work/refresh"]) {
       const response = await proxyModule.proxy(new NextRequest(`http://127.0.0.1:18080${path}`, { headers: { ...appHeaders, cookie: devCookie, rsc: "1", range: "bytes=0-100" } }));
       assert.equal(response.headers.get("x-middleware-next"), "1", path);
     }
@@ -348,7 +348,7 @@ test("private auth executes real registration/login, atomic invitations, managem
   });
 
   await t.test("staff work preserves host sessions, login destinations, action boundaries, origin and CSRF without writing domain data", async () => {
-    const staffPages = ["/work/materials?lang=kz&material=material-a", "/work/signals/signal-a?version=version-a", "/work/signals/signal-a/print?version=version-a", "/research?lang=kz&request=job-a"];
+    const staffPages = ["/work/materials?lang=kz&material=material-a", "/research?lang=kz&request=job-a"];
     const actions = ["material-add", "material-link", "refresh", "signal-review"];
     const adminActions = ["region", "region-create", "regions-enable-all", "source", "project-create", "project-part-add", "identity-resolve", "project-merge", "project-split", "geometry-import", "job-retry", "job-cancel"];
     const context = (action: string) => ({ params: Promise.resolve({ action }) });

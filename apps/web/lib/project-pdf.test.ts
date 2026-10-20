@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createDemoData } from "../../../packages/domain/src/demo";
+import { renderProjectPdf, sourceQrUrl, type ProjectPdfSnapshot } from "./project-pdf";
+
+function snapshot(): ProjectPdfSnapshot {
+  const project = structuredClone(createDemoData().projects[0]!);
+  project.report.report = null;
+  project.overview = null;
+  project.parts = [];
+  project.deadlines = [];
+  project.bases = [];
+  return { project, materials: [], images: [], origin: "https://saq.example.org", capturedAt: "2026-10-20T12:00:00Z" };
+}
+
+test("QR destinations preserve source URLs but never internal, credential or attachment destinations", () => {
+  for (const url of ["http://localhost:3300/a", "http://127.0.0.1/a", "http://[::1]/a", "https://db.internal/a", "https://staff:secret@source.org/a", "https://source.org/a?token=secret", "file:///a"]) assert.equal(sourceQrUrl(url), null);
+  const original = "https://krisha.kz/a/show/1016589610/?utm_source=retained";
+  assert.equal(sourceQrUrl(original)?.url, original);
+  assert.deepEqual(sourceQrUrl("https://map.gov4c.kz/egkn/?service=WFS&parcel=retained"), { url: "https://map.gov4c.kz/", caption: "QR: главная карты, не запись участка" });
+});
+
+test("export without a saved overview renders available saved fields, natural roles and no new narrative", { timeout: 30_000 }, async () => {
+  const input = snapshot();
+  input.project.risk = null;
+  input.project.description = "Компания указана как developerName, другая компания — как authorizedName.";
+  const before = JSON.stringify(input);
+  const result = await renderProjectPdf(input);
+  assert.equal(result.pdf.subarray(0, 5).toString(), "%PDF-");
+  assert.ok(result.html.includes("как застройщик"));
+  assert.ok(result.html.includes("как уполномоченная компания"));
+  assert.equal(/developerName|authorizedName/.test(result.html), false);
+  assert.ok(result.html.includes("Сохранённая оценка отсутствует"));
+  assert.deepEqual(result.layout.factorStates, []);
+  assert.ok(result.layout.pages.every(page => page.outside === 0));
+  assert.deepEqual(result.layout.fonts, { golos: true, serif: true });
+  assert.equal(result.networkAttempts, 0);
+  assert.equal(JSON.stringify(input), before);
+});
+
+test("long saved sections and variable exact-version source counts paginate beyond five A4 pages without dropping claims", { timeout: 30_000 }, async () => {
+  const input = snapshot();
+  input.project.description = "";
+  const claims = Array.from({ length: 18 }, (_, index) => ({
+    text: `Начало утверждения ${index}. ${"Сохранённые сведения источника о проекте и его характеристиках. ".repeat(index === 0 ? 150 : 18)} Конец утверждения ${index}.`,
+    sources: [{ reference: `ref-${index}`, materialId: `material-${index}`, materialVersionId: `material-${index}-v1`, sourceVersionId: `capture-${index}-v1`,
+      title: index === 0 ? "Instagram caption 🦉".repeat(40) : index === 1 ? `${"a".repeat(64)}.pdf` : `Источник ${index}, проект`,
+      sourceUrl: index === 0 ? "https://www.instagram.com/reel/retained/" : `https://source.example.org/article-${index}?version=original`,
+      sourceName: index === 0 ? "Instagram" : "Издатель", scope: { type: "project" as const, id: input.project.id, partIds: [] },
+      attribution: index === 0 ? "an.groups" : null, text: "Сохранённый текст", evidence: [], kind: "source_claim" as const }],
+  }));
+  input.project.overview = { fingerprint: "saved", policyVersion: "project-overview-1", generatedAt: input.capturedAt, model: "retained-fixture",
+    usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0 }, sections: [{ title: "Сохранённые сведения", claims }], contradictions: [], unknowns: [], gaps: [] };
+  const before = JSON.stringify(input);
+  const result = await renderProjectPdf(input);
+  assert.ok(result.layout.pages.length > 5);
+  for (let index = 0; index < claims.length; index++) {
+    assert.ok(result.html.includes(`Начало утверждения ${index}.`));
+    assert.ok(result.html.includes(`Конец утверждения ${index}.`));
+    assert.ok(result.sources.some(source => source.materialVersionId === `material-${index}-v1` && source.sourceVersionId === `capture-${index}-v1`));
+  }
+  assert.equal(result.sources.length, 18);
+  assert.equal(result.layout.qrs.length, 18);
+  assert.ok(result.layout.pages.every(page => page.outside === 0));
+  assert.ok(result.html.includes('data-score="' + input.project.risk!.score + '"'));
+  assert.ok(result.html.includes('data-zone="' + input.project.risk!.zone + '"'));
+  assert.equal(result.html.includes("Instagram caption"), false);
+  assert.equal(result.html.includes("a".repeat(64)), false);
+  assert.equal(result.networkAttempts, 0);
+  assert.equal(JSON.stringify(input), before);
+});

@@ -229,7 +229,9 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   // Commit acquisition and its cancellation lineage before starting independent reading work.
   await dispatchPendingJobs();
   await enqueueImageCandidates({normalized,saved,target:options.target,researchRequestId:options.research?.requestId});
-  if(!options.research)await dispatchPendingJobs();
+  // Research readers can keep traversing source pages after this material is durable.
+  // Make its policy-checked photo jobs claimable before returning to that traversal.
+  await dispatchPendingJobs();
   const attachments=record.data?.materialContinuation===true?[]:processed.attachments;
   if(!options.research&&attachments.length)await mutateState(state=>{
     for(const attachment of attachments)createJobInState(state,{kind:'fetch',

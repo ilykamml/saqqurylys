@@ -3,12 +3,12 @@ import test from "node:test";
 import { perimeterPolicy, safeAccessDestination } from "./private-perimeter";
 
 const origins = { public: new URL("https://saqurylys.help"), admin: new URL("https://ozek.saqurylys.help") };
-const pages = ["/", "/compare", "/projects/house", "/companies/company", "/materials/material", "/reports/report", "/laws/law", "/methodology", "/demo", "/admin/jobs", "/research", "/work/materials", "/work/signals", "/work/signals/signal", "/work/signals/signal/print", "/account/passkeys", "/admin/access"];
+const pages = ["/", "/compare", "/projects/house", "/companies/company", "/materials/material", "/reports/report", "/laws/law", "/methodology", "/demo", "/admin/jobs", "/research", "/work/materials", "/account/passkeys", "/admin/access"];
 const resources = [
   "/api/public/projects", "/api/images/image", "/api/materials/material/file", "/api/materials/material/document-pages/1",
   "/api/materials/material/advertisement-images/image", "/api/projects/project/neighborhood", "/api/demo/search", "/api/admin/jobs",
   "/api/work/material-add", "/api/work/material-link", "/api/work/refresh", "/api/work/signal-review", "/api/research", "/api/research/job-123",
-  "/api/auth/session", "/api/auth/login", "/api/auth/logout", "/_next/image", "/_next/data/build/projects.json",
+  "/work/signals/signal-a", "/work/signals/signal-a/print",
   "/demo-assets/photos/photo.webp", "/demo-assets/banners/banner.jpg", "/map-assets/maplibre-gl.mjs", "/document.pdf",
   "/_next/static/chunks/private.js.map", "/_next/static/media/photo.webp", "/fonts/PT-Serif-OFL.txt", "/sitemap.xml",
 ];
@@ -80,8 +80,8 @@ test("unknown or missing Host cannot become trusted through forwarded authority"
 test("post-login destination stays on a real local page and excludes auth loops and private files", () => {
   assert.equal(safeAccessDestination("/projects/house?tab=history&from=%2F%3Fcity%3Doskemen#event"), "/projects/house?tab=history&from=%2F%3Fcity%3Doskemen#event");
   assert.equal(safeAccessDestination("/?city=oskemen&_rsc=secret"), "/?city=oskemen");
-  for (const value of ["/research?lang=kz&request=job-123", "/work/materials?material=material-a&subject=project-a", "/work/signals/signal-a?version=version-a", "/work/signals/signal-a/print?version=version-a"]) assert.equal(safeAccessDestination(value), value);
-  for (const value of ["/admin/materials", "/admin/signals", "/admin/signals/signal-a", "/api/work/refresh", "/api/research"]) assert.equal(safeAccessDestination(value), "/");
+  for (const value of ["/research?lang=kz&request=job-123", "/work/materials?material=material-a&subject=project-a"]) assert.equal(safeAccessDestination(value), value);
+  for (const value of ["/admin/materials", "/admin/signals", "/admin/signals/signal-a", "/work/signals/signal-a", "/work/signals/signal-a/print", "/api/work/refresh", "/api/research"]) assert.equal(safeAccessDestination(value), "/");
   for (const value of [undefined, "https://evil.example", "//evil.example", "/\\evil.example", "/login", "/invite#token=secret", "/api/public/projects", "/document.pdf", "/demo-assets/photo.jpg", "/%2f%2fevil.example", "/projects/%5cfoo", "/..//evil.example", "/admin\r\nLocation: https://evil.example"]) {
     assert.equal(safeAccessDestination(value), "/");
   }

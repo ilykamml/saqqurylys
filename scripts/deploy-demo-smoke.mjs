@@ -102,7 +102,7 @@ async function check(path, admin = false, expected = 200, init = {}) {
 
 for (const admin of [false, true]) {
   const origin = admin ? origins.admin : origins.public;
-  for (const path of ['/', '/?view=map', '/compare', '/methodology', '/demo', '/research', '/work/materials', '/work/signals', '/account/passkeys', ...sets.map(set => `/projects/${set.projectId}`), '/admin', '/admin/jobs', '/admin/access']) {
+  for (const path of ['/', '/?view=map', '/compare', '/methodology', '/demo', '/research', '/work/materials', '/account/passkeys', ...sets.map(set => `/projects/${set.projectId}`), '/admin', '/admin/jobs', '/admin/access']) {
     if (!admin && path.startsWith('/admin')) {
       await check(path, admin, 404);
       continue;

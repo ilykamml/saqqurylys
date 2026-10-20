@@ -7,7 +7,7 @@ export type PerimeterPolicy = "not-found" | "public" | "private-page" | "private
 // Unlisted paths still require a real session; they never become anonymous resources.
 const pages: Readonly<Record<string, true>> = {
   "/": true, "/login": true, "/invite": true, "/compare": true, "/methodology": true, "/demo": true,
-  "/account/passkeys": true, "/research": true, "/work/materials": true, "/work/signals": true,
+  "/account/passkeys": true, "/research": true, "/work/materials": true,
   "/admin": true, "/admin/access": true, "/admin/jobs": true,
   "/admin/audit": true, "/admin/objects": true, "/admin/regions": true, "/admin/sources": true,
 };
@@ -24,7 +24,6 @@ export function isApplicationPage(pathname: string): boolean {
   const path = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
   return pages[path] === true
     || /^\/(?:projects|companies|materials|reports|laws)\/[^/.\\%]+$/.test(path)
-    || /^\/work\/signals\/[^/.\\%]+(?:\/print)?$/.test(path);
 }
 
 function isLoginAsset(pathname: string): boolean {

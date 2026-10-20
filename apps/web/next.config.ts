@@ -7,7 +7,7 @@ const config: NextConfig = {
   skipTrailingSlashRedirect: true,
   // Keep /_next/data and other resource paths visible to the closed perimeter.
   skipProxyUrlNormalize: true,
-  serverExternalPackages: ["pg", "bullmq", "ioredis", "pdfjs-dist"],
+  serverExternalPackages: ["pg", "bullmq", "ioredis", "pdfjs-dist", "playwright", "playwright-core", "qrcode"],
   webpack(webpackConfig) {
     // Shared Node packages use ESM .js specifiers for their TypeScript sources.
     webpackConfig.resolve.extensionAlias = {
