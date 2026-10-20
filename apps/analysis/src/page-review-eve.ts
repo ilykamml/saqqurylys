@@ -10,7 +10,7 @@ import { runBinary } from './ocr.js';
 import { stopExhaustedProviderRetries } from './provider-errors.js';
 import { visualPageReviewSchema } from './page-review-contracts.js';
 import { Client, type ClientSession } from 'eve/client';
-import { checkAnalysisReadiness, getAnalysisConfiguration } from './config.js';
+import { checkAnalysisReadiness, getAnalysisConfiguration, type AnalysisConfiguration } from './config.js';
 import { buildPageReviewBatches, canReusePageReview, mergePageReviewBatches, pageReviewCacheKey, pageReviewFailureReason, pageReviewPrompt, PAGE_REVIEW_INSTRUCTION_FINGERPRINT, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, scopedPageReviewModelSchema, unavailablePageReview, validateMaterialCapture, validateModelPageReview, validatePageReview, validateStoredPageReview, type PageReviewInput, type PageReviewResult, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
 import { PAGE_REVIEW_SUMMARY_INSTRUCTIONS, pageReviewSummarySchema } from './page-review-contracts.js';
 import { assertProviderReservationFits, prepareProviderRequest } from './request-tokens.js';
@@ -124,8 +124,113 @@ function pageReviewTurnFailure(type: 'turn.failed' | 'session.failed', rawMessag
   return new Error(`Material parsing ${type}`);
 }
 
-/** One ordinary capture is one tool-free parse; batches share one configured budget/deadline. */
+type PageReviewConfiguration = AnalysisConfiguration;
+interface PageReviewFlight {
+  key: string;
+  controller: AbortController;
+  promise: Promise<PageReviewResult>;
+  waiters: Set<symbol>;
+  settled: boolean;
+}
+
+const pageReviewFlights = new Map<string, PageReviewFlight>();
+
+function isVisualPdfReview(input: PageReviewInput): boolean {
+  return Boolean(input.document && hasPdfSignature(input.document.bytes)
+    && input.capture.completeness.text !== 'complete' && input.capture.text.trim().length < 200);
+}
+
+function pageReviewFlightKey(input: PageReviewInput, cacheKey: string, config: PageReviewConfiguration): string {
+  const configuration = createHash('sha256').update(JSON.stringify(config)).digest('hex');
+  const visual = isVisualPdfReview(input);
+  const mode = visual
+    ? `visual:${createHash('sha256').update(input.document!.bytes).digest('hex')}:${input.document!.pageCount}:${visualFingerprint}`
+    : 'semantic';
+  return `${cacheKey}:${configuration}:${mode}`;
+}
+
+function finishPageReviewFlight(flight: PageReviewFlight): void {
+  flight.settled = true;
+  if (pageReviewFlights.get(flight.key) === flight) pageReviewFlights.delete(flight.key);
+}
+
+function joinPageReviewFlight(flight: PageReviewFlight, signal?: AbortSignal): Promise<PageReviewResult> {
+  const waiter = Symbol('page-review-waiter');
+  flight.waiters.add(waiter);
+  const { promise, resolve, reject } = Promise.withResolvers<PageReviewResult>();
+  let finished = false;
+  const detach = () => {
+    signal?.removeEventListener('abort', onAbort);
+    flight.waiters.delete(waiter);
+  };
+  const onAbort = () => {
+    if (finished) return;
+    finished = true;
+    detach();
+    if (!flight.settled && flight.waiters.size === 0) {
+      if (pageReviewFlights.get(flight.key) === flight) pageReviewFlights.delete(flight.key);
+      flight.controller.abort(signal?.reason ?? new DOMException('All page review waiters cancelled', 'AbortError'));
+    }
+    reject(signal?.reason ?? new DOMException('Page review waiter cancelled', 'AbortError'));
+  };
+  if (signal?.aborted) onAbort();
+  else {
+    signal?.addEventListener('abort', onAbort, { once: true });
+    flight.promise.then(result => {
+      if (finished) return;
+      finished = true;
+      detach();
+      resolve(structuredClone(result));
+    }, error => {
+      if (finished) return;
+      finished = true;
+      detach();
+      reject(error);
+    });
+  }
+  return promise;
+}
+
+/** Identical immutable captures share only the active parse, never a mutable result object. */
 export async function runEvePageReview(input: PageReviewInput): Promise<PageReviewResult> {
+  if (input.signal?.aborted) throw input.signal.reason ?? new DOMException('Page review waiter cancelled', 'AbortError');
+  let ownedInput: PageReviewInput;
+  try {
+    ownedInput = {
+      capture: validateMaterialCapture(input.capture),
+      ...(input.document ? { document: { bytes: new Uint8Array(input.document.bytes), pageCount: input.document.pageCount } } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
+    };
+  } catch {
+    return executeEvePageReview(input);
+  }
+  const cacheKey = pageReviewCacheKey(ownedInput);
+  let config: PageReviewConfiguration;
+  try {
+    config = await getAnalysisConfiguration();
+  } catch {
+    if (input.signal?.aborted) throw input.signal.reason ?? new DOMException('Page review waiter cancelled', 'AbortError');
+    return executeEvePageReview(ownedInput);
+  }
+  if (input.signal?.aborted) throw input.signal.reason ?? new DOMException('Page review waiter cancelled', 'AbortError');
+  const key = pageReviewFlightKey(ownedInput, cacheKey, config);
+  let flight = pageReviewFlights.get(key);
+  if (!flight) {
+    const controller = new AbortController();
+    const workInput = { ...ownedInput, signal: controller.signal };
+    const createdFlight: PageReviewFlight = {
+      key, controller, promise: Promise.resolve().then(() => executeEvePageReview(workInput, config)),
+      waiters: new Set(), settled: false,
+    };
+    pageReviewFlights.set(key, createdFlight);
+    void createdFlight.promise.then(() => finishPageReviewFlight(createdFlight), () => finishPageReviewFlight(createdFlight));
+    flight = createdFlight;
+  }
+  return joinPageReviewFlight(flight, input.signal);
+}
+
+/** One ordinary capture is one tool-free parse; batches share one configured budget/deadline. */
+async function executeEvePageReview(input: PageReviewInput, configured?: PageReviewConfiguration): Promise<PageReviewResult> {
   const startedAt = Date.now();
   const usage: PageReviewResult['usage'] = { inputTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0, toolCalls: 0, accounting: 'provider' };
   const batches: { scope: PageReviewScope; result: PageReviewSemanticResult }[] = [];
@@ -144,11 +249,11 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     if (input.document && hasPdfSignature(input.document.bytes)
       && input.capture.completeness.text !== 'complete' && input.capture.text.trim().length < 200) {
       phase = 'visual_review';
-      return await reviewVisualPdf(input, input.document);
+      return await reviewVisualPdf(input, input.document, configured);
     }
     const key = pageReviewCacheKey(input);
     phase = 'configuration';
-    const config = await getAnalysisConfiguration();
+    const config = configured ?? await getAnalysisConfiguration();
     const directory = join(config.storageDir, 'page-reviews');
     const file = join(directory, `${key}.json`);
     try {
@@ -381,12 +486,12 @@ const visualInstructions = 'Опиши по-русски визуальное с
 const visualFingerprint = createHash('sha256').update(JSON.stringify({ recipe: 'pdftoppm-first-two-jpeg-1280-q75-1', model: PAGE_REVIEW_MODEL, instructions: visualInstructions, schema: z.toJSONSchema(visualDescriptionSchema) })).digest('hex');
 
 /** Quick visual reading is deliberately separate from exact text/claim extraction. */
-async function reviewVisualPdf(input: PageReviewInput, document: NonNullable<PageReviewInput['document']>): Promise<PageReviewResult> {
+async function reviewVisualPdf(input: PageReviewInput, document: NonNullable<PageReviewInput['document']>, configured?: PageReviewConfiguration): Promise<PageReviewResult> {
   const startedAt = Date.now();
   if (!hasPdfSignature(document.bytes) || document.bytes.byteLength > MAX_DOCUMENT_BYTES
     || createHash('sha256').update(document.bytes).digest('hex') !== input.capture.origin.rawHash || !Number.isSafeInteger(document.pageCount)
     || document.pageCount < 1 || document.pageCount > 100_000) throw new Error('Page review invalid visual PDF provenance');
-  const config = await getAnalysisConfiguration();
+  const config = configured ?? await getAnalysisConfiguration();
   if (!config.apiKey || config.model !== PAGE_REVIEW_MODEL) throw new Error('PAGE_REVIEW_MODEL_MISMATCH');
   // Independent of OCR captureHash: an empty next OCR batch must not repay the same images.
   const cacheDirectory = join(config.storageDir, 'page-reviews');

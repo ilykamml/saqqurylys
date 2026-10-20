@@ -205,6 +205,36 @@ test('HTML page text requests omit image records while document captures retain 
   }
 });
 
+test('HTML image:srcset metadata is excluded from text review without dropping other metadata or capture', () => {
+  const input = fixture();
+  input.capture.metadata.push(
+    { index: 1, key: 'image:srcset', rawValue: 'https://images.example.test/large.jpg 2x', locator: 'meta:image:srcset' },
+    { index: 2, key: 'og:title', rawValue: 'Источник о стройке', locator: 'meta:og:title' },
+    { index: 3, key: 'image:srcset:width', rawValue: '1200', locator: 'meta:image:srcset:width' },
+  );
+  const capturedMetadata = structuredClone(input.capture.metadata);
+  const scopes = buildPageReviewBatches(input.capture, 20_000);
+  assert.deepEqual(fullPageReviewScope(input.capture).metadataIndices, [0, 2, 3]);
+  assert.deepEqual(scopes.flatMap(scope => scope.metadataIndices), [0, 2, 3]);
+  const prompt = pageReviewPrompt(input, scopes[0]!, 0, scopes.length);
+  assert.equal(prompt.includes('images.example.test'), false);
+  assert.match(prompt, /Источник о стройке/);
+  assert.match(prompt, /1200/);
+  assert.deepEqual(input.capture.metadata, capturedMetadata);
+  const pdf = structuredClone(input.capture);
+  pdf.origin.contentType = 'application/pdf';
+  assert.deepEqual(fullPageReviewScope(pdf).metadataIndices, [0, 1, 2, 3]);
+
+
+  const reviewed = mergePageReviewBatches(input, scopes.map(scope => ({ scope, result: semantic(input, scope) })));
+  assert.equal(reviewed.status, 'reviewed');
+  assert.equal(reviewed.coverage.limitations.some(item => /image:srcset metadata is intentionally excluded; image contents were not reviewed/u.test(item)), true);
+
+  const missing = { ...scopes[0]!, metadataIndices: [0] };
+  const incomplete = mergePageReviewBatches(input, [{ scope: missing, result: semantic(input, missing) }]);
+  assert.equal(canReusePageReview(incomplete, input.capture), false, 'missing non-image metadata must not become cacheable');
+});
+
 test('stable batches retain metadata evidence and all related image/link/attachment blocks', () => {
   const input = fixture(Array.from({ length: 8 }, (_, index) => `Раздел ${index}: ${'материал '.repeat(120)}`));
   input.capture.origin.contentType = 'application/pdf';
