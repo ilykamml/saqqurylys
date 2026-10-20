@@ -211,17 +211,19 @@ prepare_local_artifact() {
   local_staging="$ROOT/releases/.local-$release_name.staging"
   [[ ! -e $release && ! -e $local_staging && ! -L $release && ! -L $local_staging ]]
   install -d -o root -g root -m 0700 "$local_staging"
-  python3 - "$archive" "$local_staging" "$mode" <<'PY'
+  python3 - "$archive" "$local_staging" "$mode" "$local_sha" <<'PY'
 import os
 import shutil
 import sys
 import tarfile
 
-archive, destination, mode = sys.argv[1:]
+archive, destination, mode, expected_commit = sys.argv[1:]
 required = {"package.json", "package-lock.json", "scripts/deploy-demo.sh"}
 seen = set()
 types = {}
 with tarfile.open(archive, "r:") as bundle:
+    if bundle.pax_headers.get("comment") != expected_commit:
+        raise SystemExit("Local artifact commit does not match its manifest")
     members = bundle.getmembers()
     for member in members:
         name = member.name[:-1] if member.name.endswith("/") else member.name
