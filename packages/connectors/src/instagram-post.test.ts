@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { publicWebSearchAdapter } from "./adapters/public-web.js";
 import { buildMaterialCapture } from "./material-capture.js";
-import { isInstagramPost } from "./instagram-post.js";
+import { instagramPostLinkMatches, isInstagramPost } from "./instagram-post.js";
 import { INSTAGRAM_POST_TYPE } from "../../analysis-contracts/src/structured-facts.js";
 import { sha256 } from "./hash.js";
 import type { FetchedDocument } from "./types.js";
@@ -116,4 +116,14 @@ test("native inventory admits canonical social accounts and both trailing-slash 
     "https://instagram.com/an.groups/other", "https://instagram.com/an.groups?session=private", "https://instagram.com/an.groups#fragment"]) {
     assert.equal(isInstagramInventoryUrl(value), false);
   }
+});
+
+test("captured profile links match the exact canonical Instagram post ID, not an account or namesake", () => {
+  const post = "https://www.instagram.com/reel/DeuFnrANQWT/";
+  const profile = "https://www.instagram.com/zolotoi_kvadrat.kz/";
+  assert.equal(instagramPostLinkMatches(post, "https://www.instagram.com/zolotoi_kvadrat.kz/reel/DeuFnrANQWT/", profile), true);
+  assert.equal(instagramPostLinkMatches(post, "https://www.instagram.com/zolotoi_kvadrat.kz/p/DeuFnrANQWT/", profile), true);
+  assert.equal(instagramPostLinkMatches(post, "https://www.instagram.com/other.account/reel/DeuFnrANQWT/", profile), false);
+  assert.equal(instagramPostLinkMatches(post, "https://www.instagram.com/zolotoi_kvadrat.kz/reel/DifferentPost/", profile), false);
+  assert.equal(instagramPostLinkMatches(post, profile, profile), false);
 });

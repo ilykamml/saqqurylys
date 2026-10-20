@@ -22,6 +22,34 @@ const resultSchema = z.discriminatedUnion("status", [
   z.object({ status: z.enum(["error", "needs_configuration"]), message: z.string().max(500) }),
 ]);
 
+/** Match native Instagram post IDs across the source's profile-prefixed anchor URL and canonical post URL. */
+export function instagramPostLinkMatches(postUrl: string, linkUrl: string, profileUrl: string): boolean {
+  const postIdentity = (value: string) => {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || !["instagram.com", "www.instagram.com"].includes(url.hostname)
+        || url.port || url.username || url.password) return;
+      const path = url.pathname.replace(/\/$/u, "").split("/").filter(Boolean);
+      if (path.length === 2 && ["p", "reel"].includes(path[0]!) && /^[A-Za-z0-9_-]{5,64}$/u.test(path[1]!))
+        return { kind: path[0], id: path[1], username: undefined as string | undefined };
+      if (path.length === 3 && /^[A-Za-z0-9_.]{1,30}$/u.test(path[0]!) && ["p", "reel"].includes(path[1]!)
+        && /^[A-Za-z0-9_-]{5,64}$/u.test(path[2]!))
+        return { kind: path[1], id: path[2], username: path[0] };
+    } catch { /* Invalid URLs cannot identify a retained post. */ }
+  };
+  try {
+    const profile = new URL(profileUrl);
+    if (profile.protocol !== "https:" || !["instagram.com", "www.instagram.com"].includes(profile.hostname)
+      || profile.port || profile.username || profile.password || profile.search || profile.hash
+      || !/^\/[A-Za-z0-9_.]{1,30}\/?$/u.test(profile.pathname)) return false;
+    const post = postIdentity(postUrl);
+    const link = postIdentity(linkUrl);
+    const username = profile.pathname.split("/").filter(Boolean)[0]!;
+    return !!post && !post.username && !!link && link.id === post.id
+      && (!link.username || link.username.toLowerCase() === username.toLowerCase());
+  } catch { return false; }
+}
+
 /** Only source-discovered explicit posts enter this readable material transport. */
 export function isInstagramPost(url: string): boolean {
   const parsed = new URL(url);

@@ -282,7 +282,7 @@ test('ordinary captures need one parse and budget-omitted indivisible blocks rem
   assert.equal(mergePageReviewBatches(input, [], 'No budget.').status, 'unavailable');
 });
 
-test('HTML text review projects out self, navigation and recommendation links without shrinking capture inventory', () => {
+test('HTML text review filters navigation and duplicate runtime links without shrinking captured inventory', () => {
   const input = fixture();
   input.capture.links = [
     { index: 0, rawUrl: '#details', resolvedUrl: 'https://publisher.example/article#details', text: 'Details', locator: 'main > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
@@ -292,14 +292,23 @@ test('HTML text review projects out self, navigation and recommendation links wi
     { index: 4, rawUrl: 'https://www.instagram.com/publisher', resolvedUrl: 'https://www.instagram.com/publisher', text: 'Instagram', locator: 'html > body > footer:nth-child(1) > a:nth-child(3)', blockIndices: [], fetchAllowed: true },
     { index: 5, rawUrl: 'https://publisher.example/report', resolvedUrl: 'https://publisher.example/report', text: 'Материал о проекте', locator: 'html > body > main:nth-child(1) > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
     { index: 6, rawUrl: 'https://publisher.example/article', resolvedUrl: 'https://publisher.example/article', text: '', locator: 'html > head > link:nth-child(1)@href', blockIndices: [], fetchAllowed: true },
+    { index: 7, rawUrl: 'https://www.instagram.com/publisher', resolvedUrl: 'https://www.instagram.com/publisher', text: 'Профиль источника', locator: 'html > body > main:nth-child(1) > a:nth-child(2)', blockIndices: [], fetchAllowed: true },
+    { index: 8, rawUrl: 'https://www.instagram.com/publisher?utm_source=site', resolvedUrl: 'https://www.instagram.com/publisher?utm_source=site', text: 'Instagram', locator: 'html > body > main:nth-child(1) > a:nth-child(3)', blockIndices: [], fetchAllowed: true },
+    { index: 9, rawUrl: 'https://static.cdninstagram.com/rsrc.php/app.js', resolvedUrl: 'https://static.cdninstagram.com/rsrc.php/app.js', text: 'module_url', locator: 'html > body > script:nth-child(1)/json/module_url', blockIndices: [], fetchAllowed: true },
+    { index: 10, rawUrl: 'https://tinyurl.com/3hakpctd', resolvedUrl: 'https://tinyurl.com/3hakpctd', text: 'block_list_url_prefix[3]', locator: 'html > body > script:nth-child(1)/json/block_list_url_prefix/3', blockIndices: [], fetchAllowed: true },
+    { index: 11, rawUrl: 'https://www.instagram.com/stories/highlights/123456789/', resolvedUrl: 'https://www.instagram.com/stories/highlights/123456789/', text: 'Ход работ', locator: 'html > body > main:nth-child(1) > a:nth-child(4)', blockIndices: [], fetchAllowed: true },
+    { index: 12, rawUrl: 'https://www.threads.com/@publisher', resolvedUrl: 'https://www.threads.com/@publisher', text: 'publisher', locator: 'html > body > main:nth-child(1) > header:nth-child(1) > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
+    { index: 13, rawUrl: 'https://publisher.example/article?hl=en', resolvedUrl: 'https://publisher.example/article?hl=en', text: 'English', locator: 'html > head > link:nth-child(2)@href', blockIndices: [], fetchAllowed: true },
+    { index: 14, rawUrl: 'https://www.instagram.com/accounts/login/?next=%2Fpublisher', resolvedUrl: 'https://www.instagram.com/accounts/login/?next=%2Fpublisher', text: 'Log In', locator: 'html > body > div:nth-child(1) > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
+    { index: 15, rawUrl: 'https://www.instagram.com/', resolvedUrl: 'https://www.instagram.com/', text: '', locator: 'html > body > div:nth-child(1) > a:nth-child(2)', blockIndices: [], fetchAllowed: true },
   ];
   const originalIndices = input.capture.links.map(link => link.index);
   const scopes = buildPageReviewBatches(input.capture, 24_000);
-  assert.deepEqual(fullPageReviewScope(input.capture).linkIndices, [3, 4, 5, 6]);
-  assert.deepEqual(scopes.flatMap(scope => scope.linkIndices), [3, 4, 5, 6]);
+  assert.deepEqual(fullPageReviewScope(input.capture).linkIndices, [5, 7, 11, 12]);
+  assert.deepEqual(scopes.flatMap(scope => scope.linkIndices), [5, 7, 11, 12]);
   const prompt = pageReviewPrompt(input, scopes[0]!, 0, scopes.length);
   const data = JSON.parse(prompt.slice(prompt.indexOf('{')));
-  assert.deepEqual(data.capture.links.map((link: { index: number }) => link.index), [3, 4, 5, 6]);
+  assert.deepEqual(data.capture.links.map((link: { index: number }) => link.index), [5, 7, 11, 12]);
   assert.deepEqual(input.capture.links.map(link => link.index), originalIndices);
   const result = semantic(input, scopes[0]!);
   result.coverage.unprocessedLinkIndices = [];

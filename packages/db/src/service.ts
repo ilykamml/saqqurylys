@@ -31,10 +31,11 @@ import { redactSensitiveText } from '../../analysis-contracts/src/validation.js'
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { isHomeportalRegistryMaterial } from './homeportal-registry.js';
 import { HOMEPORTAL_REGISTRY_URL } from '../../connectors/src/homeportal-registry.js';
-import { reviewedMaterialKind, socialPromotionProofSchema } from '../../connectors/src/page-review.js';
+import { reviewedMaterialKind, socialPromotionProofSchema, type SocialProfilePromotionContext } from '../../connectors/src/page-review.js';
 import { isNativeHousingCatalogueCard } from '../../connectors/src/adapters/project-page-facts.js';
 import { materialEvidence } from './source-links.js';
 import { readArchivedMaterialReview } from './ingest.js';
+import { instagramPostLinkMatches } from '../../connectors/src/instagram-post.js';
 import { nativeAdCreativeFields, nativeAdPublisherEvidence } from './native-ad-reading.js';
 import { loadSourceReading } from './analysis-input.js';
 
@@ -421,6 +422,7 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
     visible.text = version.text;
   }
   const metadata = version.metadata ?? {};
+  const materialMetadata = material.metadata ?? {};
   if (metadata.materialCaptureStatus === 'unavailable') {
     visible.metadata = { ...visible.metadata, materialReading: { status: 'fetch_failed', summary: null, groups: [] } };
     return result;
@@ -475,8 +477,110 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
       const promotion = socialPromotionProofSchema.safeParse(metadata.socialPromotionProof);
       const promotionLink = promotion.success ? material.links.find(link=>link.confirmed&&link.subject.type==='project'
         &&link.subject.id===promotion.data.scope.projectId):undefined;
-      const reviewedKind = reviewedMaterialKind(review,material.kind==='telegram'?'telegram_post':material.kind,
-        promotionLink ? {capture,scope:{projectId:promotionLink.subject.id,partIds:promotionLink.partIds??[]},proof:metadata.socialPromotionProof}:undefined);
+      const targetProjectId = metadata.target && typeof metadata.target === 'object' && !Array.isArray(metadata.target)
+        ? (metadata.target as Record<string, unknown>).projectId : undefined;
+      const socialProjectLink = typeof targetProjectId === 'string' ? material.links.find(link=>link.confirmed
+        &&link.subject.type==='project'&&link.subject.id===targetProjectId&&link.partIds?.length===0) : undefined;
+      let profilePromotion: SocialProfilePromotionContext | undefined;
+      const profileUrl = metadata.discoveredOn;
+      const inventory = metadata.profileInventory;
+      const pageReviewPointer = metadata.pageReview && typeof metadata.pageReview === 'object' && !Array.isArray(metadata.pageReview)
+        ? metadata.pageReview as Record<string, unknown> : undefined;
+      const identityChecks = materialMetadata.identityChecks && typeof materialMetadata.identityChecks === 'object' && !Array.isArray(materialMetadata.identityChecks)
+        ? materialMetadata.identityChecks as Record<string, unknown> : undefined;
+      const postIdentity = typeof targetProjectId === 'string' ? identityChecks?.[`project:${targetProjectId}`] : undefined;
+      const postIdentityEvidence = postIdentity && typeof postIdentity === 'object' && !Array.isArray(postIdentity)
+        ? (postIdentity as Record<string, unknown>).evidence : undefined;
+      const postIdentitySubject = postIdentity && typeof postIdentity === 'object' && !Array.isArray(postIdentity)
+        ? (postIdentity as Record<string, unknown>).subject : undefined;
+      const postEvidenceBound = Array.isArray(postIdentityEvidence) && postIdentityEvidence.length > 0
+        && postIdentityEvidence.every((evidence: unknown) => evidence && typeof evidence === 'object' && !Array.isArray(evidence)
+          && (evidence as Record<string, unknown>).sourceUrl === capture.origin.sourceUrl
+          && typeof (evidence as Record<string, unknown>).quote === 'string'
+          && capture.text.includes((evidence as Record<string, string>).quote));
+      const postIdentityBound = postIdentity && typeof postIdentity === 'object' && !Array.isArray(postIdentity)
+        && (postIdentity as Record<string, unknown>).status === 'matched'
+        && postIdentitySubject && typeof postIdentitySubject === 'object' && !Array.isArray(postIdentitySubject)
+        && (postIdentitySubject as Record<string, unknown>).type === 'project'
+        && (postIdentitySubject as Record<string, unknown>).id === targetProjectId
+        && materialMetadata.identityCaptureHash === capture.captureHash
+        && materialMetadata.identityContentHash === version.significantHash
+        && pageReviewPointer?.fingerprint === materialMetadata.identityReviewFingerprint && postEvidenceBound;
+      if (capture.origin.contentType === INSTAGRAM_POST_TYPE && metadata.linkRelation === 'instagram_post'
+        && socialProjectLink && postIdentityBound && typeof profileUrl === 'string'
+        && pageReviewPointer?.fingerprint && inventory && typeof inventory === 'object' && !Array.isArray(inventory)
+        && (inventory as Record<string, unknown>).sourceUrl === profileUrl) {
+        const profiles = await getPool().query<{
+          material_id: string; material_version_id: string; source_version_id: string; raw_hash: string; significant_hash: string;
+          page_review: unknown; identity_checks: unknown; identity_capture_hash: string | null;
+          identity_review_fingerprint: string | null; identity_content_hash: string | null;
+          link_id: string; subject_id: string; basis: string; part_ids: string[];
+        }>(`SELECT m.id AS material_id,mv.id AS material_version_id,mv.source_version_id,sv.raw_hash,
+            mv.payload->>'significantHash' AS significant_hash,mv.payload#>'{metadata,pageReview}' AS page_review,
+            m.payload#>'{metadata,identityChecks}' AS identity_checks,
+            m.payload#>>'{metadata,identityCaptureHash}' AS identity_capture_hash,
+            m.payload#>>'{metadata,identityReviewFingerprint}' AS identity_review_fingerprint,
+            m.payload#>>'{metadata,identityContentHash}' AS identity_content_hash,
+            l.id AS link_id,l.subject_id,l.basis,l.part_ids
+          FROM materials m JOIN material_versions mv ON mv.id=m.current_version_id AND mv.material_id=m.id
+          JOIN source_versions sv ON sv.id=mv.source_version_id AND sv.source_id=m.source_id
+          JOIN material_links l ON l.material_id=m.id AND l.subject_type='project' AND l.subject_id=$3 AND l.confirmed
+          WHERE m.dataset=${getActiveDatasetSql()} AND m.source_id=$1 AND m.url=$2
+          ORDER BY m.id LIMIT 2`, [material.sourceId, profileUrl, socialProjectLink.subject.id]);
+        if (profiles.rows.length === 1) {
+          const account = profiles.rows[0]!;
+          try {
+            const retained = await readArchivedMaterialReview(account.page_review);
+            const profileChecks = account.identity_checks && typeof account.identity_checks === 'object'
+              && !Array.isArray(account.identity_checks) ? account.identity_checks as Record<string, unknown> : undefined;
+            const profileIdentity = profileChecks?.[`project:${socialProjectLink.subject.id}`];
+            const profileIdentityRecord = profileIdentity && typeof profileIdentity === 'object' && !Array.isArray(profileIdentity)
+              ? profileIdentity as Record<string, unknown> : undefined;
+            const profileIdentitySubject = profileIdentityRecord?.subject;
+            const profileIdentityEvidence = profileIdentityRecord?.evidence;
+            const identityEvidence = Array.isArray(profileIdentityEvidence) ? profileIdentityEvidence.filter((evidence: unknown) =>
+              evidence && typeof evidence === 'object' && !Array.isArray(evidence)
+              && (evidence as Record<string, unknown>).sourceUrl === profileUrl
+              && typeof (evidence as Record<string, unknown>).quote === 'string'
+              && (evidence as Record<string, string>).quote.length > 0
+              && retained.capture.text.includes((evidence as Record<string, string>).quote)) as { sourceUrl: string; quote: string }[] : [];
+            const profileIdentityBound = profileIdentityRecord?.status === 'matched'
+              && profileIdentitySubject && typeof profileIdentitySubject === 'object' && !Array.isArray(profileIdentitySubject)
+              && (profileIdentitySubject as Record<string, unknown>).type === 'project'
+              && (profileIdentitySubject as Record<string, unknown>).id === socialProjectLink.subject.id
+              && identityEvidence.length > 0 && identityEvidence.length === (Array.isArray(profileIdentityEvidence) ? profileIdentityEvidence.length : 0)
+              && account.identity_capture_hash === retained.capture.captureHash
+              && account.identity_review_fingerprint === retained.pointer.fingerprint
+              && account.identity_content_hash === account.significant_hash;
+            const capturedLinks = retained.capture.links.filter(link => link.fetchAllowed && link.resolvedUrl
+              && instagramPostLinkMatches(capture.origin.sourceUrl, link.resolvedUrl, profileUrl));
+            const capturedLink = capturedLinks.length === 1 ? capturedLinks[0] : undefined;
+            if (profileIdentityBound && retained.pointer.rawHash === account.raw_hash
+              && retained.capture.origin.rawHash === account.raw_hash && retained.capture.origin.sourceUrl === profileUrl
+              && retained.pointer.captureHash === retained.capture.captureHash && capturedLink) {
+              profilePromotion = { capture, scope: { projectId: socialProjectLink.subject.id, partIds: [] }, profile: {
+                materialId: account.material_id, materialVersionId: account.material_version_id,
+                sourceVersionId: account.source_version_id, rawHash: account.raw_hash, url: profileUrl,
+                capture: retained.capture, review: retained.review, reviewFingerprint: retained.pointer.fingerprint,
+                identityProof: { captureHash: account.identity_capture_hash!, reviewFingerprint: account.identity_review_fingerprint!,
+                  subjectId: socialProjectLink.subject.id, evidence: identityEvidence },
+                confirmedProjectLink: { id: account.link_id, subjectId: account.subject_id,
+                  confirmed: true, basis: account.basis, partIds: account.part_ids },
+                postLink: { sourceUrl: profileUrl, locator: capturedLink.locator,
+                  quote: capturedLink.text, url: capture.origin.sourceUrl },
+              } };
+            }
+          } catch { /* A missing/stale profile capture cannot attribute the post to its publisher. */ }
+        }
+      }
+      const promotionContext = promotionLink
+        ? { capture, scope: { projectId: promotionLink.subject.id, partIds: promotionLink.partIds ?? [] }, proof: metadata.socialPromotionProof }
+        : undefined;
+      const linkedKind = promotionContext ? reviewedMaterialKind(review, material.kind === 'telegram' ? 'telegram_post' : material.kind,
+        promotionContext) : undefined;
+      const fallbackKind = material.kind === 'telegram' ? 'telegram_post' : material.kind;
+      const reviewedKind = linkedKind === 'advertisement' ? linkedKind
+        : reviewedMaterialKind(review, fallbackKind, profilePromotion ?? promotionContext);
       result.kind = reviewedKind === 'telegram_post' ? 'telegram' : reviewedKind === 'project' || reviewedKind === 'geometry' ? material.kind : reviewedKind;
     }
     // Only the authorized reading projection may admit processed private capture blocks.

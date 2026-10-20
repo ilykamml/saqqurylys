@@ -229,7 +229,11 @@ test("Instagram profile HTML yields only observed canonical post candidates with
     assert.deepEqual(post.data?.profileInventory, { sourceUrl: profile, rawHash: sha256(Buffer.from(html)),
       complete: false, pagination: "not_acquired", stories: "not_acquired" });
     assert.equal(post.data?.discoveredOn, profile);
-    assert.ok(Array.isArray(post.data?.discoveryChain));
+    assert.equal(post.data?.linkRelation, "instagram_post");
+    assert.match(String(post.data?.linkLocator), /^html:a:\d+$/u);
+    const chain = post.data?.discoveryChain as { sourceUrl: string; locator: string; quote: string; url: string }[];
+    assert.ok(chain.some(link => link.sourceUrl === profile && link.locator === post.data?.linkLocator
+      && link.url === post.url && link.quote));
   }
   assert.deepEqual(f.requests.map(request => request.url), [profile]);
 });

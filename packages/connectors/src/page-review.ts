@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { MaterialKind } from './types.js';
 import { INSTAGRAM_POST_TYPE } from '../../analysis-contracts/src/structured-facts.js';
-
+import { instagramPostLinkMatches } from './instagram-post.js';
 /** Exact, target-independent inventory of one acquired source; original bytes stay private. */
 export interface MaterialCapture {
   captureHash: string;
@@ -162,6 +162,32 @@ export interface SocialPromotionContext {
   proof: unknown;
 }
 
+/** Current saved account profile and its captured link to this exact post, with a confirmed project link. */
+export interface SocialProfilePromotionContext {
+  capture: MaterialCapture;
+  scope: { projectId: string; partIds: readonly string[] };
+  profile: {
+    materialId: string;
+    materialVersionId: string;
+    sourceVersionId: string;
+    rawHash: string;
+    url: string;
+    capture: MaterialCapture;
+    review: PageReviewResult;
+    reviewFingerprint: string;
+    identityProof: { captureHash: string; reviewFingerprint: string; subjectId: string;
+      evidence: { sourceUrl: string; quote: string }[] };
+    confirmedProjectLink: {
+      id: string;
+      subjectId: string;
+      confirmed: true;
+      basis: string;
+      partIds: readonly string[];
+    };
+    postLink: { sourceUrl: string; locator: string; quote: string; url: string };
+  };
+}
+
 /** Replays the same exact post proof for ingest and DTO; never infers identity from an account alone. */
 export function validateSocialPromotionProof(review: PageReviewResult, context: SocialPromotionContext): SocialPromotionProof | undefined {
   if (review.status === 'unavailable' || !review.modelObserved) return;
@@ -240,6 +266,31 @@ export function validateSocialPromotionProof(review: PageReviewResult, context: 
     proof.projectEvidence.some(project => project.kind === 'block' && project.index === promotion.index))) return;
   return proof;
 }
+function validateSocialProfilePromotion(review: PageReviewResult, context: SocialProfilePromotionContext): boolean {
+  const { capture, scope, profile } = context;
+  const presentation = review.contentGroups.some(group => group.role === 'project_presentation'
+    && group.blockIndices.some(index => review.coverage.blocks.some(block => block.index === index && block.status === 'processed')));
+  if (review.status === 'unavailable' || !review.modelObserved || review.captureHash !== capture.captureHash
+    || capture.origin.contentType !== INSTAGRAM_POST_TYPE || !presentation || scope.partIds.length > 0
+    || !profile.materialId || !profile.materialVersionId || !profile.sourceVersionId
+    || !/^[a-f0-9]{64}$/u.test(profile.rawHash)
+    || profile.confirmedProjectLink.subjectId !== scope.projectId || !profile.confirmedProjectLink.id
+    || !profile.confirmedProjectLink.basis || profile.confirmedProjectLink.partIds.length > 0
+    || profile.capture.origin.sourceUrl !== profile.url || profile.capture.origin.rawHash !== profile.rawHash
+    || profile.review.status === 'unavailable' || !profile.review.modelObserved
+    || profile.review.captureHash !== profile.capture.captureHash || !profile.reviewFingerprint
+    || profile.identityProof.captureHash !== profile.capture.captureHash
+    || profile.identityProof.reviewFingerprint !== profile.reviewFingerprint
+    || profile.identityProof.subjectId !== scope.projectId || !profile.identityProof.evidence.length
+    || profile.identityProof.evidence.some(evidence => evidence.sourceUrl !== profile.url || !evidence.quote
+      || !profile.capture.text.includes(evidence.quote))
+    || profile.postLink.sourceUrl !== profile.url || profile.postLink.url !== capture.origin.sourceUrl
+    || !profile.postLink.locator || profile.postLink.locator.length > 2_048) return false;
+  const linked = profile.capture.links.filter(link => link.locator === profile.postLink.locator
+    && link.resolvedUrl && link.fetchAllowed && instagramPostLinkMatches(capture.origin.sourceUrl, link.resolvedUrl, profile.url));
+  return linked.length === 1 && linked[0]!.text === profile.postLink.quote;
+}
+
 
 const reviewedKinds: Readonly<Record<string, MaterialKind>> = {
   advertisement: 'advertisement', advertising: 'advertisement', ad: 'advertisement',
@@ -251,8 +302,10 @@ const reviewedKinds: Readonly<Record<string, MaterialKind>> = {
 };
 
 /** Project a validated capture review, never the connector's operator/source category. */
-export function reviewedMaterialKind(review: PageReviewResult, fallback: MaterialKind, promotion?: SocialPromotionContext): MaterialKind {
-  if (promotion && validateSocialPromotionProof(review, promotion)) return 'advertisement';
+export function reviewedMaterialKind(review: PageReviewResult, fallback: MaterialKind,
+  promotion?: SocialPromotionContext | SocialProfilePromotionContext): MaterialKind {
+  if (promotion && 'profile' in promotion && validateSocialProfilePromotion(review, promotion)) return 'advertisement';
+  if (promotion && 'proof' in promotion && validateSocialPromotionProof(review, promotion)) return 'advertisement';
   if (review.status === 'unavailable' || !review.modelObserved) return fallback;
   const kind = review.material.kind.trim().toLowerCase().replace(/[\s-]+/gu, '_');
   return Object.hasOwn(reviewedKinds, kind) ? reviewedKinds[kind]! : fallback;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { INSTAGRAM_POST_TYPE } from '../../analysis-contracts/src/structured-facts.js';
 import { reviewedMaterialKind, validateSocialPromotionProof, type CaptureEvidence, type MaterialCapture,
-  type PageReviewResult, type SocialPromotionContext, type SocialPromotionProof } from './page-review.js';
+  type PageReviewResult, type SocialProfilePromotionContext, type SocialPromotionContext, type SocialPromotionProof } from './page-review.js';
 
 // Authored proof-contract fixtures, not a live Instagram or ownership acceptance receipt.
 function fixture() {
@@ -47,6 +47,53 @@ function fixture() {
   const context: SocialPromotionContext = { capture, scope: proof.scope, proof };
   return { capture, review, proof, context };
 }
+
+function profileContext(capture: MaterialCapture, review: PageReviewResult): SocialProfilePromotionContext {
+  const url = 'https://www.instagram.com/developer.fixture/';
+  const profileCapture: MaterialCapture = {
+    captureHash: 'd'.repeat(64), parserVersion: 'fixture',
+    origin: { sourceUrl: url, requestedUrl: url, rawHash: 'e'.repeat(64), contentType: 'text/html', textOrigin: 'publisher_body' },
+    text: 'ЖК Север',
+    blocks: [{ index: 0, start: 0, end: 8, locator: 'html:block:0', page: null, group: 'main', kind: 'paragraph' }],
+    metadata: [], links: [{ index: 0, rawUrl: 'https://www.instagram.com/developer.fixture/reel/AbCdE123456/',
+      resolvedUrl: 'https://www.instagram.com/developer.fixture/reel/AbCdE123456/',
+      text: 'Ход строительства', locator: 'html:html>body>div:main>article:0>a[href]', blockIndices: [0], fetchAllowed: true }],
+    images: [], attachments: [],
+    completeness: { text: 'complete', links: 'complete', images: 'partial', attachments: 'complete', missingPages: [], limitations: [] },
+  };
+  const profileReview: PageReviewResult = { ...review, captureHash: profileCapture.captureHash };
+  return { capture, scope: { projectId: 'project-fixture', partIds: [] }, profile: {
+    materialId: 'profile-material', materialVersionId: 'profile-version', sourceVersionId: 'profile-source-version',
+    rawHash: profileCapture.origin.rawHash, url, capture: profileCapture, review: profileReview, reviewFingerprint: 'profile-fingerprint',
+    identityProof: { captureHash: profileCapture.captureHash, reviewFingerprint: 'profile-fingerprint',
+      subjectId: 'project-fixture', evidence: [{ sourceUrl: url, quote: 'ЖК Север' }] },
+    confirmedProjectLink: { id: 'confirmed-profile-link', subjectId: 'project-fixture', confirmed: true,
+      basis: 'Reviewed account profile identifies the project.', partIds: [] },
+    postLink: { sourceUrl: url, locator: 'html:html>body>div:main>article:0>a[href]', quote: 'Ход строительства', url: capture.origin.sourceUrl },
+  } };
+}
+test('a current project-linked profile attributes only its linked project-presentation post', () => {
+  const { capture, review } = fixture();
+  const context = profileContext(capture, review);
+  assert.equal(reviewedMaterialKind(review, 'official_notice', context), 'advertisement');
+  assert.equal(reviewedMaterialKind(review, 'official_notice', { ...context,
+    scope: { projectId: 'other-project', partIds: [] } }), 'news');
+  assert.equal(reviewedMaterialKind({ ...review, contentGroups: [{ label: 'News', role: 'news', blockIndices: [0] }] },
+    'official_notice', context), 'news');
+  assert.equal(reviewedMaterialKind(context.profile.review, 'official_notice', context), 'news');
+});
+
+test('profile proof replays its exact captured link locator and rejects another account or post', () => {
+  const { capture, review } = fixture();
+  const context = profileContext(capture, review);
+  assert.equal(reviewedMaterialKind(review, 'official_notice', context), 'advertisement');
+  const profile = context.profile!;
+  profile.capture.links[0]!.resolvedUrl = 'https://www.instagram.com/another.account/reel/AbCdE123456/';
+  assert.equal(reviewedMaterialKind(review, 'official_notice', context), 'news');
+  profile.capture.links[0]!.resolvedUrl = 'https://www.instagram.com/developer.fixture/reel/AnotherPost/';
+  assert.equal(reviewedMaterialKind(review, 'official_notice', context), 'news');
+});
+
 
 test('source-backed project presentation needs no paid flag, offer or CTA', () => {
   const { review, proof, context } = fixture();

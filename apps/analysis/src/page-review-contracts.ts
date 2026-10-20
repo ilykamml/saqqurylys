@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { canonicalUrl } from '../../../packages/connectors/src/hash.js';
 import type { CaptureEvidence, MaterialCapture, PageReviewInput, PageReviewResult, PageReviewSemanticResult } from '../../../packages/connectors/src/page-review.js';
 export type { CaptureEvidence, MaterialCapture, PageReviewInput, PageReviewResult, PageReviewSemanticResult };
 
@@ -114,30 +115,38 @@ function semanticMetadata(capture: MaterialCapture): MaterialCapture['metadata']
 
 
 
-const GENERIC_NAVIGATION = /(?:^| > )(?:header|nav|footer):nth-child\(\d+\)/iu;
+const GENERIC_NAVIGATION = /(?:^| > )(?:nav|footer):nth-child\(\d+\)/iu;
+const GENERIC_HEADER = /(?:^| > )header:nth-child\(\d+\)/iu;
 const RECOMMENDATION_LINK = /(?:recommend(?:ed|ation)?|related|similar|also-read|more-like-this|похожие|рекоменду|вам будет интересно|читайте также|также по теме|другие (?:статьи|материалы|проекты|жк))/iu;
-const CONTACT_LINK = /(?:contact|контакт|обратн(?:ая|ой) связ|связаться|телефон|phone|e-?mail)/iu;
-const SOCIAL_HOST = /(?:^|\.)(?:facebook\.com|instagram\.com|linkedin\.com|tiktok\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|vk\.com|telegram\.me|t\.me|whatsapp\.com)$/iu;
+const PLATFORM_RUNTIME_LINK = /(?:block_list_url_prefix|blocklist|manifest_base_uri|module_url)/iu;
+const LOCALE_QUERY = /^(?:hl|lang|language|locale)$/iu;
+const SOCIAL_AUTH_ROUTE = /(?:^|\/)(?:accounts\/(?:login|emailsignup)|login|log-?in|signup|sign-?up|register)(?:\/|$)/iu;
 
 function textReviewLinks(capture: MaterialCapture): MaterialCapture['links'] {
   if (!isHtmlPageCapture(capture)) return capture.links;
   const attachedLinks = new Set(capture.attachments.flatMap(attachment => attachment.linkIndices));
+  const seen = new Set<string>();
   let source: URL;
   try { source = new URL(capture.origin.sourceUrl); } catch { return capture.links; }
   return capture.links.filter(link => {
-    if (attachedLinks.has(link.index)) return true;
-    const locator = link.locator.toLowerCase();
     const rawUrl = link.resolvedUrl ?? link.rawUrl;
     let target: URL;
     try { target = new URL(rawUrl, source); } catch { return true; }
-    if (target.protocol === 'mailto:' || target.protocol === 'tel:') return true;
-    const isCanonicalOrSource = /(?:^| > )link:nth-child\(\d+\)/iu.test(link.locator);
-    if (target.origin === source.origin && target.pathname === source.pathname && target.search === source.search && !isCanonicalOrSource) return false;
-    const contact = CONTACT_LINK.test(`${link.text} ${target.pathname}`);
-    const social = SOCIAL_HOST.test(target.hostname) || /(?:facebook|instagram|linkedin|tiktok|twitter|telegram|whatsapp)/iu.test(link.text);
-    if (contact || social) return true;
-    if (GENERIC_NAVIGATION.test(locator)) return false;
-    if (RECOMMENDATION_LINK.test(`${link.text} ${target.pathname}`)) return false;
+    if (!attachedLinks.has(link.index)) {
+      const locator = link.locator.toLowerCase();
+      const runtimeAsset = target.hostname === 'static.cdninstagram.com' || /\.m?js$/iu.test(target.pathname)
+        || PLATFORM_RUNTIME_LINK.test(`${link.text} ${link.locator}`);
+      if (runtimeAsset || SOCIAL_AUTH_ROUTE.test(target.pathname)) return false;
+      if (target.origin === source.origin && target.pathname === source.pathname
+        && [...target.searchParams.keys()].length > 0 && [...target.searchParams.keys()].every(key => LOCALE_QUERY.test(key))) return false;
+      if (target.origin === source.origin && target.pathname === source.pathname && target.search === source.search) return false;
+      if (target.pathname === '/' && !link.text.trim() && /(?:^|\.)(?:facebook\.com|instagram\.com|threads\.com|tiktok\.com|twitter\.com|x\.com|youtube\.com|vk\.com)$/iu.test(target.hostname)) return false;
+      if (GENERIC_NAVIGATION.test(locator) || (GENERIC_HEADER.test(locator) && !locator.includes(' > main:'))) return false;
+      if (RECOMMENDATION_LINK.test(`${link.text} ${target.pathname}`)) return false;
+    }
+    const key = canonicalUrl(target.toString());
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
 }
