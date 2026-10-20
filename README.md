@@ -7,10 +7,16 @@
 <p align="center"><strong>От разрозненных сведений о строительстве — к решению с проверяемыми основаниями.</strong></p>
 
 <p align="center">
-  <a href="https://saqurylys.help/">Открыть стенд</a> / 
-  <a href="#проверить-продукт">Сценарий для жюри</a> / 
-  <a href="#как-это-работает">Как это работает</a> / 
-  <a href="#установка-и-запуск">Запуск</a>
+  <img src="https://img.shields.io/badge/Node.js-24-417e38?style=flat-square" alt="Node.js 24">
+  <img src="https://img.shields.io/badge/TypeScript-3178c6?style=flat-square" alt="TypeScript">
+  <img src="https://img.shields.io/badge/доступ-passkey-8b2539?style=flat-square" alt="Доступ по passkey">
+</p>
+
+<p align="center">
+  <a href="https://saqurylys.help/">Открыть стенд</a> &mdash;
+  <a href="#проверить-продукт">Сценарий для жюри</a> &mdash;
+  <a href="#как-это-работает">Как это работает</a> &mdash;
+  <a href="docs/operations.md">Установка с нуля</a>
 </p>
 
 **Какой ЖК требует внимания, почему и на основании каких сведений?** Saq Qurylys помогает аналитику ответить на эти три вопроса: находит объекты и материалы, связывает публикации и документы с конкретным ЖК, показывает объяснимую оценку и сохраняет историю. Результат работы можно передать дальше в виде PDF с источниками и проверкой подлинности экспорта.
@@ -25,7 +31,7 @@
   <a href="docs/readme/catalogue.png"><img src="docs/readme/catalogue.png" width="100%" alt="Каталог вымышленных демонстрационных ЖК с фотографиями и приоритетом проверки"></a>
 </p>
 
-*Каталог учебных объектов. Изображения домов входят в демонстрационный набор и созданы ИИ; названия объектов и компаний вымышлены. Картинка открывается в полном размере.*
+*Живой интерфейс демонстрационного стенда, 20 октября 2026 года. Изображения домов входят в учебный набор и созданы ИИ; объекты и компании вымышлены. На экране — каталог Оскемена, в полном наборе есть также объект другого региона.*
 
 | Вопрос специалиста | Что даёт Saq Qurylys |
 | --- | --- |
@@ -34,19 +40,30 @@
 | **Что изменилось?** | Хронология публикаций, версий, сроков строительства и оценок. |
 | **Что делать с результатом?** | Рассмотреть сигнал, сохранить решение с автором и причиной, выгрузить PDF. |
 
-### Не просто текстовый ответ
+### От карточки — к основанию
 
 Важен не только вывод, но и путь обратно к его основанию. Система хранит материал и его версию, связывает утверждение с цитатой и различает сведения обо всём ЖК и об отдельном блоке.
 
 <p align="center">
-  <a href="docs/readme/evidence.png"><img src="docs/readme/evidence.png" width="100%" alt="Материал и его основания в интерфейсе Saq Qurylys"></a>
+  <a href="docs/readme/project.png"><img src="docs/readme/project.png" width="100%" alt="Карточка учебного Бүркіт: 70 баллов, версия оценки, материалы и история"></a>
 </p>
 
-*Основания вывода доступны рядом с материалом: их можно открыть и проверить, а не принимать итоговый текст на веру.*
+*Карточка учебного Бүркіт на стенде: 70 баллов, дата и версия оценки, переходы к материалам и истории. Основания каждого фактора можно открыть из обзора объекта.*
 
 ### Отчёт, который можно передать
 
 PDF объединяет паспорт объекта, доступные сведения, оценку, основания и источники. Экспорт использует сохранённые данные: для него не нужен новый сбор или вызов модели. Файл подписывается сервисным сертификатом; на странице «Проверка PDF» можно проверить зарегистрированный экспорт и обнаружить изменение файла.
+
+<p align="center">
+  <a href="docs/readme/demo-burkit.pdf"><img src="docs/readme/report-cover.png" width="440" alt="Первая страница подлинного PDF из демостенда: учебный Бүркіт, 70 баллов, факторы R1–R6"></a>
+</p>
+
+<p align="center">
+  <strong><a href="docs/readme/demo-burkit.pdf">Открыть PDF: Бүркіт, 70 баллов</a></strong> &mdash;
+  <strong><a href="docs/readme/demo-samal.pdf">Открыть PDF: Самал, 35 баллов</a></strong>
+</p>
+
+*Это два подлинных экспорта демонстрационного стенда от 20 октября 2026 года, а не макеты. Файлы выгружены из сохранённого учебного набора без нового сбора и анализа; проверка обоих оригиналов в приложении подтвердила подпись.*
 
 ## Как это работает
 
@@ -200,89 +217,49 @@ flowchart TD
 
 ## Установка и запуск
 
-Ниже — локальное закрытое демо с **отдельными PostgreSQL, Redis, хранилищем и passkey-доступом**. Нужны Node.js 24+, npm, Docker Compose v2, Python 3 с `venv`, OpenSSL и браузер с WebAuthn. Все команды выполняются из корня репозитория.
+**[Установка с нуля: Ubuntu 24.04, от скачивания проекта до первого PDF →](docs/operations.md)**
 
-### 1. Подготовить зависимости и конфигурацию
+Полное руководство включает установку Git, Node.js 24 и npm, Docker Compose, Python и системных библиотек; настройку `.env`, получение собственного доступа к модели, приглашения и passkey. Практический ориентир для локальной разработки — **16 ГБ RAM, 4 CPU и 30 ГБ свободного диска**; это запас для совместной работы процессов, не обещание минимального потребления.
+
+Если системные зависимости уже есть, начните со скачивания проекта:
 
 ```sh
+git clone https://github.com/ilykamml/saqqurylys.git
+cd saqqurylys
 npm ci
 cp .env.example .env
-
-python3 -m venv .eve/html-venv
-.eve/html-venv/bin/python -m pip install -r packages/connectors/requirements.txt
-python3 -m venv .eve/images-venv
-.eve/images-venv/bin/python -m pip install -r packages/images/requirements.txt
-python3 -m venv .eve/pdf-signature-venv
-.eve/pdf-signature-venv/bin/python -m pip install -r packages/pdf-signature/requirements.txt
-
-export PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers"
-npm exec -- playwright install chromium
-npm exec -- playwright install-deps chromium
 ```
 
-На Linux последняя команда ставит системные библиотеки Chromium на хосте и может запросить `sudo`. Они нужны в том числе для формирования PDF.
+Далее следуйте порядку подготовки из руководства:
 
-В `.env`:
+| Шаг | Что подготовить |
+| --- | --- |
+| **Конфигурация** | Отдельные PostgreSQL, Redis и хранилище; случайный hex-пароль в `.env`, тот же пароль в `DATABASE_URL`; `DEMO_MODE=true`. |
+| **Зависимости обработки** | Три Python venv с закреплёнными requirements, Chromium и его системные библиотеки через `playwright install-deps`. |
+| **Данные и PDF** | `infra:up` → readiness-check → `db:migrate` → `db:seed -- --demo`; разовый `pdf-signing:setup` без замены постоянных ключей. |
+| **Доступ** | `auth -- init`, затем `auth -- bootstrap` до запуска web. Регистрация passkey администратора — в браузере на административном origin; рабочий доступ аналитика — по отдельному штатному приглашению. |
+| **Новый анализ** | Свой разрешённый доступ к модели, `proxy:setup`, `proxy:login`, сборка eve. Для просмотра учебных результатов новая модельная обработка не нужна. |
 
-- Оставьте `DEMO_MODE=true` и отдельный `COMPOSE_PROJECT_NAME`. Задайте случайный `POSTGRES_PASSWORD` и тот же пароль в `DATABASE_URL`; при смене портов обновите также URL PostgreSQL и Redis.
-- Сохраните отдельные `STORAGE_DIR=./storage/demo` и `INTERNAL_DB_PATH=./storage/demo-auth/internal.sqlite`. Не подключайте демо к рабочим данным.
-- Для анализа задайте случайный `ANALYSIS_SERVICE_TOKEN` длиной не менее 32 символов. Настройки модели и proxy находятся в том же шаблоне. Внешний доступ к модели может иметь стоимость; нулевые ставки в шаблоне описывают подписочный доступ, а не бесплатность подписки.
-- Для локального доступа используйте `APP_ORIGIN=http://127.0.0.1:3300` и `ADMIN_ORIGIN=http://ozek.localhost:3300`. Passkey проверяет точный origin.
+<details>
+<summary><strong>Какие процессы должны работать</strong></summary>
 
-### 2. Создать базу, полный демонабор и ключи PDF
+Все команды выполняются из корня проекта, **каждая в отдельном терминале**, после подготовки:
 
-```sh
-npm run infra:up
-SAQ_WAIT_FOR=database,redis npm exec -- tsx scripts/wait-for-services.ts --check
-npm run db:migrate
-npm run db:seed -- --demo
-STORAGE_DIR=./storage/demo npm run pdf-signing:setup
-```
+| Терминал | Команда |
+| --- | --- |
+| 1 — proxy | `npm run proxy:start` |
+| 2 — eve | `npm run analysis:eve -- start` |
+| 3 — анализ | `npm run analysis -- worker` |
+| 4 — сбор | `PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm run collector` |
+| 5 — web | `PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm run dev -- --port 3300` |
 
-Последняя команда выполняется **один раз**: создаёт сертификат, частный ключ и HMAC-ключ штампа. При другом `STORAGE_DIR` укажите здесь тот же путь. Существующие ключи скрипт не заменяет; сохраняйте их вместе с постоянным хранилищем.
+Каталог — `http://127.0.0.1:3300`, управление — `http://ozek.localhost:3300`. У них разные сессии и WebAuthn RP; ключ одного hostname не заменяет регистрацию на другом. Один абсолютный `PLAYWRIGHT_BROWSERS_PATH` нужен при установке Chromium, запуске web и collector.
 
-### 3. Пригласить первого сотрудника
+Проверка подключения модели: `npm run proxy:status`. Остановка базы и Redis без удаления данных: `npm run infra:stop`.
 
-До запуска веб-приложения инициализируйте хранилище доступа и создайте приглашение:
+</details>
 
-```sh
-export ACTOR_ID='your-stable-actor-id'
-export ACTOR_NAME='Your Name'
-export ACTOR_IDENTIFIER='your-unique-identifier'
-export INVITATION_FILE="$PWD/storage/demo-auth/owner-invitation.txt"
-
-npm run auth -- init
-npm run auth -- bootstrap --id "$ACTOR_ID" --name "$ACTOR_NAME" \
-  --email "$ACTOR_IDENTIFIER" --output "$INVITATION_FILE"
-```
-
-Укажите собственные постоянные ID, имя и уникальный внутренний идентификатор. Приглашение действует 24 часа; файл храните закрыто. Следующих сотрудников приглашает администратор.
-
-### 4. Запустить веб-приложение и обработчики
-
-Для нового анализа настройте модель. Встроенная установка CLI proxy поддерживается на Linux x64:
-
-```sh
-npm run proxy:setup
-npm run proxy:login
-npm run analysis:eve -- build
-```
-
-Затем запустите **каждую команду в отдельном терминале** из корня репозитория:
-
-```sh
-npm run proxy:start
-npm run analysis:eve -- start
-npm run analysis -- worker
-PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm run collector
-PLAYWRIGHT_BROWSERS_PATH="$PWD/.eve/browsers" npm run dev -- --port 3300
-```
-
-`PLAYWRIGHT_BROWSERS_PATH` должен указывать на **один и тот же абсолютный каталог** при установке Chromium, запуске collector и web. Несовпадение путей оставит процесс без установленного браузера.
-
-Откройте ссылку из локального файла приглашения на `http://ozek.localhost:3300` и зарегистрируйте passkey. Затем войдите на `http://127.0.0.1:3300`. Административный и рабочий origins используют разные сессии. Для проверки подключения модели предусмотрена команда `npm run proxy:status`.
-
-**Остановка без удаления данных:** `npm run infra:stop`. Резервные копии, контейнерный запуск, управление ключами и ручные операции обработчиков — в [инструкции по эксплуатации](docs/operations.md).
+Пошаговые команды, пояснения для каждого терминала, создание приглашений и разбор ошибок — в **[руководстве установки и эксплуатации](docs/operations.md)**.
 
 ## Проверки и границы покрытия
 
