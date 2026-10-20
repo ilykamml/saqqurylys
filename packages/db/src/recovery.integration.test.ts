@@ -214,6 +214,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
             if (current) { current.status = 'cancelled'; current.cancelRequested = true; }
           }
         }, { forceDatabase: true });
+        await closeQueues();
       }
     });
 
