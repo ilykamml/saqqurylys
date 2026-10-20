@@ -87,7 +87,7 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
       clearInterval(monitor);
       await checking;
     }
-  }, { connection, autorun: false, concurrency: 1, lockDuration: Math.max(300_000, config.limits.maxDurationMs + 30_000) });
+  }, { connection, autorun: false, concurrency: config.workerConcurrency, lockDuration: Math.max(300_000, config.limits.maxDurationMs + 30_000) });
   worker.on("error", (error) => console.error(JSON.stringify({ event: "analysis_worker_error", message: error.message })));
   worker.on("completed", (job, result) => console.log(JSON.stringify({ event: "analysis_job_completed", jobId: job.id, status: result?.status })));
   let started = false;
@@ -132,7 +132,7 @@ export async function startAnalysisWorker(runner?: AnalysisRunner): Promise<Work
     });
     dispatch = setInterval(() => { void dispatchPendingJobs().catch((error: unknown) => console.error(JSON.stringify({ event: "analysis_dispatch_failed", message: error instanceof Error ? error.message : "Queue dispatch failed" }))); }, 15_000);
     dispatch.unref();
-    console.log(JSON.stringify({ event: "analysis_worker_ready", queue: ANALYSIS_QUEUE, model: config.model, concurrency: 1, configurationMissing: config.missing }));
+    console.log(JSON.stringify({ event: "analysis_worker_ready", queue: ANALYSIS_QUEUE, model: config.model, concurrency: config.workerConcurrency, configurationMissing: config.missing }));
     return worker;
   } catch (error) {
     const interrupted = shutdown.signal.aborted;

@@ -28,7 +28,7 @@ import type { ConnectorContext, DiscoveryInput, DiscoveryResult, ExtractedPage, 
 
 const VERSION = "public-web-17";
 const LIMITS = { maxBytes: 16 * 1024 * 1024, maxRedirects: 5, timeoutMs: 25_000, minIntervalMs: 1_000, maxUrlLength: 4_096 };
-const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: настроенный SearXNG JSON API с готовым резервом DDGS, иначе DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
+const coverage = sourceCoverage("Ограниченный программный поиск страниц ЖК, компаний и документов: прямой настроенный SearXNG JSON API; при его отказе или пустой выдаче — необязательный reserve через заданные WARP engine names, затем готовый DDGS. Без SearXNG остаются DuckDuckGo Lite, Bing RSS, Seznam и Google с необязательным native web_search.", [
   "Индексные заголовки и сниппеты — только кандидаты. Факты и привязка извлекаются отдельно из действительно полученной страницы/PDF.",
   "Поиск неполон: пустая выдача, старый материал и недоступный источник не доказывают отсутствие разрешения на другую дату, адрес или очередь.",
   "Найденный домен не признаётся официальным сайтом застройщика; права первичного сайта и поискового индекса проверяются отдельно.",
@@ -37,7 +37,7 @@ const coverage = sourceCoverage("Ограниченный программный
 ]);
 type AdapterId = "public-web-search" | "project-documents";
 export const PUBLIC_WEB_SEARCH_PROVIDERS = ["duckduckgo-lite", "bing-rss", "seznam", "google-web"] as const;
-type Provider = typeof PUBLIC_WEB_SEARCH_PROVIDERS[number] | "searxng" | "ddgs";
+type Provider = typeof PUBLIC_WEB_SEARCH_PROVIDERS[number] | "searxng" | "searxng-warp" | "ddgs";
 interface SearchReference {
   provider: Provider | "native-web-search";
   indexUrl: string | null;
@@ -212,7 +212,7 @@ function parseSeznam(document: FetchedDocument, query: string): SearchHit[] {
 }
 
 /** Only the operator's service bypasses public-publisher transport; destinations never do. */
-async function searchSearxng(query: string, context: ConnectorContext): Promise<IndexResult> {
+async function searchSearxng(query: string, context: ConnectorContext, engines?: readonly string[]): Promise<IndexResult> {
   let indexUrl = "";
   try {
     const base = new URL(context.searxngUrl!);
@@ -220,7 +220,9 @@ async function searchSearxng(query: string, context: ConnectorContext): Promise<
       return { access: sourceAccess("needs_configuration", "SEARXNG_URL must be an HTTP(S) service base URL without credentials, query or fragment."), hits: [], indexUrl };
     }
     const url = new URL(`${base.pathname.replace(/\/$/u, "")}/search`, base.origin);
-    url.search = new URLSearchParams({ q: query, format: "json", pageno: "1" }).toString();
+    const parameters = new URLSearchParams({ q: query, format: "json", pageno: "1" });
+    if (engines?.length) parameters.set("engines", engines.join(","));
+    url.search = parameters.toString();
     indexUrl = url.toString();
     const deadline = AbortSignal.timeout(15_000);
     const response = await fetch(indexUrl, { redirect: "error", signal: context.signal ? AbortSignal.any([context.signal, deadline]) : deadline,
@@ -258,7 +260,7 @@ async function searchSearxng(query: string, context: ConnectorContext): Promise<
       if (!object(result) || typeof result.url !== "string") continue;
       const destination = safeUrl(result.url);
       if (!destination) continue;
-      hits.push({ url: destination, reference: { provider: "searxng", indexUrl, locator: `results[${index}]`, query,
+      hits.push({ url: destination, reference: { provider: engines?.length ? "searxng-warp" : "searxng", indexUrl, locator: `results[${index}]`, query,
         title: typeof result.title === "string" ? normalizeText(result.title).slice(0, 600) : "",
         description: typeof result.content === "string" ? normalizeText(result.content).slice(0, 1_200) : "",
         discoveredAt: new Date().toISOString(), indexPublishedRaw: null, copyright: null } });
@@ -305,8 +307,9 @@ async function searchDdgs(query: string, context?: ConnectorContext): Promise<In
 
 export async function searchIndex(provider: Provider, query: string, context?: ConnectorContext): Promise<IndexResult> {
   if (provider === "ddgs") return searchDdgs(query, context);
-  if (provider === "searxng") return context?.searxngUrl ? searchSearxng(query, context) :
-    { access: sourceAccess("needs_configuration", "Configure the operator-controlled SEARXNG_URL."), hits: [], indexUrl: "" };
+  if (provider === "searxng" || provider === "searxng-warp") return context?.searxngUrl
+    ? searchSearxng(query, context, provider === "searxng-warp" ? context.searxngWarpEngines : undefined)
+    : { access: sourceAccess("needs_configuration", "Configure the operator-controlled SEARXNG_URL."), hits: [], indexUrl: "" };
   if (provider === "duckduckgo-lite") {
     const result = await searchDuckDuckGoLite(query, context);
     return { access: result.access, indexUrl: result.indexUrl, hits: result.hits.map(hit => ({ url: hit.url, reference: {
@@ -339,7 +342,8 @@ function references(record: SourceRecord): SearchReference[] {
   const search = record.data?.webSearch;
   if (!object(search) || !Array.isArray(search.references)) return [];
   return search.references.filter((entry): entry is SearchReference => object(entry) &&
-    (PUBLIC_WEB_SEARCH_PROVIDERS.some(provider => provider === entry.provider) || entry.provider === "searxng" || entry.provider === "ddgs" || entry.provider === "native-web-search") &&
+    (PUBLIC_WEB_SEARCH_PROVIDERS.some(provider => provider === entry.provider) || entry.provider === "searxng" ||
+      entry.provider === "searxng-warp" || entry.provider === "ddgs" || entry.provider === "native-web-search") &&
     (typeof entry.indexUrl === "string" || ["native-web-search", "ddgs"].includes(String(entry.provider)) && entry.indexUrl === null) &&
     ["locator", "query", "title", "description", "discoveredAt"].every(key => typeof entry[key] === "string"));
 }
@@ -514,15 +518,18 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       if (input.query && input.query.length > 500) return failedDiscovery(sourceAccess("needs_configuration", "Public search query exceeds 500 characters."), coverage);
       const queries = searchQueries(input, target, id === "project-documents", maximum, identifiers);
       if (!queries.length || queries.some(query => query.length > 1_200)) return failedDiscovery(sourceAccess("needs_configuration", "Provide a bounded query or a target with project, city/address and/or company identifiers."), coverage);
-      // Use ready search components; a failed or unrelated primary result can use DDGS.
-      const providers: Provider[] = context?.searxngUrl ? ["searxng", "ddgs"] :
+      const warpEngines = context?.searxngWarpEngines?.filter(engine => engine.length > 0) ?? [];
+      const providers: Provider[] = context?.searxngUrl ? ["searxng", ...(warpEngines.length ? ["searxng-warp" as const] : []), "ddgs"] :
         PUBLIC_WEB_SEARCH_PROVIDERS.filter(provider => provider !== "google-web" || context?.browser);
       const disabled = new Set<Provider>();
+      let useWarpSearxng = false;
       for (const query of queries) {
         for (const provider of providers) {
           if (context?.signal?.aborted) break;
-          if (disabled.has(provider)) continue;
+          if (disabled.has(provider) || provider === "searxng-warp" && !useWarpSearxng) continue;
           const result = await searchIndex(provider, query, context);
+          if (provider === "searxng") useWarpSearxng = Boolean(warpEngines.length &&
+            (result.access.status === "available" ? result.hits.length === 0 : result.access.status !== "needs_configuration"));
           const hits = result.hits.filter(hit => !domain || new URL(hit.url).hostname === domain).map(hit => ({ hit, match: target ? matchSourceTarget(`${hit.reference.title}\n\n${hit.reference.description}`, target, hit.reference.indexUrl ?? hit.url, "publication") : undefined }));
           const candidates = hits.filter(({ match }) => !match || match.status !== "unrelated");
           const corroborated = candidates.some(({ match }) => !match || match.status === "matched");

@@ -310,6 +310,8 @@ export interface ConnectorContext {
   signal?: AbortSignal;
   /** Operator-controlled trusted search service, never taken from a target or publisher URL. */
   searxngUrl?: string;
+  /** SearXNG engine names used only for a reserve query after direct search fails or is empty. */
+  searxngWarpEngines?: string[];
   permissions?: {
     automatedCollection?: boolean;
     aiUse?: boolean;

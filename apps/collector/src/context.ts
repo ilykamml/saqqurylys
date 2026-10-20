@@ -61,12 +61,14 @@ export function createConnectorContext(source: Source, signal?: AbortSignal): Co
   const ads = ['meta-ads', 'google-ads'].includes(source.adapterId);
   const renderedPage = (source.adapterId === 'developer-page' || source.adapterId.startsWith('developer-')) && source.config.renderJavaScript === true && pageHosts.length > 0;
   const googleSearch = ['public-web-search', 'project-documents'].includes(source.adapterId);
+  const searxngWarpEngines = process.env.SEARXNG_WARP_ENGINES?.split(",").map(engine => engine.trim()).filter(Boolean);
   return {
     http: { request: (url, options = {}) => httpClient.request(url, { ...options, documentMaxBytes: documentByteLimit(options.documentMaxBytes), limits: { ...options.limits,
       minIntervalMs: Math.max(source.schedule.minDelayMs, options.limits?.minIntervalMs || 0),
       maxBytes: Math.min(30 * 1024 * 1024, options.limits?.maxBytes ?? DEFAULT_HTTP_LIMITS.maxBytes) } }) },
     signal, settings: source.config, credentials: sourceCredentials(source),
     ...(googleSearch && process.env.SEARXNG_URL?.trim() ? { searxngUrl: process.env.SEARXNG_URL.trim() } : {}),
+    ...(googleSearch && searxngWarpEngines?.length ? { searxngWarpEngines } : {}),
     saveDiscoveryContinuation: async value => (await storage.put(Buffer.from(JSON.stringify(value), 'utf8'), 'private')).key,
     loadDiscoveryContinuation: async key => {
       if (!/^private\/[a-f0-9]{2}\/[a-f0-9]{64}$/u.test(key)) throw new Error('INVALID_DISCOVERY_CONTINUATION_KEY');

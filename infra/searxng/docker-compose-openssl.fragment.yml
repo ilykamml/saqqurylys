@@ -1,0 +1,6 @@
+services:
+  searxng:
+    volumes:
+      - /etc/saq-warp-search/openssl.cnf:/etc/searxng/openssl.cnf:ro
+    environment:
+      OPENSSL_CONF: /etc/searxng/openssl.cnf

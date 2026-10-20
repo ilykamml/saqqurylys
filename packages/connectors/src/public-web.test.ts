@@ -76,6 +76,61 @@ function fixture(input: Fixture) {
   } };
   return { http, requests };
 }
+
+test("SearXNG retries an empty direct result once through configured WARP engines and retains those candidates", async t => {
+  const previousUrl = process.env.SEARXNG_URL;
+  const previousWarpEngines = process.env.SEARXNG_WARP_ENGINES;
+  process.env.SEARXNG_URL = "http://searxng.test";
+  process.env.SEARXNG_WARP_ENGINES = "bing-warp";
+  t.after(() => {
+    if (previousUrl === undefined) delete process.env.SEARXNG_URL;
+    else process.env.SEARXNG_URL = previousUrl;
+    if (previousWarpEngines === undefined) delete process.env.SEARXNG_WARP_ENGINES;
+    else process.env.SEARXNG_WARP_ENGINES = previousWarpEngines;
+  });
+  const urls: URL[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    urls.push(url);
+    const results = url.searchParams.has("engines")
+      ? [{ url: projectUrl, title: "Cedar Meadow Astana", content: projectText }] : [];
+    return new Response(JSON.stringify({ results }), { headers: { "content-type": "application/json" } });
+  });
+  const source = createSources().find(item => item.id === "public-web-search")!;
+  const configured = createConnectorContext(source);
+  assert.deepEqual(configured.searxngWarpEngines, ["bing-warp"]);
+  const network = fixture({});
+  const context: ConnectorContext = { ...configured, http: network.http, settings: { maxQueries: 1, maxLandingPages: 0 } };
+  const discovered = await publicWebSearchAdapter.discover({ target }, context);
+  assert.equal(discovered.records.some(record => record.url === projectUrl), true);
+  assert.equal(urls.length, 2);
+  assert.equal(urls[0]!.searchParams.has("engines"), false);
+  assert.equal(urls[1]!.searchParams.get("engines"), "bing-warp");
+  const record = discovered.records.find(candidate => candidate.url === projectUrl)!;
+  const attempts = record.data!.searchAttempts as { provider: string }[];
+  assert.deepEqual(attempts.map(attempt => attempt.provider), ["searxng", "searxng-warp"]);
+  const search = record.data!.webSearch as { references: { provider: string }[] };
+  assert.equal(search.references[0]!.provider, "searxng-warp");
+});
+
+test("a SearXNG configuration error does not enable WARP on later queries", async t => {
+  const previousExecutable = process.env.DDGS_PYTHON_EXECUTABLE;
+  process.env.DDGS_PYTHON_EXECUTABLE = "/bin/false";
+  t.after(() => {
+    if (previousExecutable === undefined) delete process.env.DDGS_PYTHON_EXECUTABLE;
+    else process.env.DDGS_PYTHON_EXECUTABLE = previousExecutable;
+  });
+  const context: ConnectorContext = {
+    http: fixture({}).http, searxngUrl: "http://user:password@searxng.test", searxngWarpEngines: ["bing-warp"],
+    settings: { maxQueries: 2, maxLandingPages: 0 },
+  };
+  const discovered = await publicWebSearchAdapter.discover({ target }, context);
+  assert.equal(discovered.records.length, 0);
+  assert.ok(discovered.coverage.limitations.some(value => value.startsWith("searxng: needs_configuration")));
+  assert.equal(discovered.coverage.limitations.some(value => value.startsWith("searxng-warp:")), false);
+});
+
+
 test("Instagram profile HTML yields only observed canonical post candidates with partial inventory provenance", async t => {
   const profile = "https://www.instagram.com/an.groups/";
   const html = '<title>AN GROUPS</title><a href="/an.groups/reel/Dd8h2pksDI3/">Clip</a>'

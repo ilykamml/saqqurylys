@@ -1,0 +1,10 @@
+# Merge this engine into the existing `engines:` list in settings.yml.
+# Keep `outgoing.proxies` unset: ordinary engines remain direct.
+- name: bing-warp
+  engine: bing
+  shortcut: bw
+  timeout: 5.0
+  disabled: true
+  proxies:
+    'all://':
+      - http://172.18.0.1:40001

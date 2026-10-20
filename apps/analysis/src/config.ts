@@ -11,6 +11,7 @@ export interface AnalysisConfiguration {
   serviceToken: string;
   storageDir: string;
   maxPageReviewCharacters: number;
+  workerConcurrency: number;
   limits: AnalysisLimits;
   missing: string[];
 }
@@ -23,6 +24,8 @@ export async function getAnalysisConfiguration(): Promise<AnalysisConfiguration>
     if (!Number.isFinite(value) || value <= 0 || value > maximum || (integer && !Number.isInteger(value))) throw new Error(`${name} must be ${integer ? "a positive integer" : "positive"} and at most ${maximum}`);
     return value;
   };
+  const workerConcurrency = Number(process.env.ANALYSIS_WORKER_CONCURRENCY ?? 30);
+  if (!Number.isSafeInteger(workerConcurrency) || workerConcurrency < 1) throw new Error("ANALYSIS_WORKER_CONCURRENCY must be a positive safe integer");
   const rate = (name: string): number => {
     const value = Number(process.env[name] ?? 0);
     if (!Number.isFinite(value) || value < 0 || value > 10_000) throw new Error(`${name} must be a nonnegative USD rate per million tokens`);
@@ -49,6 +52,7 @@ export async function getAnalysisConfiguration(): Promise<AnalysisConfiguration>
     model: process.env.ANALYSIS_MODEL || "gpt-6-luna", baseUrl, apiKey, eveUrl, serviceToken,
     storageDir: runtime.storageDir,
     maxPageReviewCharacters: positive("ANALYSIS_MAX_PAGE_REVIEW_CHARACTERS", 100_000, 100_000),
+    workerConcurrency,
     missing,
     limits: {
       maxDurationMs: positive("ANALYSIS_MAX_DURATION_MS", 180_000, 900_000),

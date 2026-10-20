@@ -1,0 +1,25 @@
+[Unit]
+Description=Scoped SearXNG-to-WARP proxy relay
+After=docker.service warp-svc.service
+Wants=docker.service warp-svc.service
+
+[Service]
+Type=simple
+User=nobody
+Group=nogroup
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/warp-relay-bounded.py
+Restart=on-failure
+RestartSec=5
+MemoryMax=64M
+TasksMax=16
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET
+
+[Install]
+WantedBy=multi-user.target
