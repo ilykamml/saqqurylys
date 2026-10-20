@@ -11,7 +11,10 @@ import { findDirectPaymentOffer } from "../../../analysis-contracts/src/offer-fa
 import type { BrowserAdvertisement, ConnectorContext, DiscoveryInput, DiscoveryResult, FetchResult, FetchedDocument, NormalizedSourceRecord, SourceAdapter, SourceDate, SourceRecord } from "../types.js";
 import { advertisementCreativeImageIdentity } from "../advertising-image-identity.js";
 import { discoverGoogleAdvertisements, readGoogleCreative } from "../google-ads.js";
+import type { GoogleCreative } from "../google-ads.js";
 import { createMetaAdsAdapter } from "../meta-ads.js";
+import type { GoogleAdsCollector } from "../google-ads-library.js";
+import type { MetaAdsCollector } from "../meta-ads.js";
 
 const advertisementSchema: z.ZodType<BrowserAdvertisement> = z.object({
   id: z.string().min(1).max(200), url: z.string().url(), text: z.string().max(200_000), creativeText: z.string().max(200_000).optional(),
@@ -23,7 +26,22 @@ const advertisementSchema: z.ZodType<BrowserAdvertisement> = z.object({
 const kzFiltersSchema = z.object({ country: z.literal("KZ") });
 const advertiserSearchSchema = z.object({ query: z.string().min(1).max(200), candidateCount: z.number().int().min(0).max(10),
   selectedAdvertiserId: z.string().regex(/^AR\d{1,30}$/).optional() });
-const googleNativeProofSchema = z.object({ lookupResponseSha256: z.string().regex(/^[a-f0-9]{64}$/) });
+const googleDiscoveryEvidenceSchema = z.object({
+  url: z.string().url(), request: z.string().nullable(), body: z.string().max(8 * 1024 * 1024).optional(),
+  bodyBase64: z.string().max(Math.ceil((8 * 1024 * 1024) / 3) * 4).optional(),
+  responseSha256: z.string().regex(/^[a-f0-9]{64}$/), fetchedAt: z.string().max(100), status: z.literal(200),
+  bodyRecordId: z.string().regex(/^CR\d{1,30}$/).optional(),
+}).strict().superRefine((proof, issue) => {
+  if (Number(proof.body !== undefined) + Number(proof.bodyBase64 !== undefined) + Number(proof.bodyRecordId !== undefined) !== 1)
+    issue.addIssue({ code: "custom", message: "Google proof body must be inline or linked to one captured record" });
+});
+const googleDiscoveryArchiveSchema = z.object({ version: z.literal(1), scopeHash: z.string().regex(/^[a-f0-9]{64}$/),
+  evidence: z.array(googleDiscoveryEvidenceSchema).max(64) }).strict();
+const googlePrivateStorageKey = z.string().regex(/^private\/[a-f0-9]{2}\/[a-f0-9]{64}$/);
+const googleDiscoveryReferenceSchema = z.object({ version: z.literal(1), scopeHash: z.string().regex(/^[a-f0-9]{64}$/),
+  key: googlePrivateStorageKey, digest: z.string().regex(/^[a-f0-9]{64}$/), count: z.number().int().min(0).max(64) }).strict();
+const googleNativeProofSchema = z.object({ scopeHash: z.string().regex(/^[a-f0-9]{64}$/).optional(), lookupResponseSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  discovery: z.union([z.array(googleDiscoveryEvidenceSchema).max(64), googleDiscoveryReferenceSchema]).optional() }).passthrough();
 const metaContinuationSchema = z.object({ version: z.literal("meta-native-1"), scopeHash: z.string().regex(/^[a-f0-9]{64}$/),
   captureRawHash: z.string().regex(/^[a-f0-9]{64}$/), seen: z.array(z.string().regex(/^\d{1,30}$/)).max(100) }).strict();
 const MONTH_ABBREVIATIONS: Record<string, string> = { янв: "января", февр: "февраля", мар: "марта", апр: "апреля", июн: "июня", июл: "июля", авг: "августа", сен: "сентября", сент: "сентября", окт: "октября", нояб: "ноября", дек: "декабря" };
@@ -112,9 +130,10 @@ async function discoverMetaApi(input: DiscoveryInput, context: ConnectorContext)
   } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Ошибка Ads Library API."), coverage); }
 }
 
-export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceAdapter {
+export function createAdvertisingAdapter(id: "meta-ads" | "google-ads", options: { googleAdsCollector?: GoogleAdsCollector; metaAdsCollector?: MetaAdsCollector } = {}): SourceAdapter {
   const meta = id === "meta-ads";
   const hosts = meta ? ["www.facebook.com", "facebook.com"] : ["adstransparency.google.com"];
+  let googleDiscoveryArchiveCache: { key: string; digest: string; archive: Promise<z.infer<typeof googleDiscoveryArchiveSchema>> } | undefined;
   const accessInstructions = meta ? `Публичная библиотека не предоставила доступ: обход 403, CAPTCHA и входа не выполняется. Для официального API пройти ${META_API_SIGNUP}; ${META_API_LIMITATION} Документация: ${META_API_REFERENCE}` :
     "Публичная KZ-выдача не прочитана. Официальный API Google доступен для объявлений EEA; доступ к данным вне EEA Google может предоставить регуляторам/саморегулируемым организациям, но обычная регистрация Google Ads не дает API чужой KZ-рекламы: https://support.google.com/adspolicy/answer/13733850?hl=en . Нужен разрешенный доступ к конкретной публичной выдаче/креативу либо отдельный договорный доступ Google; обход проверки и личные cookie не используются.";
   const coverage = sourceCoverage("Только реально прочитанные рекламные карточки выбранного поиска при проверенном фильтре Казахстана. Принадлежность рекламодателя подтверждается отдельно.", [
@@ -151,6 +170,57 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
     if (googleNativeProofSchema.parse(record.data?.googleNative).lookupResponseSha256 !== creative.responseSha256 ||
       advertisement.provenance.sourceUrl !== document.url) throw new Error("Google native response hash or provenance does not match its original");
     return creative;
+  };
+  const loadGoogleDiscoveryArchive = async (reference: z.infer<typeof googleDiscoveryReferenceSchema>, context: ConnectorContext) => {
+    const cached = googleDiscoveryArchiveCache;
+    if (cached?.key === reference.key && cached.digest === reference.digest) return cached.archive;
+    const archive = (async () => {
+      const parsed = googleDiscoveryArchiveSchema.parse(await context.loadDiscoveryContinuation!(reference.key));
+      if (sha256(JSON.stringify(parsed)) !== reference.digest)
+        throw new Error("Google discovery evidence archive reference failed digest validation.");
+      return parsed;
+    })();
+    const entry = { key: reference.key, digest: reference.digest, archive };
+    googleDiscoveryArchiveCache = entry;
+    try { return await archive; } catch (error) {
+      if (googleDiscoveryArchiveCache === entry) googleDiscoveryArchiveCache = undefined;
+      throw error;
+    }
+  };
+  const validateGoogleDiscovery = async (record: SourceRecord, document: FetchedDocument, advertisement: BrowserAdvertisement,
+    creative: GoogleCreative, context?: ConnectorContext) => {
+    const native = googleNativeProofSchema.parse(record.data?.googleNative);
+    const discovery = native.discovery;
+    if (!discovery) return;
+    let evidence: z.infer<typeof googleDiscoveryEvidenceSchema>[];
+    if (Array.isArray(discovery)) evidence = discovery;
+    else {
+      if (!context?.loadDiscoveryContinuation) throw new Error("Google discovery evidence archive is unavailable.");
+      const reference = googleDiscoveryReferenceSchema.parse(discovery);
+      if (native.scopeHash !== reference.scopeHash) throw new Error("Google discovery archive scope does not match this captured creative.");
+      const archive = await loadGoogleDiscoveryArchive(reference, context);
+      if (archive.scopeHash !== reference.scopeHash || archive.evidence.length !== reference.count)
+        throw new Error("Google discovery evidence archive reference failed scope or count validation.");
+      evidence = archive.evidence;
+    }
+    let matchingLookup = false;
+    for (const proof of evidence) {
+      const proofUrl = validatePublicUrl(proof.url, hosts);
+      const body = proof.bodyBase64 !== undefined ? Buffer.from(proof.bodyBase64, "base64") :
+        proof.body !== undefined ? Buffer.from(proof.body, "utf8") : undefined;
+      if (proof.bodyBase64 !== undefined && (!body || body.toString("base64") !== proof.bodyBase64))
+        throw new Error("Google discovery response body is not canonical base64.");
+      if (body && sha256(body) !== proof.responseSha256)
+        throw new Error("Google discovery response body does not match its captured hash.");
+      if (proof.bodyRecordId !== undefined && (proof.body !== undefined || proof.bodyBase64 !== undefined ||
+        proofUrl.origin !== "https://adstransparency.google.com" || proofUrl.pathname !== "/anji/_/rpc/LookupService/GetCreativeById"))
+        throw new Error("Google lookup proof is not linked to a native lookup record.");
+      if (proof.url === document.url && proof.responseSha256 === creative.responseSha256 &&
+        (proof.bodyRecordId === undefined || proof.bodyRecordId === advertisement.id)) matchingLookup = true;
+    }
+    if (!matchingLookup) throw new Error("Google discovery archive does not contain this creative's original lookup proof.");
+    if (advertisement.provenance.quote && !advertisement.text.includes(advertisement.provenance.quote))
+      throw new Error("Google creative provenance quote is not present in the visible advertisement text.");
   };
   const adapter: SourceAdapter = {
     id, name: meta ? "Meta, разрешенный браузерный сбор" : "Google, нативный публичный коннектор",
@@ -219,7 +289,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
         }
       } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Недопустимый рекламный URL."), coverage); }
       if (!meta && url.pathname === "/") {
-        return discoverGoogleAdvertisements({ ...input, domain: url.searchParams.get("domain") ?? undefined }, context);
+        return discoverGoogleAdvertisements({ ...input, domain: url.searchParams.get("domain") ?? undefined }, context, options.googleAdsCollector);
       }
       if (!context.browser) return failedDiscovery(sourceAccess("needs_configuration", "Не настроен отдельный разрешенный браузер.", { action: `Установить отдельный Chromium и подключить createPlaywrightBrowserBridge; для диагностической команды задать CONNECTOR_BROWSER=true. ${accessInstructions}` }), coverage);
       if (context.browser.securityPolicy !== "public-network-only") return failedDiscovery(sourceAccess("error", "Браузерный мост не объявляет ограничение публичной сети."), coverage);
@@ -334,6 +404,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
       const advertisement = readAdvertisement(fetched.record.data?.advertisement);
       const apiAd = fetched.record.data?.transport === "meta-library-api" ? metaArchiveAdSchema.parse(fetched.record.data.apiAd) : undefined;
       const googleCreative = fetched.record.data?.transport === "google-native-http" ? readGoogleSnapshot(fetched.record, fetched.document, advertisement) : undefined;
+      if (googleCreative) await validateGoogleDiscovery(fetched.record, fetched.document, advertisement, googleCreative, context);
       if (apiAd) {
         const url = validatePublicUrl(fetched.document.url, ["graph.facebook.com"], 4_096);
         if (!meta || !/^\/v\d{1,2}\.0\/ads_archive$/.test(url.pathname) || url.searchParams.get("ad_reached_countries") !== '["KZ"]' || url.searchParams.has("access_token") || apiAd.id !== advertisement.id) throw new Error("Meta API capture is not a safe KZ response");
@@ -415,7 +486,7 @@ export function createAdvertisingAdapter(id: "meta-ads" | "google-ads"): SourceA
     },
   };
   if (!meta) return adapter;
-  const ready = createMetaAdsAdapter();
+  const ready = createMetaAdsAdapter(options.metaAdsCollector);
   return {
     ...ready,
     discover: (input, context) => context?.settings?.transport === "meta-library-api"

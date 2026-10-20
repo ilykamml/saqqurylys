@@ -8,6 +8,16 @@ export const googleAdsInventorySchema = z.object({ pending: z.array(entry).max(1
 const resultSchema = googleAdsInventorySchema.extend({ rows: z.array(entry.extend({
   detail: z.record(z.string(), z.unknown()), document: proof })).max(25), evidence: z.array(proof).max(64) });
 
+export type GoogleAdsCollection = z.infer<typeof resultSchema>;
+
+/** Validate collector output identically for child-process and offline replay paths. */
+export function parseGoogleAdsCollectorOutput(output: string | Buffer): GoogleAdsCollection {
+  const json = typeof output === "string" ? output : output.toString("utf8");
+  return resultSchema.parse(JSON.parse(json));
+}
+
+export type GoogleAdsCollector = typeof collectGoogleAds;
+
 /** Ready library owns collection; parent enforces finite lifetime and output size. */
 export async function collectGoogleAds(queries: string[], limit: number, signal: AbortSignal, inventory?: z.infer<typeof googleAdsInventorySchema>) {
   const root = process.env.SAQ_ROOT_DIR || process.cwd();
@@ -37,5 +47,5 @@ export async function collectGoogleAds(queries: string[], limit: number, signal:
   child.stdin.end(JSON.stringify({ queries, limit, ...inventory }));
   if (signal.aborted) abort();
   await closed;
-  return resultSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+  return parseGoogleAdsCollectorOutput(Buffer.concat(chunks));
 }

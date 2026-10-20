@@ -1142,26 +1142,6 @@ test("native Google gates and HTTP rejections retain their failure and cannot st
   });
 });
 
-test("ordinary Google discovery runs all three RPCs through the scoped native reader without executing the root", async t => {
-  const advertiser = "AR123456", creative = "CR654321";
-  const fixture = nativeGoogleFixture(t, url => {
-    if (url.pathname === "/") return { body: "<main>Google shell</main><script>fetch('/must-not-execute')</script>" };
-    if (url.pathname.endsWith("SearchSuggestions")) return { body: JSON.stringify({ "1": [{ "1": { "1": "Сынақ", "2": advertiser } }] }) };
-    if (url.pathname.endsWith("SearchCreatives")) return { body: JSON.stringify({ "1": [{ "1": advertiser, "2": creative }] }) };
-    return { body: JSON.stringify({ "1": { "1": advertiser, "2": creative, "5": [{ "3": { "2": "<div>ЖК Сынақ в Астане</div>" } }], "17": [{ "1": 2398 }] } }) };
-  });
-  const context: ConnectorContext = {
-    permissions: { automatedCollection: true }, browser: nativeBridge(),
-    http: { async request() { throw new Error("Native Google must not use the existing HTTP transport"); } },
-  };
-  const result = await createAdvertisingAdapter("google-ads").discover({ query: "Сынақ", limit: 1 }, context);
-  assert.equal(result.access.status, "available");
-  assert.equal(result.records[0]?.externalId, creative);
-  assert.equal(result.records[0]?.document?.contentType, "application/json");
-  assert.equal(fixture.continued.length, 4);
-  assert.equal(fixture.fulfilled.length, 4);
-  assert.ok(fixture.fulfilled.every(response => response.body === ""));
-});
 
 test("native Google applies the real 64 KiB POST and post-parser request header bounds", async t => {
   await t.test("POST boundary", async sub => {

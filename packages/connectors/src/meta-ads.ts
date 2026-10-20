@@ -87,7 +87,8 @@ async function collect(request: Record<string, unknown>, signal?: AbortSignal): 
   return promise;
 }
 
-export function createMetaAdsAdapter(): SourceAdapter {
+export type MetaAdsCollector = typeof collect;
+export function createMetaAdsAdapter(collectAds: MetaAdsCollector = collect): SourceAdapter {
   return {
     id: "meta-ads", name: "Meta Ads Library — MetaAdsCollector",
     capabilities: adapterCapabilities({ transports: ["http", "json"], discovery: true, access: "public", coverage: coverage.description,
@@ -113,7 +114,7 @@ export function createMetaAdsAdapter(): SourceAdapter {
         const continuation = input.cursor ? cursorSchema.parse(JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8"))) : undefined;
         if (continuation && continuation.scope !== scope) throw new Error("Meta cursor belongs to another search");
         const sessionId = continuation?.sessionId ?? randomUUID(), collationToken = continuation?.collationToken ?? randomUUID();
-        const result = await collect({ query, pageIds: selected ? [selected] : undefined, limit: Math.max(1, Math.min(30, input.limit ?? 5)), after: continuation?.after, sessionId, collationToken }, context.signal);
+        const result = await collectAds({ query, pageIds: selected ? [selected] : undefined, limit: Math.max(1, Math.min(30, input.limit ?? 5)), after: continuation?.after, sessionId, collationToken }, context.signal);
         const source = new URL("https://www.facebook.com/ads/library/");
         source.search = new URLSearchParams({ country: "KZ", active_status: "active", ad_type: "all", ...(selected ? { view_all_page_id: selected } : { q: query }) }).toString();
         const document: FetchedDocument = { body: Buffer.from(result.raw, "base64"), url: source.toString(), requestedUrl: source.toString(), contentType: "application/json", fetchedAt: new Date().toISOString(), status: 200, headers: {} };

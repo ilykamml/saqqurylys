@@ -1,0 +1,96 @@
+{
+  "rows": [
+    {
+      "advertiserId": "AR04359349783479975937",
+      "id": "CR16391197241517277185",
+      "query": "tumar-group.kz",
+      "detail": {
+        "advertiser_id": "AR04359349783479975937",
+        "creative_id": "CR16391197241517277185",
+        "format": "image",
+        "last_shown": "2026-04-09",
+        "content": { "image_url": "https://tpc.googlesyndication.com/archive/simgad/6090911444439514286" }
+      },
+      "document": {
+        "url": "https://adstransparency.google.com/anji/_/rpc/LookupService/GetCreativeById?authuser=0",
+        "request": "f.req=%7B%221%22%3A+%22AR04359349783479975937%22%2C+%222%22%3A+%22CR16391197241517277185%22%2C+%225%22%3A+%7B%221%22%3A+1%7D%7D",
+        "body": "eyIxIjp7IjEiOiJBUjA0MzU5MzQ5NzgzNDc5OTc1OTM3IiwiMiI6IkNSMTYzOTExOTcyNDE1MTcyNzcxODUiLCI0Ijp7IjEiOiIxNzc1NzIzODkyIiwiMiI6NDg2MDE4MDAwfSwiNSI6W3siMyI6eyIyIjoiXHUwMDNjaW1nIHNyY1x1MDAzZFwiaHR0cHM6Ly90cGMuZ29vZ2xlc3luZGljYXRpb24uY29tL2FyY2hpdmUvc2ltZ2FkLzYwOTA5MTE0NDQ0Mzk1MTQyODZcIiBoZWlnaHRcdTAwM2RcIjI2MFwiIHdpZHRoXHUwMDNkXCIzODBcIlx1MDAzZSJ9LCI1Ijp0cnVlfSx7IjMiOnsiMiI6Ilx1MDAzY2ltZyBzcmNcdTAwM2RcImh0dHBzOi8vdHBjLmdvb2dsZXN5bmRpY2F0aW9uLmNvbS9hcmNoaXZlL3NpbWdhZC82MDkwOTExNDQ0NDM5NTE0Mjg2XCIgaGVpZ2h0XHUwMDNkXCIyNjBcIiB3aWR0aFx1MDAzZFwiMzgwXCJcdTAwM2UifSwiNSI6dHJ1ZX1dLCI4IjoxLCIxNyI6W3siMSI6MjM5OCwiNSI6MjAyNjA0MDl9XX19",
+        "status": 200,
+        "contentType": "application/json",
+        "fetchedAt": "2026-10-18T08:16:06.314887+00:00"
+      }
+    },
+    {
+      "advertiserId": "AR04359349783479975937",
+      "id": "CR16325738916269260801",
+      "query": "tumar-group.kz",
+      "detail": {
+        "advertiser_id": "AR04359349783479975937",
+        "creative_id": "CR16325738916269260801",
+        "format": "image",
+        "last_shown": "2025-11-01",
+        "content": { "image_url": "https://tpc.googlesyndication.com/archive/simgad/2545461631875094772" }
+      },
+      "document": {
+        "url": "https://adstransparency.google.com/anji/_/rpc/LookupService/GetCreativeById?authuser=0",
+        "request": "f.req=%7B%221%22%3A+%22AR04359349783479975937%22%2C+%222%22%3A+%22CR16325738916269260801%22%2C+%225%22%3A+%7B%221%22%3A+1%7D%7D",
+        "body": "eyIxIjp7IjEiOiJBUjA0MzU5MzQ5NzgzNDc5OTc1OTM3IiwiMiI6IkNSMTYzMjU3Mzg5MTYyNjkyNjA4MDEiLCI0Ijp7IjEiOiIxNzYyMDA0MDI1IiwiMiI6MTY4MjcwMDB9LCI1IjpbeyIzIjp7IjIiOiJcdTAwM2NpbWcgc3JjXHUwMDNkXCJodHRwczovL3RwYy5nb29nbGVzeW5kaWNhdGlvbi5jb20vYXJjaGl2ZS9zaW1nYWQvMjU0NTQ2MTYzMTg3NTA5NDc3MlwiIGhlaWdodFx1MDAzZFwiNDEyXCIgd2lkdGhcdTAwM2RcIjM4MFwiXHUwMDNlIn0sIjUiOnRydWV9XSwiOCI6MSwiMTciOlt7IjEiOjIzOTgsIjUiOjIwMjUwNjAyfV19fQ==",
+        "status": 200,
+        "contentType": "application/json",
+        "fetchedAt": "2026-10-18T08:16:07.513531+00:00"
+      }
+    }
+  ],
+  "pending": [],
+  "inventoryLimited": false,
+  "evidence": [
+    {
+      "url": "https://adstransparency.google.com/anji/_/rpc/SearchService/SearchSuggestions?authuser=0",
+      "request": "f.req=%7B%221%22%3A+%22tumar-group.kz%22%2C+%222%22%3A+10%2C+%223%22%3A+10%7D",
+      "body": "eyIxIjpbeyIyIjp7IjEiOiJ0dW1hci1ncm91cC5reiJ9fV0sIjMiOiJDZ3Ivd0VBc0FBQUFBQUFBRWhBQk1NU0NKTjkzSnBsVzZNb0FBQUFBR2duOCtIazIrSnZ3UVFVXHUwMDNkIn0=",
+      "status": 200,
+      "contentType": "application/json",
+      "fetchedAt": "2026-10-18T08:16:01.541614+00:00"
+    },
+    {
+      "url": "https://adstransparency.google.com/anji/_/rpc/SearchService/SearchCreatives?authuser=",
+      "request": "f.req=%7B%221%22%3A+%22tumar-group.kz%22%2C+%222%22%3A+1%2C+%223%22%3A+%7B%2212%22%3A+%7B%221%22%3A+%22tumar-group.kz%22%7D%7D%2C+%227%22%3A+%7B%221%22%3A+1%7D%7D",
+      "body": "eyIxIjpbeyIxIjoiQVIwNDM1OTM0OTc4MzQ3OTk3NTkzNyIsIjIiOiJDUjE2MzkxMTk3MjQxNTE3Mjc3MTg1IiwiMyI6eyIzIjp7IjIiOiJcdTAwM2NpbWcgc3JjXHUwMDNkXCJodHRwczovL3RwYy5nb29nbGVzeW5kaWNhdGlvbi5jb20vYXJjaGl2ZS9zaW1nYWQvNjA5MDkxMTQ0NDQzOTUxNDI4NlwiIGhlaWdodFx1MDAzZFwiMjYwXCIgd2lkdGhcdTAwM2RcIjM4MFwiXHUwMDNlIn0sIjUiOnRydWV9LCI0IjoxLCI2Ijp7IjEiOiIxNzQ2MDE3MjE2IiwiMiI6OTQzODQzMDAwfSwiNyI6eyIxIjoiMTc3NTcyMzg5MiIsIjIiOjQ4NjAxODAwMH0sIjEyIjoiXHUwNDIwXHUwNDMwXHUwNDQ4XHUwNDM4XHUwNDM0IFx1MDQxN1x1MDQzMFx1MDQzYVx1MDQzOFx1MDQzNVx1MDQzMiIsIjEzIjo0MSwiMTQiOiJ0dW1hci1ncm91cC5reiJ9XSwiMiI6IkNnb0FQN3ptdy9SQXJVSDNFaEFCTU1TQ0pOOTNKcGxXNk1vQUFBQUFHZ244K0hrMitKdndRUVVcdTAwM2QiLCI0IjoiMiIsIjUiOiIyIn0=",
+      "status": 200,
+      "contentType": "application/json",
+      "fetchedAt": "2026-10-18T08:16:02.715097+00:00"
+    },
+    {
+      "url": "https://adstransparency.google.com/anji/_/rpc/SearchService/SearchSuggestions?authuser=0",
+      "request": "f.req=%7B%221%22%3A+%22%5Cu0420%5Cu0430%5Cu0448%5Cu0438%5Cu0434+%5Cu0417%5Cu0430%5Cu043a%5Cu0438%5Cu0435%5Cu0432%22%2C+%222%22%3A+10%2C+%223%22%3A+10%7D",
+      "body": "eyIxIjpbeyIxIjp7IjEiOiJcdTA0MjBcdTA0MzBcdTA0NDhcdTA0MzhcdTA0MzQgXHUwNDE3XHUwNDMwXHUwNDNhXHUwNDM4XHUwNDM1XHUwNDMyIiwiMiI6IkFSMDQzNTkzNDk3ODM0Nzk5NzU5MzciLCIzIjoiS1oiLCI0Ijp7IjIiOnsiMSI6IjIiLCIyIjoiMiJ9fX19XX0=",
+      "status": 200,
+      "contentType": "application/json",
+      "fetchedAt": "2026-10-18T08:16:03.931860+00:00"
+    },
+    {
+      "url": "https://adstransparency.google.com/anji/_/rpc/SearchService/SearchCreatives?authuser=",
+      "request": "f.req=%7B%222%22%3A+100%2C+%223%22%3A+%7B%2212%22%3A+%7B%221%22%3A+%22%22%2C+%222%22%3A+true%7D%2C+%2213%22%3A+%7B%221%22%3A+%5B%22AR04359349783479975937%22%5D%7D%2C+%228%22%3A+%5B2398%5D%7D%2C+%227%22%3A+%7B%221%22%3A+1%7D%7D",
+      "body": "eyIxIjpbeyIxIjoiQVIwNDM1OTM0OTc4MzQ3OTk3NTkzNyIsIjIiOiJDUjE2MzkxMTk3MjQxNTE3Mjc3MTg1IiwiMyI6eyIzIjp7IjIiOiJcdTAwM2NpbWcgc3JjXHUwMDNkXCJodHRwczovL3RwYy5nb29nbGVzeW5kaWNhdGlvbi5jb20vYXJjaGl2ZS9zaW1nYWQvNjA5MDkxMTQ0NDQzOTUxNDI4NlwiIGhlaWdodFx1MDAzZFwiMjYwXCIgd2lkdGhcdTAwM2RcIjM4MFwiXHUwMDNlIn0sIjUiOnRydWV9LCI0IjoxLCI2Ijp7IjEiOiIxNzQ2MDE3MjE2IiwiMiI6OTQzODQzMDAwfSwiNyI6eyIxIjoiMTc3NTcyMzg5MiIsIjIiOjQ4NjAxODAwMH0sIjEyIjoiXHUwNDIwXHUwNDMwXHUwNDQ4XHUwNDM4XHUwNDM0IFx1MDQxN1x1MDQzMFx1MDQzYVx1MDQzOFx1MDQzNVx1MDQzMiIsIjEzIjo0MX0seyIxIjoiQVIwNDM1OTM0OTc4MzQ3OTk3NTkzNyIsIjIiOiJDUjE2MzI1NzM4OTE2MjY5MjYwODAxIiwiMyI6eyIzIjp7IjIiOiJcdTAwM2NpbWcgc3JjXHUwMDNkXCJodHRwczovL3RwYy5nb29nbGVzeW5kaWNhdGlvbi5jb20vYXJjaGl2ZS9zaW1nYWQvMjU0NTQ2MTYzMTg3NTA5NDc3MlwiIGhlaWdodFx1MDAzZFwiNDEyXCIgd2lkdGhcdTAwM2RcIjM4MFwiXHUwMDNlIn0sIjUiOnRydWV9LCI0IjoxLCI2Ijp7IjEiOiIxNzQ2MDE3MDMxIiwiMiI6NDkyOTg5MDAwfSwiNyI6eyIxIjoiMTc2MjAwNDAyNSIsIjIiOjE2ODI3MDAwfSwiMTIiOiJcdTA0MjBcdTA0MzBcdTA0NDhcdTA0MzhcdTA0MzQgXHUwNDE3XHUwNDMwXHUwNDNhXHUwNDM4XHUwNDM1XHUwNDMyIiwiMTMiOjM2fV0sIjQiOiIyIiwiNSI6IjIifQ==",
+      "status": 200,
+      "contentType": "application/json",
+      "fetchedAt": "2026-10-18T08:16:05.126897+00:00"
+    },
+    {
+      "url": "https://adstransparency.google.com/anji/_/rpc/LookupService/GetCreativeById?authuser=0",
+      "request": "f.req=%7B%221%22%3A+%22AR04359349783479975937%22%2C+%222%22%3A+%22CR16391197241517277185%22%2C+%225%22%3A+%7B%221%22%3A+1%7D%7D",
+      "body": "eyIxIjp7IjEiOiJBUjA0MzU5MzQ5NzgzNDc5OTc1OTM3IiwiMiI6IkNSMTYzOTExOTcyNDE1MTcyNzcxODUiLCI0Ijp7IjEiOiIxNzc1NzIzODkyIiwiMiI6NDg2MDE4MDAwfSwiNSI6W3siMyI6eyIyIjoiXHUwMDNjaW1nIHNyY1x1MDAzZFwiaHR0cHM6Ly90cGMuZ29vZ2xlc3luZGljYXRpb24uY29tL2FyY2hpdmUvc2ltZ2FkLzYwOTA5MTE0NDQ0Mzk1MTQyODZcIiBoZWlnaHRcdTAwM2RcIjI2MFwiIHdpZHRoXHUwMDNkXCIzODBcIlx1MDAzZSJ9LCI1Ijp0cnVlfSx7IjMiOnsiMiI6Ilx1MDAzY2ltZyBzcmNcdTAwM2RcImh0dHBzOi8vdHBjLmdvb2dsZXN5bmRpY2F0aW9uLmNvbS9hcmNoaXZlL3NpbWdhZC82MDkwOTExNDQ0NDM5NTE0Mjg2XCIgaGVpZ2h0XHUwMDNkXCIyNjBcIiB3aWR0aFx1MDAzZFwiMzgwXCJcdTAwM2UifSwiNSI6dHJ1ZX1dLCI4IjoxLCIxNyI6W3siMSI6MjM5OCwiNSI6MjAyNjA0MDl9XX19",
+      "status": 200,
+      "contentType": "application/json",
+      "fetchedAt": "2026-10-18T08:16:06.314887+00:00"
+    },
+    {
+      "url": "https://adstransparency.google.com/anji/_/rpc/LookupService/GetCreativeById?authuser=0",
+      "request": "f.req=%7B%221%22%3A+%22AR04359349783479975937%22%2C+%222%22%3A+%22CR16325738916269260801%22%2C+%225%22%3A+%7B%221%22%3A+1%7D%7D",
+      "body": "eyIxIjp7IjEiOiJBUjA0MzU5MzQ5NzgzNDc5OTc1OTM3IiwiMiI6IkNSMTYzMjU3Mzg5MTYyNjkyNjA4MDEiLCI0Ijp7IjEiOiIxNzYyMDA0MDI1IiwiMiI6MTY4MjcwMDB9LCI1IjpbeyIzIjp7IjIiOiJcdTAwM2NpbWcgc3JjXHUwMDNkXCJodHRwczovL3RwYy5nb29nbGVzeW5kaWNhdGlvbi5jb20vYXJjaGl2ZS9zaW1nYWQvMjU0NTQ2MTYzMTg3NTA5NDc3MlwiIGhlaWdodFx1MDAzZFwiNDEyXCIgd2lkdGhcdTAwM2RcIjM4MFwiXHUwMDNlIn0sIjUiOnRydWV9XSwiOCI6MSwiMTciOlt7IjEiOjIzOTgsIjUiOjIwMjUwNjAyfV19fQ==",
+      "status": 200,
+      "contentType": "application/json",
+      "fetchedAt": "2026-10-18T08:16:07.513531+00:00"
+    }
+  ]
+}
