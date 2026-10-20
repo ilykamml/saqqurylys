@@ -525,7 +525,7 @@ async function discoverSales(input: DiscoveryInput, state: SaleState, context?: 
 export const krishaProjectsAdapter: SourceAdapter = {
   id: "krisha-projects",
   name: "Krisha, каталог жилых комплексов",
-  capabilities: adapterCapabilities({ transports: ["http", "json", "html"], discovery: true, access: "public", coverage: COVERAGE.description,
+  capabilities: adapterCapabilities({ transports: ["http", "json", "html", "browser"], discovery: true, access: "public", coverage: COVERAGE.description,
     rights: { status: "not_confirmed", note: "Только фактическая проекция с атрибуцией. Права на исходный HTML, рекламные тексты и фотографии не подтверждены." },
     limits: LIMITS, limitations: COVERAGE.limitations }),
 
@@ -636,9 +636,24 @@ export const krishaProjectsAdapter: SourceAdapter = {
     if (record.data?.krishaSaleDiscovery) {
       try {
         const url = saleListingUrl(record.url, ORIGIN);
-        const result = record.document ? { access: sourceAccess("available", "Retained native sale advert.", { checkedAt: record.document.fetchedAt }), document: record.document } :
+        let result = record.document ? { access: sourceAccess("available", "Retained native sale advert.", { checkedAt: record.document.fetchedAt }), document: record.document } :
           await (context?.http ?? defaultHttpClient).request(url, { allowedHosts: HOSTS, acceptedMediaTypes: ["text/html", "application/xhtml+xml"], limits: LIMITS, signal: context?.signal });
-        if (result.access.status !== "available") return { ...result, record };
+        if (result.access.status !== "available" && result.access.httpStatus === 468) {
+          if (!context?.browser) return { ...result, record };
+          if (context.browser.securityPolicy !== "public-network-only") return { access: sourceAccess("error", "Krisha: браузерный мост не ограничен публичной сетью.", { httpStatus: 468 }), record };
+          const capture = await context.browser.capture({ url, purpose: "official_document", maxBytes: LIMITS.maxBytes, timeoutMs: LIMITS.timeoutMs, signal: context.signal });
+          if (capture.access.status !== "available") return { access: capture.access, record };
+          if (capture.access.httpStatus === undefined) {
+            return { access: sourceAccess("error", "Krisha: браузер не сообщил HTTP-статус исходной страницы; снимок не принят как объявление."), record };
+          }
+          if (saleListingUrl(capture.finalUrl, ORIGIN) !== url) return { access: sourceAccess("not_found", "Krisha: браузерный переход изменил нативную ссылку объявления.", { httpStatus: capture.access.httpStatus }), record };
+          const body = Buffer.from(capture.html, "utf8");
+          if (body.length > LIMITS.maxBytes) return { access: sourceAccess("error", "Krisha: браузерный снимок объявления превышает лимит.", { httpStatus: capture.access.httpStatus }), record };
+          const document: FetchedDocument = { body, url, requestedUrl: url, contentType: "text/html; charset=utf-8", fetchedAt: capture.capturedAt,
+            status: capture.access.httpStatus, headers: {} };
+          result = { access: capture.access, document };
+          record = { ...record, data: { ...record.data, fetchTransport: "browser", captureUrl: capture.finalUrl, capturedAt: capture.capturedAt } };
+        }
         if (saleListingUrl(requireDocument(result).url, ORIGIN) !== url) throw new Error("Krisha: advert redirect changed native identity.");
         const advert = object(windowData(load(decodeText(requireDocument(result).body))).advert);
         if (nativeId(advert.id) !== record.externalId || advert.sectionAlias !== "prodazha" || advert.categoryAlias !== "kvartiry") return { ...result, record, access: sourceAccess("not_found", "Native record is not the discovered apartment-sale advert; rental/commercial entries are not current sales.") };

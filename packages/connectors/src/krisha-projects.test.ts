@@ -951,6 +951,75 @@ test("native apartment details retain live/archive and reject other categories a
   }
 });
 
+test("Krisha retries an HTTP 468 native advert once through the approved browser and retains captured bytes", async () => {
+  const record: SourceRecord = { externalId: "101", url: `${ORIGIN}/a/show/101`, kind: "advertisement",
+    data: { target: { ...target(), address: "ул. Казыбек би, 1/3" }, krishaSaleDiscovery: {
+      queryUrl: `${ORIGIN}/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`, complexId: "20173115",
+      sellerRole: "owner", queryProvenance: [],
+    } } };
+  const html = `<script>window.data=${JSON.stringify({ advert: { id: 101, storage: "live", sectionAlias: "prodazha",
+    categoryAlias: "kvartiry", complexId: 20173115, hasPrice: true, price: 10000000, photos: [] } })};</script>
+    <h1>Продажа квартиры, Казыбек би 1/3</h1><div class="offer__short-description">Усть-Каменогорск, ул. Казыбек би 1/3</div>
+    <div class="offer__advert-short-info"><a href="/complex/show/ust-kamenogorsk/muztau/">Muztau</a></div>
+    <div class="offer__price">10 000 000 ₸</div><div class="offer__description"><div class="js-description">Продаю квартиру.</div></div>`;
+  const blocked: HttpResult = { access: { status: "error", message: "Source returned HTTP 468", checkedAt: FETCHED_AT, httpStatus: 468 } };
+  let directCalls = 0;
+  let browserCalls = 0;
+  const fetched = await krishaProjectsAdapter.fetch(record, {
+    http: { async request() { directCalls++; return blocked; } },
+    browser: { securityPolicy: "public-network-only", async capture(input) {
+      browserCalls++;
+      assert.equal(input.url, record.url);
+      assert.equal(input.purpose, "official_document");
+      return { finalUrl: record.url, html, capturedAt: FETCHED_AT, verifiedFilters: {},
+        access: { status: "available", message: "available", checkedAt: FETCHED_AT, httpStatus: 200 } };
+    } },
+  });
+  assert.equal(directCalls, 1);
+  assert.equal(browserCalls, 1);
+  assert.equal(fetched.access.status, "available", fetched.access.message);
+  assert.equal(fetched.record?.data?.fetchTransport, "browser");
+  assert.equal(sha256(fetched.document!.body), sha256(Buffer.from(html)));
+  const normalized = await krishaProjectsAdapter.normalize(fetched);
+  assert.equal(normalized.externalId, "101");
+  assert.equal(normalized.kind, "advertisement");
+  assert.equal(normalized.rawHash, sha256(Buffer.from(html)));
+
+  let unusedBrowserCalls = 0;
+  const directSuccess = await krishaProjectsAdapter.fetch(record, {
+    http: { async request() { return received(record.url, html); } },
+    browser: { securityPolicy: "public-network-only", async capture() { unusedBrowserCalls++; throw new Error("must not capture"); } },
+  });
+  assert.equal(directSuccess.access.status, "available");
+  assert.equal(unusedBrowserCalls, 0);
+
+  const blockedBrowser = await krishaProjectsAdapter.fetch(record, {
+    http: { async request() { return blocked; } },
+    browser: { securityPolicy: "public-network-only", async capture() {
+      return { finalUrl: record.url, html: "", capturedAt: FETCHED_AT, verifiedFilters: {},
+        access: { status: "needs_user_action", message: "CAPTCHA required", checkedAt: FETCHED_AT, httpStatus: 468 } };
+    } },
+  });
+  assert.equal(blockedBrowser.access.status, "needs_user_action");
+  assert.match(blockedBrowser.access.message, /CAPTCHA/u);
+});
+test("Krisha does not accept a browser capture without its observed HTTP status", async () => {
+  const record: SourceRecord = { externalId: "101", url: `${ORIGIN}/a/show/101`, kind: "advertisement",
+    data: { krishaSaleDiscovery: { queryUrl: `${ORIGIN}/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`,
+      complexId: "20173115", sellerRole: "owner", queryProvenance: [] } } };
+  const result = await krishaProjectsAdapter.fetch(record, {
+    http: { async request() { return { access: { status: "error", message: "HTTP 468", checkedAt: FETCHED_AT, httpStatus: 468 } }; } },
+    browser: { securityPolicy: "public-network-only", async capture() {
+      return { finalUrl: record.url, html: "<html></html>", capturedAt: FETCHED_AT, verifiedFilters: {},
+        access: { status: "available", message: "available", checkedAt: FETCHED_AT } };
+    } },
+  });
+  assert.equal(result.access.status, "error");
+  assert.match(result.access.message, /не сообщил HTTP-статус/u);
+  assert.equal(result.document, undefined);
+});
+
+
 test("Krisha advert native identity requires the verified target-bound card, ID and exact detail link", async () => {
   const requestedTarget = { ...target(), address: "ул. Казыбек би, 1/3" };
   const cardSearchUrl = `${ORIGIN}/complex/search?regionAlias=${CITY.alias}&mapComplexId=3297`;
