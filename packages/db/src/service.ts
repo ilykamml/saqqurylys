@@ -416,14 +416,15 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   const source = sources.find(source => source.id === material.sourceId);
   // Collection/model/publication switches do not revoke retained staff reading.
   const internalReading = !!options?.readingActor;
-  if (!internalReading && (!source?.enabled || result.rights !== 'public'
-    || !(source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true))) return result;
+  const publicReadingAllowed = source?.enabled && result.rights === 'public'
+    && (source.config.publicDisplay === true || source.config.publicFacts === true || source.config.publicQuotations === true);
   if (internalReading) {
     visible.text = version.text;
   }
   const metadata = version.metadata ?? {};
   const materialMetadata = material.metadata ?? {};
   if (metadata.materialCaptureStatus === 'unavailable') {
+    if (!internalReading && !publicReadingAllowed) return result;
     visible.metadata = { ...visible.metadata, materialReading: { status: 'fetch_failed', summary: null, groups: [] } };
     return result;
   }
@@ -583,6 +584,8 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
         : reviewedMaterialKind(review, fallbackKind, profilePromotion ?? promotionContext);
       result.kind = reviewedKind === 'telegram_post' ? 'telegram' : reviewedKind === 'project' || reviewedKind === 'geometry' ? material.kind : reviewedKind;
     }
+    if (!internalReading && !publicReadingAllowed) return result;
+
     // Only the authorized reading projection may admit processed private capture blocks.
     // Original files, private metadata and report evidence retain their publication projection.
     const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
@@ -635,7 +638,8 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
         ? review.statements.filter(statement => !shownStatements.has(statement.index)).map(statement => publicText(statement.text)) : [],
     } };
   } catch {
-    visible.metadata = { ...visible.metadata, materialReading: { status: 'unavailable', summary: null, groups: [] } };
+    if (internalReading || publicReadingAllowed)
+      visible.metadata = { ...visible.metadata, materialReading: { status: 'unavailable', summary: null, groups: [] } };
   }
   return result;
 }

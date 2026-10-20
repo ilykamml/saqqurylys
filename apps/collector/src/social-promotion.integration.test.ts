@@ -92,7 +92,7 @@ test('source-backed organic promotion persists and replays the same kind without
     const site = await processCollectedMaterial({ source, context, normalized: siteNormalized, document: website, target,
       persist: normalized => ingestSourceRecord({ normalized, document: website, target }) });
     assert.equal((await loadTargetWebPresence(target)).socialProfileSources?.[0]?.sourceVersionId, site.saved.sourceVersionId);
-    const savePost = async (id: string, username = 'trustedbuilder') => {
+    const savePost = async (id: string, username = 'trustedbuilder', unavailableCapture = false) => {
       const postUrl = `https://www.instagram.com/reel/${id}/`;
       const document: FetchedDocument = { ...website, url: postUrl, requestedUrl: postUrl, contentType: INSTAGRAM_POST_TYPE,
         headers: { 'x-saq-capture-origin': 'yt-dlp', 'x-saq-status-origin': 'tool-success-not-publisher-http' },
@@ -104,8 +104,8 @@ test('source-backed organic promotion persists and replays the same kind without
       // Neither an arbitrary queued candidate nor a supplied proof grants publisher ownership.
       normalized.metadata.linkedSocialProfile = { url: `https://instagram.com/${username}`, status: 'linked_candidate' };
       normalized.metadata.socialPromotionProof = { version: 1, profileUrl: `https://instagram.com/${username}` };
-      return processCollectedMaterial({ source, context, normalized, document, target,
-        persist: value => ingestSourceRecord({ normalized: value, document, target }) });
+      return processCollectedMaterial({ source, context, normalized, ...(unavailableCapture ? {} : { document }), target,
+        persist: value => ingestSourceRecord({ normalized: value, ...(unavailableCapture ? {} : { document }), target }) });
     };
     const saveProfileNativePost = async (username: string, id: string, profileText = ownText, linkedId = id) => {
       const profileUrl = `https://www.instagram.com/${username}/`;
@@ -297,6 +297,11 @@ test('source-backed organic promotion persists and replays the same kind without
     assert.equal(archive.review.material.kind, 'social_media_post', 'The immutable model review is not rewritten');
     const dto = await getMaterial(material.id, { includeReading: true, readingActor: { id: 'promotion-reader', role: 'analyst' } });
     assert.equal(dto?.kind, 'advertisement', 'DTO uses the same exact proof instead of changing ad back to news');
+    const publicDto = await getMaterial(material.id, { includeReading: true });
+    assert.equal(publicDto?.rights, 'metadata_only', 'The regression exercises a public metadata-only material');
+    assert.equal(publicDto?.kind, 'advertisement', 'Public metadata-only DTO keeps validated promotion classification without enabling public semantic reading');
+    assert.equal(publicDto?.versions.find(item => item.id === publicDto.currentVersionId)?.metadata?.materialReading, undefined,
+      'Metadata-only promotion does not disclose the retained semantic reading');
     const repeated = await savePost('OwnedPresentation');
     const after = await readState({ materialIds: [repeated.saved.materialId] });
     const retained = after.materials.find(item => item.id === material.id)!;
@@ -306,6 +311,19 @@ test('source-backed organic promotion persists and replays the same kind without
     await mutateState(current => { for (const link of current.materials.find(item => item.id === site.saved.materialId)!.links) link.confirmed = false; }, { scope: { materialIds: [site.saved.materialId] } });
     const unowned = await savePost('RevokedWebsite');
     assert.equal((await readState({ materialIds: [unowned.saved.materialId] })).materials.find(item => item.id === unowned.saved.materialId)!.kind, 'news', 'A no-longer-confirmed website cannot issue new account attribution');
+    const unavailable = await savePost('UnavailableCapture', 'trustedbuilder', true);
+    const unavailableDto = await getMaterial(unavailable.saved.materialId, { includeReading: true });
+    assert.equal(unavailableDto?.rights, 'metadata_only');
+    assert.equal(unavailableDto?.versions.find(item => item.id === unavailableDto.currentVersionId)?.metadata?.materialReading,
+      undefined, 'Metadata-only unavailable captures do not expose reading status metadata');
+    const retainedReview = material.versions.find(item => item.id === material.currentVersionId)?.metadata?.pageReview as
+      { storageKey?: string } | undefined;
+    assert.ok(retainedReview?.storageKey);
+    await rm(join(directory, retainedReview.storageKey));
+    const brokenArchiveDto = await getMaterial(material.id, { includeReading: true });
+    assert.equal(brokenArchiveDto?.rights, 'metadata_only');
+    assert.equal(brokenArchiveDto?.versions.find(item => item.id === brokenArchiveDto.currentVersionId)?.metadata?.materialReading,
+      undefined, 'Metadata-only broken archives do not expose unavailable status metadata');
   } finally {
     await closeQueues?.(); await closeDatabase?.();
     if (redisCreated) await execute('docker', ['stop', redisName]);
