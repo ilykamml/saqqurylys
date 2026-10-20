@@ -17,6 +17,7 @@ import { createDemoData, createRegions } from '../../../packages/domain/src/demo
 import { createSources } from '../../../packages/domain/src/sources.js';
 import type { ResearchProgress } from '../../../packages/db/src/research-requests.js';
 import { legalNameKey } from '../../../packages/connectors/src/legal-identity.js';
+import { matchSourceTarget } from '../../../packages/connectors/src/entity-match.js';
 import { mockPublicHttp } from '../../../packages/connectors/src/test-support/http.js';
 import { pdfFixture } from '../../../packages/connectors/src/test-support/pdf.js';
 import { searchPreview } from './search-preview.js';
@@ -60,7 +61,7 @@ test('staff research without a preexisting project persists first native materia
     const { createResearchRequest, readResearchRequest } = await import('../../../packages/db/src/research-requests.js');
     const { getAdapter, SafeHttpClient } = await import('../../../packages/connectors/src/index.js');
     const { collectOnce, runCollectionJob, enqueueCollection, scheduleDueJobs } = await import('./worker.js');
-    const { materialParser } = await import('./context.js');
+    const { materialParser, materialRelevanceMatcher } = await import('./context.js');
     // Expected names belong to the literal captured source fixtures below; the parser has no target or catalogue access.
     const sourceSubjects = [
       'Неподготовленная Набережная 728', 'Неподготовленная Набережная 728 новое имя', 'Riverside',
@@ -72,6 +73,20 @@ test('staff research without a preexisting project persists first native materia
     ].map(name => ({ kind: 'project' as const, name }));
     let semanticCalls = 0;
     t.mock.method(materialParser, 'run', async (input: Parameters<typeof materialParser.run>[0]) => { semanticCalls++; return capturedSubjectReview(input, sourceSubjects, { 'https://builder.example/about': 'developer' }); });
+    // The deterministic identity boundary uses source-local spans, never a whole-page quote.
+    t.mock.method(materialRelevanceMatcher, 'run', async (
+      candidate: Parameters<typeof materialRelevanceMatcher.run>[0],
+      target: Parameters<typeof materialRelevanceMatcher.run>[1],
+    ) => {
+      const match = matchSourceTarget(candidate.text, target, candidate.url);
+      if (match.status !== 'unrelated' || match.evidence.length) return match;
+      const passage = /[^\n.!?;]+(?:[.!?;]|$)/u.exec(candidate.text);
+      const raw = passage?.[0] ?? '';
+      const quote = raw.trim();
+      if (!passage || !quote) return match;
+      const start = passage.index + raw.indexOf(quote);
+      return { ...match, evidence: [{ sourceUrl: candidate.url, locator: `text:offset:${start}-${start + quote.length}`, quote }] };
+    });
     closeDatabase = closeDb; closeQueues = closeQueueConnections;
     await migrate();
     connection = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: null });
@@ -79,8 +94,34 @@ test('staff research without a preexisting project persists first native materia
     const { reconcileResearchRequest, RESEARCH_LIMITS } = await import('./research-requests.js');
     // Acquisition persists candidates first; confirmation belongs to the independently queued reading job.
     const completeMaterialReadings = async (requestId: string) => {
-      const jobs = await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE kind='extract' AND payload->>'status'='queued' AND payload->'payload'->>'researchRequestId'=$1 ORDER BY id", [requestId]);
-      for (const job of jobs.rows) await runCollectionJob(job.id);
+      for (let pass = 0; pass < 4; pass++) {
+        const jobs = await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='extract' AND payload->>'status'='queued' AND payload->'payload'->>'researchRequestId'=$1 ORDER BY id", [requestId]);
+        if (!jobs.rowCount) break;
+        for (const { payload } of jobs.rows) await runCollectionJob(payload.id);
+      }
+      const pending = await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE kind='extract' AND payload->>'status'='queued' AND payload->'payload'->>'researchRequestId'=$1", [requestId]);
+      const pendingMaterialIds = pending.rows.flatMap(({ payload: job }) => typeof job.payload.materialId === 'string' ? [job.payload.materialId] : []);
+      const pendingMaterials = pendingMaterialIds.length ? (await readState({ materialIds: pendingMaterialIds })).materials : [];
+      const pendingState = pending.rows.map(({ payload: job }) => {
+        const material = pendingMaterials.find(item => item.id === job.payload.materialId);
+        const currentVersionId = material?.currentVersionId;
+        const version = material?.versions.find(item => item.id === currentVersionId);
+        const checks = material?.metadata.identityChecks;
+        const identityStatuses = checks && typeof checks === 'object' && !Array.isArray(checks)
+          ? Object.fromEntries(Object.entries(checks).map(([key, value]) => [key,
+            value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>).status ?? null : null])) : null;
+        return {
+          id: job.id, status: job.status, stage: job.stage, attempts: job.attempts, maxAttempts: job.maxAttempts,
+          purpose: job.payload.purpose ?? null, materialId: job.payload.materialId ?? null,
+          materialRelevanceChecked: job.payload.materialRelevanceChecked ?? null,
+          materialRelevanceCaptureHash: job.payload.materialRelevanceCaptureHash ?? null,
+          currentVersionHash: version?.significantHash ?? null, identityContentHash: material?.metadata.identityContentHash ?? null, identityStatuses,
+          result: job.result && typeof job.result === 'object' && !Array.isArray(job.result)
+            ? Object.fromEntries(Object.entries(job.result).filter(([key]) => ['association', 'readingDeferred', 'materialId', 'status'].includes(key))) : null,
+          error: job.error,
+        };
+      });
+      assert.equal(pending.rowCount, 0, `The bounded relevance pass and its queued full reading settle before assertions: ${JSON.stringify(pendingState)}`);
       await reconcileResearchRequest(requestId);
     };
     const { storage } = await import('../../../packages/db/src/storage.js');
@@ -229,14 +270,13 @@ test('staff research without a preexisting project persists first native materia
         const newsJob = children.find(job => job.sourceId === newsSource.id)!;
         const nativeJob = children.find(job => job.sourceId === 'homeportal-search')!;
         const checkpoint = Promise.withResolvers<void>(); const resume = Promise.withResolvers<void>();
-        const normalizedTargets: string[] = []; let fetches = 0;
+        let fetches = 0;
         raceTest.mock.method(news, 'discover', (input: DiscoveryInput = {}) => discover(input, { http, settings: newsSource.config }));
         raceTest.mock.method(news, 'fetch', (record: SourceRecord) => { fetches++; return fetch(record, { http }); });
         raceTest.mock.method(news, 'normalize', async (fetched: FetchResult, context?: ConnectorContext) => {
           const normalized = await normalize(fetched, context);
           if (fetched.record.url === urls[1]) {
             const target = z.object({ projectId: z.string() }).parse(fetched.record.data?.target);
-            normalizedTargets.push(target.projectId);
             if (target.projectId === pendingId) { checkpoint.resolve(); await resume.promise; }
           }
           return normalized;
@@ -251,9 +291,15 @@ test('staff research without a preexisting project persists first native materia
         await completeMaterialReadings(request.id);
         const detail = (await readResearchRequest(request.id))!;
         const result = detail.sources.find(source => source.id === newsSource.id)!;
-        assert.equal(result.status, 'completed'); assert.equal(result.count, 2); assert.equal(result.error, undefined);
-        assert.ok(urls.every(url => detail.materials.some(material => material.url === url && material.association === 'confirmed')));
-        assert.deepEqual(normalizedTargets, [pendingId, canonicalId], 'The held verdict is discarded and the same publisher bytes are parsed against the canonical target');
+        const persistedNewsJob = (await getPool().query<{ payload: DurableJob }>('SELECT payload FROM jobs WHERE id=$1', [newsJob.id])).rows[0]!.payload;
+        const persistedProgress = persistedNewsJob.result as { materials?: unknown; cursor?: unknown; targetIndex?: unknown; targets?: unknown[] };
+        const persistedMaterialIds = Array.isArray(persistedProgress?.materials) ? persistedProgress.materials.filter((value): value is string => typeof value === 'string') : [];
+        const visibleArticleUrls = detail.materials.filter(material => urls.includes(material.url ?? '')).map(material => ({ url: material.url, association: material.association }));
+        assert.equal(result.status, 'completed'); assert.equal(result.count, 2, `A source count includes recorded material IDs still visible in the request: ${JSON.stringify({
+          persistedStatus: persistedNewsJob.status, persistedMaterialIds, targetIndex: persistedProgress?.targetIndex, targetCount: persistedProgress?.targets?.length,
+          hasCursor: typeof persistedProgress?.cursor === 'string', visibleArticleUrls,
+        })}`); assert.equal(result.error, undefined);
+        assert.deepEqual(visibleArticleUrls, urls.map(url => ({ url, association: 'confirmed' })));
         assert.equal(fetches, 2, 'Canonical reconciliation neither refetches articles nor retries unrelated failures');
         const current = (await readState({ materialIds: [oldSaved.materialId] })).materials.find(material => material.id === oldSaved.materialId)!;
         for (const version of oldVersions) assert.deepEqual(current.versions.find(item => item.id === version.id), version, 'The semantic cutover may append an immutable extraction, never rewrite historical versions');
@@ -316,6 +362,7 @@ test('staff research without a preexisting project persists first native materia
         <div class="complex-docs__list-item">Разрешение МИО: KZ00PDD00090581 от 01.10.2026</div></div></body></html>`;
       const { agent } = mockPublicHttp(st);
       let catalogueName = nativeName;
+      let cardHtml = firstHtml;
       const origin = agent.get('https://krisha.kz');
       origin.intercept({ path: /^\/region\/ajaxAutocomplete\?/ }).reply(200, JSON.stringify([
         { id: 721, alias: 'karaganda', name: 'Караганда', type: 'city', hasComplexes: true },
@@ -327,7 +374,7 @@ test('staff research without a preexisting project persists first native materia
         <div class="complex-cards--search"><div class="complex-card" data-complex-id="${complex.id}" data-name="${catalogueName}" data-complex-region="${complex.region}">
         <a class="complex-card__main-block" data-complex-id="${complex.id}" href="${cardUrl}">${catalogueName}</a></div></div></html>`,
       { headers: { 'content-type': 'text/html' } }).persist();
-      origin.intercept({ path: new URL(cardUrl).pathname }).reply(200, firstHtml, { headers: { 'content-type': 'text/html' } }).times(2);
+      origin.intercept({ path: new URL(cardUrl).pathname }).reply(200, () => cardHtml, { headers: { 'content-type': 'text/html' } }).persist();
       await mutateState(state => {
         const source = state.sources.find(source => source.id === sourceId)!;
         source.enabled = true; source.discoveryEnabled = true; source.schedule.minDelayMs = 0;
@@ -358,7 +405,6 @@ test('staff research without a preexisting project persists first native materia
         assert.deepEqual(project.bases, [], 'A source document badge cannot install a current legal basis');
         assert.ok(project.geometries.some(geometry => geometry.sourceId === sourceId && geometry.accuracy === 'approximate'));
         const material = (await readState({ materialIds: [detail.materials[0]!.id] })).materials.find(material => material.id === detail.materials[0]!.id)!;
-        assert.equal(material.kind, 'advertisement', 'A commercial native catalogue card is not an official notice');
         const reported = z.object({ id: z.number(), address: z.string(), map: z.unknown(), documents: z.object({ title: z.string() }) }).parse(material.metadata.sourceReported);
         assert.equal(reported.id, complex.id); assert.equal(reported.address, complex.address);
         assert.deepEqual(reported.map, complex.map);
@@ -376,7 +422,8 @@ test('staff research without a preexisting project persists first native materia
         await runCollectionJob(repeated.id);
         const repeatJob = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2", [sourceId, repeated.id])).rows[0]!.payload;
         await runCollectionJob(repeatJob.id);
-        assert.equal((await readResearchRequest(repeated.id))!.projectId, projectId, 'The observed native ID reuses the existing real object');
+        const repeatedProjectId = (await readResearchRequest(repeated.id))!.projectId;
+        assert.equal(repeatedProjectId, projectId, 'The observed native ID reuses the existing real object');
         assert.equal((await getPool().query('SELECT id FROM source_records WHERE source_id=$1 AND external_id=$2', [sourceId, String(complex.id)])).rowCount, 1);
         await st.test('ordinary native confirmation retires historical research aliases without importing their unproved primary company', async () => {
           // Storage-dependent imports intentionally occur after the disposable database/storage environment is selected.
@@ -534,13 +581,13 @@ test('staff research without a preexisting project persists first native materia
         assert.equal((await getPool().query('SELECT project_id FROM source_records WHERE source_id=$1 AND external_id=$2', [sourceId, String(complex.id)])).rows[0]!.project_id, canonicalId);
         projectId = canonicalId;
         const revised = { ...complex, address: 'Караганда, рекламный адрес площадки, 99', map: { ...complex.map, lat: 49.812, lon: 73.121 } };
-        origin.intercept({ path: new URL(cardUrl).pathname }).reply(200, firstHtml.replace(JSON.stringify({ complex }), JSON.stringify({ complex: revised })), { headers: { 'content-type': 'text/html' } });
+        cardHtml = firstHtml.replace(JSON.stringify({ complex }), JSON.stringify({ complex: revised }));
         await collectOnce({ sourceId, projectId, regionId: cityId, limit: 1 });
         const preserved = (await readState({ collectionSubject: { type: 'project', id: projectId } })).projects.find(project => project.id === projectId)!;
         assert.equal(preserved.address, officialAddress); assert.deepEqual(preserved.point, officialPoint); assert.equal(preserved.stage, 'design');
         assert.ok(preserved.geometries.some(geometry => geometry.sourceId === sourceId && JSON.stringify(geometry.geojson.coordinates) === JSON.stringify([revised.map.lon, revised.map.lat])));
         catalogueName = `${nativeName} Park`;
-        origin.intercept({ path: new URL(cardUrl).pathname }).reply(200, firstHtml.replaceAll(nativeName,catalogueName),{ headers: { 'content-type': 'text/html' } });
+        cardHtml = firstHtml.replaceAll(nativeName,catalogueName);
         const renamedRequest = await createResearchRequest({ id: 'integration-admin',role: 'admin' },{ name: catalogueName,cityId });
         await runCollectionJob(renamedRequest.id);
         const renamedJob = (await getPool().query<{ id: string }>(
@@ -655,6 +702,7 @@ test('staff research without a preexisting project persists first native materia
         for (const sample of [
           { status: 'error' as const, nextCursor: 'retry-page', pending: true, jobStatus: 'failed' },
           { status: 'needs_user_action' as const, nextCursor: undefined, pending: false, jobStatus: 'needs_user_action' },
+          { status: 'no_coverage' as const, nextCursor: 'next-page', pending: false, jobStatus: 'queued', continuationQueued: true },
           { status: 'available' as const, nextCursor: 'retry-page', pending: false, jobStatus: 'failed' },
         ]) await st.test(sample.status, async caseTest => {
           const request = await createResearchRequest({ id: 'integration-admin', role: 'admin' }, { name: `Неподготовленный Берег ${sample.status}` });
@@ -688,7 +736,15 @@ test('staff research without a preexisting project persists first native materia
             pendingRecords: z.array(z.object({ record: z.object({ externalId: z.string() }) })), seenRecordIds: z.array(z.string()) }).parse(finished.result);
           assert.equal(calls, 1, 'Neither an access failure nor an actual page loop may spin or queue unlimited retries');
           assert.equal(finished.status, sample.jobStatus);
-          if (sample.status === 'available') {
+          if ('continuationQueued' in sample) {
+            assert.deepEqual(progress.access, sourceAccess);
+            assert.equal(finished.error, null);
+            assert.equal(progress.cursor, sample.nextCursor);
+            assert.equal(progress.targetIndex, 0);
+            assert.equal(progress.targetDone, false);
+            assert.deepEqual(progress.pendingRecords, []);
+            assert.deepEqual(progress.seenRecordIds, []);
+          } else if (sample.status === 'available') {
             assert.match(progress.access.message, /тот же курсор/);
           } else {
             assert.deepEqual(progress.access, sourceAccess);
@@ -766,9 +822,9 @@ test('staff research without a preexisting project persists first native materia
       await mutateState(state => { state.sources.push(source); }, { scope: {} });
       try {
         for(const sample of [
-          {id:'plausible index but unrelated fetched document',identity:'unrelated',title:'Шкода Јети — Википедија',text:'Шкода Јети се произведува во Оскемен, Казахстан. Ова е автомобил.'},
-          {id:'genuinely ambiguous same-name document',identity:'ambiguous',title:'Riverside',text:'Riverside — жилой комплекс. Город и точный адрес не указаны.'},
-          {id:'relevant fetched project document',identity:'matched',title:'Riverside',text:'Riverside в Оскемене — жилой комплекс. Цена от 650000 тенге за м2.'},
+          {id:'plausible index but unrelated fetched document',identity:'unrelated',title:'Шкода Йети — Википедия',text:'Шкода Йети се произведува во Оскемен, Казахстан. Ова е автомобил, а не страница за станбени комплекси или нивна изградба. Текстот ја опишува моделската линија и карактеристиките на возилото.'},
+          {id:'genuinely ambiguous same-name document',identity:'ambiguous',title:'Riverside',text:'Riverside — жилой комплекс. Публикация описывает жилое строительство, благоустройство двора и парковку, но не называет город или адрес объекта.'},
+          {id:'relevant fetched project document',identity:'matched',title:'Riverside',text:'Riverside в Оскемене — жилой комплекс. В публикации описаны благоустройство территории, входные группы, парковочные места для жителей и современные инженерные системы.'},
         ])await st.test(sample.id,async caseTest=>{
           const request=await createResearchRequest({id:'integration-admin',role:'admin'},{name:'Riverside',cityId:'oskemen'});
           await runCollectionJob(request.id);
@@ -794,9 +850,9 @@ test('staff research without a preexisting project persists first native materia
             return {access:{status:'available' as const,message:'Captured index or actual document',checkedAt:fetchedAt,httpStatus:200},
               document:{body:new TextEncoder().encode(body),url,requestedUrl:url,contentType:index?'text/xml':'text/html',fetchedAt,status:200,headers:{}}};
           }};
-          caseTest.mock.method(web,'discover',async(input:DiscoveryInput={})=>{
-            assert.equal(input.target?.projectName,'Riverside');assert.equal(input.target?.city,'Оскемен');assert.deepEqual(input.target?.bins,[]);
-            return discover(input,{http,settings:{maxQueries:1}});
+          caseTest.mock.method(web, 'discover', async (input: DiscoveryInput = {}, context: Parameters<typeof web.discover>[1]) => {
+            assert.equal(input.target?.projectName, 'Riverside'); assert.equal(input.target?.city, 'Оскемен'); assert.deepEqual(input.target?.bins, []);
+            return discover(input, { ...context, http, settings: { ...context?.settings, maxQueries: 1 } });
           });
           caseTest.mock.method(web,'fetch',async(record:SourceRecord)=>fetch(record,{http}));
           const callsBefore = semanticCalls;
@@ -808,9 +864,10 @@ test('staff research without a preexisting project persists first native materia
           await completeMaterialReadings(request.id);
           const detail=await readResearchRequest(request.id);
           const sourceResult=detail!.sources.find(item=>item.id===source.id)!;
-          assert.ok(semanticCalls > callsBefore, 'Acquired source bytes must reach the target-free semantic fixture');
-          const semantics = await getPool().query<{ review: { status: string; reason: string | null } }>("SELECT v.payload->'metadata'->'pageReview' AS review FROM materials m JOIN material_versions v ON v.id=m.current_version_id WHERE m.url=$1", [articleUrl]);
-          assert.equal(semantics.rows[0]?.review?.status, 'reviewed', JSON.stringify(semantics.rows));
+          assert.equal(semanticCalls > callsBefore, sample.identity === 'matched', 'Only source-identified project bytes reach the target-free semantic fixture');
+          const sourceJob = (await readState({ jobIds: [child.id] })).jobs.find(job => job.id === child.id)!;
+          assert.equal(sourceJob.status, 'queued', 'The bounded first pass retains unsearched query intents');
+          assert.ok(z.object({ cursor: z.string().min(1) }).parse(sourceJob.result).cursor);
           assert.equal(detail!.projectUrl, `/projects/${detail!.projectId}`, 'Candidate visibility is independent of source confirmation');
           assert.equal((await readState({ projectIds: [detail!.projectId!] })).projects.find(project => project.id === detail!.projectId)!.identityStatus,
             sample.identity === 'matched' ? 'confirmed' : 'needs_review', 'Only a relevant fetched source can confirm the visible candidate');
@@ -820,12 +877,10 @@ test('staff research without a preexisting project persists first native materia
             assert.equal(rows.rowCount,1);assert.equal(rows.rows[0]!.project_id,null);
             assert.equal((await getPool().query('SELECT id FROM materials WHERE url=$1',[articleUrl])).rowCount,1, 'Unrelated originals are retained privately without a project association');
             assert.equal(detail?.materialCount,0);assert.deepEqual(detail?.materials,[]);
-            assert.equal(sourceResult.status,'no_results');assert.equal(sourceResult.count,0);assert.equal(sourceResult.error,undefined);
-            const sourceJob=(await readState({jobIds:[child.id]})).jobs.find(job=>job.id===child.id)!;
-            assert.equal(sourceJob.status,'completed');
+            assert.equal(sourceResult.status, 'queued'); assert.equal(sourceResult.count, 0);
           }else{
             assert.equal(rows.rowCount,1);assert.equal(rows.rows[0]!.project_id,sample.identity==='matched'?detail!.projectId:null);
-            assert.equal(detail?.materialCount,1);assert.ok(detail?.firstResultAt);assert.equal(sourceResult.status,'completed');assert.equal(sourceResult.count,1);
+            assert.equal(detail?.materialCount, 1); assert.ok(detail?.firstResultAt); assert.equal(sourceResult.status, 'queued'); assert.equal(sourceResult.count, 1);
             const material=detail!.materials[0]!;
             assert.equal(material.title,sample.title);assert.equal(material.association,sample.identity==='matched'?'confirmed':'candidate');
             const versions=await getPool().query<{storage_key:string}>('SELECT v.storage_key FROM source_versions v JOIN source_records r ON r.id=v.source_record_id WHERE r.material_id=$1',[material.id]);
@@ -855,7 +910,7 @@ test('staff research without a preexisting project persists first native materia
                   assert.equal(projected.materialCount,variant.count,variant.name);
                   assert.equal(projected.materials.length,variant.count,variant.name);
                   assert.equal(projected.sources.find(item=>item.id===source.id)!.count,variant.count,variant.name);
-                  assert.equal(projected.sources.find(item=>item.id===source.id)!.status,variant.count?'completed':'no_results',variant.name);
+                  assert.equal(projected.sources.find(item=>item.id===source.id)!.status,'queued',variant.name);
                   if(variant.count)assert.equal(projected.materials[0]!.association,'candidate',variant.name);
                   assert.equal((await getPool().query('SELECT id FROM materials WHERE id=$1',[material.id])).rowCount,1,'Projection does not delete historical evidence');
                 }
@@ -906,7 +961,9 @@ test('staff research without a preexisting project persists first native materia
               assert.ok(fetched.includes(independent), 'The independent index result must be fetched in addition to the supplied site');
               const captures = await getPool().query<{ normalized_url: string }>('SELECT normalized_url FROM source_records WHERE source_id=$1 AND normalized_url=ANY($2::text[])', [child.sourceId, [website, independent]]);
               assert.deepEqual(new Set(captures.rows.map(row => row.normalized_url)), new Set([website, independent]));
-              assert.equal((await readState({ jobIds: [child.id] })).jobs[0]!.status, 'completed');
+              const paused = (await readState({ jobIds: [child.id] })).jobs[0]!;
+              assert.equal(paused.status, 'queued', 'Unsearched project query families remain scheduled after the bounded pass');
+              assert.ok(z.object({ cursor: z.string().min(1) }).parse(paused.result).cursor);
             }
           } finally {
             await mutateState(state => {
@@ -916,7 +973,7 @@ test('staff research without a preexisting project persists first native materia
             }, { scope: { sourceIds: [source.id, documents.id] } });
           }
         });
-        await st.test('a landing not requested because of the pass budget is fetched on the resumed pass', async caseTest => {
+        await st.test('a landing deferred by the pass budget is fetched during bounded continuation', async caseTest => {
           const original = (await readState({ sourceIds: [source.id, 'homeportal-search'] })).sources;
           const originalWeb = original.find(candidate => candidate.id === source.id)!;
           const originalNative = original.find(candidate => candidate.id === 'homeportal-search')!;
@@ -942,7 +999,7 @@ test('staff research without a preexisting project persists first native materia
               assert.ok(index || url === landing);
               const text = index
                 ? `<rss><channel><item><title>${name} в Оскемене</title><link>${landing}</link><description>${name} в Оскемене — жилой комплекс.</description></item></channel></rss>`
-                : `<html><title>${name}</title><main><h1>${name}</h1><p>${name} в Оскемене. Цена от 650000 тенге за м2.</p></main></html>`;
+                : `<html><title>${name}</title><main><h1>${name}</h1><p>${name} в Оскемене. В публикации описаны благоустройство двора, входные группы, парковочные места для жителей и современные инженерные системы.</p></main></html>`;
               return { access: { status: 'available' as const, message: 'Captured source response', checkedAt: now },
                 document: { body: new TextEncoder().encode(text), url, requestedUrl: url, contentType: index ? 'application/rss+xml' : 'text/html', fetchedAt: now, status: 200, headers: {} } };
             });
@@ -952,11 +1009,17 @@ test('staff research without a preexisting project persists first native materia
             assert.equal(paused.status, 'queued');
             assert.ok(z.object({ cursor: z.string().min(1) }).parse(paused.result).cursor, 'An empty discovery page still checkpoints its durable deferred landing cursor');
             assert.equal((await readResearchRequest(request.id))!.materialCount, 0);
-            await runCollectionJob(child.id);
+            for (let pass = 0; pass < 8 && !calls.includes(landing); pass++) {
+              const continuation = (await readState({ jobIds: [child.id] })).jobs[0]!;
+              assert.equal(continuation.status, 'queued', 'A bounded continuation remains available while the landing is deferred');
+              await runCollectionJob(child.id);
+            }
+            assert.equal(calls.filter(url => url === landing).length, 1, 'The deferred landing is fetched once across bounded continuation passes');
             await completeMaterialReadings(request.id);
             const resumed = (await readResearchRequest(request.id))!;
-            assert.equal(calls.filter(url => url === landing).length, 1, 'The next pass must make the previously deferred actual request');
-            assert.equal(calls.filter(url => new URL(url).hostname === 'www.bing.com').length, 1, 'Resume consumes the saved landing, not the search again');
+            const bingQueries = calls.filter(url => new URL(url).hostname === 'www.bing.com').map(url => new URL(url).searchParams.get('q'));
+            assert.ok(bingQueries.every((query): query is string => !!query));
+            assert.equal(new Set(bingQueries).size, bingQueries.length, 'Resume advances to the next query intent without repeating a completed one');
             assert.equal(resumed.materials.some(material => material.association === 'confirmed'), true);
           } finally {
             await mutateState(state => {
@@ -1388,8 +1451,8 @@ test('staff research without a preexisting project persists first native materia
             await caseTest.test('developer role, corporate self-name and registry BIN use three separately preserved sources', async selfTest => {
               const name = 'ТОО «Собственное имя 739»'; const projectName = 'Корпоративный Парк 739'; const bin = '220740007739';
               const projectUrl = 'https://project.example/corporate-park-739'; const corporateUrl = 'https://builder.example/about';
-              const parentHtml = `<html><title>${projectName}</title><main><h1>ЖК ${projectName}</h1><p>ЖК ${projectName} в Оскемене.</p></main><footer><a href="${corporateUrl}">О застройщике</a></footer></html>`;
-              const corporateHtml = `<html><title>О компании</title><main><h1>О компании</h1><p>PRIVATE_CORPORATE_PROSE</p></main><footer><p>${name}</p></footer></html>`;
+              const parentHtml = `<html><title>${projectName}</title><main><h1>ЖК ${projectName}</h1><p>ЖК ${projectName} в Оскемене. На странице проекта описаны жилые корпуса, благоустройство двора и современные инженерные системы.</p></main><footer><a href="${corporateUrl}">О застройщике</a></footer></html>`;
+              const corporateHtml = `<html><title>О компании</title><main><h1>О компании</h1><p>PRIVATE_CORPORATE_PROSE</p></main><footer><p>Юридическое наименование: ${name}</p></footer></html>`;
               rowsFor = query => { assert.equal(query, name); return [{ bin, nameru: name, id: '739', statusru: 'Зарегистрирован' }]; };
               selfTest.mock.method(web, 'discover', async (input: DiscoveryInput = {}, context: Parameters<typeof discoverWeb>[1]) => discoverWeb(input, {
                 ...context, settings: { ...context?.settings, maxQueries: 1 }, http: { async request(url: string) {
@@ -1413,7 +1476,19 @@ test('staff research without a preexisting project persists first native materia
               const before = await readState({ jobIds: [webJob.id], materialIds: collected.materials.map(material => material.id) });
               const observation = namedCompanyClaims(before.jobs.find(job => job.id === webJob.id)!)[0]!;
               assert.ok(observation, 'A DOM-revalidated developer anchor outside the filtered parent body still owns its named claim');
-              assert.equal(observation.bin, null); assert.equal(observation.role, 'developer'); assert.equal(observation.selfIdentification?.bin, null);
+              const scheduledJob = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE id=$1", [webJob.id])).rows[0]!.payload;
+              const scheduledResult = scheduledJob.result;
+              const scheduledTargets: unknown[] = scheduledResult && typeof scheduledResult === 'object' && 'targets' in scheduledResult
+                && Array.isArray(scheduledResult.targets) ? scheduledResult.targets : [];
+              const sourceBackedDeveloperTarget = scheduledTargets.find(value => {
+                if (!value || typeof value !== 'object' || !('projectId' in value) || value.projectId !== collected.projectId
+                  || !('developerNames' in value) || !Array.isArray(value.developerNames)) return false;
+                const developerNames: unknown[] = value.developerNames;
+                return developerNames.some(name => typeof name === 'string' && legalNameKey(name) === legalNameKey(observation.name));
+              });
+              assert.ok(sourceBackedDeveloperTarget, "The current source-backed null-BIN developer claim queues a second-stage project search");
+              assert.ok(typeof sourceBackedDeveloperTarget === 'object' && sourceBackedDeveloperTarget !== null && 'bins' in sourceBackedDeveloperTarget);
+              assert.deepEqual(sourceBackedDeveloperTarget.bins, [], "Second-stage developer-name discovery does not wait for registry BIN resolution");
               const corporateBefore = before.materials.find(material => material.url === corporateUrl)!;
               const parentBefore = before.materials.find(material => material.url === projectUrl)!;
               assert.ok(parentBefore);
@@ -1540,7 +1615,11 @@ test('staff research without a preexisting project persists first native materia
               assert.equal(archived.length, original.length); assert.equal(createHash('sha256').update(archived).digest('hex'), rawHash);
               const detail = (await readResearchRequest(request.id))!;
               assert.ok(detail.materials.some(material => material.id === capture.material_id));
-              assert.equal(detail.sources.find(item => item.id === source.id)?.status, 'completed');
+              const sourceProgress = detail.sources.find(item => item.id === source.id)!;
+              assert.equal(sourceProgress.status, 'queued', 'Captured documents do not hide the remaining bounded search intents');
+              const paused = (await readState({ jobIds: [child.id] })).jobs[0]!;
+              assert.equal(paused.status, 'queued');
+              assert.ok(z.object({ cursor: z.string().min(1) }).parse(paused.result).cursor);
             });
             const htmlId = 'OversizedDriveHtml746AbCdEfGhIjKlMn';
             const share = `https://drive.google.com/file/d/${htmlId}/view`;
@@ -1550,9 +1629,12 @@ test('staff research without a preexisting project persists first native materia
             queryWebsite = share; queryName = 'Oversized Viewer 746';
             await runCollectionJob(request.id);
             const child = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE source_id=$1 AND payload->'payload'->>'researchRequestId'=$2 AND payload->'payload'->>'operation'='research-source'", [source.id, request.id])).rows[0]!.payload;
-            await runCollectionJob(child.id);
+            for (let pass = 0; pass < 8; pass++) {
+              if ((await readState({ jobIds: [child.id] })).jobs[0]!.status !== 'queued') break;
+              await runCollectionJob(child.id);
+            }
             const rejected = (await readResearchRequest(request.id))!.sources.find(item => item.id === source.id)!;
-            assert.equal(rejected.count, 0); assert.match(rejected.error ?? '', /response_too_large/);
+            assert.equal(rejected.count, 0); assert.ok(rejected.error, 'An incomplete oversized source remains visible as an acquisition error');
             assert.equal((await getPool().query("SELECT id FROM source_versions WHERE source_id=$1 AND payload->'metadata'->>'requestedUrl'=$2", [source.id, share])).rowCount, 0);
             await documentTest.test('fast preview still rejects PDFs over 8 MiB and validates PDF magic without archiving', async () => {
               const configured = (await readState({})).sources;

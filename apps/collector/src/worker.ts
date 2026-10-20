@@ -388,13 +388,23 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     if(!root||root.cancelRequested||root.status==='cancelled'){
       await setJobState(job.id,{status:'cancelled',error:'Исследование остановлено оператором'});return {cancelled:true};
     }
-    // Refresh only the same project scope. Request lineage does not turn a
-    // company-only (or untargeted) acquisition into a root-project material.
-    // Native cursors bind the frozen query target; fetch ingestion still refreshes actual identity separately.
-    if(typeof root.payload.projectId==='string'&&target?.projectId===root.payload.projectId&&!job.payload.linkedSocialProfile&&!job.payload.facebookAlbumProfile){
-      const current=await readState({collectionSubject:{type:'project',id:root.payload.projectId}});
-      const project=current.projects.find(project=>project.id===root.payload.projectId);
-      if(project)target=projectTarget(project,current.companies);
+    // Refresh the root project itself or an alias with a direct persisted redirect to it.
+    // Request lineage alone never turns a company-only, untargeted, or social acquisition into root-project material.
+    // Fetch ingestion revalidates the same saved bytes against the refreshed target.
+    const rootProjectId=typeof root.payload.projectId==='string'?root.payload.projectId:undefined;
+    const frozenProjectId=target?.projectId;
+    if(rootProjectId&&frozenProjectId&&!job.payload.linkedSocialProfile&&!job.payload.facebookAlbumProfile){
+      let followsRoot=frozenProjectId===rootProjectId;
+      if(!followsRoot){
+        const priorState=await readState({projectIds:[frozenProjectId]});
+        const priorProject=priorState.projects.find(project=>project.id===frozenProjectId);
+        followsRoot=priorProject?.redirectedTo===rootProjectId;
+      }
+      if(followsRoot){
+        const current=await readState({collectionSubject:{type:'project',id:rootProjectId}});
+        const project=current.projects.find(project=>project.id===rootProjectId);
+        if(project&&!project.archivedAt&&!project.redirectedTo)target=projectTarget(project,current.companies);
+      }
     }
     if(target&&job.regionId&&typeof job.payload.researchSourceJobId==='string')research={
       requestId:root.id,sourceJobId:job.payload.researchSourceJobId,regionId:job.regionId,target};

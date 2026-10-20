@@ -164,6 +164,15 @@ test('automatic cadastral targets retain only stable native Homeportal project p
   assert.equal(sourceTargetSchema.safeParse({ projectId: project.id, sourceUrls: ['https://user:private@homeportal.kz/ru/projects/1505'] }).success, false);
 });
 
+
+test('source-backed developer names enter project search context without requiring a BIN', () => {
+  const { project } = fixture();
+  const target = projectTarget(project, [], ['BTS Architects']);
+  assert.deepEqual(target.developerNames, ['BTS Architects']);
+  assert.deepEqual(target.bins, []);
+  assert.deepEqual(projectTarget(project).developerNames, [], 'Names without source-backed input are not invented from the project request');
+});
+
 test('target alone and unrelated company news never become a project match', () => {
   const { project, company } = fixture();
   const target = projectTarget(project, [company]);

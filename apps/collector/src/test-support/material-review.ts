@@ -1,5 +1,5 @@
 import type { PageReviewInput, PageReviewResult, CaptureEvidence } from '../../../../packages/connectors/src/page-review.js';
-import { PAGE_REVIEW_MODEL, unavailablePageReview } from '../../../analysis/src/page-review-contracts.js';
+import { fullPageReviewScope, PAGE_REVIEW_MODEL, unavailablePageReview } from '../../../analysis/src/page-review-contracts.js';
 
 /** Offline semantic fixture: only literal source mentions, never the requested target or invented evidence. */
 export function capturedSubjectReview(input: PageReviewInput, subjects: { kind: 'project' | 'company'; name: string }[],
@@ -23,9 +23,11 @@ export function capturedSubjectReview(input: PageReviewInput, subjects: { kind: 
     }
     review.entities.push({ index: review.entities.length, kind: subject.kind, name: subject.name, city: null, address: null, identifiers: [], evidence });
   }
-  review.links = capture.links.flatMap(link => {
-    const block = capture.blocks.find(block => link.blockIndices.includes(block.index)) ?? capture.blocks.find(block => link.text && capture.text.slice(block.start, block.end).includes(link.text)) ?? capture.blocks[0];
-    if (!block) { review.coverage.unprocessedLinkIndices.push(link.index); review.status = 'partial'; review.reason = 'The offline fixture has no readable link context'; return []; }
+  // Mirror the production filtered link inventory; DOM-only developer witnesses are separate.
+  const reviewedLinkIndices = new Set(fullPageReviewScope(capture).linkIndices);
+  review.links = capture.links.filter(link => reviewedLinkIndices.has(link.index)).flatMap(link => {
+    const block = capture.blocks.find(block => link.blockIndices.includes(block.index)) ?? capture.blocks.find(block => link.text && capture.text.slice(block.start, block.end).includes(link.text));
+    if (!block) return [{ linkIndex: link.index, relation: 'unknown' as const, entityIndices: [], evidence: [] }];
     const evidence: CaptureEvidence[] = [{ kind: 'block', index: block.index, start: 0, end: block.end - block.start, quote: capture.text.slice(block.start, block.end) }];
     const relation = linkRelations[link.resolvedUrl ?? ''] ?? (/\.pdf(?:$|[?#])/iu.test(link.resolvedUrl ?? '') ? 'document' : 'context');
     return [{ linkIndex: link.index, relation, entityIndices: [], evidence }];

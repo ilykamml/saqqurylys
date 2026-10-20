@@ -54,7 +54,7 @@ function names(values: (string | null | undefined)[]): string[] {
   return [...new Set(values.flatMap(value => value?.trim() ? [value.trim().slice(0, 1_000)] : []))].slice(0, 20);
 }
 
-export function projectTarget(project: Project, companies: Company[] = []): SourceTarget {
+export function projectTarget(project: Project, companies: Company[] = [], sourceBackedDeveloperNames: readonly string[] = []): SourceTarget {
   const participants = project.participants.filter(participant => participant.confirmed);
   const developers = participants.filter(participant => ['developer', 'authorized_company', 'brand_owner'].includes(participant.role));
   const related = companies.filter(company => company.dataset === getActiveDataset() && !company.synthetic && (company.id === project.companyId || company.legalEntities.some(entity => participants.some(participant => participant.bin === entity.bin)))).slice(0, 20);
@@ -71,7 +71,7 @@ export function projectTarget(project: Project, companies: Company[] = []): Sour
     projectAliases: names(project.formerNames), city: project.city.slice(0, 1_000), ...(project.address.trim() ? { address: project.address.slice(0, 1_000) } : {}),
     ...(project.point ? { point: project.point } : {}), ...(project.cadastralNumbers?.length ? { cadastralNumbers: project.cadastralNumbers } : {}),
     ...(sourceUrls.length ? { sourceUrls } : {}),
-    developerNames: names([...developers.map(participant => participant.legalEntityName), ...developerCompanies.flatMap(company => [company.name, ...company.formerNames, ...company.legalEntities.map(entity => entity.name)])]),
+    developerNames: names([...sourceBackedDeveloperNames, ...developers.map(participant => participant.legalEntityName), ...developerCompanies.flatMap(company => [company.name, ...company.formerNames, ...company.legalEntities.map(entity => entity.name)])]),
     bins: names([...participants.map(participant => participant.bin), ...related.flatMap(company => company.legalEntities.map(entity => entity.bin))]).filter(bin => /^\d{12}$/.test(bin)),
     companies: related.map(company => ({ id: company.id, names: names([company.name, ...company.formerNames, ...company.legalEntities.map(entity => entity.name)]), bins: names(company.legalEntities.map(entity => entity.bin)).filter(bin => /^\d{12}$/.test(bin)) })),
   });

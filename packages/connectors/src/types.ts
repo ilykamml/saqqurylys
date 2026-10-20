@@ -308,6 +308,10 @@ export interface SearchUrlCandidatesResult {
 export interface ConnectorContext {
   http?: HttpClient;
   signal?: AbortSignal;
+  /** True when the collector has exhausted this pass's request budget. */
+  requestBudgetExhausted?: () => boolean;
+  /** Reserves a request for a search provider that bypasses the ordinary transport. */
+  consumeSearchRequest?: () => boolean;
   /** Operator-controlled trusted search service, never taken from a target or publisher URL. */
   searxngUrl?: string;
   /** SearXNG engine names used only for a reserve query after direct search fails or is empty. */

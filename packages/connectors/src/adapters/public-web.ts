@@ -122,9 +122,10 @@ function boundedSetting(context: ConnectorContext | undefined, name: string, fal
   return value;
 }
 
-function searchQueries(input: DiscoveryInput, target: SourceTarget | undefined, documents: boolean, maximum: number, identifiers: string[]): string[] {
+function searchQueries(input: DiscoveryInput, target: SourceTarget | undefined, documents: boolean, identifiers: string[]): string[] {
   const quote = (value: string) => `"${value.replace(/["«»“”\r\n]/gu, " ").replace(/\s+/gu, " ").trim()}"`;
-  const city = target?.city ? ` ${cityAliases(target.city)[0] ?? target.city}` : "";
+  const cityName = target?.city ? cityAliases(target.city)[0] ?? target.city : "";
+  const city = cityName ? ` ${cityName}` : "";
   const names = unique([target?.projectName ?? "", ...(target?.projectAliases ?? [])].map(projectSearchName));
   const companies = unique([...(target?.developerNames ?? []), ...(target?.companies ?? []).flatMap(company => company.names)]
     .map(name => name.replace(/^\s*(?:ТОО|АО|ЖШС|LLP|LLC|JSC)(?=\s|[«"'])\s*/iu, "").replace(/[«»"“”]/gu, "").trim()));
@@ -141,14 +142,19 @@ function searchQueries(input: DiscoveryInput, target: SourceTarget | undefined, 
   const distinct = unique(bases);
   const clues = identifiers.map(quote);
   if (!documents) {
-    const instagramQuery = names[0] ? `${quote(names[0])}${city} Instagram` : undefined;
-    return unique([...distinct.slice(0, 1), ...(instagramQuery ? [instagramQuery] : []), ...clues, ...distinct.slice(1)]).slice(0, maximum);
+    const familyQueries = (name: string, terms: string[]) => terms.flatMap(term => {
+      const query = `${quote(name)} ${term}`;
+      return city ? [`${query}${city}`, query] : [query];
+    });
+    const projectQueries = names[0] ? familyQueries(names[0], ["инстаграм", "сайт", "новости", "застройщик"]) : [];
+    const developerQueries = companies.flatMap(name => familyQueries(name, ["инстаграм", "сайт", "новости"]));
+    return unique([...distinct.slice(0, 1), ...projectQueries, ...clues, ...distinct.slice(1), ...developerQueries]);
   }
-  if (!distinct.length) return clues.slice(0, maximum);
+  if (!distinct.length) return unique(clues);
   const documentsQuery = '(документы OR презентация OR договор OR декларация OR лицензия OR экспертиза OR разрешение)';
   // Identifiers are search keys, never source facts; include brochures and text attachments as well as permits.
   return unique([...clues, `${distinct[0]} filetype:pdf`, `${distinct[0]} ${documentsQuery}`,
-    `${distinct[0]} (filetype:txt OR filetype:csv OR filetype:md)`, ...distinct.slice(1).map(query => `${query} ${documentsQuery}`)]).slice(0, maximum);
+    `${distinct[0]} (filetype:txt OR filetype:csv OR filetype:md)`, ...distinct.slice(1).map(query => `${query} ${documentsQuery}`)]);
 }
 
 /** Detect visible interstitials, not the word "captcha" inside an ordinary site's scripts or article. */
@@ -443,6 +449,12 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     }
     const records = new Map<string, SourceRecord>();
     let attempts: SearchAttempt[] = [];
+    let queryIndex = 0;
+    let providerIndex = 0;
+    let savedDisabledProviders: Provider[] = [];
+    let useWarpSearxng = false;
+    let corroboratedIndexHit = false;
+    let nativeFallbackDone = false;
     const visited = new Set<string>();
     const emitted = new Set<string>();
     if (input.cursor !== undefined) {
@@ -451,7 +463,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       if (!object(envelope) || envelope.scope !== scope) throw new Error("Public-search continuation belongs to another target.");
       const saved: unknown = typeof envelope.key === "string"
         ? await context?.loadDiscoveryContinuation?.(envelope.key) : envelope;
-      if (!object(saved) || saved.version !== 1 || saved.scope !== scope || !Array.isArray(saved.records) || saved.records.length > 80 ||
+      if (!object(saved) || saved.version !== 1 && saved.version !== 2 || saved.scope !== scope || !Array.isArray(saved.records) || saved.records.length > 80 ||
         !Array.isArray(saved.visited) || !Array.isArray(saved.emitted) || !Array.isArray(saved.attempts)) throw new Error("Invalid public-search continuation or target scope.");
       for (const value of saved.records) {
         if (!object(value) || typeof value.url !== "string" || typeof value.externalId !== "string" || !object(value.data) || value.document !== undefined ||
@@ -472,10 +484,30 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
           typeof value.query !== "string" || typeof value.provider !== "string") throw new Error("Invalid saved search access.");
       }
       attempts = saved.attempts as SearchAttempt[];
+      if (saved.version === 2) {
+        if (typeof saved.queryIndex !== "number" || !Number.isSafeInteger(saved.queryIndex) || saved.queryIndex < 0 || saved.queryIndex > 2_000 ||
+          typeof saved.providerIndex !== "number" || !Number.isSafeInteger(saved.providerIndex) || saved.providerIndex < 0 || saved.providerIndex > 10 ||
+          !Array.isArray(saved.disabledProviders) || !saved.disabledProviders.every(provider =>
+            ["duckduckgo-lite", "bing-rss", "seznam", "google-web", "searxng", "searxng-warp", "ddgs"].includes(String(provider))) ||
+          typeof saved.useWarpSearxng !== "boolean" || typeof saved.corroboratedIndexHit !== "boolean" || typeof saved.nativeFallbackDone !== "boolean") {
+          throw new Error("Invalid public-search intent continuation.");
+        }
+        queryIndex = saved.queryIndex;
+        providerIndex = saved.providerIndex;
+        savedDisabledProviders = saved.disabledProviders as Provider[];
+        useWarpSearxng = saved.useWarpSearxng;
+        corroboratedIndexHit = saved.corroboratedIndexHit;
+        nativeFallbackDone = saved.nativeFallbackDone;
+      } else {
+        savedDisabledProviders = attempts.filter(attempt => attempt.access.status !== "available")
+          .map(attempt => attempt.provider).filter((provider): provider is Provider => provider !== "native-web-search");
+        useWarpSearxng = attempts.some(attempt => attempt.provider === "searxng" &&
+          (attempt.access.status !== "available" || attempt.returned === 0));
+        nativeFallbackDone = attempts.some(attempt => attempt.provider === "native-web-search");
+      }
     }
     const landingFailures: string[] = [];
     const fallbackLimitations: string[] = [];
-    let corroboratedIndexHit = false;
     const kind = id === "project-documents" ? "document" : "project";
     const add = (hit: SearchHit) => {
       if (isServiceNavigationLink(hit.url, hit.reference.title)) return;
@@ -510,27 +542,44 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         }));
       }
     }
-    if (input.cursor) {
-      // Resume this exact candidate inventory; never repeat indexes or rotate providers.
-    } else if (input.url) {
-      const result = await acquire(input.url, context, id === "project-documents");
-      if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, coverage);
-      const url = canonicalUrl(googleDriveDownloadUrl(input.url) ? input.url : result.document.url);
-      records.set(url, { ...recordFor(url, target, isPdfDocument(result.document) ? "document" : kind), document: result.document });
+    let queries: string[] = [];
+    let providers: Provider[] = [];
+    let queryBudgetStopped = false;
+    let deferSearchForPendingCandidates = false;
+    if (input.url) {
+      if (!input.cursor) {
+        const result = await acquire(input.url, context, id === "project-documents");
+        if (result.access.status !== "available" || !result.document) return failedDiscovery(result.access, coverage);
+        const url = canonicalUrl(googleDriveDownloadUrl(input.url) ? input.url : result.document.url);
+        records.set(url, { ...recordFor(url, target, isPdfDocument(result.document) ? "document" : kind), document: result.document });
+      }
     } else {
       if (input.query && input.query.length > 500) return failedDiscovery(sourceAccess("needs_configuration", "Public search query exceeds 500 characters."), coverage);
-      const queries = searchQueries(input, target, id === "project-documents", maximum, identifiers);
+      queries = searchQueries(input, target, id === "project-documents", identifiers);
       if (!queries.length || queries.some(query => query.length > 1_200)) return failedDiscovery(sourceAccess("needs_configuration", "Provide a bounded query or a target with project, city/address and/or company identifiers."), coverage);
+      deferSearchForPendingCandidates = input.cursor !== undefined && [...records.values()].some(record => !emitted.has(record.url));
       const warpEngines = context?.searxngWarpEngines?.filter(engine => engine.length > 0) ?? [];
-      const providers: Provider[] = context?.searxngUrl ? ["searxng", ...(warpEngines.length ? ["searxng-warp" as const] : []), "ddgs"] :
+      providers = context?.searxngUrl ? ["searxng", ...(warpEngines.length ? ["searxng-warp" as const] : []), "ddgs"] :
         PUBLIC_WEB_SEARCH_PROVIDERS.filter(provider => provider !== "google-web" || context?.browser);
-      const disabled = new Set<Provider>();
-      let useWarpSearxng = false;
-      for (const query of queries) {
-        for (const provider of providers) {
+      if (queryIndex > queries.length || providerIndex > providers.length) throw new Error("Public-search continuation no longer matches its provider plan.");
+      const disabled = new Set(savedDisabledProviders.filter(provider => providers.includes(provider)));
+      const nativeFallbackPendingAtStart = !context?.searxngUrl && !corroboratedIndexHit && !nativeFallbackDone;
+      const nativeFallbackDue = nativeFallbackPendingAtStart && queryIndex > 0;
+      let searchedQueries = 0;
+      while (!deferSearchForPendingCandidates && !nativeFallbackDue && queryIndex < queries.length && searchedQueries < maximum &&
+        (!nativeFallbackPendingAtStart || corroboratedIndexHit || searchedQueries === 0)) {
+        const query = queries[queryIndex]!;
+        while (providerIndex < providers.length) {
+          const provider = providers[providerIndex]!;
           if (context?.signal?.aborted) break;
-          if (disabled.has(provider) || provider === "searxng-warp" && !useWarpSearxng) continue;
+          if (disabled.has(provider) || provider === "searxng-warp" && !useWarpSearxng) { providerIndex += 1; continue; }
+          if (context?.requestBudgetExhausted?.()) { queryBudgetStopped = true; break; }
+          if (["searxng", "searxng-warp", "ddgs"].includes(provider) && context?.consumeSearchRequest && !context.consumeSearchRequest()) {
+            queryBudgetStopped = true;
+            break;
+          }
           const result = await searchIndex(provider, query, context);
+          providerIndex += 1;
           if (provider === "searxng") useWarpSearxng = Boolean(warpEngines.length &&
             (result.access.status === "available" ? result.hits.length === 0 : result.access.status !== "needs_configuration"));
           const hits = result.hits.filter(hit => !domain || new URL(hit.url).hostname === domain).map(hit => ({ hit, match: target ? matchSourceTarget(`${hit.reference.title}\n\n${hit.reference.description}`, target, hit.reference.indexUrl ?? hit.url, "publication") : undefined }));
@@ -554,17 +603,29 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
             }
           }
           if (context?.signal?.aborted) break;
-          if (corroborated) break;
+          if (corroborated) { providerIndex = providers.length; break; }
         }
-        if (context?.signal?.aborted || disabled.size === providers.length) break;
+        if (context?.signal?.aborted || queryBudgetStopped) break;
+        if (providerIndex >= providers.length) {
+          queryIndex += 1;
+          providerIndex = 0;
+          searchedQueries += 1;
+        }
       }
-      if (!context?.searxngUrl && !corroboratedIndexHit && !context?.signal?.aborted) {
-        const query = domain ? `${queries[0]!} site:${domain}` : queries[0]!;
-        if (context?.permissions?.aiUse === false) {
+      savedDisabledProviders = [...disabled];
+      const nativeFallbackPending = !context?.searxngUrl && !corroboratedIndexHit && !nativeFallbackDone;
+      const directBatchComplete = !queryBudgetStopped && queryIndex > 0;
+      if (nativeFallbackPending && directBatchComplete && !context?.signal?.aborted) {
+        if (context?.requestBudgetExhausted?.()) queryBudgetStopped = true;
+        else if (context?.permissions?.aiUse === false) {
           fallbackLimitations.push("native-web-search: permission_required — AI-поиск запрещён эффективными разрешениями контекста; он не выполнялся, отсутствие источников не установлено.");
+          nativeFallbackDone = true;
         } else if (!context?.searchUrlCandidates) {
           fallbackLimitations.push("native-web-search: needs_configuration — необязательный поиск URL отключён или не настроен; он не выполнялся, отсутствие источников не установлено.");
-        } else {
+          nativeFallbackDone = true;
+        } else if (context.consumeSearchRequest && !context.consumeSearchRequest()) queryBudgetStopped = true;
+        else {
+          const query = domain ? `${queries[0]!} site:${domain}` : queries[0]!;
           let access: SourceAccess;
           let candidates = 0;
           try {
@@ -586,6 +647,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
             access = sourceAccess(context.signal?.aborted ? "unavailable" : "error", "Native web_search остановлен или недоступен; текст модели не принят.");
           }
           attempts.push({ provider: "native-web-search", indexUrl: null, query, access, candidates });
+          nativeFallbackDone = true;
         }
       }
     }
@@ -760,10 +822,13 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       Number(publisherCaptures.has(right.document?.url ?? right.url)) - Number(publisherCaptures.has(left.document?.url ?? left.url)) ||
       (id === "project-documents" ? Number(right.kind === "document" && isDocumentFileLink(right.url)) - Number(left.kind === "document" && isDocumentFileLink(left.url)) : 0));
     for (const record of selected) record.data!.searchAttempts = attempts;
-    if (!selected.length) {
-      if (context?.signal?.aborted) return failedDiscovery(sourceAccess("unavailable", "Публичный поиск остановлен по сигналу; отсутствие источников не установлено."), resultCoverage);
+    const queryPlanIncomplete = !input.url && queryIndex < queries.length;
+    const nativeFallbackPending = !input.url && !context?.searxngUrl && !corroboratedIndexHit && !nativeFallbackDone;
+    const continuationPending = queryPlanIncomplete || nativeFallbackPending;
+    if (!selected.length && context?.signal?.aborted) return failedDiscovery(sourceAccess("unavailable", "Публичный поиск остановлен по сигналу; отсутствие источников не установлено."), resultCoverage);
+    const noCandidateAccess = () => {
       const firstFailure = failures[0];
-      const failed = firstFailure?.access;
+      if (!firstFailure) return sourceAccess("no_coverage", "Ограниченные поисковые запросы пока не дали подходящих кандидатов; поиск не завершён.");
       const outcomes = [...new Set(attempts.map(attempt => {
         const returned = attempt.returned === undefined ? "returned URL count unknown" : `${attempt.returned} URLs returned`;
         const detail = attempt === firstFailure ? "" : ` — ${attempt.access.message
@@ -772,10 +837,10 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
           .slice(0, 300)}`;
         return `${attempt.provider}: ${attempt.access.status} (${returned}, ${attempt.candidates} target candidates retained)${detail}`;
       }))].join("; ").slice(0, 1_200);
-      return failedDiscovery(failed ? { ...failed, message: `${failed.message} Provider outcomes: ${outcomes}. Поиск неполон; отсутствие страниц или разрешений не установлено.` } :
-        sourceAccess("no_coverage", "Ограниченные поисковые запросы не дали подходящих кандидатов; отсутствие документов или разрешений не установлено."), resultCoverage);
-    }
-    const providers = unique(selected.flatMap(record => references(record).map(ref => ref.provider)));
+      return { ...firstFailure.access, message: `${firstFailure.access.message} Provider outcomes: ${outcomes}. Поиск неполон; отсутствие страниц или разрешений не установлено.` };
+    };
+    if (!selected.length && !continuationPending) return failedDiscovery(noCandidateAccess(), resultCoverage);
+    const selectedProviders = unique(selected.flatMap(record => references(record).map(ref => ref.provider)));
     // Never publish an uninspected landing candidate ahead of its saved traversal:
     // the durable collector deduplicates external IDs, so a later enriched replay
     // would otherwise be discarded together with its newly found attachments.
@@ -786,16 +851,22 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     ready.sort((left, right) => Number(Boolean(right.document)) - Number(Boolean(left.document)));
     const page = ready.slice(0, limit);
     for (const record of page) emitted.add(record.url);
-    const unfinished = selected.some(record => !emitted.has(record.url));
+    const unfinished = selected.some(record => !emitted.has(record.url)) || queryPlanIncomplete || nativeFallbackPending;
     const retainedUrls = unfinished ? new Set(selected.map(record => record.url)) : undefined;
-    const snapshot = unfinished ? { version: 1, scope,
+    const snapshot = unfinished ? { version: 2, scope, queryIndex, providerIndex, disabledProviders: savedDisabledProviders,
+      useWarpSearxng, corroboratedIndexHit, nativeFallbackDone,
       records: selected.map(({ document: _document, ...record }) => record),
       attempts, visited: [...visited].filter(url => retainedUrls!.has(url)), emitted: [...emitted].filter(url => retainedUrls!.has(url)) } : undefined;
     const nextCursor = snapshot ? Buffer.from(JSON.stringify(context?.saveDiscoveryContinuation
-      ? { version: 1, scope, key: await context.saveDiscoveryContinuation(snapshot) } : snapshot)).toString("base64url") : undefined;
+      ? { version: 2, scope, key: await context.saveDiscoveryContinuation(snapshot) } : snapshot)).toString("base64url") : undefined;
     if (nextCursor && nextCursor.length > 2_000_000) throw new Error("Public-search continuation exceeds its bounded snapshot.");
-    return { access: sourceAccess("available", `Найдены кандидаты${providers.length ? ` (${providers.join(", ")})` : " по исходному URL"}; принадлежность проверяется по полученному материалу.${failures.length || landingFailures.length ? " Часть запросов недоступна; состояния сохранены в coverage/searchAttempts." : ""}`),
-      records: page, coverage: resultCoverage, ...(nextCursor ? { nextCursor } : {}) };
+    const collectionMessage = page.length ? `Найдены кандидаты${selectedProviders.length ? ` (${selectedProviders.join(", ")})` : " по исходному URL"}; принадлежность проверяется по полученному материалу.` :
+      "Поиск продолжается ограниченными шагами; подходящие кандидаты пока не получены.";
+    const hasCompletedCandidates = page.length > 0 || selected.length > 0 && !continuationPending;
+    const access = hasCompletedCandidates
+      ? sourceAccess("available", `${collectionMessage}${failures.length || landingFailures.length ? " Часть запросов недоступна; состояния сохранены в coverage/searchAttempts." : ""}`)
+      : noCandidateAccess();
+    return { access, records: page, coverage: resultCoverage, ...(nextCursor ? { nextCursor } : {}) };
   } catch (error) { return failedDiscovery(sourceAccess("error", error instanceof Error ? error.message : "Public web discovery failed."), coverage); }
 }
 

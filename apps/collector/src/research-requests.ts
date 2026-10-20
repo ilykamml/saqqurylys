@@ -465,18 +465,26 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
           limits: { ...options.limits, timeoutMs: Math.min(options.limits?.timeoutMs ?? Infinity, documentMaxBytes === undefined ? RESEARCH_LIMITS.requestTimeoutMs : RESEARCH_LIMITS.sourceTimeoutMs),
             maxBytes: Math.min(options.limits?.maxBytes ?? Infinity, 15 * 1024 * 1024) } });
       } });
-      return { ...base, extractMaterial: undefined, http: budgetedHttp(base.http!), ...(base.browser ? { browser: {
-        securityPolicy: 'public-network-only' as const, capture: (input) => {
+      return { ...base,
+        requestBudgetExhausted: () => budgetExhausted || requests >= requestLimit,
+        consumeSearchRequest: () => {
           networkSignal.throwIfAborted();
-          if (++requests > requestLimit) { budgetExhausted = true; throw new Error('Достигнут лимит браузерных обращений источника'); }
-          return base.browser!.capture({ ...input, signal: input.signal ? AbortSignal.any([networkSignal, input.signal]) : networkSignal, timeoutMs: Math.min(input.timeoutMs, 20_000) });
+          if (requests >= requestLimit) { budgetExhausted = true; return false; }
+          requests += 1;
+          return true;
         },
-        ...(base.browser.withGoogleAdsHttp ? { withGoogleAdsHttp: <T>(input: { signal?: AbortSignal }, use: (http: HttpClient) => Promise<T>) => {
-          networkSignal.throwIfAborted();
-          return base.browser!.withGoogleAdsHttp!({ signal: input.signal ? AbortSignal.any([networkSignal, input.signal]) : networkSignal },
-            http => use(budgetedHttp(http)));
-        } } : {}),
-      } } : {}) };
+        extractMaterial: undefined, http: budgetedHttp(base.http!), ...(base.browser ? { browser: {
+          securityPolicy: 'public-network-only' as const, capture: (input) => {
+            networkSignal.throwIfAborted();
+            if (++requests > requestLimit) { budgetExhausted = true; throw new Error('Достигнут лимит браузерных обращений источника'); }
+            return base.browser!.capture({ ...input, signal: input.signal ? AbortSignal.any([networkSignal, input.signal]) : networkSignal, timeoutMs: Math.min(input.timeoutMs, 20_000) });
+          },
+          ...(base.browser.withGoogleAdsHttp ? { withGoogleAdsHttp: <T>(input: { signal?: AbortSignal }, use: (http: HttpClient) => Promise<T>) => {
+            networkSignal.throwIfAborted();
+            return base.browser!.withGoogleAdsHttp!({ signal: input.signal ? AbortSignal.any([networkSignal, input.signal]) : networkSignal },
+              http => use(budgetedHttp(http)));
+          } } : {}),
+        } } : {}) };
     };
     let contextTargetIndex = progress.targetIndex;
     let context = budgetedContext(await withTargetWebPresence(createConnectorContext(source, signal), source, progress.targets[contextTargetIndex] ?? target), progress.targets[contextTargetIndex] ?? target);
@@ -634,6 +642,13 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
         parentSignal?.throwIfAborted();
         const passInterrupted = budgetExhausted || deadline.signal.aborted;
         // Local budget failures are transport interruptions, not a terminal source access result.
+        if (discovered.access.status === 'no_coverage' && discovered.nextCursor && discovered.nextCursor !== progress.cursor
+          && !records.length && !passInterrupted) {
+          progress.access = discovered.access;
+          progress.cursor = discovered.nextCursor;
+          progress.targetDone = false;
+          return await continueLater();
+        }
         if (discovered.access.status !== 'available' && !passInterrupted) {
           progress.discoveryRetryState = { access: progress.access, nativeIncomplete: progress.nativeIncomplete };
           if (native) progress.nativeIncomplete = true;
@@ -733,7 +748,8 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
             child.nextRunAt = new Date().toISOString();
           }
         }
-        if (child.cancelRequested || ['queued', 'running', 'cancelled'].includes(child.status)) continue;
+        const queuedWebContinuation = child.status === 'queued' && source?.adapterId === 'public-web-search';
+        if (child.cancelRequested || ['running', 'cancelled'].includes(child.status) || (child.status === 'queued' && !queuedWebContinuation)) continue;
         // Old collectors could finish after their own HTTP budget erased the cursor.
         // Only an explicit root resume may replay that last frozen target, once, with its dedup history intact.
         if (options.recoverLegacyBudget && source?.enabled && source.discoveryEnabled
@@ -777,14 +793,19 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
         // Explicit authentication/collection permission barriers still stop source-wide access.
         if (source?.adapterId === 'public-web-search' && source.enabled && source.discoveryEnabled
           && !['needs_authentication', 'permission_required'].includes(previous?.access?.status ?? '')) {
-          const currentTarget = projectTarget(project, state.companies);
+          const developerClaims = pendingNamedCompanies(state, id).filter(claim => claim.role === 'developer');
+          const currentTarget = projectTarget(project, state.companies, developerClaims.map(claim => claim.name));
           const targets = [...(previous?.targets ?? [currentTarget])];
-          const additions = (currentTarget.companies ?? []).flatMap(mapping => {
+          const needsProjectDeveloperTarget = developerClaims.some(claim => !targets.some(target =>
+            target.projectId === project.id
+            && target.developerNames?.some(name => legalNameKey(name) === legalNameKey(claim.name))));
+          const additions: SourceTarget[] = needsProjectDeveloperTarget ? [currentTarget] : [];
+          additions.push(...(currentTarget.companies ?? []).flatMap(mapping => {
             const company = state.companies.find(company => company.id === mapping.id);
             if (!company || !mapping.bins.length || targets.some(target => !target.projectId && target.companyId === company.id
               && mapping.bins.every(bin => target.bins?.includes(bin)))) return [];
             return [companyTarget(company, state.regions.find(region => region.id === snapshot.request.cityId))];
-          });
+          }));
           if (additions.length) {
             child.result = { ...previous, targets: [...targets, ...additions], access: undefined };
             child.status = 'queued'; child.stage = null; child.progress = 0;

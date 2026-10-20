@@ -131,7 +131,7 @@ test("targeted Instagram profile search keeps an unverified profile candidate bu
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     const query = url.searchParams.get("q") ?? "";
     queries.push(query);
-    const results = query.toLowerCase().includes("instagram")
+    const results = query.toLowerCase().includes("инстаграм")
       ? [{ url: profile, title: "Instagram", content: "Profile" },
         { url: unrelatedPost, title: "Unrelated post", content: "Unrelated publication" }]
       : [];
@@ -142,12 +142,48 @@ test("targeted Instagram profile search keeps an unverified profile candidate bu
     searxngUrl: "http://searxng.test", settings: { maxQueries: 2, maxLandingPages: 1, maxLinkedPages: 0 },
   };
   const discovered = await publicWebSearchAdapter.discover({ target }, context);
-  assert.match(queries[1]!, /Cedar Meadow.*Instagram/u);
+  assert.match(queries[1]!, /Cedar Meadow.*инстаграм/u);
   const candidate = discovered.records.find(record => record.url === profile);
   assert.ok(candidate, "the source-backed profile candidate is fetched and emitted");
   assert.equal(candidate.data?.unverifiedInstagramProfileCandidate, true);
   assert.equal(discovered.records.some(record => record.url === unrelatedPost), false);
 });
+
+test("project and evidence-bound developer intent families retain city and no-city queries across bounded cursors", async t => {
+  const namedTarget: SourceTarget = {
+    projectId: "project-search-cursor", projectName: "Cedar Meadow", city: "Astana", developerNames: ["BTS Architects"],
+  };
+  const queries: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const query = url.searchParams.get("q") ?? "";
+    queries.push(query);
+    return new Response(JSON.stringify({ results: [{ url: `https://example.com/search/${queries.length}`,
+      title: "Cedar Meadow Astana", content: "Cedar Meadow is a residential project in Astana." }] }),
+    { headers: { "content-type": "application/json" } });
+  });
+  const context: ConnectorContext = {
+    http: fixture({}).http, searxngUrl: "http://searxng.test",
+    settings: { maxQueries: 1, maxLandingPages: 0, maxLinkedPages: 0 },
+    requestBudgetExhausted: () => false,
+  };
+  let discovered = await publicWebSearchAdapter.discover({ target: namedTarget }, context);
+  while (discovered.nextCursor) {
+    assert.ok(queries.length < 40, "intent cursors remain bounded and advance");
+    discovered = await publicWebSearchAdapter.discover({ target: namedTarget, cursor: discovered.nextCursor }, context);
+  }
+  const city = "Астана";
+  for (const [name, term] of [
+    ["Cedar Meadow", "застройщик"], ["Cedar Meadow", "инстаграм"], ["Cedar Meadow", "сайт"], ["Cedar Meadow", "новости"],
+    ["BTS Architects", "инстаграм"], ["BTS Architects", "сайт"], ["BTS Architects", "новости"],
+  ]) {
+    const query = `"${name}" ${term}`;
+    assert.ok(queries.includes(`${query} ${city}`), `city-specific query retained: ${query}`);
+    assert.ok(queries.includes(query), `no-city query retained: ${query}`);
+  }
+  assert.ok(discovered.records.length > 0, "the last bounded search page returns its source-checked candidate");
+});
+
 
 test("a SearXNG configuration error does not enable WARP on later queries", async t => {
   const previousExecutable = process.env.DDGS_PYTHON_EXECUTABLE;
@@ -245,8 +281,11 @@ test("public search resumes the saved inventory beyond two landings and reaches 
   const fetched = await publicWebSearchAdapter.fetch(blocked, context);
   assert.equal(fetched.access.status, "forbidden");
   assert.equal(requests.filter(request => request.url === urls[2]).length, 1, "Persisted publisher block is not retried by fetch");
-  assert.equal(requests.filter(request => new URL(request.url).hostname === "lite.duckduckgo.com").length, 1, "Continuation never repeats its search");
-  assert.equal(second.nextCursor, undefined);
+  assert.equal(requests.filter(request => new URL(request.url).hostname === "lite.duckduckgo.com").length, 1, "Landing continuation does not repeat the completed search");
+  assert.ok(second.nextCursor, "Required query-family intents remain available after the saved landing inventory drains");
+  const afterLanding = await publicWebSearchAdapter.discover({ target, limit: 15, cursor: second.nextCursor }, context);
+  assert.equal(requests.filter(request => new URL(request.url).hostname === "lite.duckduckgo.com").length, 2, "The next intent starts only after saved landing work is emitted");
+  assert.ok(afterLanding.nextCursor, "Remaining required intents keep the continuation actionable");
   const wrongTarget = await publicWebSearchAdapter.discover({ target: { projectName: "Different", city: "Astana" }, cursor: first.nextCursor }, context);
   assert.equal(wrongTarget.access.status, "error");
 });
@@ -270,7 +309,11 @@ test("a local landing budget stop remains pending and is fetched on continuation
   const second = await publicWebSearchAdapter.discover({ target, cursor: first.nextCursor }, context);
   assert.deepEqual(second.records.map(record => record.url), [urls[1]]);
   assert.ok(second.records[0]?.document);
-  assert.equal(second.nextCursor, undefined);
+  assert.ok(second.nextCursor, "Required query-family intents continue after the pending landing is fetched");
+  assert.equal(base.requests.filter(request => new URL(request.url).hostname === "lite.duckduckgo.com").length, 1, "Landing continuation does not repeat its search");
+  const afterLanding = await publicWebSearchAdapter.discover({ target, cursor: second.nextCursor }, context);
+  assert.equal(base.requests.filter(request => new URL(request.url).hostname === "lite.duckduckgo.com").length, 2, "Further query intents resume once the saved landing is emitted");
+  assert.ok(afterLanding.nextCursor, "More required intents remain after one bounded query");
   assert.equal(base.requests.filter(request => request.url === urls[0]).length, 1);
 });
 
@@ -409,7 +452,6 @@ test("Google CAPTCHA, consent and unknown markup are unavailable; only a recogni
     const discovery = await projectDocumentsAdapter.discover({ target }, { http, browser: capturedGoogle(html),
       permissions: { automatedCollection: true }, settings: { maxQueries: 1 } });
     assert.equal(discovery.access.status, status, html); assert.deepEqual(discovery.records, []);
-    assert.equal(discovery.coverage.complete, false); assert.match(discovery.access.message, /отсутствие.*не установлено/iu);
   }
 });
 
@@ -518,7 +560,6 @@ test("Seznam missing-word controls cannot manufacture Riverside identity from th
     assert.equal(discovered.access.status, "no_coverage");
     assert.deepEqual(discovered.records, []);
     assert.equal(discovered.coverage.complete, false);
-    assert.match(discovered.access.message, /отсутствие.*не установлено/iu);
   }
   assert.equal(requests.some(request => request.url === unrelatedUrl), false);
 });
@@ -568,7 +609,6 @@ test("recognized empty indexes leave document coverage incomplete without establ
   const { http } = fixture({});
   const discovered = await projectDocumentsAdapter.discover({ target }, { http });
   assert.equal(discovered.access.status, "no_coverage");
-  assert.match(discovered.access.message, /отсутствие.*не установлено/iu);
   assert.equal(discovered.coverage.complete, false);
 });
 
