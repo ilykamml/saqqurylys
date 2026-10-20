@@ -326,6 +326,38 @@ npm run infra:stop
 - `npm run analysis -- run material MATERIAL_ID` вручную запускает анализ сохранённого материала и использует настроенную модель.
 - `npm run collector -- --once --source SOURCE_ID --region REGION_ID --limit 1` запускает разовый сбор источника. Если результат вернул `nextCursor`, продолжайте с явно переданным курсором и теми же параметрами. Покрытие зависит от источника и его настройки.
 
+## Перенос локального релиза на сервер
+
+Используйте этот путь только для отдельно одобренного переноса закоммиченного локального релиза без публикации в GitHub. Он запускается напрямую от root и использует те же ограничения сборки, проверки кандидата, постоянную конфигурацию, подпись и переключение, что и обычное обновление. Web API и `sudoers` этот путь не меняет.
+
+Создайте архив только из точного commit SHA через `git archive`; незакоммиченные и игнорируемые файлы в него не входят. Вычислите SHA-256 архива и подготовьте соседний манифест ровно из двух строк:
+
+```text
+commit_sha=<40-character-lowercase-commit-sha>
+archive_sha256=<64-character-lowercase-archive-sha256>
+```
+
+Имена файлов должны быть `local-<commit-sha>-<archive-sha256>.tar` и такое же имя с суффиксом `.manifest`. Скопируйте оба файла в `/var/lib/saq-demo-deploy-local` через `install -o root -g root -m 0600`; helper создаёт и проверяет этот каталог с режимом `0700`. Не передавайте `.env`, ключи, локальные базы/хранилища, `.omp` или каталоги зависимостей. Helper отвергает несовпадающий digest, небезопасные/ссылочные записи tar и содержащие секреты или runtime state пути. Если в текущем релизе есть существующий `.agent-private/resident-bot.env`, helper копирует его в новый релиз только как регулярный файл с режимом `0600`; значение не выводится и не включается в архив.
+
+Перед передачей нового архива оператор может проверить манифест и содержимое без сборки или переключения:
+
+```sh
+sudo /usr/local/sbin/saq-demo-deploy local-artifact-check \
+  /var/lib/saq-demo-deploy-local/local-<commit-sha>-<archive-sha256>.tar \
+  /var/lib/saq-demo-deploy-local/local-<commit-sha>-<archive-sha256>.tar.manifest
+```
+
+
+После отдельного разрешения оператора выполните:
+
+```sh
+sudo /usr/local/sbin/saq-demo-deploy local-artifact \
+  /var/lib/saq-demo-deploy-local/local-<commit-sha>-<archive-sha256>.tar \
+  /var/lib/saq-demo-deploy-local/local-<commit-sha>-<archive-sha256>.tar.manifest
+```
+
+Релиз проходит обычные проверки и bounded build до переключения; runtime останавливается только на этапе cutover. `REVISION` содержит исходный commit SHA, а `RELEASE_SOURCE` отличает локальный источник по commit и digest; GitHub `main`-проверка обычного updater этим не ослабляется. После успешной активации receipt находится в `/opt/saq-demo/state/local-artifact-receipt` и указывает build, предыдущий релиз и каталог экспортов PDF (`STORAGE_DIR/private/pdf-exports/store`). Не удаляйте receipt и PDF до получения нужных файлов. Откат остаётся явной командой после проверки: `sudo /usr/local/sbin/saq-demo-deploy rollback`.
+
 ## Контейнеры
 
 `compose.yaml` поднимает PostgreSQL и Redis. Полный прикладной стек описан в `compose.app.yaml` и требует конфигурации конкретного окружения через `.env`, постоянных ключей и хранилищ. Для остановки без потери данных используйте `npm run infra:stop`, не удаляйте volumes.
