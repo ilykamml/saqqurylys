@@ -64,7 +64,9 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
         review.material.kind = 'advertisement';
         return review;
       } };
-    const discovered = await publicWebSearchAdapter.discover({ target, limit: 2 }, context);
+    // Quick native matching starts from retained bytes without a prior semantic review.
+    const deferredContext = { ...context, extractMaterial: undefined };
+    const discovered = await publicWebSearchAdapter.discover({ target, limit: 2 }, deferredContext);
     assert.equal(discovered.access.status, 'available');
     assert.equal(discovered.records.length, 2);
     const { processCollectedMaterial, materialRelevanceMatcher } = await import('../../../apps/collector/src/context.js');
@@ -94,11 +96,16 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
     const catalogues: NativeHousingCatalogue[] = [];
     const projectedProviders = new Set<string>();
     for (const record of discovered.records) {
-      const fetched = await publicWebSearchAdapter.fetch(record, context);
+      const fetched = await publicWebSearchAdapter.fetch(record, deferredContext);
       assert.ok(fetched.document);
-      const normalized = await publicWebSearchAdapter.normalize(fetched, context);
+      const normalized = await publicWebSearchAdapter.normalize(fetched, deferredContext);
       const native = normalized.metadata.nativeCatalogue as NativeHousingCatalogue;
       assert.ok(native);
+      const projectAddressBeforeRecord = (await f.readState({ projectIds: [project.id] })).projects.find(item => item.id === project.id)!.address;
+      if (native.provider === 'kn') {
+        assert.equal(native.address, undefined, 'The KN catalogue has no root-project address');
+        assert.ok(native.parts.some(part => part.address), 'KN addresses remain on source catalogue parts');
+      }
       catalogues.push(native);
       assert.equal(normalized.kind, 'project');
       assert.equal(normalized.project, undefined, 'Native house facets must not overwrite the target project');
@@ -115,8 +122,8 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
         return ingestSourceRecord({ normalized: value, document: fetched.document, target });
       };
       if (native.provider === 'kn') {
-        const association = await processCollectedMaterial({ source, context, normalized, document: fetched.document, target,
-          relevanceOnly: true, persist });
+        const association = await processCollectedMaterial({ source, context: deferredContext, normalized, document: fetched.document, target,
+          deferSemantics: true, relevanceOnly: true, persist });
         assert.equal(association.associationOnly, true, 'The source-text identity phase precedes full semantic extraction');
         const initialState = await f.readState({ projectIds: [project.id], materialIds: [association.saved.materialId] });
         const initialProject = initialState.projects.find(item => item.id === project.id)!;
@@ -127,6 +134,8 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
           && link.subject.id === project.id), true, 'Only the current, source-backed identity match links the initial acquisition');
         assert.equal(initialProject.parts.filter(part => initialPartIds.includes(part.id)).length, native.parts.length,
           'Native buildings project on initial ingest before semantic reading');
+        if (!native.address) assert.equal(initialProject.address, projectAddressBeforeRecord,
+          'Per-building addresses never become the canonical project address during initial ingest');
       }
       const result = await processCollectedMaterial({ source, context, normalized, document: fetched.document, target, persist });
       assert.ok(result.capture);
@@ -144,8 +153,8 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
         assert.equal(match?.method, 'model', 'The native KN card is accepted through a current model identity match');
         assert.equal(match?.subject?.type, 'project');
         assert.equal(match?.subject?.id, project.id);
-        if (!native.address) assert.equal(acquiredProject.address, project.address,
-          'Per-building addresses never become the canonical project address');
+        if (!native.address) assert.equal(acquiredProject.address, projectAddressBeforeRecord,
+          'Per-building addresses never replace the project address on full reading');
       }
       const acquiredPartIds = native.parts.map(part =>
         `${project.id}-part-${createHash('sha256').update(`${native.provider}:${part.sourcePartId}`).digest('hex').slice(0, 16)}`);
@@ -249,8 +258,9 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
     const catalogueParts = catalogues.filter(catalogue => projectedProviders.has(catalogue.provider))
       .flatMap(catalogue => catalogue.parts.map(part => ({ catalogue, part })));
     assert.equal(current.parts.length, catalogueParts.length, 'Repeated recording keeps one stable project part per matched native building');
-    assert.deepEqual(current.parts.map(part => part.name).sort(),
-      catalogueParts.map(({ part }) => part.name ?? part.sourcePartId).sort());
+    assert.deepEqual(current.parts.map(part => part.id).sort(),
+      catalogueParts.map(({ catalogue, part }) => `${project.id}-part-${createHash('sha256').update(`${catalogue.provider}:${part.sourcePartId}`).digest('hex').slice(0, 16)}`).sort(),
+      'Each provider-native part keeps its own stable source identity');
     assert.equal(new Set(current.parts.map(part => part.id)).size, current.parts.length);
     assert.deepEqual(current.geometries, []);
     assert.deepEqual(current.deadlines, []);
