@@ -1,13 +1,17 @@
 import { createHash } from 'node:crypto';
-import { canonicalUrl } from '../../connectors/src/hash.js';
+import { canonicalUrl, normalizeText } from '../../connectors/src/hash.js';
+import { projectSearchName } from '../../connectors/src/entity-match.js';
+import { validateSocialPromotionProof, type MaterialCapture, type PageReviewResult } from '../../connectors/src/page-review.js';
 import { deriveVerifiedOfferFactors, findDirectHousingOffer } from '../../analysis-contracts/src/index.js';
 import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
+import type { EvidenceCitation, EvidenceFragment, SourceFact, SourceReadingContext, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import { RISK_CRITERIA } from '../../analysis-contracts/src/scoring.js';
-import type { EvidenceFragment, SourceFact, SourceReadingContext, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+
 import type { Material, MaterialVersion, Project } from '../../domain/src/index.js';
 import type { StoreState } from './state.js';
 import { nativeAdPublisherEvidence } from './native-ad-reading.js';
 
+type RetainedSocialReview = { capture: MaterialCapture; review: PageReviewResult };
 /** Only a confirmed, single-project advertisement can produce these two literal factors. */
 export function recordOfferFactsInState(state:StoreState,material:Material):void{
   const prefix=`offer-${material.id}-`;
@@ -23,7 +27,7 @@ export function recordOfferFactsInState(state:StoreState,material:Material):void
   for(const fact of facts)state.riskFacts.push({id:`${prefix}${fact.factor}-${createHash('sha256').update(project.id).digest('hex').slice(0,16)}`,subject:{type:'material',id:material.id},sourceVersionIds:[version.sourceVersionId],fact});
 }
 
-export type SelectedOfferSource = { material: Material; version: MaterialVersion; source: SourceVersionInput };
+export type SelectedOfferSource = { material: Material; version: MaterialVersion; source: SourceVersionInput; socialReview?: RetainedSocialReview };
 type AdmittedOfferSource = SelectedOfferSource & { fragments: EvidenceFragment[] };
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const sameParts = (left: readonly string[], right: readonly string[]) => left.length === right.length && new Set(left).size === left.length && left.every(id => right.includes(id));
@@ -33,22 +37,65 @@ const coversScope = (proofs: readonly SourceVersionInput['scope'][], advertising
   advertising.partIds.length > 0 && advertising.partIds.every(id =>
     proofs.some(proof => proof.projectId === advertising.projectId && proof.partIds.includes(id)));
 
-/** Only the selected rights-admitted capture can supply advertising or its native stage claim. */
+function retainedSocialConstruction(selected: AdmittedOfferSource, projects: readonly Project[]): EvidenceCitation[] {
+  const { material, version, source, socialReview } = selected;
+  if (!socialReview || source.scope.partIds.length !== 0) return [];
+  const { capture, review } = socialReview;
+  const links = material.links.filter(link => link.confirmed && link.subject.type === 'project');
+  const project = projects.find(project => project.id === source.scope.projectId && project.identityStatus === 'confirmed' && !project.redirectedTo);
+  if (!project || links.length !== 1 || links[0]!.subject.id !== project.id || !sameParts(links[0]!.partIds, source.scope.partIds) ||
+    capture.origin.rawHash !== version.rawHash || capture.origin.sourceUrl !== source.sourceUrl ||
+    !validateSocialPromotionProof(review, { capture, scope: { projectId: project.id, partIds: source.scope.partIds },
+      proof: version.metadata?.socialPromotionProof })) return [];
+  const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
+  const activeConstruction = /(?:продолжа(?:ется|ются)|вед(?:ется|утся)|стро(?:ится|ятся)|устанавлива(?:ется|ются)|жүргізілуде|жалғасуда)/iu;
+  const activeConstructionClause = (verb: string) => new RegExp(`${verb}\\s+[^.!?\\n]{1,180}`, 'iu');
+  const projectNames = [project.name, ...project.formerNames].map(name => projectSearchName(name).normalize('NFKC').trim().toLocaleLowerCase('ru'));
+  return review.statements.flatMap(statement => {
+    if (statement.kind !== 'status' || !activeConstruction.test(statement.text) ||
+      !statement.subjectEntityIndices.some(index => review.entities.some(entity => entity.index === index &&
+        entity.kind === 'project' && projectNames.includes(projectSearchName(entity.name).normalize('NFKC').trim().toLocaleLowerCase('ru'))))) return [];
+    return statement.evidence.flatMap(proof => {
+      if (proof.kind !== 'block' || !processed.has(proof.index)) return [];
+      const block = capture.blocks.find(candidate => candidate.index === proof.index);
+      const blockQuote = block && capture.text.slice(block.start, block.end);
+      if (!block || blockQuote?.slice(proof.start, proof.end) !== proof.quote) return [];
+      const verb = statement.text.match(activeConstruction)?.[0];
+      if (!verb) return [];
+      const normalizedQuote = normalizeText(proof.quote);
+      const fragment = selected.fragments.flatMap(candidate => {
+        const match = activeConstructionClause(verb).exec(candidate.text);
+        if (!match) return [];
+        const quote = match[0]!.trimEnd();
+        const normalizedClause = normalizeText(quote);
+        if (!normalizeText(blockQuote).includes(normalizedClause) || !normalizedQuote.includes(normalizedClause)) return [];
+        return [{ candidate, quote, start: match.index! }];
+      })[0];
+      if (!fragment) return [];
+      const start = fragment.start;
+      return [{ evidenceId: fragment.candidate.id, sourceVersionId: source.id, quote: fragment.quote,
+        start, end: start + fragment.quote.length }];
+    });
+  });
+}
+
+/** Only selected, exactly retained captures can supply internal advertising or native stage evidence. */
 function admittedOfferSource(selected: SelectedOfferSource, projects: readonly Project[], evidence: readonly EvidenceFragment[], readings: readonly SourceReadingContext[]): EvidenceFragment[] {
   const { material, version, source } = selected;
   const links = material.links.filter(link => link.confirmed && link.subject.type === 'project');
   const project = projects.find(project => project.id === source.scope.projectId && project.identityStatus === 'confirmed' && !project.redirectedTo);
   if (!project || links.length !== 1 || links[0]!.subject.id !== project.id || !sameParts(links[0]!.partIds, source.scope.partIds) ||
     source.scope.partIds.some(id => !project.parts.some(part => part.id === id)) || source.identityStatus !== 'verified' ||
-    material.rights !== 'public' || source.materialId !== material.id || source.id !== version.sourceVersionId ||
+    !['public','metadata_only'].includes(material.rights) || source.materialId !== material.id || source.id !== version.sourceVersionId ||
     source.sourceUrl !== material.url || !['ready', 'partial'].includes(source.extractionStatus) ||
     !material.versions.some(original => original.id === version.id && original.sourceVersionId === source.id &&
       original.extractionVersion === version.extractionVersion && original.text === version.text)) return [];
   const nativePublisher = nativeAdPublisherEvidence(material, version, readings.find(reading => reading.materialId === material.id && reading.materialVersionId === version.id));
   return evidence.filter(fragment => fragment.materialId === material.id && fragment.sourceVersionId === source.id &&
     fragment.extractionVersion === version.extractionVersion && (version.fragments.some(original =>
-      original.public && original.id === fragment.id && original.sourceVersionId === fragment.sourceVersionId &&
-      original.extractionVersion === fragment.extractionVersion && original.locator === fragment.locator && original.text === fragment.text)
+      (original.public || material.rights === 'metadata_only' && !original.public) && original.id === fragment.id &&
+      original.sourceVersionId === fragment.sourceVersionId && original.extractionVersion === fragment.extractionVersion &&
+      original.locator === fragment.locator && original.text === fragment.text)
       || nativePublisher?.id === fragment.id && nativePublisher.locator === fragment.locator && nativePublisher.text === fragment.text));
 }
 
@@ -183,6 +230,20 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     if (!serviceStage && coversScope(commissionedScopes, ad.source.scope)) continue;
     const native = serviceStage ?? nativeStages.find(stage => sameProjectScope(stage.fact.scope, ad.source.scope) &&
       ['Строящийся', 'Приостановлен'].includes(stage.fact.value));
+    const socialEvidence = retainedSocialConstruction(ad, input.projects);
+    if (!native && socialEvidence.length) {
+      const factor = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'construction', bindingVerified: true,
+        scope: ad.source.scope, fragments: ad.fragments }).find(fact => fact.factor === 'R3');
+      if (factor) {
+        factor.evidence = socialEvidence;
+        factor.explanation = 'Сохранена реклама жилья издателя, связанного с тем же подтверждённым проектом; в проверенной публикации сообщается о продолжающихся строительных работах. Это заявление издателя, не утверждение о завершении или вводе всего проекта.';
+        factor.details = { ...factor.details, verificationMethod: 'selected_social_promotion_construction_status_v1',
+          statusClaim: { materialId: ad.material.id, materialVersionId: ad.version.id, sourceVersionId: ad.source.id,
+            rawHash: ad.version.rawHash, sourceUrl: ad.source.sourceUrl, evidence: socialEvidence } };
+        factors.push(factor);
+        break;
+      }
+    }
     if (!native) continue;
     // Native registry metadata proves neither an apartment offer nor the publisher's sales language.
     const nativePublisher = ad.material.sourceId === 'meta-ads'

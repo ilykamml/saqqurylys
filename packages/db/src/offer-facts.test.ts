@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { findDirectHousingOffer, scoreRisk } from '../../analysis-contracts/src/index.js';
-import { snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
+import { INSTAGRAM_POST_TYPE, snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
 import type { EvidenceFragment, SourceReadingContext } from '../../analysis-contracts/src/types.js';
+import type { MaterialCapture, PageReviewResult, SocialPromotionProof } from '../../connectors/src/page-review.js';
 import { HomeportalAdapter } from '../../connectors/src/adapters/homeportal.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import type { Material, MaterialLink, Project } from '../../domain/src/index.js';
@@ -135,6 +136,96 @@ function selectedInput(project: Project, selected: SelectedOfferSource[]) {
     extractionVersion: version.extractionVersion, text: version.text, metadata: version.metadata, scope: source.scope, evidence, companyBins: [] }));
   return { selected, projects: [project], evidence, sourceFacts, readingContexts: [] as SourceReadingContext[] };
 }
+function retainedSocialAd(fixture: AdvertisementFixture, text: string, statementText: string, statementStart: number): SelectedOfferSource {
+  const url = 'https://www.instagram.com/reel/AbCdE123456/';
+  const selected = selectedCapture(fixture, 'selected-social-ad', { sourceId: 'instagram', url, text,
+    metadata: {}, parserVersion: 'instagram-fixture-1', fetchedAt: '2026-10-16T09:00:00Z' });
+  const evidence = { kind: 'block' as const, index: 0, start: statementStart, end: statementStart + statementText.length, quote: statementText };
+  const capture: MaterialCapture = {
+    captureHash: 'a'.repeat(64), parserVersion: 'fixture',
+    origin: { sourceUrl: url, requestedUrl: url, rawHash: selected.version.rawHash, contentType: INSTAGRAM_POST_TYPE, textOrigin: 'api' },
+    text, blocks: [{ index: 0, start: 0, end: text.length, locator: 'tool:gallery-dl:description', page: null, group: 'post', kind: 'caption' }],
+    metadata: [{ index: 0, key: 'post:uploader', rawValue: 'an.groups', locator: 'tool:gallery-dl:uploader' }],
+    links: [], images: [], attachments: [],
+    completeness: { text: 'complete', links: 'complete', images: 'complete', attachments: 'complete', missingPages: [], limitations: [] },
+  };
+  const review: PageReviewResult = {
+    status: 'reviewed', reason: null,
+    material: { kind: 'social_media_post', subtype: 'construction_progress', title: null, language: 'ru', summary: text, publisher: null, authors: [] },
+    contentGroups: [{ label: 'Ход строительства', role: 'project_presentation', blockIndices: [0] }],
+    entities: [{ index: 0, kind: 'project', name: fixture.project.name, identifiers: [], city: fixture.project.city,
+      address: fixture.project.address, evidence: [{ kind: 'block', index: 0, start: 0, end: text.length, quote: text }] }],
+    mentions: [], dates: [], statements: [{ index: 0, kind: 'status', text: statementText, subjectEntityIndices: [0], objectEntityIndices: [],
+      attributedToEntityIndex: null, dateIndices: [], evidence: [evidence] }],
+    links: [], images: [], attachments: [], unknowns: [],
+    coverage: { blocks: [{ index: 0, status: 'processed', reason: null }], unprocessedLinkIndices: [], unprocessedImageIndices: [],
+      unprocessedAttachmentIndices: [], limitations: [] },
+    contractVersion: 'fixture', captureHash: capture.captureHash, modelRequested: 'fixture', modelObserved: 'fixture',
+    parsedAt: '2026-10-16T00:00:00.000Z', instructionFingerprint: 'fixture',
+    usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 0, toolCalls: 0, accounting: 'provider' },
+  };
+  const proof: SocialPromotionProof = {
+    version: 1, captureHash: capture.captureHash, rawHash: selected.version.rawHash,
+    scope: { projectId: fixture.project.id, partIds: [] }, profileUrl: 'https://www.instagram.com/an.groups/',
+    account: { subject: { type: 'project', id: fixture.project.id }, sourceVersionId: 'developer-homepage-v1', rawHash: 'b'.repeat(64),
+      provenance: { sourceUrl: 'https://an-groups.example/', locator: 'html:a:1', quote: 'https://www.instagram.com/an.groups/' } },
+    publisher: { sourceUrl: url, locator: 'tool:gallery-dl:uploader', quote: 'an.groups' },
+    promotion: { kind: 'promotion', evidence: [{ kind: 'block', index: 0, start: 0, end: text.length, quote: text }] },
+    projectEvidence: [{ kind: 'block', index: 0, start: text.indexOf(fixture.project.name), end: text.indexOf(fixture.project.name) + fixture.project.name.length,
+      quote: fixture.project.name }],
+  };
+  selected.version.metadata = { socialPromotionProof: proof };
+  selected.socialReview = { capture, review };
+  return selected;
+}
+
+test('same-project promoted social status confirms R3 from ongoing construction but not completion-only status', () => {
+  const fixture = advertisementFixture();
+  fixture.project.stage = 'unknown';
+  fixture.project.parts.forEach(part => { part.stage = 'unknown'; });
+  const active = 'В 4 блоке II очереди устанавливаются окна.';
+  const ongoing = retainedSocialAd(fixture, `Ход строительства ${fixture.project.name}. ${active}`, active,
+    `Ход строительства ${fixture.project.name}. `.length);
+  const facts = deriveSelectedOfferFactors(selectedInput(fixture.project, [ongoing]));
+  assert.deepEqual(facts.map(fact => fact.factor), ['R3']);
+  const citation = facts[0]!.evidence[0]!;
+  const fragment = ongoing.version.fragments.find(candidate => candidate.id === citation.evidenceId)!;
+  assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
+  const completed = 'В третьем блоке первой очереди работы завершены.';
+  const completedOnly = retainedSocialAd(fixture, `${fixture.project.name}. ${completed}`, completed, `${fixture.project.name}. `.length);
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [completedOnly])), []);
+  const nounOnly = retainedSocialAd(fixture, `Ход строительства ${fixture.project.name} завершено.`,
+    `Ход строительства ${fixture.project.name} завершено.`, 0);
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [nounOnly])), []);
+  const wrongProject = retainedSocialAd(fixture, `Ход строительства ${fixture.project.name}. ${active}`, active,
+    `Ход строительства ${fixture.project.name}. `.length);
+  const wrongProof = wrongProject.version.metadata!.socialPromotionProof as SocialPromotionProof;
+  wrongProject.version.metadata!.socialPromotionProof = { ...wrongProof, scope: { ...wrongProof.scope, projectId: 'another-project' } };
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [wrongProject])), []);
+});
+
+test('project risk uses exact retained metadata-only R3 evidence without adding it to public analysis context', async () => {
+  const fixture = advertisementFixture();
+  const construction = nativeStageCapture(fixture, 'retained-metadata-construction', 'Строящийся');
+  construction.material.rights = 'metadata_only';
+  construction.version.fragments.forEach(fragment => { fragment.public = false; });
+  const ad = housingAdCapture(fixture);
+  fixture.state.materials = [ad.material, construction.material];
+  fixture.state.projects = [fixture.project];
+  fixture.state.sourceVersions = [];
+
+  const context = await contextFromState(fixture.state, { type: 'project', id: fixture.project.id });
+  assert.equal(context.sourceVersions.some(source => source.id === construction.source.id), false);
+  const fact = context.riskFacts.find(candidate => candidate.factor === 'R3');
+  assert.ok(fact);
+  const privateEvidence = construction.version.fragments[0]!;
+  const citation = fact.evidence.find(evidence => evidence.evidenceId === privateEvidence.id);
+  assert.ok(citation);
+  assert.equal(context.evidence.some(fragment => fragment.id === privateEvidence.id), false);
+  assert.equal(privateEvidence.public, false);
+  assert.equal(privateEvidence.text.slice(citation.start, citation.end), citation.quote);
+});
+
 test('6069 interprets an empty or omitted actual date only in the selected native object card', async t => {
   for (const [name, fields] of [['empty', { act_date: '' }], ['null', { act_date: null }],
     ['whitespace', { act_date: '  ' }], ['omitted', {}]] as const) await t.test(name, async () => {

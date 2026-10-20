@@ -21,6 +21,7 @@ import { loadSourceReading } from './analysis-input.js';
 import { articleQuotationPolicy, quotationPublicationSize } from './publication.js';
 import { storage } from './storage.js';
 import { calendarAssessmentDay, refreshOverdueFactsInState } from './overdue-facts.js';
+import { readArchivedMaterialReview } from './ingest.js';
 import { deriveSelectedCollectiveAppealEvidence } from './collective-appeal-risk-facts.js';
 import { deriveSelectedProgressFactors } from './progress-risk-facts.js';
 import { deriveSelectedOfferFactors } from './offer-facts.js';
@@ -64,6 +65,8 @@ export function mayAnalyzeMaterialVersion(state: StoreState, material: Material,
     && material.metadata.aiUsePermitted !== false && mayUseMaterialInAi(source, { ...material.metadata, ...version.metadata })
     && (!version.metadata?.analysisInput || source.config.aiUse === true);
 }
+const riskEvidenceByContext = new WeakMap<AnalysisContext, EvidenceFragment[]>();
+const riskSourceVersionsByContext = new WeakMap<AnalysisContext, SourceVersionInput[]>();
 
 export async function contextFromState(state: StoreState,subject:Subject,requested?:string[],registrySelection?:HomeportalRegistryCheck[]):Promise<AnalysisContext> {
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
@@ -82,8 +85,13 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     return [...latest.values()].map(v=>({m,v}));
   });
   if(requestedIds){const actual=new Set(versions.map(({v})=>v.sourceVersionId));for(const id of requestedIds)if(!actual.has(id))throw new Error(`Версия ${id} не относится к субъекту или не найдена`);}
-  // Aggregate dependencies and evidence share the selected capture's publication rights.
+  // Model/report context remains publication-admitted; project risk also reads exact retained metadata-only captures internally.
   const selected=subject.type==='material'?versions:versions.filter(({m,v})=>mayAnalyzeMaterialVersion(state,m,v));
+  const riskSelected=subject.type==='project'
+    ? [...selected,...versions.filter(({m,v})=>m.rights==='metadata_only'&&v.fragments.some(fragment=>!fragment.public
+      &&fragment.materialId===m.id&&fragment.sourceVersionId===v.sourceVersionId&&fragment.extractionVersion===v.extractionVersion)
+      &&!selected.some(item=>item.m.id===m.id&&item.v.id===v.id))]
+    : selected;
   const materials=subject.type==='material'?linkedMaterials:linkedMaterials.filter(m=>selected.some(item=>item.m.id===m.id));
   const imageQuotations=new Map<string,Map<string,NativeAdImageOcrReading[]>>();
   for(const m of materials){
@@ -104,7 +112,7 @@ export async function contextFromState(state: StoreState,subject:Subject,request
   ];
   const bins=state.companies.flatMap(c=>c.legalEntities).filter(e=>legalIds.includes(e.id)).map(e=>e.bin);
   const scope={projectId:project?.id||(projectIds.length===1?projectIds[0]!:null),partIds:material?[...new Set(material.links.filter(l=>l.confirmed).flatMap(l=>l.partIds))]:involved.flatMap(p=>p.parts.map(part=>part.id)),companyBins:[...new Set(bins)]};
-  const sourceVersions:SourceVersionInput[]=selected.map(({m,v})=>{
+  const makeSourceVersion=({m,v}:typeof versions[number]):SourceVersionInput=>{
     const record=state.sourceVersions.find(s=>s.id===v.sourceVersionId);
     const mediaOnly=m.metadata.projectLocationScope==='project_media_only'||v.metadata?.projectLocationScope==='project_media_only';
     const links=m.links.filter(l=>l.confirmed&&!mediaOnly);
@@ -113,10 +121,11 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     const subjects:Subject[]=[{type:'material',id:m.id},...links.map(link=>link.subject),...linkedCompanyIds.map(id=>({type:'company' as const,id})),...(project&&links.some(link=>companyLinkSupportsProject(state,project,link))?[{type:'project' as const,id:project.id}]:[])];
     const partIds=[...new Set(links.flatMap(l=>l.partIds))];
     // A manual import's internal identity is not an original publication URL.
-    const sourceUrl = m.url === null && record?.metadata.manual === true && record.sourceId === m.sourceId
-      && record.url === `import:${m.id}` ? null : record?.url ?? m.url;
+    const sourceUrl=m.url===null&&record?.metadata.manual===true&&record.sourceId===m.sourceId&&record.url===`import:${m.id}`?null:record?.url??m.url;
     return {id:v.sourceVersionId,materialId:m.id,contentHash:createHash('sha256').update(`${v.significantHash}:${v.extractionVersion}:${v.id}`).digest('hex'),fetchedAt:v.fetchedAt,issuedAt:v.sourceCreatedAt.value,eventAt:typeof v.metadata?.eventAt==='string'?v.metadata.eventAt:typeof record?.metadata.eventAt==='string'?record.metadata.eventAt:null,publishedAt:v.publishedAt.value,mediaType:record?.contentType??v.contentType,sourceUrl,extractionStatus:v.extractionStatus==='ready'?'ready':v.extractionStatus==='partial'?'partial':v.extractionStatus==='needs_ocr'?'needs_ocr':'unavailable',identityStatus:subject.type==='material'||links.length&&involved.every(p=>p.identityStatus==='confirmed')?'verified':'uncertain',subjects,scope:{projectId:linkedProjects.length===1?linkedProjects[0]!:null,partIds,companyBins:[...new Set(links.map(l=>l.legalEntityId).filter((id):id is string=>!!id).flatMap(id=>state.companies.flatMap(c=>c.legalEntities).filter(e=>e.id===id).map(e=>e.bin)))]},kind:m.kind};
-  });
+  };
+  const sourceVersions:SourceVersionInput[]=selected.map(makeSourceVersion);
+  const riskSourceVersions:SourceVersionInput[]=riskSelected.map(makeSourceVersion);
   const readingContexts=(await Promise.all(selected.map(async ({m,v})=>{
     const reading=await loadSourceReading(m.id,v,sourceVersions.find(source=>source.id===v.sourceVersionId)?.sourceUrl??null);
     if(reading)reading.quotationPolicy=articleQuotationPolicy(state.sources.find(source=>source.id===m.sourceId)!,m,v,reading);
@@ -145,6 +154,9 @@ export async function contextFromState(state: StoreState,subject:Subject,request
         ...fragment,attribution:fragment.attribution??reading?.quotationPolicy?.attribution,
       }))),...(nativePublisher?[nativePublisher]:[])];
   });
+  const riskEvidence:EvidenceFragment[]=[...evidence,...riskSelected.filter(({m,v})=>!selected.some(item=>item.m.id===m.id&&item.v.id===v.id))
+    .flatMap(({m,v})=>v.fragments.filter(fragment=>fragment.materialId===m.id&&fragment.sourceVersionId===v.sourceVersionId
+      &&fragment.extractionVersion===v.extractionVersion))];
   const versionIds=new Set(sourceVersions.map(v=>v.id));
   const imageEvidenceIds=new Set(linkedMaterials.flatMap(material=>material.versions.flatMap(version=>version.fragments
     .filter(fragment=>fragment.locator?.startsWith('public-native-ad-image-quotation:')).map(fragment=>fragment.id))));
@@ -192,6 +204,13 @@ export async function contextFromState(state: StoreState,subject:Subject,request
       contentType:v.contentType,extractionVersion:v.extractionVersion,text:v.text,metadata:v.metadata,
       scope:source.scope,evidence,companyBins:scope.companyBins});
   });
+  const riskSourceFacts=riskSelected.flatMap(({m,v})=>{
+    const source=riskSourceVersions.find(source=>source.id===v.sourceVersionId&&source.materialId===m.id);
+    if(!['public','metadata_only'].includes(m.rights)||source?.identityStatus!=='verified')return [];
+    return snapshotSourceFacts({sourceId:m.sourceId,materialId:m.id,materialVersionId:v.id,sourceVersionId:v.sourceVersionId,
+      contentType:v.contentType,extractionVersion:v.extractionVersion,text:v.text,metadata:v.metadata,
+      scope:source.scope,evidence:riskEvidence,companyBins:scope.companyBins});
+  });
   // Derived legal facts use the complete selected snapshot, never an ingestion transaction's partial state.
   for (const boundProject of involved.filter(item => scope.projectId === item.id && item.identityStatus === 'confirmed' && !item.redirectedTo)) {
     const captures = selected.flatMap(({m,v}) => {
@@ -206,11 +225,34 @@ export async function contextFromState(state: StoreState,subject:Subject,request
         city:boundProject.city,address:boundProject.address,parts:boundProject.parts.map(part => ({id:part.id,name:part.name}))},captures});
     for (const fact of derived) if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
-  const selectedCaptures = selected.flatMap(({m,v}) => {
+  const selectedCaptures = (await Promise.all(selected.map(async ({m,v}) => {
     const source = sourceVersions.find(source => source.id === v.sourceVersionId && source.materialId === m.id);
-    return source ? [{material:m,version:v,source}] : [];
-  });
-  const selectedOfferFacts=deriveSelectedOfferFactors({selected:selectedCaptures,projects:involved,evidence,sourceFacts,readingContexts});
+    if (!source) return [];
+    let socialReview;
+    if (m.kind === 'advertisement' && v.metadata?.socialPromotionProof && v.metadata.pageReview) {
+      try {
+        const archived = await readArchivedMaterialReview(v.metadata.pageReview);
+        if (archived.capture.origin.rawHash === v.rawHash && archived.capture.origin.sourceUrl === source.sourceUrl)
+          socialReview = { capture: archived.capture, review: archived.review };
+      } catch { /* A missing or mismatched retained review cannot support automatic risk evidence. */ }
+    }
+    return [{material:m,version:v,source,...(socialReview?{socialReview}:{})}];
+  }))).flat();
+  const riskOnlyCaptures=(await Promise.all(riskSelected.filter(({m,v})=>!selected.some(item=>item.m.id===m.id&&item.v.id===v.id))
+    .map(async ({m,v})=>{
+      const source=riskSourceVersions.find(source=>source.id===v.sourceVersionId&&source.materialId===m.id);
+      if(!source)return [];
+      let socialReview;
+      if(m.kind==='advertisement'&&v.metadata?.socialPromotionProof&&v.metadata.pageReview){
+        try{
+          const archived=await readArchivedMaterialReview(v.metadata.pageReview);
+          if(archived.capture.origin.rawHash===v.rawHash&&archived.capture.origin.sourceUrl===source.sourceUrl)
+            socialReview={capture:archived.capture,review:archived.review};
+        }catch{/* A missing or mismatched retained review cannot support automatic risk evidence. */}
+      }
+      return [{material:m,version:v,source,...(socialReview?{socialReview}:{})}];
+    }))).flat();
+  const selectedOfferFacts=deriveSelectedOfferFactors({selected:[...selectedCaptures,...riskOnlyCaptures],projects:involved,evidence:riskEvidence,sourceFacts:riskSourceFacts,readingContexts});
   for (const factor of ['R2', 'R3']) {
     const current = factors.get(factor);
     if (!current) continue;
@@ -239,7 +281,10 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
   const riskFacts=[...factors.values()];
-  return {subject,scope,projects,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:krishaHousingPageKind(m.url)==='catalogue'?'official_notice':m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,sourceFacts,registryChecks,readingContexts,riskQuotationSelections:appeals.selections,legalChunks:state.lawChunks,previousReport,materialReports,riskFacts,observationCutoffAt:cutoff};
+  const context:AnalysisContext={subject,scope,projects,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:krishaHousingPageKind(m.url)==='catalogue'?'official_notice':m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,sourceFacts,registryChecks,readingContexts,riskQuotationSelections:appeals.selections,legalChunks:state.lawChunks,previousReport,materialReports,riskFacts,observationCutoffAt:cutoff};
+  riskEvidenceByContext.set(context,riskEvidence);
+  riskSourceVersionsByContext.set(context,riskSourceVersions);
+  return context;
 }
 
 function fingerprint(context:AnalysisContext):string {
@@ -407,11 +452,13 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
       await admitArticleQuotations(state,context,missing);
       context=await contextFromState(state,subject);
     }
+    const internalRiskEvidence=riskEvidenceByContext.get(context)??context.evidence;
+    const internalRiskSourceVersions=riskSourceVersionsByContext.get(context)??context.sourceVersions;
     for(const fact of context.riskFacts)for(const citation of fact.evidence){
-      const error=validateEvidenceCitation(citation,context.evidence);
+      const error=validateEvidenceCitation(citation,internalRiskEvidence);
       if(error)throw new Error(`Risk evidence ${fact.factor}: ${error}`);
-      const source=context.sourceVersions.find(source=>source.id===citation.sourceVersionId
-        &&context.evidence.some(fragment=>fragment.id===citation.evidenceId&&fragment.materialId===source.materialId));
+      const source=internalRiskSourceVersions.find(source=>source.id===citation.sourceVersionId
+        &&internalRiskEvidence.some(fragment=>fragment.id===citation.evidenceId&&fragment.materialId===source.materialId));
       if(fact.state==='confirmed'&&source?.identityStatus!=='verified')throw new Error(`Risk evidence ${fact.factor}: subject binding is not verified`);
     }
     for(const fact of context.sourceFacts??[])for(const citation of fact.evidence){
@@ -420,7 +467,8 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
     }
     const riskResult=scoreRisk(context.riskFacts,RULES_VERSION);
     const checkpointFingerprint=createHash('sha256').update(canonicalJson({
-      version:PROJECT_RISK_CHECKPOINT_VERSION,rules:RULES_VERSION,context:fingerprint(context),facts:context.riskFacts,evidence:context.evidence,
+  
+      version:PROJECT_RISK_CHECKPOINT_VERSION,rules:RULES_VERSION,context:fingerprint(context),facts:context.riskFacts,evidence:internalRiskEvidence,
       identity:project.identityStatus,address:project.address,companyId:project.companyId,parts:project.parts,participants:project.participants,
       bindings:relevantMaterials(state,subject).map(material=>({id:material.id,currentVersionId:material.currentVersionId,
         links:material.links,rights:material.rights,metadata:material.metadata})).sort((a,b)=>a.id.localeCompare(b.id)),
@@ -432,11 +480,14 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
       return {changed:false,checkpointId:current.id};
     const now=new Date().toISOString();
     const version=Math.max(0,...state.reportArchive.filter(report=>report.subject.type==='project'&&report.subject.id===projectId).map(report=>report.version))+1;
+    const citedRiskSourceIds=new Set(context.riskFacts.flatMap(fact=>fact.evidence.map(citation=>citation.sourceVersionId)));
+    const reportSourceVersions=[...context.sourceVersions,...internalRiskSourceVersions.filter(source=>citedRiskSourceIds.has(source.id)
+      &&!context.sourceVersions.some(selected=>selected.id===source.id))];
     const gaps=['Оценка по текущим доступным источникам; полнота сбора источников не установлена.',
-      ...(context.sourceVersions.some(source=>source.extractionStatus!=='ready')?['Часть источников извлечена не полностью; оценка ограничена доступными доказательствами.']:[])];
+      ...(reportSourceVersions.some(source=>source.extractionStatus!=='ready')?['Часть источников извлечена не полностью; оценка ограничена доступными доказательствами.']:[])];
     const body:AnalysisReport={
       schema_version:REPORT_SCHEMA_VERSION,subject,scope:context.scope,language:'ru',available_languages:['ru'],
-      source_versions:context.sourceVersions.map(source=>source.id),source_facts:structuredClone(context.sourceFacts??[]),
+      source_versions:reportSourceVersions.map(source=>source.id),source_facts:structuredClone(context.sourceFacts??[]),
       registry_checks:structuredClone(context.registryChecks??[]),generated_at:now,observation_cutoff_at:context.observationCutoffAt,
       rules_version:RULES_VERSION,analysis_version:analysisVersion,runner_version:PROJECT_RISK_CHECKPOINT_VERSION,authored_fixture:false,
       summary:[{text:'Текущая оценка факторов R1–R6 по сохранённым источникам. Недостающие сведения остаются неизвестными; полнота сбора источников не установлена.',
@@ -448,8 +499,8 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
       timeline:[],strengths:[],concerns:[],contradictions:[],changes_since_previous:[],
       unknowns:riskResult.factors.filter(factor=>factor.state==='unknown').map(factor=>({text:`${factor.id}: ${factor.explanation}`,
         finding_ids:[`${projectId}-${version}-${factor.id}`]})),
-      coverage:{checked_source_version_ids:context.sourceVersions.map(source=>source.id),earliest_event_at:null,gaps,
-        extraction_complete:context.sourceVersions.length>0&&context.sourceVersions.every(source=>source.extractionStatus==='ready'),legal_corpus_complete:false},
+      coverage:{checked_source_version_ids:reportSourceVersions.map(source=>source.id),earliest_event_at:null,gaps,
+        extraction_complete:reportSourceVersions.length>0&&reportSourceVersions.every(source=>source.extractionStatus==='ready'),legal_corpus_complete:false},
     };
     // A rule-derived checkpoint retains the report storage shape, without invoking narrative-generation requirements.
     reportSchema.parse(body);
@@ -466,10 +517,10 @@ export async function refreshProjectRisk(projectId: string, options?: { assessme
     project.reportAt=now;project.updatedAt=now;project.updateStatus='ready';project.dataAvailability='partial';
     project.highlights=body.unknowns.map(statement=>statement.text).slice(0,3);
     const signal=state.signals.find(signal=>signal.projectId===projectId);
-    const selectedEvidenceIds=new Set(context.evidence.map(fragment=>fragment.id));
+    const selectedEvidenceIds=new Set(internalRiskEvidence.map(fragment=>fragment.id));
     const signalVersion={id:randomUUID(),version:signal?signal.versions.length+1:1,risk,reportVersionId:report.id,
       evidence:structuredClone(state.materials.flatMap(material=>material.versions.flatMap(version=>version.fragments))
-        .filter(fragment=>fragment.public&&selectedEvidenceIds.has(fragment.id))),createdAt:now};
+        .filter(fragment=>selectedEvidenceIds.has(fragment.id))),createdAt:now};
     if(signal){signal.versions.push(signalVersion);signal.currentVersionId=signalVersion.id;signal.status='new';}
     else state.signals.push({id:randomUUID(),projectId,projectName:project.name,partIds:context.scope.partIds,status:'new',
       currentVersionId:signalVersion.id,versions:[signalVersion],decisions:[],synthetic:false});
