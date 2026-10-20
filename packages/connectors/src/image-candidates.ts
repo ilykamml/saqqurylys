@@ -151,7 +151,6 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
       if (background && !/(?:^|;)\s*background(?:-image)?\s*:/i.test(image.attr("style") ?? "")) return;
       const width = dimension(image.attr("width"));
       const height = dimension(image.attr("height"));
-      if (width && width < 64 || height && height < 64) return;
       const sources = image.parent("picture").children("source").toArray().filter((source) => {
         const type = $(source).attr("type")?.trim();
         return !type || /^image\/(?:jpeg|png|webp)(?:\s*;|$)/i.test(type);
@@ -167,6 +166,7 @@ export function extractHtmlImageCandidates(html: string, sourceUrl: string, opti
       const lightboxHref = image.closest(lightboxSelector).attr("href");
       const lightbox = lightboxHref && /\.(?:jpe?g|png|webp)(?:[?#]|$)/i.test(lightboxHref) ? lightboxHref : undefined;
       const raw = original ?? lightbox ?? best?.url ?? image.attr("poster") ?? image.attr("data-src") ?? image.attr("src");
+      if (!original && !lightbox && !best && (width !== undefined && width < 64 || height !== undefined && height < 64)) return;
       const caption = text(image.closest("figure").find("figcaption").first().text());
       const originalLocator = originalAttribute === "data-fullscreen-img" || originalAttribute === "data-lazy-load-url" ? `:${originalAttribute}` : original ? ":original" : lightbox ? ":lightbox-href" : best ? ":srcset" : "";
       add(raw, `${prefix}:${selector}:${regionIndex}:${background ? "background" : image.is("video") ? "video" : "img"}:${index}${originalLocator}`, { alt: text(image.attr("alt")), caption, width: original || lightbox ? undefined : best?.width ?? width, height: original || lightbox || best ? undefined : height,

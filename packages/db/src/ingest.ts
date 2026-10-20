@@ -25,7 +25,7 @@ import { extractHtmlSourceDates } from '../../connectors/src/source-dates.js';
 import { selectProjectLocations } from './project-location.js';
 import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim, type NamedRegistrationReference } from './named-company-resolution.js';
 import { nativeContactWebsitePresence } from '../../connectors/src/adapters/public-web-links.js';
-import { matchSourceTarget, projectSearchName } from '../../connectors/src/entity-match.js';
+import { matchSourceTarget, projectSearchName, rankMaterialSemantics } from '../../connectors/src/entity-match.js';
 import { loadTargetWebPresence } from './web-presence.js';
 import { loadProjectLocationWitnesses } from './project-location-witness.js';
 import { hasNativeAdvertisementQuotationPurpose, prepareNativeAdvertisementQuotation } from './advertisement-text-publication.js';
@@ -37,7 +37,11 @@ import { filterNativeAdImageQuotationFragments, nativeAdImageOcrReadings, native
   type NativeAdImageOcrReading } from './image-repository.js';
 import { shouldRetainMaterialReview } from './material-review-retention.js';
 
-export interface IngestSourceInput { normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null; recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string } }
+export interface IngestSourceInput {
+  normalized: NormalizedSourceRecord; document?: FetchedDocument; regionId?: string | null; target?: SourceTarget; projectId?: string | null; materialId?: string | null;
+  recordId?: string | null; immediateAnalysis?: boolean; observation?: SourceAccess; research?: { requestId: string; sourceJobId: string };
+  residentSubmission?: boolean; residentReport?: boolean; residentSubmissionId?: string; residentSubmissionItemId?: string;
+}
 export interface IngestSourceResult { sourceVersionId: string; materialId: string; projectId: string | null; changed: boolean; extractionChanged: boolean; analysisJobId: string | null }
 
 function hasAuthorizedPublisherArticleText(normalized: NormalizedSourceRecord): boolean {
@@ -64,7 +68,7 @@ function materialReviewPointer(capture: MaterialCapture, review: PageReviewResul
   return { storageKey, sha256: hash, fingerprint, captureHash: capture.captureHash, rawHash: capture.origin.rawHash,
     parserVersion: capture.parserVersion, contractVersion: review.contractVersion, modelRequested: review.modelRequested, modelObserved: review.modelObserved,
     instructionFingerprint: review.instructionFingerprint, status: review.status, reason: review.reason,
-    retryable: !canReusePageReview(review) || capture.completeness.missingPages.length > 0 || capture.completeness.text === 'unavailable' };
+    retryable: !canReusePageReview(review, capture) || capture.completeness.missingPages.length > 0 || capture.completeness.text === 'unavailable' };
 }
 
 export interface ArchivedMaterialReview {
@@ -103,7 +107,7 @@ export async function findReusableMaterialReview(normalized: NormalizedSourceRec
     try {
       const saved = await readArchivedMaterialReview(pointer);
       const review = validateStoredPageReview({ capture }, saved.review);
-      if (canReusePageReview(review) && !saved.pointer.retryable) return review;
+      if (canReusePageReview(review, capture) && !saved.pointer.retryable) return review;
     } catch { /* A missing, obsolete or invalid archive requires a normal fresh reading. */ }
   }
   return undefined;
@@ -488,13 +492,13 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const recordId=input.recordId||state.records.find(r=>r.sourceId===normalized.sourceId&&r.externalId===normalized.externalId)?.id||`record-${createHash('sha256').update(`${state.dataset}:${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,40)}`;
     let record=state.records.find(r=>r.id===recordId);
     const newRecord=!record;
-    if(materialIdentity)revalidateMaterialIdentity(state,state.materials.find(material=>material.id===(input.materialId||record?.materialId)),materialIdentity);
-    const project=identifyProject(state,{...input,normalized},recordId);
+    if(!input.residentSubmission&&materialIdentity)revalidateMaterialIdentity(state,state.materials.find(material=>material.id===(input.materialId||record?.materialId)),materialIdentity);
+    const project=input.residentSubmission?null:identifyProject(state,{...input,normalized},recordId);
     if(project)affectedProjectIds.add(project.id);
     let material=state.materials.find(m=>m.id===(input.materialId||record?.materialId));
     const priorVersionId=material?.currentVersionId;
     const priorDocument=material?.versions.find(version=>version.id===priorVersionId);
-    const websiteAssociationChecked=!!input.document&&!!input.target?.projectId&&input.document.contentType.includes('html')
+    const websiteAssociationChecked=!input.residentSubmission&&!!input.document&&!!input.target?.projectId&&input.document.contentType.includes('html')
       &&['public-web-search','project-documents','developer-page'].includes(source.adapterId);
     if(websiteAssociationChecked&&normalized.metadata.websitePresence===undefined){
       const retained=priorDocument?.rawHash===normalized.rawHash?priorDocument.metadata?.websitePresence:undefined;
@@ -516,7 +520,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     }
     // Only ingestion can grant a selected native creative quotation; adapters and retained metadata cannot.
     normalized.metadata.nativeAdQuotation=null;
-    const nativeQuotation=prepareNativeAdvertisementQuotation(source,normalized,input.target,input.document);
+    const nativeQuotation=input.residentSubmission?null:prepareNativeAdvertisementQuotation(source,normalized,input.target,input.document);
     const quotationProject=nativeQuotation&&state.projects.find(item=>item.id===nativeQuotation.projectId);
     if(nativeQuotation&&quotationProject?.identityStatus==='confirmed'&&!quotationProject.redirectedTo
       &&state.regions.some(region=>region.id===quotationProject.cityId&&region.publicEnabled)
@@ -533,7 +537,7 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       publishedQuotations.push(nativeQuotation.text);
       if(quotationPublicationSize(normalized.text,publishedQuotations)<=Math.min(1000,Math.floor(normalized.text.length*0.2)))normalized.metadata.nativeAdQuotation=nativeQuotation;
     }
-    const publication=prepareSourcePublication(source,normalized,input.document);
+    const publication=input.residentSubmission?null:prepareSourcePublication(source,normalized,input.document);
     const publicDisplay=publication!==null;
     const publishedText=publication?.text??normalized.text;
     const publishedPages=publication?.pages??normalized.pages;
@@ -544,10 +548,15 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const publicCopy=publication&&!hasNativeAdvertisementQuotationPurpose({metadata:normalized.metadata})?await storage.put(publication.textOnly?Buffer.from(publishedText,'utf8'):raw,'public',
       !publication.textOnly&&normalized.kind==='document'&&normalized.metadata.publicDocument?{documentMaxBytes:raw.length}:undefined):null;
     if(!material){
-      material={id:`material-${createHash('sha256').update(previousMaterial?`${recordId}:public`:recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:previousMaterial?.id??null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};
+      material={id:`material-${createHash('sha256').update(previousMaterial?`${recordId}:public`:recordId).digest('hex').slice(0,32)}`,title:normalized.title,kind:input.residentReport?'observation':KIND_MAP[normalized.kind],sourceId:source.id,sourceName:source.name,url:normalized.url,author:typeof normalized.metadata.author==='string'?normalized.metadata.author:null,language:'unknown',rights:publicDisplay?'public':'metadata_only',versions:[],currentVersionId:'',links:[],report:{status:'missing',lastError:null,report:null,history:[]},timeline:[],synthetic:false,dataset:state.dataset,originalPublicationId:previousMaterial?.id??null,repostIds:[],metadata:{...normalized.metadata,warnings:normalized.warnings}};
       state.materials.push(material);
     }
-    material.metadata={...material.metadata,...normalized.metadata,warnings:normalized.warnings,...(publication?{publicationBasis:publication.basis,publicTextOnly:publication.textOnly}:{}),...(previousMaterial?{originalMaterialId:previousMaterial.id}:{})};
+    material.metadata={...material.metadata,...normalized.metadata,warnings:normalized.warnings,...(publication?{publicationBasis:publication.basis,publicTextOnly:publication.textOnly}:{}),...(previousMaterial?{originalMaterialId:previousMaterial.id}:{}),
+      ...(input.residentSubmission?{residentOrigin:'telegram',residentSubmission:true,residentReport:input.residentReport===true,
+        residentSubmissionId:input.residentSubmissionId??material.metadata.residentSubmissionId,
+        residentSubmissionItemId:input.residentSubmissionItemId??material.metadata.residentSubmissionItemId,
+        residentTargetProjectId:input.target?.projectId??material.metadata.residentTargetProjectId,
+        residentAssertion:'submitter_reported_unverified'}:{})};
     material.metadata.projectLocationScope=normalized.metadata.projectLocationScope;
     material.metadata.projectLocationWitnesses=normalized.metadata.projectLocationWitnesses;
     if(previousMaterial){
@@ -569,12 +578,12 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       // Legacy public-web hashes included query scope. Identical original bytes retain verified decisions during the cutover.
       material.metadata.identityContentHash=normalized.significantHash;
     }
-    const changedLinks=[...refreshNamedPublisherIdentity(state,material,normalized),...applySourceIdentity(state,material,normalized,input.target)];
-    for(const projectId of invalidateRemovedSourceLinks(state,material,previousLinks,normalized.significantHash))affectedProjectIds.add(projectId);
-    if(project&&!normalized.identity&&!material.links.some(l=>l.subject.type==='project'&&l.subject.id===project.id))material.links.push({id:randomUUID(),subject:{type:'project',id:project.id},partIds:[],legalEntityId:null,basis:`Точный внешний ID ${source.id}:${normalized.externalId}`,confirmed:project.identityStatus==='confirmed',validFrom:null,validTo:null});
+    const changedLinks=input.residentSubmission?[]:[...refreshNamedPublisherIdentity(state,material,normalized),...applySourceIdentity(state,material,normalized,input.target)];
+    if(!input.residentSubmission)for(const projectId of invalidateRemovedSourceLinks(state,material,previousLinks,normalized.significantHash))affectedProjectIds.add(projectId);
+    if(!input.residentSubmission&&project&&!normalized.identity&&!material.links.some(l=>l.subject.type==='project'&&l.subject.id===project.id))material.links.push({id:randomUUID(),subject:{type:'project',id:project.id},partIds:[],legalEntityId:null,basis:`Точный внешний ID ${source.id}:${normalized.externalId}`,confirmed:project.identityStatus==='confirmed',validFrom:null,validTo:null});
     const confirmedProjectLinks=normalized.identity?material.links.filter(link=>link.confirmed&&link.subject.type==='project'):null;
-    const recordProjectId=confirmedProjectLinks?confirmedProjectLinks.length===1?confirmedProjectLinks[0]!.subject.id:null:project?.id??record?.projectId??null;
-    const resultProjectId=project?.id??(input.target?.companyId?null:recordProjectId);
+    const recordProjectId=input.residentSubmission?null:confirmedProjectLinks?confirmedProjectLinks.length===1?confirmedProjectLinks[0]!.subject.id:null:project?.id??record?.projectId??null;
+    const resultProjectId=input.residentSubmission?null:project?.id??(input.target?.companyId?null:recordProjectId);
     const observedAt=input.observation?.checkedAt??normalized.fetchedAt;
     const publisherFailed=!!input.observation&&input.observation.status!=='available';
     if(!record){record={id:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,projectId:recordProjectId,materialId:material.id,firstSeenAt:normalized.fetchedAt,lastSeenAt:observedAt,lastSuccessfulCheckAt:publisherFailed?null:normalized.fetchedAt,metadata:{}};state.records.push(record);}else{record.lastSeenAt=observedAt;if(!publisherFailed)record.lastSuccessfulCheckAt=normalized.fetchedAt;record.projectId=recordProjectId;record.materialId=material.id;}
@@ -611,9 +620,8 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     material.currentVersionId=versionId;material.title=normalized.title;
     }
     if(existingExtraction){material.currentVersionId=existingExtraction.id;material.title=existingExtraction.title;}
-    material.kind=KIND_MAP[normalized.kind];
+    material.kind=input.residentReport?'observation':input.residentSubmission?material.kind:KIND_MAP[normalized.kind];
     if(project && normalized.metadata.projectLocationScope !== 'project_media_only'){
-      applySourceProjectFacts(state,project,material,normalized,sourceVersionId,evidence,!!input.document);
       for(const geo of normalized.geometries.filter(g=>g.validation==='valid')){
         const id=`geometry-${createHash('sha256').update(`${sourceVersionId}:${JSON.stringify(geo.geometry)}:${geo.kind}`).digest('hex').slice(0,40)}`;
         const previousGeometry=project.geometries.find(g=>g.id===id);
@@ -640,15 +648,18 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
       project.updatedAt=new Date().toISOString();
       if(!project.timeline.some(e=>e.id===sourceVersionId))project.timeline.push({id:sourceVersionId,title:material.title,description:'',eventDate:sourcedDate(normalized.dates,['event_at','issued_at']),publishedAt:sourcedDate(normalized.dates,['published_at']).value,observedAt:normalized.fetchedAt,kind:material.kind==='document'?'document':'publication',status:'',materialIds:[material.id],evidenceIds:evidence.map(e=>e.id),legalEntityId:null,partIds:[],resolvesEventId:null});
     }
-    recordOfferFactsInState(state,material);
-    if(input.research && normalized.metadata.projectLocationScope !== 'project_media_only')observeNamedCompanies(state,normalized,input.target,input.research,material.id,sourceVersionId);
-    for(const projectId of invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized}))affectedProjectIds.add(projectId);
-    if(semanticReview?.retryable&&original&&source.config.automatedCollection===true&&allowedAi
+    if(!input.residentSubmission)recordOfferFactsInState(state,material);
+    if(!input.residentSubmission&&input.research && normalized.metadata.projectLocationScope !== 'project_media_only')observeNamedCompanies(state,normalized,input.target,input.research,material.id,sourceVersionId);
+    if(!input.residentSubmission)for(const projectId of invalidateUnsupportedNamedLinks(state,{materialId:material.id,normalized}))affectedProjectIds.add(projectId);
+    if(semanticReview?.retryable&&original&&(input.residentSubmission||source.config.automatedCollection===true)&&allowedAi
       && !(materialIdentity && rejectedMaterialRelevance(materialIdentity)))createJobInState(state,{
       kind:'extract',key:`material-semantic-${material.id}-${semanticReview.captureHash}-${semanticReview.contractVersion}-${semanticReview.instructionFingerprint}${input.research?`-${input.research.requestId}-${input.research.sourceJobId}`:''}`,
       subject:{type:'material',id:material.id},sourceId:source.id,regionId:input.regionId??null,inputVersionIds:[sourceVersionId],
       payload:{purpose:'material_semantics',materialId:material.id,sourceVersionId,recordId,storageKey:original.key,contentType,
+        targetPriorityHint:rankMaterialSemantics(normalized,input.target),
         materialInputStorageKey:normalized.metadata.materialInputStorageKey,rawHash:normalized.rawHash,captureHash:semanticReview.captureHash,
+        ...(input.residentSubmission?{residentSubmission:true,residentReport:input.residentReport===true,residentSubmissionId:input.residentSubmissionId,
+          residentSubmissionItemId:input.residentSubmissionItemId}:{}),
         ...(input.research?{researchRequestId:input.research.requestId,researchSourceJobId:input.research.sourceJobId}:{}),
         record:{externalId:normalized.externalId,url:normalized.url,title:normalized.title,kind:normalized.kind,data:{...(input.target?{target:input.target}:{})}},
         ...(input.target?{target:input.target}:{})},
@@ -927,7 +938,7 @@ async function saveRetainedSourceDates(material:Material,current:Material['versi
   return id;
 }
 
-export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;associationOnly?:boolean;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget;research?:IngestSourceInput['research']}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
+export async function saveMaterialExtraction(input:{materialId:string;sourceVersionId:string;extraction:DocumentExtraction;associationOnly?:boolean;residentSubmission?:boolean;residentReport?:boolean;residentSubmissionId?:string;residentSubmissionItemId?:string;nativeAdImage?:NativeAdImageExtraction;normalized?:NormalizedSourceRecord;target?:SourceTarget;research?:IngestSourceInput['research']}):Promise<{materialVersionId:string;analysisJobId:string|null}>{
   const verifiedReview=input.normalized?await verifyMaterialReview(input.normalized):undefined;
   const semanticReview=verifiedReview?.pointer;
   const materialIdentity=verifiedReview&&input.normalized?{capture:verifiedReview.capture,review:verifiedReview.review,normalized:input.normalized,target:input.target,
@@ -943,6 +954,21 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const current=material.versions.find(version=>version.id===material.currentVersionId);
     if(input.associationOnly){
       if(!materialIdentity||!current||current.sourceVersionId!==input.sourceVersionId)throw new Error('MATERIAL_ASSOCIATION_CAPTURE_MISMATCH');
+      if(input.residentSubmission||input.residentReport){
+        if(input.residentReport)material.kind='observation';
+        material.metadata.residentOrigin='telegram';
+        material.metadata.residentSubmission=true;
+        material.metadata.residentReport=input.residentReport===true;
+        material.metadata.residentSubmissionId=input.residentSubmissionId??material.metadata.residentSubmissionId;
+        material.metadata.residentSubmissionItemId=input.residentSubmissionItemId??material.metadata.residentSubmissionItemId;
+        material.metadata.residentTargetProjectId=input.target?.projectId??material.metadata.residentTargetProjectId;
+        material.metadata.residentAssertion='submitter_reported_unverified';
+        material.metadata.residentRelevance=materialIdentity.normalized.metadata.materialRelevance??null;
+        material.metadata.materialRelevance=materialIdentity.normalized.metadata.materialRelevance;
+        material.metadata.materialInputStorageKey=materialIdentity.normalized.metadata.materialInputStorageKey;
+        material.metadata.materialReadingPending=materialIdentity.normalized.metadata.materialReadingPending===true;
+        return {materialVersionId:current.id,analysisJobId:null};
+      }
       revalidateMaterialIdentity(state,material,materialIdentity);
       const previousChecks=sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
       materialIdentity.normalized.identityChecks={...(previousChecks.success?previousChecks.data:{}),...materialIdentity.normalized.identityChecks};
@@ -957,12 +983,11 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const inlineReview=currentReview&&typeof currentReview==='object'&&!Array.isArray(currentReview)
       ? currentReview as Record<string,unknown>:null;
     // Legacy inline summaries have no archived coverage inventory to retain.
-    // Any archive-pointer field keeps malformed archives on the strict reader path.
     const legacyInlineReview=!!inlineReview&&!['storageKey','sha256','fingerprint','captureHash'].some(key=>key in inlineReview)
       &&['reviewed','partial','unavailable'].includes(String(inlineReview.status))
       &&inlineReview.rawHash===current?.rawHash&&typeof inlineReview.sourceUrl==='string'
       &&typeof inlineReview.summary==='string'&&Array.isArray(inlineReview.facts)&&Array.isArray(inlineReview.provenance);
-    if(semanticReview&&current?.sourceVersionId===input.sourceVersionId&&current.rawHash===semanticReview.rawHash&&currentReview&&!legacyInlineReview){
+    if(!input.residentSubmission&&!input.residentReport&&semanticReview&&current?.sourceVersionId===input.sourceVersionId&&current.rawHash===semanticReview.rawHash&&currentReview&&!legacyInlineReview){
       const attempted=verifiedReview!;
       const retained=await readArchivedMaterialReview(currentReview);
       if(retained.capture.origin.rawHash===current.rawHash&&(shouldRetainMaterialReview(retained,attempted)
@@ -993,6 +1018,22 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
         &&verifiedReview.capture.origin.contentType.split(';')[0].trim().toLowerCase()==='application/pdf'){
         version.title=redactSensitiveText(verifiedReview.review.material.title.trim(),[]);
         material.title=version.title;
+      }
+      if(input.residentSubmission||input.residentReport){
+        if(input.residentReport)material.kind='observation';
+        material.metadata.residentOrigin='telegram';
+        material.metadata.residentSubmission=true;
+        material.metadata.residentReport=input.residentReport===true;
+        material.metadata.residentSubmissionId=input.residentSubmissionId??material.metadata.residentSubmissionId;
+        material.metadata.residentSubmissionItemId=input.residentSubmissionItemId??material.metadata.residentSubmissionItemId;
+        material.metadata.residentTargetProjectId=input.target?.projectId??material.metadata.residentTargetProjectId;
+        material.metadata.residentAssertion='submitter_reported_unverified';
+        material.metadata.residentRelevance=normalized.metadata.materialRelevance??null;
+        material.metadata.materialRelevance=normalized.metadata.materialRelevance;
+        material.metadata.pageReview=semanticReview;
+        material.metadata.materialReadingPending=normalized.metadata.materialReadingPending===true;
+        material.metadata.materialInputStorageKey=normalized.metadata.materialInputStorageKey;
+        return;
       }
       material.kind=KIND_MAP[normalized.kind];
       const previousLinks=structuredClone(material.links);
@@ -1050,7 +1091,9 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
         if(current.metadata?.sourceDateBaseExtractionVersion===existing.extractionVersion)return {materialVersionId:current.id,analysisJobId:null};
       }
       continueCurrent(existing);
-      return {materialVersionId:existing.id,analysisJobId:null};
+      const analysisJob=allowedAi&&material.currentVersionId===existing.id&&(input.residentSubmission||input.residentReport)
+        ?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;
+      return {materialVersionId:existing.id,analysisJobId:analysisJob?.id||null};
     }
     const number=material.versions.length+1;const id=`${material.id}-v${number}`;
     const publicDocument=source?.enabled&&source.config.publicDocuments!==false&&previous.rawHash
@@ -1069,8 +1112,8 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
       ...(semanticReview?{pageReview:semanticReview,materialReadingPending:input.normalized?.metadata.materialReadingPending===true,materialInputStorageKey:input.normalized?.metadata.materialInputStorageKey}:{})}});
     if(material.currentVersionId===previous.id)material.currentVersionId=id;
     continueCurrent(material.versions.at(-1)!);
-    if(material.currentVersionId===id&&!input.normalized)recordOfferFactsInState(state,material);
-    const job=allowedAi&&material.currentVersionId===id&&fragments.some(fragment=>fragment.public)?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
+    if(material.currentVersionId===id&&!input.normalized&&!input.residentSubmission&&!input.residentReport)recordOfferFactsInState(state,material);
+    const job=allowedAi&&material.currentVersionId===id&&(input.residentSubmission||input.residentReport||fragments.some(fragment=>fragment.public))?enqueueAnalysisInState(state,{type:'material',id:material.id},[input.sourceVersionId],{immediate:true}):null;return {materialVersionId:id,analysisJobId:job?.id||null};
   },{scope:{materialIds:[input.materialId],expandSubjects:true,
     subjects:[input.normalized?.identity,...Object.values(input.normalized?.identityChecks??{})]
       .flatMap(check=>check?.status==='matched'&&check.subject?[check.subject]:[]),

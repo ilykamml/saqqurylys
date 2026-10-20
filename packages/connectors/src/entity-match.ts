@@ -20,6 +20,7 @@ const CITY_GROUPS = [
   ["Уральск", "Уральске", "Уральска", "Орал", "Oral", "Uralsk"], ["Кызылорда", "Кызылорде", "Қызылорда", "Kyzylorda"],
 ];
 const ADDRESS_WORDS: Record<string, true> = Object.fromEntries(["пр", "просп", "проспект", "проспекте", "проспекта", "ул", "улица", "улице", "улицы", "д", "дом", "дома", "по", "адрес", "адресу", "даңғылы", "көшесі"].map((word) => [word, true]));
+const STREET_WORDS: Record<string, true> = Object.fromEntries(["пр", "просп", "проспект", "проспекте", "проспекта", "ул", "улица", "улице", "улицы", "даңғылы", "көшесі"].map((word) => [word, true]));
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -145,6 +146,32 @@ function addressEvidence(text: string, haystack: Token[], address: string | unde
   }
   return empty;
 }
+function hasExactAddressPriorityEvidence(text: string, haystack: Token[], target: SourceTarget): boolean {
+  const address = target.address;
+  const exact = addressEvidence(text, haystack, address).exact;
+  if (!address || !exact.length) return false;
+  const parts = tokens(address);
+  const house = parts.findIndex(token => /^\d+$/.test(token.value));
+  if (house < 1) return false;
+  let marker = -1;
+  for (let index = 0; index < house; index += 1) if (STREET_WORDS[parts[index]!.value]) marker = index;
+  let street = parts.slice(marker + 1, house).filter(token => !ADDRESS_WORDS[token.value] && !/^\p{L}$/u.test(token.value));
+  if (marker < 0) {
+    for (const alias of cityAliases(target.city)) {
+      const city = tokens(alias).map(token => token.value);
+      if (city.length > street.length || !city.every((value, index) => street[index]?.value === value)) continue;
+      street = street.slice(city.length);
+      break;
+    }
+    street = street.filter(token => !ADDRESS_WORDS[token.value] && !/^\p{L}$/u.test(token.value));
+  }
+  if (!street.length) return false;
+  const streetSpans = allSpans(haystack, [street.map(token => token.value).join(" ")]);
+  return exact.some(addressSpan => streetSpans.some(streetSpan => streetSpan.start <= addressSpan.start
+    && streetSpan.end > addressSpan.start && streetSpan.end <= addressSpan.end));
+}
+
+
 
 /** Keep the distinctive name when an official card includes a residential descriptor. */
 export function projectSearchName(value: string): string {
@@ -152,6 +179,30 @@ export function projectSearchName(value: string): string {
     .replace(/^(?:МЖК|ЖК|жилой\s+комплекс|многоквартирный\s+жилой\s+комплекс)(?=\s|$)\s*/iu, "")
     .replace(/\s+/gu, " ").trim();
 }
+export type MaterialPriorityHint = 'high' | 'normal';
+
+/** A queue hint only: this evidence never establishes material ownership or project relevance. */
+export function rankMaterialSemantics(record: { title?: string | null; text?: string | null }, target?: SourceTarget | null): MaterialPriorityHint {
+  if (!target) return 'normal';
+  const text = `${record.title ?? ''}\n${record.text ?? ''}`;
+  const haystack = tokens(text);
+  if (!haystack.length) return 'normal';
+  const projectNames = [target.projectName, ...(target.projectAliases ?? [])]
+    .filter((name): name is string => Boolean(name))
+    .map(projectSearchName)
+    .filter(name => tokens(name).length > 0);
+  if (projectNames.some(name => allSpans(haystack, [name]).length > 0)) return 'high';
+  const developerNames = [...(target.developerNames ?? []), ...(target.companies ?? []).flatMap(company => company.names)]
+    .map(name => name.replace(/^\s*(?:ТОО|АО|ЖШС|LLP|LLC|JSC)(?=\s|[«"'])\s*/iu, ''))
+    .filter(name => {
+      const parts = tokens(name);
+      return parts.length > 1 || (parts[0]?.value.length ?? 0) >= 3;
+    });
+  if (developerNames.some(name => allSpans(haystack, [name]).length > 0)) return 'high';
+  if (hasExactAddressPriorityEvidence(text, haystack, target)) return 'high';
+  return 'normal';
+}
+
 
 function publicationMentionType(text: string, mention: Span): "residential" | "other" | "unknown" {
   const before = text.slice(Math.max(0, mention.start - 100), mention.start);

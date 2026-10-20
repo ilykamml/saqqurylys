@@ -14,10 +14,10 @@ import type { DurableJob } from '../../../packages/domain/src/index.js';
 import { mayUseMaterialInAi } from '../../../packages/db/src/ai-permissions.js';
 import type { IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { claimImageReview, completeImageReview, failImageReview, persistImageCandidateJob, readImageCollectionContext,
-  readImageJobOrigins, readImageReferenceAssets, saveCanonicalImage, setImageOriginStatus,
+  readImageJobOrigins, readImageReferenceAssets, saveCanonicalImage, saveImageDisplayDerivative, readImageDisplayDerivative, setImageOriginStatus,
   claimNativeAdPreviewReview, completeNativeAdPreviewReview, failNativeAdPreviewReview, readNativeAdPreviewJobContext, readNativeAdImageOcrContexts } from '../../../packages/db/src/image-repository.js';
 import type { CanonicalImageResult } from '../../../packages/db/src/image-repository.js';
-import { readCurrentNativeGalleryOrigin, readSavedNativeGalleryPolicyReview } from '../../../packages/db/src/image-review-scheduling.js';
+import { enqueueSavedNativeGalleryPolicyReviews, readCurrentNativeGalleryOrigin, readSavedNativeGalleryPolicyReview } from '../../../packages/db/src/image-review-scheduling.js';
 import { createJobInState, IMAGES_QUEUE, setJobState } from '../../../packages/db/src/queue.js';
 import { readJob } from '../../../packages/db/src/reads.js';
 import { emptyState, mutateState, readState } from '../../../packages/db/src/state.js';
@@ -99,8 +99,13 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
   const context = await readImageCollectionContext(projectId,normalized.sourceId,saved.sourceVersionId);
   if (!context) return 0;
   if (normalized.metadata.facebookPhoto && (context.project.archivedAt || context.project.redirectedTo || context.project.id !== projectId)) return 0;
+  const ownSiteProof = ['public-web-search','project-documents'].includes(context.source.adapterId)
+    ? (await loadTargetWebPresence({ projectId })).verifiedProjectWebsiteCaptures?.some(proof =>
+      proof.sourceId === normalized.sourceId && proof.sourceVersionId === saved.sourceVersionId
+      && proof.rawHash === normalized.rawHash && proof.url === normalized.url) === true
+    : false;
   const identityStatus = normalized.identity?.status === 'matched' && normalized.identity.subject?.type === 'project' && normalized.identity.subject.id === projectId
-    || !normalized.identity && !!saved.projectId && normalized.kind === 'project' && !!normalized.project ? 'matched' : 'ambiguous';
+    || !normalized.identity && !!saved.projectId && normalized.kind === 'project' && !!normalized.project || ownSiteProof ? 'matched' : 'ambiguous';
   // Media-only identity deliberately has no facts-bearing project projection.
   // Trust only the current persisted association and a still-current independent
   // witness, not a caller-provided scope flag or immutable pre-review source metadata.
@@ -123,7 +128,8 @@ export async function enqueueImageCandidates(input: { normalized: NormalizedSour
         retained.some(proof => isDeepStrictEqual(proof,witness)));
     }
   }
-  const nativeProjectGallery = identityStatus === 'matched' && normalized.kind === 'project' && (!!normalized.project || mediaOnlyGallery);
+  const nativeProjectGallery = identityStatus === 'matched'
+    && (normalized.kind === 'project' && (!!normalized.project || mediaOnlyGallery) || ownSiteProof);
   const aiUsePermitted = mayUseMaterialInAi(context.source,normalized.metadata);
   const publicSource = ['homeportal-search','homeportal-detail','krisha-projects','google-news','gov-publications','public-web-search','project-documents'].includes(context.source.adapterId);
   const credentials = createConnectorContext(context.source).credentials;
@@ -203,6 +209,7 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       || origins.some(item => item.projectId !== origin.projectId || item.sourceVersionId !== origin.sourceVersionId || item.imageUrl !== origin.imageUrl)) {
       throw new Error('Происхождение изображения не соответствует сохранённому заданию');
     }
+    const permittedOrigins = origins.filter(item => item.aiUsePermitted);
     const context = await readImageCollectionContext(origin.projectId,job.sourceId,origin.sourceVersionId);
     if (!context) throw new Error('ЖК или версия источника изображения больше не доступны для сбора');
     const adContext = advertisementPreview ? await readNativeAdPreviewJobContext(job.id,origins.map(item => item.id)) : null;
@@ -253,7 +260,27 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       canonical = await saveCanonicalImage({ bytes, mediaType: mime as typeof imageTypes[number], originIds: origins.map(item => item.id), anonymous: !authenticated,
         deduplication: adContext && !authenticated ? 'exact-sha256' : undefined },signal);
     }
-    const permittedOrigins = origins.filter(item => item.aiUsePermitted);
+    if (!savedReview) {
+      const nativeCandidate = permittedOrigins.find(item => item.nativeProjectGallery && item.placement === 'project_gallery' && item.identityStatus === 'matched');
+      if (nativeCandidate && ['homeportal-search','homeportal-detail','krisha-projects'].includes(context.source.adapterId)
+        && origin.publicDisplayPermitted && mayUseMaterialInAi(context.source,context.metadata ?? {})) {
+        const prepared = await prepareImageForReview(bytes,signal);
+        if (Math.max(prepared.width,prepared.height) < 720) {
+          await setImageOriginStatus(job.id,'blocked','Изображение меньше минимального размера для показа');
+          const completed = { status: 'completed',purpose: 'native_gallery_pending_review',assetId: canonical.asset.id,
+            observedSha256: createHash('sha256').update(bytes).digest('hex'),displayable: false,reviewQueued: false };
+          await setJobState(job.id,{ status: 'completed',stage: 'image_complete',progress: 100,error: null,result: completed,costUsd: 0 });
+          return completed;
+        }
+        const observedSha256 = createHash('sha256').update(bytes).digest('hex');
+        await saveImageDisplayDerivative({ assetId: canonical.asset.id,observedSha256,bytes: prepared.bytes,width: prepared.width,height: prepared.height });
+        const completed = { status: 'completed',purpose: 'native_gallery_pending_review',assetId: canonical.asset.id,
+          observedSha256,displayable: true };
+        await setJobState(job.id,{ status: 'completed',stage: 'image_complete',progress: 100,error: null,result: completed,costUsd: 0 });
+        await enqueueSavedNativeGalleryPolicyReviews();
+        return completed;
+      }
+    }
     if (!permittedOrigins.length || !mayUseMaterialInAi(context.source,context.metadata ?? {})) {
       const message = 'Использование изображения в ИИ не разрешено настройками источника';
       if (!savedReview) await setImageOriginStatus(job.id,'blocked',message);
@@ -295,8 +322,9 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     const referenceAssets = await readImageReferenceAssets(context.project.id,canonical.asset.id);
     const projectContext = { id: context.project.id, name: context.project.name, city: context.project.city, address: context.project.address,
       developerNames: [...new Set([context.project.companyName,...context.project.participants.filter(item => item.role === 'developer' || item.role === 'authorized_company').map(item => item.legalEntityName)])].filter(name => name && name !== 'Компания не установлена') };
-    const nativeOrigin = !savedReview && !permittedOrigins.some(item => item.nativeProjectGallery && item.placement === 'project_gallery' && item.identityStatus === 'matched')
-      ? await readCurrentNativeGalleryOrigin(origin.projectId,canonical.asset.id) : null;
+    const nativeOrigin = savedReview?.origins.find(item => item.nativeProjectGallery && item.placement === 'project_gallery' && item.identityStatus === 'matched')
+      ?? (!savedReview && permittedOrigins.some(item => item.nativeProjectGallery && item.placement === 'project_gallery' && item.identityStatus === 'matched')
+        ? await readCurrentNativeGalleryOrigin(origin.projectId,canonical.asset.id) : null);
     const reviewOrigins = nativeOrigin ? [nativeOrigin] : permittedOrigins;
     const reviewOrigin = reviewOrigins[0]!;
     const caption = [...new Set(reviewOrigins.flatMap(item => item.caption ? [item.caption] : []))].sort().join('\n');
@@ -334,7 +362,9 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
       review = { projectId: origin.projectId, assetId: canonical.asset.id, token: claim.token };
       const original = canonical.asset.sha256 === createHash('sha256').update(bytes).digest('hex')
         ? bytes : await storage.get(canonical.asset.storageKey);
-      const prepared = await prepareImageForReview(original,signal);
+      const observedSha256 = createHash('sha256').update(bytes).digest('hex');
+      const display = nativeOrigin ? await readImageDisplayDerivative(canonical.asset.id,observedSha256) : null;
+      const prepared = display ?? await prepareImageForReview(original,signal);
       const references: { bytes: Uint8Array; mediaType: 'image/jpeg' }[] = [];
       for (const reference of referenceAssets) {
         const thumbnail = await prepareImageForReview(await storage.get(reference.storageKey),signal);

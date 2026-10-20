@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchSourceTarget, sourceTargetFromRecord } from "./entity-match.js";
+import { matchSourceTarget, rankMaterialSemantics, sourceTargetFromRecord } from "./entity-match.js";
 import type { SourceTarget } from "./types.js";
 
 const sourceUrl = "https://example.com/news/article";
@@ -235,4 +235,20 @@ test("line breaks never turn conflicting prose, a named other project or a diffe
   ]) assert.notEqual(matchSourceTarget(text, nativeTarget, sourceUrl, "publication").status, "matched", text);
   assert.equal(matchSourceTarget(`${own}\n${other}`, nativeTarget, sourceUrl, "record").status, "unrelated",
     "Native record matching is unchanged; only independently complete publication rows may be separated");
+});
+test("semantic queue hint recognizes normalized project, developer, and exact address mentions without binding", () => {
+  assert.equal(rankMaterialSemantics({ text: 'Новости о «park-line» без метки ЖК.' }, target), "high");
+  assert.equal(rankMaterialSemantics({ text: "PARK LINE" }, { ...target, projectName: "Different", projectAliases: ["Park Line"] }), "high");
+  assert.equal(rankMaterialSemantics({ title: 'Mercury Construction: новые дома' }, target), "high");
+  assert.equal(rankMaterialSemantics({ text: 'Проспект Есенберлина, 56' }, target), "high");
+  assert.equal(rankMaterialSemantics({ text: 'Проспект Есенберлина, 58' }, target), "normal");
+  assert.equal(rankMaterialSemantics({ text: 'PARK LINEWAY и Mercury' }, target), "normal");
+  assert.equal(rankMaterialSemantics({ text: 'Mio сообщает о старте продаж' }, { developerNames: ["Mio"] }), "high");
+  assert.equal(rankMaterialSemantics({ text: 'Q предлагает квартиры' }, { developerNames: ["Q"] }), "normal");
+});
+
+test("an address hint requires the target street phrase and house without needing a repeated city", () => {
+  const streetTarget: SourceTarget = { projectName: "Other", city: "Оскемен", address: "г. Оскемен, ул. Аль-Фараби, д. 56" };
+  assert.equal(rankMaterialSemantics({ text: "На улице Аль-Фараби, дом 56 началась реконструкция." }, streetTarget), "high");
+  assert.equal(rankMaterialSemantics({ text: "На улице Фараби, дом 56 началась реконструкция." }, streetTarget), "normal");
 });

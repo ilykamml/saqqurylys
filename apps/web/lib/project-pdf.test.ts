@@ -69,3 +69,34 @@ test("long saved sections and variable exact-version source counts paginate beyo
   assert.equal(result.networkAttempts, 0);
   assert.equal(JSON.stringify(input), before);
 });
+
+test("context photographs and portrait plans keep their natural frame without empty side bands or cropping", { timeout: 30_000 }, async () => {
+  const input = snapshot();
+  input.project.description = "";
+  input.images = [
+    { id: "hero", category: "exterior", width: 900, height: 600 },
+    { id: "pending-original", category: null, width: 900, height: 600 },
+    { id: "portrait-plan", category: "floorplan", width: 600, height: 900 },
+    { id: "context-second", category: "interior", width: 900, height: 600 },
+    { id: "landscape-render", category: "render", width: 900, height: 600 },
+  ].map(image => ({
+    ...image,
+    dataUri: "data:image/svg+xml;base64," + Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${image.width}" height="${image.height}"><rect width="100%" height="100%" fill="#8b2539"/><rect x="1" y="1" width="${image.width - 2}" height="${image.height - 2}" fill="#f6f0f1"/></svg>`).toString("base64"),
+    origins: [],
+  }));
+  const before = JSON.stringify(input);
+  const result = await renderProjectPdf(input);
+  const details = result.layout.images.filter(image => image.contextDetail);
+  assert.ok(result.html.includes('data-project-image="pending-original"'));
+  assert.ok(result.html.includes('alt="Изображение проекта"'));
+  assert.deepEqual(details.map(image => image.id), ["portrait-plan", "landscape-render"]);
+  for (const image of details) {
+    assert.equal(image.objectFit, "contain");
+    assert.ok(Math.abs(image.rect.width / image.rect.height - image.naturalWidth / image.naturalHeight) < .001);
+    assert.ok(image.rect.width <= 45 * 96 / 25.4 + .1);
+    assert.ok(image.rect.height <= 24 * 96 / 25.4 + .1);
+  }
+  assert.ok(result.layout.pages.every(page => page.outside === 0));
+  assert.equal(result.networkAttempts, 0);
+  assert.equal(JSON.stringify(input), before);
+});

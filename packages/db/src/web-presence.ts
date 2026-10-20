@@ -24,11 +24,29 @@ export interface PublisherProfileCandidate {
 export interface TargetWebPresence {
   domains: string[]; socialProfiles: SocialProfile[]; websiteUrls: string[]; documentIdentifiers: string[]; nativeProjectContacts?: NativeProjectContact[];
   websiteCandidates?: { url: string; provenance: Provenance; sourceId: string; sourceVersionId: string; rawHash: string }[];
+  verifiedProjectWebsiteCaptures?: { url: string; sourceId: string; sourceVersionId: string; materialVersionId: string; rawHash: string }[];
   publisherProfileCandidates?: PublisherProfileCandidate[];
   projectLocationWitnesses?: ProjectLocationWitness[];
   /** Current first-party website references; the immutable capture must still prove the exact outbound profile link. */
   socialProfileSources?: { profile: SocialProfile; subject: { type: 'project' | 'company'; id: string };
     sourceVersionId: string; rawHash: string; pageReview: unknown }[];
+}
+
+/** SQL guard for a current saved project-site capture; aliases are the owning image query's current rows. */
+export function currentOwnProjectWebsiteCaptureSql(projectAlias: 'p' | 'project' = 'p'): string {
+  return `source.adapter_id IN ('public-web-search','project-documents')
+    AND link.subject_type='project' AND link.subject_id=${projectAlias}.id AND link.confirmed AND cardinality(link.part_ids)=0
+    AND version.payload#>>'{metadata,websitePresence,role}'='project'
+    AND version.payload#>>'{metadata,websitePresence,selfIdentification,sourceUrl}'=material.url
+    AND version.payload#>>'{metadata,websitePresence,selfIdentification,rawHash}'=version.payload->>'rawHash'
+    AND capture.raw_hash=version.payload->>'rawHash'
+    AND version.payload#>>'{metadata,websitePresence,selfIdentification,identity,status}'='matched'
+    AND version.payload#>>'{metadata,websitePresence,selfIdentification,identity,subject,type}'='project'
+    AND version.payload#>>'{metadata,websitePresence,selfIdentification,identity,subject,id}'=${projectAlias}.id
+    AND version.payload#>>'{metadata,websitePresence,originRawHash}' ~ '^[a-f0-9]{64}$'
+    AND EXISTS(SELECT 1 FROM jsonb_array_elements(version.payload#>'{metadata,websitePresence,selfIdentification,provenance}') proof
+      WHERE proof->>'sourceUrl'=material.url AND length(btrim(proof->>'quote'))>0)
+    AND length(btrim(version.payload#>>'{metadata,websitePresence,provenance,quote}'))>0`;
 }
 
 /** Reuse current, confirmed website sources for this subject; an article about it is not website ownership. */
@@ -152,6 +170,7 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
   }
   const nativeProjectContacts: NativeProjectContact[] = [];
   const websiteCandidates: NonNullable<TargetWebPresence['websiteCandidates']> = [];
+  const verifiedProjectWebsiteCaptures: NonNullable<TargetWebPresence['verifiedProjectWebsiteCaptures']> = [];
   for (const row of rows.rows) {
     if (!target.projectId || !row.native_project_eligible || row.manual || !/^homeportal-json-(?:5|6|7)(?=:|$)/u.test(row.extraction_version)
       || !['homeportal-search','homeportal-detail'].includes(row.source_id) || !/^[a-f0-9]{64}$/u.test(row.raw_hash)) continue;
@@ -224,6 +243,10 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
           && Array.isArray(own.provenance) && own.provenance.some(entry => !!entry && typeof entry === 'object'
             && entry.sourceUrl === row.url && typeof entry.quote === 'string' && !!entry.quote.trim());
       }
+      if (discovered && row.subject_type === 'project' && row.subject_id === target.projectId && row.part_ids.length === 0) {
+        verifiedProjectWebsiteCaptures.push({ url: row.url,sourceId: row.source_id,sourceVersionId: row.source_version_id,
+          materialVersionId: row.material_version_id,rawHash: row.raw_hash });
+      }
       if (!configured && !discovered) continue;
       domains.add(host);
       websites.add(website.toString());
@@ -242,5 +265,6 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
     ...(projectLocationWitnesses.length ? { projectLocationWitnesses } : {}),
     ...(socialProfileSources.length ? {socialProfileSources} : {}),
     ...(publisherProfileCandidates.length ? { publisherProfileCandidates } : {}),
-    ...(nativeProjectContacts.length ? { nativeProjectContacts } : {}), ...(websiteCandidates.length ? { websiteCandidates } : {}) };
+    ...(nativeProjectContacts.length ? { nativeProjectContacts } : {}), ...(websiteCandidates.length ? { websiteCandidates } : {}),
+    ...(verifiedProjectWebsiteCaptures.length ? { verifiedProjectWebsiteCaptures } : {}) };
 }

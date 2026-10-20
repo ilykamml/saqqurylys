@@ -277,7 +277,6 @@ async function discover(f: RiskE2eFixture, name: string, sourceId: 'google-news'
     for (const source of state.sources) {
       source.discoveryEnabled = source.id === 'homeportal-search' || source.id === sourceId;
       if (source.id === 'google-news') source.config.publicQuotations = quotations;
-      if (source.id === 'gov-publications') Object.assign(source.config, { projectSlugs: ['vko-gask'], pageSize: 10, maxPagesPerRun: 1 });
     }
   }, { scope: { sourceIds: ['homeportal-search', 'google-news', 'gov-publications'] } });
   const accepted = await f.createResearchRequest({ id: 'collective-appeal-e2e-admin', role: 'admin' }, { name, cityId: 'oskemen' });
@@ -420,6 +419,18 @@ test('R4 discovered collective fundraising appeals cross the real public quotati
       const file = await f.service.getPublicMaterialFile(material.id, selected.id);
       assert.ok(file);
       assert.equal(Buffer.from(file.bytes).toString('utf8'), quote);
+      const publicHash = createHash('sha256').update(Buffer.from(quote, 'utf8')).digest('hex');
+      assert.equal(createHash('sha256').update(file.bytes).digest('hex'), publicHash);
+      assert.equal(selected.publicStorageKey, `public/${publicHash.slice(0, 2)}/${publicHash}`);
+      assert.equal(file.contentType, 'text/plain; charset=utf-8');
+      assert.ok(file.filename && !/[\\/\u0000-\u001f\u007f]/u.test(file.filename));
+      const descriptor = await f.service.getPublicMaterialFileMetadata(material.id, selected.id);
+      assert.equal(descriptor?.sha256, publicHash);
+      assert.equal(descriptor?.storageKey, selected.publicStorageKey);
+      const privateOriginal = await f.service.getPublicMaterialFile(material.id, original.id, { id: 'collective-appeal-e2e-admin', role: 'admin' });
+      assert.ok(privateOriginal);
+      assert.equal(Buffer.from(privateOriginal.bytes).toString('utf8'), page.html);
+      assert.equal(createHash('sha256').update(privateOriginal.bytes).digest('hex'), original.rawHash);
       const publicMaterial = await f.getMaterial(material.id);
       assert.ok(publicMaterial);
       assert.doesNotMatch(JSON.stringify(publicMaterial), /Архивная часть 20|private-person|990101123456|private\//u);

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION } from '../../../apps/analysis/src/image-review-contracts.js';
 import { getActiveDatasetSql } from '../../config/src/index.js';
 import type { DurableJob } from '../../domain/src/index.js';
-import { getPool } from './client.js';
+import { currentOwnProjectWebsiteCaptureSql } from './web-presence.js';
 import { readImageJobOrigins } from './image-repository.js';
 import type { ImageAsset, ImageOrigin } from './image-repository.js';
 import { createJobInState } from './queue.js';
@@ -40,7 +40,8 @@ const savedNativeGallerySql = `SELECT origin.id AS origin_id,origin.job_id AS or
     AND project.dataset=${getActiveDatasetSql()} AND project.redirected_to IS NULL AND project.payload->>'identityStatus'='confirmed'
     AND COALESCE(project.payload->>'synthetic','false') <> 'true' AND material.dataset=${getActiveDatasetSql()}
     AND COALESCE(material.payload->>'synthetic','false') <> 'true' AND capture.status='available' AND source.enabled
-    AND source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
+    AND (source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
+      OR (${currentOwnProjectWebsiteCaptureSql('project')}))
     AND COALESCE(source.payload#>>'{config,publicImages}','true') <> 'false'
     AND COALESCE(source.payload#>>'{config,aiUse}','true') <> 'false'
     AND COALESCE(capture.payload#>>'{metadata,publicImagesPermitted}','true') <> 'false'

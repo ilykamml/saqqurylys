@@ -123,7 +123,7 @@ test("a slide's own image or lazy background is retained with the same exclusion
 
 test("numbered gallery photos retain fullscreen originals instead of shared placeholders", () => {
   const html = `<img data-fullscreen-img="/unscoped-banner.jpg" src="/placeholder.jpg">
-    <div data-photo-id="one"><img src="/placeholder.jpg" data-lazy-load-url="/facade-small.jpg" data-fullscreen-img="/facade-original.jpg" width="200" height="120"></div>
+    <div data-photo-id="one"><img src="/placeholder.jpg" data-lazy-load-url="/facade-small.jpg" data-fullscreen-img="/facade-original.jpg" width="32" height="24"></div>
     <div data-photo-id="two"><img src="/placeholder.jpg" data-lazy-load-url="/courtyard.jpg"></div>
     <div class="related-news" data-photo-id="three"><img src="/placeholder.jpg" data-fullscreen-img="/neighbor.jpg"></div>
     <div data-photo-id="four"><img src="/placeholder.jpg" data-fullscreen-img="http://127.0.0.1/private.jpg"></div>`;

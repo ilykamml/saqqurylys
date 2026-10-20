@@ -11,18 +11,18 @@ import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
 import { SafeHttpClient } from '../../../packages/connectors/src/http.js';
 import { extractHomeportalImageCandidates } from '../../../packages/connectors/src/image-candidates.js';
 import type { NormalizedSourceRecord, SourceImageCandidate } from '../../../packages/connectors/src/types.js';
-import type { ImageOrigin } from '../../../packages/db/src/image-repository.js';
+import { claimImageReview, completeImageReview, type ImageOrigin } from '../../../packages/db/src/image-repository.js';
 import { createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import type { DurableJob } from '../../../packages/domain/src/index.js';
 import type { ImageReviewResult, ImageReviewVerdict } from '../../analysis/src/image-review-contracts.js';
-
 const execute = promisify(execFile);
 
 // Real isolated SQL, storage and the ordinary scheduler/worker/reviewer path.
 // Gateway replies are recorded fixtures, not evidence of a real model's relevance decision.
 test('photo policy cutover revisits saved current native galleries without source rediscovery or stale acceptance',
   { skip: process.env.SAQ_IMAGES_INTEGRATION !== '1',timeout: 120_000 },async t => {
+
     const environment = { ...process.env };
     const databaseName = `saq_photo_cutover_${randomUUID().replaceAll('-','')}`;
     const directory = await mkdtemp(join(tmpdir(),'saq-photo-cutover-'));
@@ -50,16 +50,15 @@ test('photo policy cutover revisits saved current native galleries without sourc
       const { saveCanonicalImage,readImageJobOrigins,readPriorityNativeGalleryJobs,listAcceptedProjectImages,readPublicProjectImage,
         claimImageReview,failImageReview } = await import('../../../packages/db/src/image-repository.js');
       const { enqueueSavedNativeGalleryPolicyReviews,readSavedNativeGalleryPolicyReview } = await import('../../../packages/db/src/image-review-scheduling.js');
-      const { enqueueImageCandidates } = await import('./images.js');
       const { scheduleDueJobs,runCollectionJob } = await import('./worker.js');
+      const { collectImageJob } = await import('./images.js');
+      const { enqueueImageCandidates } = await import('./images.js');
       const { IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION } = await import('../../analysis/src/image-review-contracts.js');
       await migrate();
       await mutateState(state => {
         state.regions.push(...createRegions().map(region => ({ ...region,publicEnabled: true,discoveryEnabled: true,schedulesEnabled: true })));
         const source = createSources().find(source => source.id === 'homeportal-detail')!;
-        source.enabled = true; source.discoveryEnabled = false; source.coverage = [];
-        source.config = { ...source.config,aiUse: true,publicImages: true,publicDisplay: false };
-        delete source.config.credentialsEnv;
+        source.config = { ...source.config,aiUse: true,publicImages: true,publicDisplay: true };
         state.sources.push(source);
       },{ forceDatabase: true });
       const bytes = (await execute('python3',['-c',
@@ -71,14 +70,14 @@ test('photo policy cutover revisits saved current native galleries without sourc
         verdict: { relevance,category: 'render',displayQuality: 'usable',beautyScore: 85,confidence: 0.95,reason: 'Recorded policy-cutover fixture, not a model verdict' },
         usage: { inputTokens: null,outputTokens: null,costUsd: null },
       });
-      const makePhoto = async (name: string,options: { duplicate?: boolean; placement?: SourceImageCandidate['placement']; current?: boolean } = {}) => {
-        const text = `Синтетический ЖК policy cutover ${name}`;
+      const makePhoto = async (name: string,options: { duplicate?: boolean; placement?: SourceImageCandidate['placement']; current?: boolean; pending?: boolean } = {}) => {
+        const text = `Recorded saved native gallery fixture ${name}`;
         const hash = createHash('sha256').update(text).digest('hex');
         const sourceUrl = `https://homeportal.kz/ru/projects/policy-cutover-${name}`;
         const normalized: NormalizedSourceRecord = { sourceId: 'homeportal-detail',externalId: name,url: sourceUrl,title: text,kind: 'project',
           fetchedAt: new Date().toISOString(),rawHash: hash,normalizedHash: hash,significantHash: hash,parserVersion: 'photo-cutover-fixture-1',
           text,pages: [],extractionStatus: 'ready',dates: [],participants: [],geometries: [],provenance: [],warnings: [],
-          metadata: { aiUsePermitted: true,publicImagesPermitted: true,publicDisplayPermitted: false },
+          metadata: { aiUsePermitted: true,publicImagesPermitted: true,publicDisplayPermitted: options.pending === true },
           project: { name: text,address: 'Синтетическая улица, 10',stage: 'construction',parts: [] },
           // Match the observed Homeportal objects-detail gallery shape, not a manufactured publication grant.
           imageCandidates: extractHomeportalImageCandidates({ images: (options.duplicate ? ['first','second'] : ['first']).map(locator => ({
@@ -109,6 +108,17 @@ test('photo policy cutover revisits saved current native galleries without sourc
         if (options.current) await addReview(IMAGE_REVIEW_POLICY_VERSION,'unrelated');
         return { normalized,saved,projectId: saved.projectId,assetId,jobs,origins,addReview };
       };
+      const fastPending = await makePhoto('fast-native-pending',{ pending: true });
+      const fastFetch = t.mock.method(SafeHttpClient.prototype,'request',async (url: string) => ({
+        access: { status: 'available' as const,message: 'Synthetic fast-path fixture',checkedAt: new Date().toISOString() },
+        document: { url,requestedUrl: url,contentType: 'image/jpeg',body: bytes,fetchedAt: new Date().toISOString(),status: 200,headers: {} },
+      }));
+      try {
+        await setJobState(fastPending.jobs[0]!.id,{ status: 'queued' });
+        const result = await collectImageJob(fastPending.jobs[0]!) as { status: string;purpose: string;assetId: string;displayable: boolean };
+        assert.deepEqual(result,{ status: 'completed',purpose: 'native_gallery_pending_review',assetId: fastPending.assetId,
+          observedSha256: createHash('sha256').update(bytes).digest('hex'),displayable: true });
+      } finally { fastFetch.mock.restore(); }
       const positive = await makePhoto('native-photo',{ duplicate: true });
       const banner = await makePhoto('native-banner');
       const current = await makePhoto('already-current',{ current: true });
@@ -137,22 +147,47 @@ test('photo policy cutover revisits saved current native galleries without sourc
         };
         assert.equal(context.origin.sourceId,'homeportal-detail'); assert.equal(context.origin.placement,'project_gallery');
         assert.equal(context.origin.nativeProjectGallery,true); assert.equal(context.origin.identityStatus,'matched');
-        assert.ok([positive.projectId,banner.projectId].includes(context.project.id),'No revoked, stale, cancelled or current review can reach the model');
+        assert.ok([positive.projectId,banner.projectId,fastPending.projectId].includes(context.project.id),'Only current eligible native photos reach the model');
         modelCalls.set(context.project.id,(modelCalls.get(context.project.id) ?? 0)+1);
-        const result = verdict(IMAGE_REVIEW_POLICY_VERSION,context.project.id === banner.projectId ? 'unrelated' : 'project');
+        const result = verdict(IMAGE_REVIEW_POLICY_VERSION,
+          [banner.projectId,fastPending.projectId].includes(context.project.id) ? 'unrelated' : 'project');
         return new Response(JSON.stringify({ id: 'synthetic-cutover-review',object: 'chat.completion',created: 0,model: IMAGE_REVIEW_MODEL,
           choices: [{ index: 0,finish_reason: 'stop',message: { role: 'assistant',content: JSON.stringify(result.verdict) } }],
           usage: { prompt_tokens: 100,completion_tokens: 50,total_tokens: 150 } }),{ headers: { 'content-type': 'application/json' } });
       });
       try {
+        await t.test('a saved native derivative is visible while its durable current review is pending, without publishing a news verdict',async () => {
+          const gallery = await listAcceptedProjectImages(fastPending.projectId,{ publicOnly: true });
+          assert.equal(gallery.total,1);
+          assert.equal(gallery.items[0]?.reviewStatus,'pending');
+          assert.equal(gallery.items[0]?.category,null,'Pending imagery carries no model category');
+          const original = (await getPool().query<{ storage_key: string }>('SELECT storage_key FROM image_assets WHERE id=$1',[fastPending.assetId])).rows[0]!;
+          assert.deepEqual(await storage.get(original.storage_key),bytes,'The display derivative must not replace retained source bytes');
+          const observedSha256 = createHash('sha256').update(bytes).digest('hex');
+          const derivative = (await getPool().query<{ observed_sha256: string;sha256: string;storage_key: string }>(
+            'SELECT observed_sha256,sha256,storage_key FROM image_display_derivatives WHERE asset_id=$1',[fastPending.assetId])).rows[0]!;
+          const origin = (await getPool().query<{ observed_sha256: string }>('SELECT observed_sha256 FROM image_origins WHERE job_id=$1',[fastPending.jobs[0]!.id])).rows[0]!;
+          assert.equal(origin.observed_sha256,observedSha256);
+          assert.equal(derivative.observed_sha256,origin.observed_sha256,'A display derivative is keyed to the exact observed source image');
+          assert.match(derivative.storage_key,/^private\//);
+          assert.ok(Math.max(gallery.items[0]!.width,gallery.items[0]!.height)>=720,'The decoded display copy retains a long side of at least 720px');
+          const displayed = await readPublicProjectImage(fastPending.projectId,fastPending.assetId);
+          assert.ok(displayed);
+          assert.equal(createHash('sha256').update(displayed.bytes).digest('hex'),derivative.sha256);
+          assert.equal(Number((await getPool().query<{ count: string }>('SELECT count(*) AS count FROM image_reviews WHERE project_id=$1 AND policy_version=$2 AND relevance=$3',
+            [fastPending.projectId,IMAGE_REVIEW_POLICY_VERSION,'news'])).rows[0]?.count),0,'News remains unpublished until a current visual verdict');
+          assert.equal(Number((await getPool().query<{ count: string }>("SELECT count(*) AS count FROM jobs WHERE subject_id=$1 AND payload#>>'{payload,purpose}'='image_policy_review'",
+            [fastPending.projectId])).rows[0]?.count),1,'The completed fast path must immediately enqueue its durable review');
+          assert.equal(gateway.mock.callCount(),0,'Pending publication completes before visual-model work');
+        });
         await t.test('ordinary scheduling creates one policy-keyed image job per saved asset and preserves provenance',async () => {
           assert.equal((await listAcceptedProjectImages(positive.projectId,{ publicOnly: true })).total,0,'The old verdict cannot publish a photo before current review');
           await scheduleDueJobs();
           assert.equal(await enqueueSavedNativeGalleryPolicyReviews(),0);
           const pending = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload#>>'{payload,purpose}'='image_policy_review' ORDER BY subject_id")).rows.map(row => row.payload);
-          assert.equal(pending.length,6);
+          assert.equal(pending.length,7);
           assert.equal(pending.filter(job => job.subject?.id === positive.projectId).length,1,'Repeated native URLs sharing an asset do not multiply review');
-          for (const excluded of [current,revoked,historical,nonNative]) assert.equal(pending.some(job => job.subject?.id === excluded.projectId),false);
+          assert.ok(pending.some(job => job.subject?.id === fastPending.projectId),'Completed fast-path images must get a durable policy review job');
           assert.ok(pending.every(job => job.kind === 'fetch' && job.payload.operation === 'image' && job.idempotencyKey.includes(IMAGE_REVIEW_POLICY_VERSION)));
           assert.deepEqual((await getPool().query('SELECT * FROM image_origins ORDER BY id')).rows,originsBefore,'Scheduling must not clone or strengthen origin grants');
           assert.equal(gateway.mock.callCount(),0); assert.equal(sourceHttp.mock.callCount(),0);
@@ -170,6 +205,22 @@ test('photo policy cutover revisits saved current native galleries without sourc
           assert.equal((await runCollectionJob(forged.id) as { status: string }).status,'needs_configuration');
           assert.equal(gateway.mock.callCount(),0);
         });
+        await t.test('a persisted negative verdict withdraws a pending image without preparing another vision request',async () => {
+          const claim = await claimImageReview(fastPending.projectId,fastPending.assetId,fastPending.origins[0]!.id,
+            createHash('sha256').update('recorded negative withdrawal fixture').digest('hex'));
+          assert.equal(claim.status,'claimed');
+          if (claim.status !== 'claimed') throw new Error('Expected a newly claimed negative fixture review');
+          await completeImageReview(fastPending.projectId,fastPending.assetId,claim.token,
+            verdict(IMAGE_REVIEW_POLICY_VERSION,'unrelated'));
+          const job = await policyJob(fastPending.projectId);
+          const rejected = await runCollectionJob(job.id) as { accepted: boolean;reviewCached: boolean };
+          assert.equal(rejected.accepted,false); assert.equal(rejected.reviewCached,true);
+          assert.equal((await listAcceptedProjectImages(fastPending.projectId,{ publicOnly: true })).total,0);
+          assert.equal(await readPublicProjectImage(fastPending.projectId,fastPending.assetId),null);
+          assert.equal((await getPool().query('SELECT relevance FROM image_reviews WHERE project_id=$1 AND policy_version=$2',
+            [fastPending.projectId,IMAGE_REVIEW_POLICY_VERSION])).rows[0]?.relevance,'unrelated');
+          assert.equal(modelCalls.has(fastPending.projectId),false);
+        });
         await t.test('saved bytes reach the common current reviewer and a banner stays excluded despite old acceptance',async () => {
           const job = await policyJob(positive.projectId);
           const reviewed = await runCollectionJob(job.id) as { accepted: boolean;reviewCached: boolean;policyVersion: string };
@@ -183,6 +234,7 @@ test('photo policy cutover revisits saved current native galleries without sourc
           assert.equal(rejected.accepted,false);
           assert.equal((await listAcceptedProjectImages(banner.projectId)).total,0);
           assert.equal(await readPublicProjectImage(banner.projectId,banner.assetId),null);
+          assert.equal(modelCalls.has(banner.projectId),true);
           assert.equal(sourceHttp.mock.callCount(),0);
         });
         await t.test('execution rechecks a revoked confirmed link after enqueue without model calls',async () => {

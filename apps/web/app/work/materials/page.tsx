@@ -63,7 +63,6 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
           <input type="hidden" name="subjectType" value="project" />
           <input type="hidden" name="subjectId" value={selectedProjectId} />
           {one(query.subject) && <input type="hidden" name="cardIntake" value="1" />}
-          {one(query.subject) && <input type="hidden" name="basis" value={lang === "kz" ? "Материал қызметкер ЖК карточкасынан қосты" : "Материал добавлен сотрудником из карточки ЖК"} />}
         </>}
         {selectedId && <input type="hidden" name="materialId" value={selectedId} />}
         <div className="form-grid">
@@ -109,7 +108,7 @@ export default async function AdminMaterials({ searchParams }: { searchParams: P
             <Field label={lang === "kz" ? "Байланысты заңды тұлға" : "Связанное юридическое лицо"}><select name="legalEntityId" defaultValue=""><option value="">{lang === "kz" ? "Көрсетілмеген" : "Не указано"}</option>{contextualProject.participants.filter(participant => participant.confirmed && participant.legalEntityName).map(participant => <option key={participant.legalEntityId} value={participant.legalEntityId}>{participant.legalEntityName}</option>)}</select></Field>
           </>}
           <Field label={t.attribution}><textarea name="basis" maxLength={2000} /></Field>
-          <ReasonField lang={lang} />
+          {!one(query.subject) && <ReasonField lang={lang} />}
         </details>
       </AdminForm>
       <p className="muted">{lang === "kz" ? "Сілтеме файлдың сәтті алынғанын білдірмейді. Алу мен өңдеу күйі тапсырмаларда көрсетіледі. Белгісіз құжат күні бос қалады." : "Ссылка не означает успешную загрузку. Получение и обработка отражаются в задачах. Неизвестная дата документа остается пустой."}</p>

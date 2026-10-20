@@ -118,7 +118,7 @@ async function retainedPublisherFetch(source:Source,fetched:FetchResult,observat
 }
 
 
-async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:ConnectorContext,record:SourceRecord,options:{regionId?:string|null;target?:SourceTarget;externalIds?:DiscoveryInput['externalIds'];materialId?:string;recordId?:string;immediateAnalysis?:boolean;jobId?:string;research?:ResearchIngestOptions;researchSaved?:(saved:IngestSourceResult)=>Promise<void>}):Promise<{access:SourceAccess;saved?:IngestSourceResult;attachments?:SourceRecord[];target?:SourceTarget}>{
+async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:ConnectorContext,record:SourceRecord,options:{regionId?:string|null;target?:SourceTarget;externalIds?:DiscoveryInput['externalIds'];materialId?:string;recordId?:string;immediateAnalysis?:boolean;jobId?:string;research?:ResearchIngestOptions;researchSaved?:(saved:IngestSourceResult)=>Promise<void>;residentSubmission?:boolean;residentReport?:boolean;residentSubmissionId?:string;residentSubmissionItemId?:string}):Promise<{access:SourceAccess;saved?:IngestSourceResult;attachments?:SourceRecord[];target?:SourceTarget}>{
   context.signal?.throwIfAborted();
   adapter=collectionRecordAdapter(source.id,adapter,record);
   if(record.data?.regionalDiscovery===true){
@@ -137,6 +137,14 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   await recordSourceAccess(source.id,fetched.access,{recordId:options.recordId,externalId:record.externalId,url:record.url});
   if(fetched.access.status!=='available')return {access:fetched.access};
   let normalized=await adapter.normalize(fetched,context);
+  if(options.residentSubmission){
+    normalized.kind='document';
+    normalized.metadata.residentOrigin='telegram';
+    normalized.metadata.residentSubmission=true;
+    normalized.metadata.residentSubmissionId=options.residentSubmissionId;
+    normalized.metadata.residentSubmissionItemId=options.residentSubmissionItemId;
+    normalized.metadata.residentReport=options.residentReport===true;
+  }
   if(!options.target&&record.data?.regionalDiscovery===true&&source.adapterId==='krisha-projects'){
     if(!options.regionId)throw new Error('Региональная находка не содержит выбранный город');
     const intake=await createRegionalResearchRequest(normalized,options.regionId);
@@ -188,6 +196,8 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
       return ingestSourceRecord({normalized,document:fetched.document,regionId:options.regionId,target:options.target,
         projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
         materialId:options.materialId,recordId:options.recordId,immediateAnalysis:options.immediateAnalysis,observation,
+        residentSubmission:options.residentSubmission===true,residentReport:options.residentReport===true,
+        residentSubmissionId:options.residentSubmissionId,residentSubmissionItemId:options.residentSubmissionItemId,
         research:options.research?{requestId:options.research.requestId,sourceJobId:options.research.sourceJobId}:undefined});
     };
     try{return await save();}
@@ -218,7 +228,9 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     // capture inventory; changed readable content cannot borrow an obsolete review.
     if(prior?.metadata?.pageReview)normalized.metadata.pageReview=prior.metadata.pageReview;
   }
-  const processed=await processCollectedMaterial({source,context,normalized,document:fetched.document,target:options.target,deferSemantics:true,persist});
+  const processed=await processCollectedMaterial({source,context,normalized,document:fetched.document,target:options.target,deferSemantics:true,
+    relevanceOnly:options.residentSubmission===true,confirmedOnly:options.residentSubmission===true,
+    requireTargetRelevance:options.residentSubmission===true,persist});
   const saved=processed.saved;
   await options.researchSaved?.(saved);
   const albumParentId=options.jobId??options.research?.sourceJobId;
@@ -228,11 +240,13 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   }
   // Commit acquisition and its cancellation lineage before starting independent reading work.
   await dispatchPendingJobs();
-  await enqueueImageCandidates({normalized,saved,target:options.target,researchRequestId:options.research?.requestId});
-  // Research readers can keep traversing source pages after this material is durable.
-  // Make its policy-checked photo jobs claimable before returning to that traversal.
-  await dispatchPendingJobs();
-  const attachments=record.data?.materialContinuation===true?[]:processed.attachments;
+  if(!options.residentSubmission){
+    await enqueueImageCandidates({normalized,saved,target:options.target,researchRequestId:options.research?.requestId});
+    // Research readers can keep traversing source pages after this material is durable.
+    // Make its policy-checked photo jobs claimable before returning to that traversal.
+    await dispatchPendingJobs();
+  }
+  const attachments=record.data?.materialContinuation===true||options.residentSubmission?[]:processed.attachments;
   if(!options.research&&attachments.length)await mutateState(state=>{
     for(const attachment of attachments)createJobInState(state,{kind:'fetch',
       key:`material-document-${saved.materialId}-${attachment.data?.parentCaptureHash}-${attachment.externalId}`,
@@ -353,6 +367,26 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     target=requestedTarget(input,await readState({collectionSubject:subject}))?.target;
   }
   if(target&&job.subject&&['project','company'].includes(job.subject.type)&&(job.subject.type==='project'?target.projectId:target.companyId)!==job.subject.id)throw new Error('Цель задания не соответствует предмету сбора');
+  let residentSubmission=job.payload.residentSubmission===true;
+  let residentReport=job.payload.residentReport===true;
+  let residentSubmissionId=typeof job.payload.residentSubmissionId==='string'?job.payload.residentSubmissionId:undefined;
+  let residentSubmissionItemId=typeof job.payload.residentSubmissionItemId==='string'?job.payload.residentSubmissionItemId:undefined;
+  if(job.kind==='fetch'&&job.subject?.type==='material'){
+    const residentState=await readState({materialIds:[job.subject.id]});
+    const residentMaterial=residentState.materials.find(material=>material.id===job.subject!.id);
+    if(residentMaterial?.metadata.residentSubmission===true){
+      residentSubmission=true;
+      residentReport=residentMaterial.metadata.residentReport===true;
+      residentSubmissionId=typeof residentMaterial.metadata.residentSubmissionId==='string'?residentMaterial.metadata.residentSubmissionId:residentSubmissionId;
+      residentSubmissionItemId=typeof residentMaterial.metadata.residentSubmissionItemId==='string'?residentMaterial.metadata.residentSubmissionItemId:residentSubmissionItemId;
+      const projectId=typeof residentMaterial.metadata.residentTargetProjectId==='string'?residentMaterial.metadata.residentTargetProjectId:undefined;
+      if(!target&&projectId){
+        const residentTargetState=await readState({collectionSubject:{type:'project',id:projectId}});
+        const residentProject=residentTargetState.projects.find(project=>project.id===projectId);
+        if(residentProject&&!residentProject.redirectedTo)target=projectTarget(residentProject,residentTargetState.companies);
+      }
+    }
+  }
   let research:ResearchIngestOptions|undefined;
   if(typeof job.payload.researchRequestId==='string'){
     const root=await readJob(job.payload.researchRequestId);
@@ -461,7 +495,9 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const retainedHeaders=Object.fromEntries((retainedCapture?.metadata??[]).filter(field=>field.locator.startsWith('http:header:')).map(field=>[field.locator.slice('http:header:'.length),field.rawValue]));
     if(retainedCapture?.origin.textOrigin==='browser_dom')retainedHeaders['x-saq-capture-origin']='browser_dom';
     const filename=retainedCapture?.metadata.find(field=>field.locator==='document:filename')?.rawValue??job.payload.filename;
-    const document:FetchedDocument={body:bytes,url:retainedCapture?.origin.sourceUrl??material.url??'',requestedUrl:retainedCapture?.origin.requestedUrl??material.url??'',
+    const residentInternalUrl=material.metadata.residentSubmission===true?`resident://telegram/${material.id}/${sourceVersionId}`:'';
+    const sourceUrl=retainedCapture?.origin.sourceUrl??material.url??residentInternalUrl;
+    const document:FetchedDocument={body:bytes,url:sourceUrl,requestedUrl:retainedCapture?.origin.requestedUrl??material.url??sourceUrl,
       contentType:retainedCapture?.origin.contentType??String(job.payload.contentType??state.sourceVersions.find(version=>version.id===sourceVersionId)?.contentType??previous.contentType),fetchedAt:previous.fetchedAt,status:200,headers:retainedHeaders,
       ...(typeof filename==='string'?{filename}:{})};
     const acquiredVersion=state.sourceVersions.find(version=>version.id===sourceVersionId);
@@ -619,7 +655,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
         if(!root||root.cancelRequested||root.status==='cancelled')throw new Error('Исследование остановлено оператором');
       }
     };
-    if(reparsedHtml&&normalized.imageCandidates?.length){
+    if(job.payload.residentSubmission!==true&&reparsedHtml&&normalized.imageCandidates?.length){
       // Fresh deterministic inventory belongs to the already retained exact source.
       // Ordinary image ownership/policy checks and durable keys still apply; do
       // not make these photos wait for the potentially long semantic reading.
@@ -639,12 +675,15 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const association=relevanceCapture?.origin.rawHash===normalized.rawHash
       &&relevanceCapture.captureHash===job.payload.materialRelevanceCaptureHash
       ?confirmedMaterialRelevance({normalized,target,captureHash:relevanceCapture.captureHash,capture:relevanceCapture}):undefined;
-    const relevanceOnly=job.payload.purpose==='material_semantics'&&!!target&&!nativeIdentity
+    const residentSubmission=job.payload.residentSubmission===true;
+    const relevanceOnly=job.payload.purpose==='material_semantics'&&!!target&&(!nativeIdentity||residentSubmission)
       &&!(job.payload.materialRelevanceChecked===true&&association);
     const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,relevanceOnly,confirmedOnly:!!target,
+      requireTargetRelevance:residentSubmission,
       persist:async (value,associationOnly)=>{
         await assertActive();
-        const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target,research,associationOnly});
+        const saved=await saveMaterialExtraction({materialId,sourceVersionId,extraction,normalized:value,target,research,associationOnly,
+          residentSubmission,residentReport:job.payload.residentReport===true});
         if(research){
           const state=await readState({materialIds:[materialId]});
           const material=state.materials.find(item=>item.id===materialId);
@@ -661,10 +700,14 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       }});
     if(reviewed.associationOnly){
       await assertActive();
-      const matched=normalized.identity?.status==='matched'&&normalized.identity.subject?.id===(target?.projectId??target?.companyId);
-      const unrelated=normalized.identity?.status==='unrelated';
+      const matched=residentSubmission
+        ?!!reviewed.capture&&!!target&&!!confirmedMaterialRelevance({normalized,target,captureHash:reviewed.capture.captureHash,capture:reviewed.capture})
+        :normalized.identity?.status==='matched'&&normalized.identity.subject?.id===(target?.projectId??target?.companyId);
+      const unrelated=residentSubmission
+        ?!!reviewed.capture&&!!rejectedMaterialRelevance({capture:reviewed.capture,normalized,target})
+        :normalized.identity?.status==='unrelated';
       const issue=typeof normalized.metadata.materialRelevanceError==='string'?normalized.metadata.materialRelevanceError:undefined;
-      const result={...reviewed.saved,association:normalized.identity,readingDeferred:matched};
+      const result={...reviewed.saved,association:residentSubmission?normalized.metadata.materialRelevance:normalized.identity,readingDeferred:matched};
       await mutateState(state=>{
         const current=state.jobs.find(candidate=>candidate.id===job.id)!;
         const root=research?state.jobs.find(candidate=>candidate.id===research.requestId):undefined;
@@ -682,28 +725,32 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       },{scope:{jobIds:[job.id,...(research?[research.requestId]:[])]}});
       return result;
     }
-    if(typeof normalized.metadata.materialRelevanceError==='string'&&normalized.identity?.status!=='matched'){
+    if(typeof normalized.metadata.materialRelevanceError==='string'&&
+      (residentSubmission?!(reviewed.capture&&target&&confirmedMaterialRelevance({normalized,target,captureHash:reviewed.capture.captureHash,capture:reviewed.capture}))
+        :normalized.identity?.status!=='matched')){
       const issue=normalized.metadata.materialRelevanceError;
       await setJobState(job.id,{status:/ANALYSIS_PROVIDER_QUOTA/u.test(issue)?'needs_configuration':'needs_user_action',
         stage:'material_relevance_unconfirmed',progress:100,error:issue,result:reviewed.saved});
       return reviewed.saved;
     }
-    // Reconcile semantic additions through the same idempotent policy-aware enqueue.
-    await assertActive();
-    await enqueueLinkedInstagramProfiles(source,await withTargetWebPresence(context,source,target),target,job);
-    await enqueueImageCandidates({normalized,saved:{
-      materialId,sourceVersionId,
-      projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
-      changed:false,extractionChanged:reviewed.saved.materialVersionId!==previous.id,analysisJobId:reviewed.saved.analysisJobId,
-    },target,researchRequestId:research?.requestId});
-    await dispatchPendingJobs();
-    if(reviewed.attachments.length&&normalized.metadata.materialContinuation!==true)await mutateState(state=>{
-      assertCollectionScheduleActive(state,job);
-      for(const attachment of reviewed.attachments)createJobInState(state,{kind:'fetch',
-        key:`material-document-${materialId}-${attachment.data?.parentCaptureHash}-${attachment.externalId}`,
-        sourceId:source.id,regionId:job.regionId,subject:target?targetSubject(target):undefined,
-        payload:{record:attachment,...(target?{target}:{}),...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{} )}});
-    },{scope:{sourceIds:[source.id],jobIds:[job.id,...(research?[research.requestId]:[])]}});
+    if(!residentSubmission){
+      // Reconcile semantic additions through the same idempotent policy-aware enqueue.
+      await assertActive();
+      await enqueueLinkedInstagramProfiles(source,await withTargetWebPresence(context,source,target),target,job);
+      await enqueueImageCandidates({normalized,saved:{
+        materialId,sourceVersionId,
+        projectId:normalized.identity?.status==='matched'&&normalized.identity.subject?.type==='project'?normalized.identity.subject.id:null,
+        changed:false,extractionChanged:reviewed.saved.materialVersionId!==previous.id,analysisJobId:reviewed.saved.analysisJobId,
+      },target,researchRequestId:research?.requestId});
+      await dispatchPendingJobs();
+      if(reviewed.attachments.length&&normalized.metadata.materialContinuation!==true)await mutateState(state=>{
+        assertCollectionScheduleActive(state,job);
+        for(const attachment of reviewed.attachments)createJobInState(state,{kind:'fetch',
+          key:`material-document-${materialId}-${attachment.data?.parentCaptureHash}-${attachment.externalId}`,
+          sourceId:source.id,regionId:job.regionId,subject:target?targetSubject(target):undefined,
+          payload:{record:attachment,...(target?{target}:{}),...(research?{researchRequestId:research.requestId,researchSourceJobId:research.sourceJobId}:{} )}});
+      },{scope:{sourceIds:[source.id],jobIds:[job.id,...(research?[research.requestId]:[])]}});
+    }
     const pointer=normalized.metadata.pageReview as {retryable?:boolean};
     const relevanceRejected=!!reviewed.capture&&!!rejectedMaterialRelevance({capture:reviewed.capture,normalized,target});
     const pendingOcr=!!processed?.ocrPendingPages.length;
@@ -751,6 +798,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     const fetched=await fetchAndIngest(source,adapter,context,record,{regionId:job.regionId,target,externalIds:input.externalIds,
       materialId:typeof job.payload.materialId==='string'?job.payload.materialId:job.subject?.type==='material'?job.subject.id:undefined,
       recordId:typeof job.payload.recordId==='string'?job.payload.recordId:undefined,immediateAnalysis:job.payload.critical===true,jobId,
+      residentSubmission,residentReport,residentSubmissionId,residentSubmissionItemId,
       research,researchSaved:research?saved=>recordResearchMaterial(research.requestId,research.sourceJobId,saved):undefined});
     if(!fetched.saved){
       if(fetched.access.status==='available'){

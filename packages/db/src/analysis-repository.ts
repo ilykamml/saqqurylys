@@ -150,7 +150,8 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     }):[];
     const nativePublisher = nativeAdPublisherEvidence(m,v,reading);
     return [...[v,...supplements].flatMap(version=>filterNativeAdImageQuotationFragments(version,imageQuotations.get(m.id)?.get(version.id)??[])
-      .filter(fragment=>fragment.public).map(fragment=>({
+      .filter(fragment=>fragment.public||(subject.type==='material'&&version.id===v.id&&fragment.materialId===m.id
+        &&fragment.sourceVersionId===v.sourceVersionId&&fragment.extractionVersion===v.extractionVersion)).map(fragment=>({
         ...fragment,attribution:fragment.attribution??reading?.quotationPolicy?.attribution,
       }))),...(nativePublisher?[nativePublisher]:[])];
   });

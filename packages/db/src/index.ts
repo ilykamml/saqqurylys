@@ -16,3 +16,12 @@ export { getUnseenProjectUpdates, recordViewedVersion } from './view-receipts.js
 export type { ViewTarget, UnseenUpdates } from './view-receipts.js';
 export { buildProjectOverviewInput, readProjectOverviewInput, readProjectOverviewJobInput, publishProjectOverview } from './project-overview.js';
 export { getDemoVisibility, setDemoVisibility } from './demo-visibility.js';
+export {
+  appendResidentMessage, cancelResidentDraft, chooseResidentProject, finishResidentSubmission, finishResidentUpdate,
+  getResidentDraft, getResidentSession, getResidentSubmissionForUser, claimPendingResidentUpdate, listPendingResidentUpdates, listResidentItems,
+  listResidentProcessing, listResidentReceiptsPending, makeStaleResidentUpdatesPending, markResidentReceiptDelivered,
+  redactResidentItemPayload, saveResidentCity, saveResidentProjectPage, setResidentComposerMessage, startResidentSession,
+  storeResidentUpdate, submitResidentDraft, updateResidentItem,
+} from './resident-submissions.js';
+export type { ResidentItemInput, ResidentItemKind, ResidentItemStatus, ResidentMessageInput, ResidentPhase,
+  ResidentSession, ResidentSubmission, ResidentSubmissionItem, ResidentSubmissionStatus } from './resident-submissions.js';

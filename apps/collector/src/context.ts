@@ -46,12 +46,13 @@ const RELEVANCE_LIMITS = { maxMaterialCharacters: 32_000, maxInputTokens: 140_00
 export function createConnectorContext(source: Source, signal?: AbortSignal): ConnectorContext {
   const extractions = new Map<string, Promise<PageReviewResult>>();
   const extractMaterial: NonNullable<ConnectorContext['extractMaterial']> = input => {
-    const key = input.capture.captureHash;
+    const capture = input.capture;
+    const key = capture.captureHash;
     let result = extractions.get(key);
     if (!result) {
       result = materialParser.run(input);
       extractions.set(key, result);
-      void result.then(review => { if (!canReusePageReview(review)) extractions.delete(key); }, () => extractions.delete(key));
+      void result.then(review => { if (!canReusePageReview(review, capture)) extractions.delete(key); }, () => extractions.delete(key));
     }
     return result;
   };
@@ -387,7 +388,7 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
 /** Capture and persist a baseline first; durable extract jobs perform deferred semantics against the same acquired bytes. */
 export async function processCollectedMaterial<T>(input: {
   source: Source; context: ConnectorContext; normalized: NormalizedSourceRecord; document?: FetchedDocument;
-  extraction?: DocumentExtraction; target?: SourceTarget; deferSemantics?: boolean; relevanceOnly?: boolean; confirmedOnly?: boolean; persist: (normalized: NormalizedSourceRecord, associationOnly: boolean) => Promise<T>;
+  extraction?: DocumentExtraction; target?: SourceTarget; deferSemantics?: boolean; relevanceOnly?: boolean; confirmedOnly?: boolean; requireTargetRelevance?: boolean; persist: (normalized: NormalizedSourceRecord, associationOnly: boolean) => Promise<T>;
 }): Promise<{ saved: T; capture?: MaterialCapture; review?: PageReviewResult; associationOnly: boolean; attachments: SourceRecord[] }> {
   const { source, context, normalized, document, target } = input;
   normalized.metadata.materialReadingPending = false;
@@ -472,13 +473,13 @@ export async function processCollectedMaterial<T>(input: {
     }
     catch { /* Target-bound or changed capture metadata cannot supply semantic evidence. */ }
   }
-  if (!relevance && (!review || !canReusePageReview(review))) review = await findReusableMaterialReview(normalized, capture);
+  if (!relevance && (!review || !canReusePageReview(review, capture))) review = await findReusableMaterialReview(normalized, capture);
   const nativeIdentity = normalized.identity?.status === 'matched' && normalized.identity.method === 'programmatic'
     && normalized.identity.subject?.id === (target?.projectId ?? target?.companyId)
     && (normalized.metadata.nativeIdentityVerified === true || normalized.metadata.researchNativeIdentityConfirmed === true);
-  if (target && !retainedRelevance && !relevance && !nativeIdentity && source.config.aiUse === true
+  if (target && !retainedRelevance && !relevance && (!nativeIdentity || input.requireTargetRelevance === true) && source.config.aiUse === true
     && normalized.metadata.aiUsePermitted !== false
-    && (!input.relevanceOnly || !review || !canReusePageReview(review))
+    && (!input.relevanceOnly || !review || !canReusePageReview(review, capture))
     && capture.text.trim().length >= 80
     && (input.relevanceOnly || visualDocument && !input.deferSemantics
       && capture.completeness.text === 'complete' && !capture.completeness.missingPages.length && !materialHasTargetSupport(capture, target))) {
@@ -501,12 +502,12 @@ export async function processCollectedMaterial<T>(input: {
     }
   }
   relevance = rejectedMaterialRelevance({ capture, normalized, target });
-  if (relevance && (!review || !canReusePageReview(review)))
+  if (relevance && (!review || !canReusePageReview(review, capture)))
     review = unavailablePageReview({ capture }, 'Подробный разбор не выполнялся: сопоставление извлечённого текста установило явную постороннюю принадлежность. Оригинал сохранён.');
-  if (!relevance && (!review || !canReusePageReview(review))) {
+  if (!relevance && (!review || !canReusePageReview(review, capture))) {
     if (source.config.aiUse !== true || normalized.metadata.aiUsePermitted === false) {
       review = unavailablePageReview({ capture }, 'Семантическое извлечение недоступно: разрешение источника на ИИ отсутствует.');
-    } else if (input.confirmedOnly && !nativeIdentity && !confirmedMaterialRelevance({ normalized,target,captureHash: capture.captureHash,capture })) {
+    } else if (input.confirmedOnly && (!nativeIdentity || input.requireTargetRelevance === true) && !confirmedMaterialRelevance({ normalized,target,captureHash: capture.captureHash,capture })) {
       normalized.metadata.materialRelevanceError ??= 'Недостаточно данных для подтверждения принадлежности материала. Оригинал сохранён; подробный разбор не запускался.';
       review = unavailablePageReview({ capture },String(normalized.metadata.materialRelevanceError));
     } else if (input.deferSemantics || input.relevanceOnly) {
@@ -522,7 +523,7 @@ export async function processCollectedMaterial<T>(input: {
   if (!review) throw new Error('MATERIAL_REVIEW_OUTCOME_MISSING');
   // A reusable semantic archive is already a full reading; re-establish this
   // target's identity below, then save/finalize it rather than requeueing a quick phase.
-  const associationOnly = input.relevanceOnly === true && !canReusePageReview(review);
+  const associationOnly = input.relevanceOnly === true && !canReusePageReview(review, capture);
   // Publish only a proof derived from this exact review/capture and the retained
   // target-owned publisher chain. Identity resolution validates it before use.
   if (!input.deferSemantics&&!associationOnly) {

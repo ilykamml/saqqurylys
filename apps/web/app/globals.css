@@ -261,19 +261,24 @@ main:has(.project-action-dock) { padding-bottom: 112px; }
 .project-action-buttons > .button, .project-action-confirm > summary { padding: 8px 10px; min-height: 36px; font-size: 12px; line-height: 20px; }
 .project-action-confirm > summary { list-style: none; cursor: pointer; }
 .project-action-confirm > summary::-webkit-details-marker { display: none; }
-.project-action-confirm > .admin-form { position: absolute; right: 0; bottom: calc(100% + 8px); width: min(350px, calc(100vw - 32px)); max-height: 50dvh; overflow-y: auto; padding: 16px; margin: 0; gap: 12px; background: var(--surface); border: 1px solid var(--line); box-shadow: 0 4px 18px #00000018; }
-.project-action-confirm .field { gap: 6px; font-size: 12px; }
+.project-action-confirm > .admin-form, .project-material-add-form { position: absolute; right: 0; bottom: calc(100% + 8px); width: min(350px, calc(100vw - 32px)); max-height: 50dvh; overflow-y: auto; padding: 16px; margin: 0; gap: 12px; background: var(--surface); border: 1px solid var(--line); box-shadow: 0 4px 18px #00000018; }
+.project-action-confirm .field, .project-material-add-form .field { gap: 6px; font-size: 12px; }
 .project-action-confirm input[name="reason"] { min-height: 36px; }
-.project-action-confirm .muted { margin: 0; font-size: 12px; }
+.project-action-confirm .muted, .project-material-add-form .muted { margin: 0; font-size: 12px; }
+
+.project-material-add { position: relative; }
+.project-material-add > summary { padding: 8px 10px; min-height: 36px; font-size: 12px; line-height: 20px; list-style: none; cursor: pointer; }
+.project-material-add > summary::-webkit-details-marker { display: none; }
+.project-material-add-form textarea { min-height: 96px; }
 @media (max-width: 640px) {
   .project-action-dock:has(.admin-form:focus-within) { top: max(12px, env(safe-area-inset-top)); bottom: auto; }
-  .project-action-dock:has(.admin-form:focus-within) .project-action-confirm > .admin-form { top: calc(100% + 8px); bottom: auto; max-height: calc(50dvh - 64px); }
-  .project-action-confirm input[name="reason"] { font-size: 16px; }
+  .project-action-dock:has(.admin-form:focus-within) .project-action-confirm > .admin-form, .project-action-dock:has(.admin-form:focus-within) .project-material-add-form { top: calc(100% + 8px); bottom: auto; max-height: calc(50dvh - 64px); }
+  .project-action-confirm input[name="reason"], .project-material-add-form input, .project-material-add-form textarea { font-size: 16px; }
 }
 /* A source-reported brand remains separate from the legal-company graph. */
 .project-developer-sources q { display: block; font-size: 12px; color: var(--muted); }
 @media print { .project-action-dock { display: none !important; } }
-.project-page #report > .project-decision-actions { margin-block: var(--space); }
+.project-page #report .project-decision-actions { margin-top: 24px; }
 .project-page .source-groups > section + section { padding-top: var(--space); }
 .project-hero { display: grid; grid-template-columns: minmax(0, 7fr) minmax(270px, 3fr); gap: 24px; }
 .project-summary-card { background: var(--surface); padding: 28px; min-width: 0; height: 440px; align-self: start; display: flex; flex-direction: column; align-items: start; gap: 32px; }
@@ -318,9 +323,9 @@ body:has(.gallery-dialog[open]) { overflow: hidden; }
 .gallery-dialog .gallery-dialog-heading { min-width: 0; margin-bottom: 0; gap: 12px; }
 .gallery-dialog .gallery-dialog-heading h2 { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .gallery-dialog .gallery-caption { margin-top: 0; min-width: 0; }
-.gallery-dialog .gallery-thumbnails { margin-top: 0; overflow: hidden; min-width: 0; }
-.gallery-dialog .gallery-thumbnails button { flex: 1 1 0; min-width: 0; max-width: 90px; height: clamp(36px, 8dvh, 64px); }
-.gallery-dialog .gallery-thumbnails .gallery-all { padding: 4px; font-size: 10px; }
+.gallery-dialog .gallery-thumbnails { margin-top: 0; overflow-x: auto; overflow-y: hidden; min-width: 0; flex-wrap: nowrap; }
+.gallery-dialog .gallery-thumbnails button { flex: 0 0 90px; min-width: 90px; max-width: 90px; height: clamp(36px, 8dvh, 64px); }
+.gallery-dialog .gallery-thumbnails .gallery-all { flex: 0 0 120px; max-width: 120px; padding: 4px; font-size: 10px; }
 .gallery-dialog-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
 .gallery-dialog-heading h2 { margin: 0; font-size: 24px; }
 .project-content-grid, .developer-content { display: grid; grid-template-columns: minmax(0, 7fr) minmax(250px, 2.3fr); gap: 48px; }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildPageReviewBatches, canReusePageReview, fullPageReviewScope, mergePageReviewBatches, pageReviewCacheKey, pageReviewPrompt, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, unavailablePageReview, validateArchivedPageReview, validateMaterialCapture, validatePageReview, validateStoredPageReview, type CaptureEvidence, type MaterialCapture, type PageReviewInput, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+import { buildPageReviewBatches, canReusePageReview, fullPageReviewScope, mergePageReviewBatches, pageReviewCacheKey, pageReviewPrompt, PAGE_REVIEW_MODEL, PAGE_REVIEW_VERSION, scopedPageReviewModelSchema, unavailablePageReview, validateArchivedPageReview, validateMaterialCapture, validatePageReview, validateStoredPageReview, type CaptureEvidence, type MaterialCapture, type PageReviewInput, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
 
 function fixture(paragraphs = ['Альфа и Бета строятся компанией Строй. Строй сменил директора в 2025 году.']): PageReviewInput {
   let start = 0;
@@ -164,8 +164,41 @@ test('historical instructions remain readable without becoming current cache ent
   assert.throws(() => validateArchivedPageReview(input, corrupted));
 });
 
+test('HTML page text requests omit image records while document captures retain their existing image path', () => {
+  const input = fixture(['Застройщик сообщил о начале продаж.']);
+  input.capture.images = Array.from({ length: 133 }, (_, index) => ({
+    index, locator: `img:${index}`, blockIndices: [0],
+    candidates: [{ rawUrl: `https://images.example.test/private-image-${index}-${'x'.repeat(240)}`, resolvedUrl: null, origin: 'srcset' as const }],
+    alt: `PRIVATE_ALT_${index}`, caption: `PRIVATE_CAPTION_${index}`, width: 4096, height: 3072,
+  }));
+  const scopes = buildPageReviewBatches(input.capture, 20_000);
+  assert.equal(scopes.length, 1);
+  assert.deepEqual(scopes[0]!.imageIndices, input.capture.images.map(image => image.index));
+  const prompt = pageReviewPrompt(input, scopes[0]!, 0, scopes.length);
+  const data = JSON.parse(prompt.slice(prompt.indexOf('{')));
+  assert.equal(data.capture.images, undefined);
+  assert.equal(data.batch.imageIndices, undefined);
+  assert.equal(prompt.includes('private-image-'), false);
+  assert.equal(prompt.includes('PRIVATE_ALT_'), false);
+  assert.equal(prompt.includes('PRIVATE_CAPTION_'), false);
+  assert.equal('images' in scopedPageReviewModelSchema(scopes[0]!, input.capture).shape, false);
+
+  const document = structuredClone(input.capture);
+  document.origin.contentType = 'application/pdf';
+  for (const textOrigin of ['document_text', 'ocr'] as const) {
+    document.origin.textOrigin = textOrigin;
+    const documentPrompt = pageReviewPrompt({ capture: document }, scopes[0]!, 0, 1);
+    const documentData = JSON.parse(documentPrompt.slice(documentPrompt.indexOf('{')));
+    assert.equal(documentData.capture.images.length, 133);
+    assert.deepEqual(documentData.batch.imageIndices, scopes[0]!.imageIndices);
+    assert.equal('images' in scopedPageReviewModelSchema(scopes[0]!, document).shape, true);
+  }
+});
+
 test('stable batches retain metadata evidence and all related image/link/attachment blocks', () => {
   const input = fixture(Array.from({ length: 8 }, (_, index) => `Раздел ${index}: ${'материал '.repeat(120)}`));
+  input.capture.origin.contentType = 'application/pdf';
+  input.capture.origin.textOrigin = 'document_text';
   input.capture.links = [{ index: 5, rawUrl: '/permit', resolvedUrl: 'https://publisher.example/permit', text: 'Разрешение', locator: 'a:5', blockIndices: [0, 1], fetchAllowed: true }];
   input.capture.images = [{ index: 9, locator: 'img:9', blockIndices: [1, 2], candidates: [], alt: null, caption: null, width: null, height: null }];
   input.capture.attachments = [{ index: 4, linkIndices: [5], locator: 'a:5', declaredMediaType: 'application/pdf', label: null }];
@@ -188,6 +221,14 @@ test('stable batches retain metadata evidence and all related image/link/attachm
   }
 });
 
+test('one configured fitting capture remains one scope beyond the former item count', () => {
+  const input = fixture(Array.from({ length: 129 }, (_, index) => `Абзац ${index}.`));
+  input.capture.images = [{ index: 3, locator: 'img:3', blockIndices: [128], candidates: [], alt: null, caption: null, width: null, height: null }];
+  const scopes = buildPageReviewBatches(input.capture, 100_000);
+  assert.equal(scopes.length, 1);
+  assert.deepEqual(scopes[0]!.blockIndices, input.capture.blocks.map(block => block.index));
+  assert.deepEqual(scopes[0]!.imageIndices, [3]);
+});
 test('ordinary captures need one parse and budget-omitted indivisible blocks remain honestly partial', () => {
   const ordinary = fixture();
   assert.equal(buildPageReviewBatches(ordinary.capture, 24_000).length, 1);
@@ -252,22 +293,39 @@ test('attachments keep orphan and body-linked destinations together for batch vi
 
 test('cache never makes transient unavailable or model-unprocessed coverage permanent', () => {
   const input = fixture();
-  assert.equal(canReusePageReview(unavailablePageReview(input, 'Temporary provider failure')), false);
+  input.capture.origin.contentType = 'application/pdf';
+  assert.equal(canReusePageReview(unavailablePageReview(input, 'Temporary provider failure'), input.capture), false);
   const complete = validateStoredPageReview(input, { ...unavailablePageReview(input, 'initial'), ...semantic(input), modelObserved: PAGE_REVIEW_MODEL });
-  assert.equal(canReusePageReview(complete), true);
+  assert.equal(canReusePageReview(complete, input.capture), true);
   for (const kind of ['unprocessedLinkIndices', 'unprocessedImageIndices', 'unprocessedAttachmentIndices'] as const) {
     const result = structuredClone(complete);
     result.status = 'partial';
     result.coverage[kind] = [0];
-    assert.equal(canReusePageReview(result), false);
+    assert.equal(canReusePageReview(result, input.capture), false);
   }
   const omitted = structuredClone(complete);
   omitted.coverage.blocks[0] = { index: 0, status: 'unprocessed', reason: 'Output budget' };
-  assert.equal(canReusePageReview(omitted), false);
+  assert.equal(canReusePageReview(omitted, input.capture), false);
   input.capture.completeness.text = 'partial';
   const immutablePartial = validateStoredPageReview(input, { ...complete, ...semantic(input) });
   assert.equal(immutablePartial.status, 'partial');
-  assert.equal(canReusePageReview(immutablePartial), true);
+  assert.equal(canReusePageReview(immutablePartial, input.capture), true);
   immutablePartial.unknowns.push({ question: 'Что показано в нескачанном видео?', status: 'unprocessed', entityIndices: [], blockIndices: [] });
-  assert.equal(canReusePageReview(immutablePartial), true, 'An open question outside captured coverage cannot advance by rereading identical caption bytes');
+  assert.equal(canReusePageReview(immutablePartial, input.capture), true, 'An open question outside captured coverage cannot advance by rereading identical caption bytes');
+});
+
+test('complete HTML text review is reusable with unprocessed images; PDF image coverage stays strict', () => {
+  const html = fixture();
+  html.capture.images = [{ index: 0, locator: 'img:0', blockIndices: [], candidates: [], alt: null, caption: null, width: null, height: null }];
+  const webReview = validateStoredPageReview(html, { ...unavailablePageReview(html, 'initial'), ...semantic(html), modelObserved: PAGE_REVIEW_MODEL });
+  assert.equal(webReview.status, 'partial');
+  assert.deepEqual(webReview.coverage.unprocessedImageIndices, [0]);
+  assert.equal(canReusePageReview(webReview, html.capture), true);
+
+  const pdf = fixture();
+  pdf.capture.origin.contentType = 'application/pdf';
+  pdf.capture.origin.textOrigin = 'document_text';
+  pdf.capture.images = structuredClone(html.capture.images);
+  const incompletePdf = validateStoredPageReview(pdf, { ...unavailablePageReview(pdf, 'initial'), ...semantic(pdf), modelObserved: PAGE_REVIEW_MODEL });
+  assert.equal(canReusePageReview(incompletePdf, pdf.capture), false);
 });

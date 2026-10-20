@@ -23,15 +23,6 @@ const scopedBatchCacheSchema = z.object({
   instructionFingerprint: z.literal(PAGE_REVIEW_INSTRUCTION_FINGERPRINT), result: z.unknown(),
 }).strict();
 
-/** Unknown questions remain unchanged; only completed source coverage is reusable. */
-function canReuseScopedBatch(result: PageReviewSemanticResult): boolean {
-  return result.status !== 'unavailable'
-    && result.coverage.blocks.every(block => block.status !== 'unprocessed')
-    && result.coverage.unprocessedLinkIndices.length === 0
-    && result.coverage.unprocessedImageIndices.length === 0
-    && result.coverage.unprocessedAttachmentIndices.length === 0
-    && !result.coverage.limitations.includes('Some captured metadata remains unprocessed.');
-}
 export async function persistPageReviewValidationFailure(directory: string, scopeHash: string, input: PageReviewInput, scope: PageReviewScope, response: unknown, error: unknown, usage: PageReviewResult['usage'], batch: number): Promise<void> {
   if (process.env.ANALYSIS_PAGE_REVIEW_FAILURE_DIAGNOSTICS !== '1') return;
   if (!/^[a-f0-9]{64}$/u.test(scopeHash)) throw new Error('Page review validation diagnostic scope hash is invalid');
@@ -108,7 +99,7 @@ async function readReusableScopedBatches(directory: string, key: string, input: 
       if (!matchedScope || indexKeys.every(keyName => matchedScope![keyName].length === 0)) continue;
       if (indexKeys.some(keyName => matchedScope![keyName].some(index => covered[keyName].has(index)))) continue;
       const result = validatePageReview(input, cached.result, matchedScope);
-      if (!canReuseScopedBatch(result)) continue;
+      if (!canReusePageReview(result, input.capture)) continue;
       for (const keyName of indexKeys) for (const index of matchedScope[keyName]) covered[keyName].add(index);
       reused.push({ scope: matchedScope, result });
     } catch { /* Invalid, stale, incomplete, overlapping or unprovable legacy work is never reused. */ }
@@ -162,7 +153,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     const file = join(directory, `${key}.json`);
     try {
       const cached = validateStoredPageReview(input, JSON.parse(await readFile(file, 'utf8')));
-      if (canReusePageReview(cached)) return cached;
+      if (canReusePageReview(cached, input.capture)) return cached;
     } catch { /* Missing, obsolete or invalid entries are reparsed, never trusted. */ }
     phase = 'batch_planning';
     const scopes = buildPageReviewBatches(input.capture, config.maxPageReviewCharacters);
@@ -227,7 +218,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
       let result: unknown;
       failedStreamUpperBound = { inputTokens: config.limits.maxInputTokens, outputTokens: config.limits.maxOutputTokens, costUsd: config.limits.maxCostUsd };
       phase = 'model_stream';
-      const stream = await session.send(prompt, { outputSchema: scopedPageReviewModelSchema(scope), signal });
+      const stream = await session.send(prompt, { outputSchema: scopedPageReviewModelSchema(scope, input.capture), signal });
       for await (const event of stream) {
         if (event.type === 'step.started') {
           if (event.data.modelId !== `saq-codex-proxy/${PAGE_REVIEW_MODEL}`) throw new Error('PAGE_REVIEW_MODEL_MISMATCH');
@@ -260,7 +251,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
         throw error;
       }
       batches.push({ scope, result: semantic });
-      if (canReuseScopedBatch(semantic)) {
+      if (canReusePageReview(semantic, input.capture)) {
         phase = 'batch_cache_write';
         await mkdir(directory, { recursive: true, mode: 0o700 });
         const temporary = `${batchFile}.${randomUUID()}.tmp`;
@@ -280,7 +271,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     activeBatch = null;
     const semantic = mergePageReviewBatches(input, batches, failureReason);
     if (!failureReason && batches.length > 1
-      && batches.every(batch => canReuseScopedBatch(batch.result))
+      && batches.every(batch => canReusePageReview(batch.result, input.capture))
       && (input.capture.origin.textOrigin === 'document_text' || input.capture.origin.textOrigin === 'ocr')) {
       phase = 'document_summary';
       const prompt = JSON.stringify({
@@ -354,7 +345,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     phase = 'envelope_validation';
     const verified = validateStoredPageReview(input, { ...semantic, contractVersion: PAGE_REVIEW_VERSION, captureHash: input.capture.captureHash, modelRequested: PAGE_REVIEW_MODEL, modelObserved, parsedAt: new Date().toISOString(), usage, instructionFingerprint: PAGE_REVIEW_INSTRUCTION_FINGERPRINT });
     // Transient failures and budget-dependent omissions must remain retryable.
-    if (!failureReason && canReusePageReview(verified)) {
+    if (!failureReason && canReusePageReview(verified, input.capture)) {
       phase = 'cache_write';
       await mkdir(directory, { recursive: true, mode: 0o700 });
       const temporary = join(directory, `${key}.${randomUUID()}.tmp`);

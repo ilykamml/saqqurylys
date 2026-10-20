@@ -12,6 +12,7 @@ import { computeImageFingerprint, findVisualMatches, verifyVisualDuplicate, type
 import { getPool, transaction } from './client.js';
 import { storage } from './storage.js';
 import { FACEBOOK_PHOTO_TYPE, readFacebookPhoto } from '../../connectors/src/facebook-gallery.js';
+import { currentOwnProjectWebsiteCaptureSql } from './web-presence.js';
 
 export interface ImageAsset {
   id: string;
@@ -73,6 +74,7 @@ export interface ImageOrigin {
   identityStatus: 'matched' | 'ambiguous';
   nativeProjectGallery: boolean;
   aiUsePermitted: boolean;
+  publicDisplayPermitted: boolean;
   assetId: string | null;
 }
 
@@ -136,13 +138,13 @@ export async function readImageJobOrigins(jobId: string): Promise<ImageOrigin[]>
   const result = await getPool().query<{
     id: string; project_id: string; source_id: string; source_version_id: string; source_url: string; image_url: string;
     placement: ImageOrigin['placement']; caption: string | null; alt: string | null; identity_status: ImageOrigin['identityStatus'];
-    native_project_gallery: boolean; ai_use_permitted: boolean; asset_id: string | null;
-  }>(`SELECT id,project_id,source_id,source_version_id,source_url,image_url,placement,caption,alt,identity_status,native_project_gallery,ai_use_permitted,asset_id
+    native_project_gallery: boolean; ai_use_permitted: boolean; public_display_permitted: boolean; asset_id: string | null;
+  }>(`SELECT id,project_id,source_id,source_version_id,source_url,image_url,placement,caption,alt,identity_status,native_project_gallery,ai_use_permitted,public_display_permitted,asset_id
       FROM image_origins WHERE job_id=$1 ORDER BY native_project_gallery DESC,identity_status DESC,id`, [jobId]);
   return result.rows.map(row => ({ id: row.id, projectId: row.project_id, sourceId: row.source_id, sourceVersionId: row.source_version_id,
     sourceUrl: row.source_url, imageUrl: row.image_url, placement: row.placement, ...(row.caption ? { caption: row.caption } : {}),
     ...(row.alt ? { alt: row.alt } : {}), identityStatus: row.identity_status, nativeProjectGallery: row.native_project_gallery,
-    aiUsePermitted: row.ai_use_permitted, assetId: row.asset_id }));
+    aiUsePermitted: row.ai_use_permitted,publicDisplayPermitted: row.public_display_permitted,assetId: row.asset_id }));
 }
 
 /** Prioritize confirmed native galleries before news that need their reference photographs, not before interactive work. */
@@ -294,6 +296,42 @@ export async function saveCanonicalImage(input: {
   }
 }
 
+/** Store one immutable display derivative without changing source-byte hash lineage. */
+export async function saveImageDisplayDerivative(input: {
+  assetId: string; observedSha256: string; bytes: Uint8Array; width: number; height: number;
+}): Promise<void> {
+  if (!/^[a-f0-9]{64}$/u.test(input.observedSha256) || input.bytes.byteLength < 1 || input.bytes.byteLength > 2 * 1024 * 1024
+    || !Number.isSafeInteger(input.width) || input.width <= 0 || !Number.isSafeInteger(input.height) || input.height <= 0) {
+    throw new Error('Некорректный производный файл изображения');
+  }
+  const stored = await storage.put(input.bytes, 'private');
+  const result = await getPool().query<{ sha256: string; storage_key: string; byte_length: number; width: number; height: number }>(
+    `INSERT INTO image_display_derivatives(asset_id,observed_sha256,sha256,storage_key,media_type,byte_length,width,height)
+     VALUES($1,$2,$3,$4,'image/jpeg',$5,$6,$7) ON CONFLICT(asset_id,observed_sha256) DO NOTHING
+     RETURNING sha256,storage_key,byte_length,width,height`,
+    [input.assetId,input.observedSha256,stored.hash,stored.key,stored.byteLength,input.width,input.height]);
+  if (result.rowCount === 1) return;
+  const existing = (await getPool().query<{ sha256: string; storage_key: string; byte_length: number; width: number; height: number }>(
+    `SELECT sha256,storage_key,byte_length,width,height FROM image_display_derivatives WHERE asset_id=$1 AND observed_sha256=$2`,
+    [input.assetId,input.observedSha256])).rows[0];
+  if (!existing || existing.sha256 !== stored.hash || existing.storage_key !== stored.key || existing.byte_length !== stored.byteLength
+    || existing.width !== input.width || existing.height !== input.height) throw new Error('Изменился уже сохранённый неизменяемый производный файл');
+}
+export async function readImageDisplayDerivative(assetId: string, observedSha256: string): Promise<{
+  bytes: Uint8Array; mediaType: 'image/jpeg'; width: number; height: number;
+} | null> {
+  const row = (await getPool().query<{ sha256: string; storage_key: string; byte_length: number; width: number; height: number }>(
+    `SELECT sha256,storage_key,byte_length,width,height FROM image_display_derivatives WHERE asset_id=$1 AND observed_sha256=$2`,
+    [assetId,observedSha256])).rows[0];
+  if (!row) return null;
+  const bytes = await storage.get(row.storage_key);
+  if (bytes.byteLength !== row.byte_length || createHash('sha256').update(bytes).digest('hex') !== row.sha256) {
+    throw new Error('Сохранённый производный файл изображения не соответствует контрольной сумме и размеру');
+  }
+  return { bytes,mediaType: 'image/jpeg',width: row.width,height: row.height };
+}
+
+
 export async function setImageOriginStatus(jobId: string, status: 'reviewed' | 'failed' | 'blocked', error: string | null = null): Promise<void> {
   await getPool().query('UPDATE image_origins SET status=$2,error=$3,updated_at=now() WHERE job_id=$1', [jobId,status,error]);
 }
@@ -387,34 +425,37 @@ function safeAttributionUrl(value: string): string | null {
     return url.toString();
   } catch { return null; }
 }
-const publicImageFileSql = (internal = false) => `SELECT origin.observed_sha256 AS sha256,
-    CASE WHEN origin.observed_sha256=a.sha256 THEN a.storage_key ELSE variant.storage_key END AS storage_key,
-    CASE WHEN origin.observed_sha256=a.sha256 THEN a.media_type ELSE variant.media_type END AS media_type,
-    CASE WHEN origin.observed_sha256=a.sha256 THEN a.byte_length ELSE variant.byte_length END AS byte_length,
-    CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END AS width,
-    CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END AS height
+const publicImageFileSql = (internal = false) => `SELECT COALESCE(display.sha256,origin.observed_sha256) AS sha256,
+    COALESCE(display.storage_key,CASE WHEN origin.observed_sha256=a.sha256 THEN a.storage_key ELSE variant.storage_key END) AS storage_key,
+    COALESCE(display.media_type,CASE WHEN origin.observed_sha256=a.sha256 THEN a.media_type ELSE variant.media_type END) AS media_type,
+    COALESCE(display.byte_length,CASE WHEN origin.observed_sha256=a.sha256 THEN a.byte_length ELSE variant.byte_length END) AS byte_length,
+    COALESCE(display.width,CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END) AS width,
+    COALESCE(display.height,CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END) AS height
   FROM canonical_origins origin JOIN sources source ON source.id=origin.source_id
   LEFT JOIN image_asset_hashes variant ON variant.sha256=origin.observed_sha256 AND variant.asset_id=a.id
+  LEFT JOIN image_display_derivatives display ON display.asset_id=a.id AND display.observed_sha256=origin.observed_sha256
   WHERE origin.asset_id=a.id
     ${internal ? '' : "AND COALESCE(r.result->'verdict'->>'displayQuality','usable')<>'low_quality'"}
-    AND (origin.observed_sha256=a.sha256 OR variant.storage_key IS NOT NULL)
-    ${internal ? '' : `AND GREATEST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
-      CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=640
-    AND LEAST(CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END,
-      CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END)>=320
+    AND (display.storage_key IS NOT NULL OR origin.observed_sha256=a.sha256 OR variant.storage_key IS NOT NULL)
+    ${internal ? '' : `AND GREATEST(COALESCE(display.width,CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END),
+      COALESCE(display.height,CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END))>=640
+    AND LEAST(COALESCE(display.width,CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END),
+      COALESCE(display.height,CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END))>=320
     AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id)
     AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id)`}
-  ORDER BY CASE WHEN origin.observed_sha256=a.sha256 THEN a.width::bigint*a.height ELSE variant.width::bigint*variant.height END DESC,
+  ORDER BY COALESCE(display.width,CASE WHEN origin.observed_sha256=a.sha256 THEN a.width ELSE variant.width END)::bigint
+      *COALESCE(display.height,CASE WHEN origin.observed_sha256=a.sha256 THEN a.height ELSE variant.height END) DESC,
     (origin.observed_sha256=a.sha256) DESC,origin.id LIMIT 1`;
 
 export interface AcceptedProjectImage {
   id: string;
   width: number;
   height: number;
-  category: ImageReviewVerdict['category'];
+  category: ImageReviewVerdict['category'] | null;
   beautyScore: number;
   confidence: number;
-  reviewedAt: string;
+  reviewedAt?: string;
+  reviewStatus: 'pending' | 'verified';
   publication: 'public' | 'metadata_only';
   imageUrl: string | null;
   origins: { sourceId: string; sourceName: string; sourceUrl: string | null; rights: string; observedAt: string }[];
@@ -438,22 +479,86 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
     SELECT count(*)::integer AS total FROM current_reviews r JOIN projects p ON p.id=$1
     JOIN image_assets a ON a.id=r.asset_id LEFT JOIN LATERAL (${publicImageFileSql()}) public_file ON true
     WHERE ${where}${publicFilter}`, parameters)).rows[0]!.total;
-  const selected = await getPool().query<{ id: string; width: number; height: number; category: ImageReviewVerdict['category']; beauty_score: number; confidence: number; result: ImageReviewResult; publishable: boolean }>(
+  const pendingPredicate = `origin.native_project_gallery AND origin.placement='project_gallery' AND origin.identity_status='matched'
+    AND origin.ai_use_permitted AND origin.public_display_permitted AND origin.status='stored'
+    AND original_job.dataset=${getActiveDatasetSql()} AND original_job.kind='fetch'
+    AND EXISTS(SELECT 1 FROM jobs review_job WHERE review_job.dataset=${getActiveDatasetSql()} AND review_job.kind='fetch'
+      AND review_job.status IN ('queued','running','waiting') AND NOT review_job.cancel_requested
+      AND review_job.subject_type='project' AND review_job.subject_id=origin.project_id
+      AND review_job.payload#>>'{payload,purpose}'='image_policy_review'
+      AND review_job.payload#>>'{payload,assetId}'=origin.asset_id
+      AND review_job.payload#>>'{payload,reviewPolicyVersion}'=$3
+      AND origin.source_version_id=ANY(review_job.input_version_ids))
+    AND (source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
+      OR (${currentOwnProjectWebsiteCaptureSql('p')}))
+    AND COALESCE(source.payload#>>'{config,publicImages}','true')<>'false'
+    AND COALESCE(source.payload#>>'{config,aiUse}','true')<>'false'
+    AND COALESCE(capture.payload#>>'{metadata,publicImagesPermitted}','true')<>'false'
+    AND COALESCE(capture.payload#>>'{metadata,aiUsePermitted}','true')<>'false'
+    AND COALESCE(version.payload#>>'{metadata,publicImagesPermitted}','true')<>'false'
+    AND COALESCE(version.payload#>>'{metadata,aiUsePermitted}','true')<>'false'
+    AND NOT EXISTS(SELECT 1 FROM current_reviews reviewed WHERE reviewed.asset_id=origin.asset_id AND reviewed.project_id=origin.project_id)`;
+  const pendingTotal = (await getPool().query<{ total: number }>(`${projectImageScopeSql}
+    SELECT count(DISTINCT origin.asset_id)::integer AS total FROM canonical_origins origin
+    JOIN image_assets a ON a.id=origin.asset_id
+    JOIN image_display_derivatives display ON display.asset_id=a.id AND display.observed_sha256=origin.observed_sha256
+    JOIN jobs original_job ON original_job.id=origin.job_id AND original_job.status='completed' AND NOT original_job.cancel_requested
+    JOIN source_versions capture ON capture.id=origin.source_version_id AND capture.source_id=origin.source_id AND capture.status='available'
+    JOIN material_versions version ON version.source_version_id=capture.id
+    JOIN materials material ON material.current_version_id=version.id AND material.source_id=origin.source_id
+    JOIN material_links link ON link.material_id=material.id AND link.subject_type='project' AND link.subject_id=$1 AND link.confirmed
+    JOIN sources source ON source.id=origin.source_id
+    JOIN projects p ON p.id=$1 AND p.id=link.subject_id AND p.redirected_to IS NULL AND p.payload->>'identityStatus'='confirmed'
+    WHERE ${pendingPredicate} AND origin.project_id IN (SELECT id FROM project_aliases)
+      AND GREATEST(display.width,display.height)>=720
+      AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id)
+      AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id)`, parameters)).rows[0]!.total;
+  const offset = (page-1)*pageSize;
+  const pendingLimit = Math.max(0,Math.min(pageSize,pendingTotal-offset));
+  const pending = pendingLimit ? (await getPool().query<{ id: string; width: number; height: number }>(
+    `${projectImageScopeSql}
+     SELECT DISTINCT ON (origin.asset_id) origin.asset_id AS id,display.width,display.height FROM canonical_origins origin
+     JOIN image_assets a ON a.id=origin.asset_id
+     JOIN image_display_derivatives display ON display.asset_id=a.id AND display.observed_sha256=origin.observed_sha256
+     JOIN jobs original_job ON original_job.id=origin.job_id AND original_job.status='completed' AND NOT original_job.cancel_requested
+     JOIN source_versions capture ON capture.id=origin.source_version_id AND capture.source_id=origin.source_id AND capture.status='available'
+     JOIN material_versions version ON version.source_version_id=capture.id
+     JOIN materials material ON material.current_version_id=version.id AND material.source_id=origin.source_id
+     JOIN material_links link ON link.material_id=material.id AND link.subject_type='project' AND link.subject_id=$1 AND link.confirmed
+     JOIN sources source ON source.id=origin.source_id JOIN projects p ON p.id=$1 AND p.id=link.subject_id
+     WHERE ${pendingPredicate} AND origin.project_id IN (SELECT id FROM project_aliases)
+       AND GREATEST(display.width,display.height)>=720
+       AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id)
+       AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id)
+     ORDER BY origin.asset_id,origin.observed_at DESC LIMIT $4 OFFSET $5`,
+    [...parameters,pendingLimit,offset])).rows : [];
+  const acceptedOffset = Math.max(0,offset-pendingTotal);
+  const acceptedLimit = pageSize-pendingLimit;
+  const selected = acceptedLimit ? await getPool().query<{ id: string; width: number; height: number; category: ImageReviewVerdict['category']; beauty_score: number; confidence: number; result: ImageReviewResult; publishable: boolean }>(
     `${projectImageScopeSql}
      SELECT a.id,COALESCE(public_file.width,a.width) AS width,COALESCE(public_file.height,a.height) AS height,
        r.category,r.beauty_score,r.confidence,r.result,(public_file.storage_key IS NOT NULL) AS publishable FROM current_reviews r
      JOIN projects p ON p.id=$1 JOIN image_assets a ON a.id=r.asset_id
      LEFT JOIN LATERAL (${publicImageFileSql()}) public_file ON true WHERE ${where}${publicFilter}
-     ORDER BY r.beauty_score DESC,a.id ASC LIMIT $4 OFFSET $5`, [...parameters,pageSize,(page-1)*pageSize]);
-  const origins = selected.rows.length ? (await getPool().query<{ asset_id: string; source_id: string; name: string; source_url: string; rights: string; observed_at: Date }>(
+     ORDER BY r.beauty_score DESC,a.id ASC LIMIT $4 OFFSET $5`, [...parameters,acceptedLimit,acceptedOffset])
+    : { rows: [] };
+  const ids = [...pending.map(row => row.id),...selected.rows.map(row => row.id)];
+  const origins = ids.length ? (await getPool().query<{ asset_id: string; source_id: string; name: string; source_url: string; rights: string; observed_at: Date }>(
     `${projectImageScopeSql}
      SELECT o.asset_id,o.source_id,s.name,o.source_url,s.rights,min(o.observed_at) AS observed_at FROM canonical_origins o JOIN sources s ON s.id=o.source_id
-     WHERE o.asset_id=ANY($4::text[]) GROUP BY o.asset_id,o.source_id,s.name,o.source_url,s.rights ORDER BY o.asset_id,o.source_id,o.source_url`, [...parameters,selected.rows.map(row => row.id)])).rows : [];
-  return { items: selected.rows.map(row => ({ id: row.id, width: row.width, height: row.height, category: row.category,
-    beautyScore: row.beauty_score, confidence: row.confidence, reviewedAt: row.result.reviewedAt, publication: row.publishable ? 'public' : 'metadata_only',
+     WHERE o.asset_id=ANY($4::text[]) GROUP BY o.asset_id,o.source_id,s.name,o.source_url,s.rights ORDER BY o.asset_id,o.source_id,o.source_url`, [...parameters,ids])).rows : [];
+  const pendingItems: AcceptedProjectImage[] = pending.map(row => ({ id: row.id,width: row.width,height: row.height,category: null,
+    beautyScore: 0,confidence: 0,reviewStatus: 'pending',publication: 'public',
+    imageUrl: `/api/images/${encodeURIComponent(projectId)}/${encodeURIComponent(row.id)}`,
+    origins: origins.filter(origin => origin.asset_id===row.id).map(origin => ({ sourceId: origin.source_id,
+      sourceName: origin.name,sourceUrl: safeAttributionUrl(origin.source_url),rights: origin.rights,observedAt: origin.observed_at.toISOString() })) }));
+  const acceptedItems: AcceptedProjectImage[] = selected.rows.map(row => ({ id: row.id,width: row.width,height: row.height,category: row.category,
+    beautyScore: row.beauty_score,confidence: row.confidence,reviewedAt: row.result.reviewedAt,reviewStatus: 'verified',
+    publication: row.publishable ? 'public' : 'metadata_only',
     imageUrl: row.publishable ? `/api/images/${encodeURIComponent(projectId)}/${encodeURIComponent(row.id)}` : null,
-    origins: origins.filter(origin => origin.asset_id === row.id).map(origin => ({ sourceId: origin.source_id, sourceName: origin.name,
-      sourceUrl: safeAttributionUrl(origin.source_url), rights: origin.rights, observedAt: origin.observed_at.toISOString() })) })), total, page, pageSize };
+    origins: origins.filter(origin => origin.asset_id===row.id).map(origin => ({ sourceId: origin.source_id,
+      sourceName: origin.name,sourceUrl: safeAttributionUrl(origin.source_url),rights: origin.rights,observedAt: origin.observed_at.toISOString() })) }));
+  return { items: [...pendingItems,...acceptedItems],total: pendingTotal+total,page,pageSize };
 }
 
 /** Staff may read retained exact-origin bytes without a gallery publication/review grant. */
@@ -468,7 +573,47 @@ export async function readPublicProjectImage(projectId: string, imageId: string,
        JOIN LATERAL (${publicImageFileSql()}) public_file ON true
        WHERE a.id=$4 AND r.relevance='project' AND ${projectGallerySubjectSql}`} LIMIT 1`,
     [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId]);
-  const row = selected.rows[0];
+  let row = selected.rows[0];
+  if (!row && !actor) {
+    row = (await getPool().query<{ storage_key: string; media_type: ImageAsset['mediaType']; byte_length: number; sha256: string }>(
+      `${projectImageScopeSql}
+       SELECT display.storage_key,display.media_type,display.byte_length,display.sha256
+       FROM canonical_origins origin JOIN image_assets a ON a.id=origin.asset_id
+       JOIN image_display_derivatives display ON display.asset_id=a.id AND display.observed_sha256=origin.observed_sha256
+       JOIN jobs original_job ON original_job.id=origin.job_id AND original_job.dataset=${getActiveDatasetSql()}
+         AND original_job.status='completed' AND NOT original_job.cancel_requested
+       JOIN source_versions capture ON capture.id=origin.source_version_id AND capture.source_id=origin.source_id AND capture.status='available'
+       JOIN material_versions version ON version.source_version_id=capture.id
+       JOIN materials material ON material.current_version_id=version.id AND material.source_id=origin.source_id
+       JOIN material_links link ON link.material_id=material.id AND link.subject_type='project' AND link.subject_id=$1 AND link.confirmed
+       JOIN sources source ON source.id=origin.source_id
+       JOIN projects p ON p.id=$1 AND p.id=link.subject_id AND p.redirected_to IS NULL AND p.payload->>'identityStatus'='confirmed'
+       WHERE origin.asset_id=$4 AND origin.project_id IN (SELECT id FROM project_aliases)
+         AND origin.native_project_gallery AND origin.placement='project_gallery' AND origin.identity_status='matched'
+         AND origin.ai_use_permitted AND origin.public_display_permitted AND origin.status='stored'
+         AND original_job.kind='fetch' AND original_job.payload#>>'{payload,operation}'='image'
+         AND original_job.subject_type='project' AND original_job.subject_id=origin.project_id AND origin.source_version_id=ANY(original_job.input_version_ids)
+        AND EXISTS(SELECT 1 FROM jobs review_job WHERE review_job.dataset=${getActiveDatasetSql()} AND review_job.kind='fetch'
+          AND review_job.status IN ('queued','running','waiting') AND NOT review_job.cancel_requested
+          AND review_job.subject_type='project' AND review_job.subject_id=origin.project_id
+          AND review_job.payload#>>'{payload,purpose}'='image_policy_review'
+          AND review_job.payload#>>'{payload,assetId}'=origin.asset_id
+          AND review_job.payload#>>'{payload,reviewPolicyVersion}'=$3
+          AND origin.source_version_id=ANY(review_job.input_version_ids))
+         AND (source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
+           OR (${currentOwnProjectWebsiteCaptureSql('p')}))
+         AND COALESCE(source.payload#>>'{config,publicImages}','true')<>'false'
+         AND COALESCE(source.payload#>>'{config,aiUse}','true')<>'false'
+         AND COALESCE(capture.payload#>>'{metadata,publicImagesPermitted}','true')<>'false'
+         AND COALESCE(capture.payload#>>'{metadata,aiUsePermitted}','true')<>'false'
+         AND COALESCE(version.payload#>>'{metadata,publicImagesPermitted}','true')<>'false'
+         AND COALESCE(version.payload#>>'{metadata,aiUsePermitted}','true')<>'false'
+         AND NOT EXISTS(SELECT 1 FROM current_reviews reviewed WHERE reviewed.asset_id=origin.asset_id AND reviewed.project_id=origin.project_id)
+         AND GREATEST(display.width,display.height)>=720
+         AND EXISTS(SELECT 1 FROM regions city WHERE city.id=p.city_id)
+         AND EXISTS(SELECT 1 FROM regions region WHERE region.id=p.region_id)
+       ORDER BY origin.observed_at DESC LIMIT 1`, [projectId,IMAGE_REVIEW_MODEL,IMAGE_REVIEW_POLICY_VERSION,imageId])).rows[0];
+  }
   if (!row) return null;
   const bytes = await storage.get(row.storage_key);
   if (bytes.byteLength !== row.byte_length || createHash('sha256').update(bytes).digest('hex') !== row.sha256) {

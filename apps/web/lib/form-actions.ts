@@ -43,7 +43,7 @@ export async function handleFormAction(request: Request, action: string, surface
     const desiredReturn = field("returnTo", false, 500);
     const safeReturnDestination = safeAccessDestination(desiredReturn);
     if (!safeReturnDestination.startsWith("/admin") || (actor.role === "admin" && isAdminHost(request.headers))) returnTo = safeReturnDestination;
-    const reason = field("reason", action !== "material-add", 2000) || (action === "material-add" ? (lang === "kz" ? "Қызметкердің материалды қолмен қосуы" : "Добавление материала сотрудником через обычную форму") : "");
+    let reason = field("reason", action !== "material-add", 2000);
     const list = (key: string): string[] => form.getAll(key).flatMap(raw => typeof raw === "string" ? raw.split(/[\n,]/) : []).map(value => value.trim()).filter(Boolean);
     const number = (key: string, minimum: number, maximum: number): number => {
       const value = Number(field(key, true));
@@ -129,8 +129,12 @@ export async function handleFormAction(request: Request, action: string, surface
         if (!title) throw new InputError("Добавьте название или материал с которого его можно определить");
         const subjectId = field("subjectId");
         const targetSubject = subjectId ? subject() : undefined;
-        const basis = field("basis", false, 2000) || (targetSubject?.type === "project" && form.has("cardIntake")
-          ? (lang === "kz" ? "Материал қызметкер ЖК карточкасынан қосты" : "Материал добавлен сотрудником из карточки ЖК") : "");
+        const projectReason = targetSubject?.type === "project"
+          ? (lang === "kz" ? "Материал ЖК-ге қосылды" : "Материал добавлен к ЖК")
+          : "";
+        const basis = field("basis", false, 2000) || projectReason;
+        if (targetSubject?.type === "project") reason = projectReason;
+        else if (!reason) reason = lang === "kz" ? "Қызметкердің материалды қолмен қосуы" : "Добавление материала сотрудником через обычную форму";
         const rights = "metadata_only";
         const issued = field("sourceCreatedAt"); const published = field("publishedAt");
         for (const value of [issued, published]) if (value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) throw new InputError("Проверьте дату");

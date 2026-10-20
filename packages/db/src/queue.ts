@@ -112,6 +112,7 @@ export async function dispatchPendingJobs(): Promise<{ dispatched: number; waiti
 async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> {
   await initializeQueuePriorities();
   const [nativeGalleryJobs,nativeAdJobs] = await Promise.all([readPriorityNativeGalleryJobs(),readPriorityNativeAdPreviewJobs()]);
+  // Material mentions affect queue order only; checked quick matches keep their existing detail-pass priority.
   const pending=await getPool().query<{payload:DurableJob;blocked:boolean;priority:number}>(`WITH pending AS (
     SELECT j.id,j.next_run_at,j.payload,
       EXISTS(SELECT 1 FROM unnest(j.dependencies) d(id) LEFT JOIN jobs dependency ON dependency.id=d.id
@@ -119,7 +120,8 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
       CASE WHEN j.kind='project_overview' THEN 5
         WHEN j.kind='fetch' AND j.payload#>>'{payload,operation}'='image' AND j.payload#>>'{payload,purpose}'='document_preview' THEN 1
         WHEN j.kind='extract' AND j.payload#>>'{payload,purpose}'='material_semantics' THEN
-          CASE WHEN j.payload#>'{payload,materialRelevanceChecked}'='true'::jsonb THEN 10 ELSE 1 END
+          CASE WHEN j.payload#>'{payload,materialRelevanceChecked}'='true'::jsonb THEN 10
+            WHEN j.payload#>>'{payload,targetPriorityHint}'='high' THEN 2 ELSE 20 END
         WHEN j.payload#>'{payload,critical}'='true'::jsonb THEN CASE WHEN j.payload#>>'{payload,operation}'='research-source' THEN
           CASE WHEN j.payload->>'sourceId' IN ('homeportal-search','public-web-search') THEN 1
             WHEN j.payload#>'{payload,fast}'='true'::jsonb THEN 2 ELSE 5 END ELSE 1 END

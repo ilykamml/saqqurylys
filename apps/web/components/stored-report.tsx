@@ -31,33 +31,6 @@ function RiskBreakdown({ report, risk, materials, lang, from, signal, csrf, retu
   if (!factors.length) return null;
   return <section className="report-risk">
     <h2>{report?.subject.type === "material" ? (lang === "kz" ? "Материал бойынша баллдар" : "Баллы по материалу") : (lang === "kz" ? "Балл негіздемесі" : "Обоснование баллов")}</h2>
-    {signal && signalVersion && csrf && returnTo && <section className="project-decision-actions" data-signal-version={signalVersion.id}>
-      <h3>{dictionary(lang).action}</h3>
-      <Metadata rows={[
-        { label: dictionary(lang).version, value: `${signalVersion.version} — ${signalVersion.id}` },
-        { label: dictionary(lang).scope, value: signalVersion.risk.scope.partIds.map(id => projectParts?.find(part => part.id === id)?.name ?? report?.body.projectSnapshot?.parts.find(part => part.id === id)?.name ?? id).join(", ") || dictionary(lang).project },
-        { label: dictionary(lang).status, value: label(latestDecision ? latestDecision.action === "confirm" ? "confirmed" : "returned" : "new", lang) },
-      ]} />
-      {decisions.map(decision => <article className="finding" key={decision.id}>
-        <h4>{decision.action === "confirm" ? dictionary(lang).confirm : dictionary(lang).return}</h4>
-        <Metadata rows={[
-          { label: dictionary(lang).actor, value: decision.actorId },
-          { label: dictionary(lang).role, value: decision.actorRole === "admin" ? dictionary(lang).admin : dictionary(lang).analyst },
-          { label: dictionary(lang).time, value: date(decision.createdAt, lang) },
-          { label: dictionary(lang).version, value: decision.signalVersionId },
-        ]} />
-        <p>{decision.reason}</p>
-      </article>)}
-      <AdminForm endpoint="/api/work" action="signal-review" csrf={csrf} returnTo={returnTo} lang={lang}>
-        <input type="hidden" name="signalId" value={signal.id} />
-        <input type="hidden" name="versionId" value={signalVersion.id} />
-        <ReasonField lang={lang} label={dictionary(lang).reviewReason} />
-        <div className="actions">
-          <button name="decision" value="confirm">{dictionary(lang).confirm}</button>
-          <button name="decision" value="return" className="secondary">{dictionary(lang).return}</button>
-        </div>
-      </AdminForm>
-    </section>}
     <div className="report-risk-list">{factors.map(factor => <article className="report-risk-factor" data-risk-code={factor.code} data-risk-state={factor.state} key={factor.code}>
       {factor.state === "unknown" ? <>
         <div className="report-risk-row">
@@ -105,6 +78,33 @@ function RiskBreakdown({ report, risk, materials, lang, from, signal, csrf, retu
         <div className="actions">{sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">{lang === "kz" ? "Тексеру дереккөзі" : "Источник проверки"} ↗</a>}{check.provenance && <Link href={href(`/materials/${encodeURIComponent(check.provenance.materialId)}`, lang, { version: check.provenance.materialVersionId, report: report?.id, from })}>{lang === "kz" ? "Сақталған дереккөз нұсқасы" : "Сохранённая версия источника"} →</Link>}</div>
       </details>; })}
     </article>)}</div>
+    {signal && signalVersion && csrf && returnTo && <section className="project-decision-actions" data-signal-version={signalVersion.id}>
+      <h3>{dictionary(lang).action}</h3>
+      <Metadata rows={[
+        { label: dictionary(lang).version, value: `${signalVersion.version} — ${signalVersion.id}` },
+        { label: dictionary(lang).scope, value: signalVersion.risk.scope.partIds.map(id => projectParts?.find(part => part.id === id)?.name ?? report?.body.projectSnapshot?.parts.find(part => part.id === id)?.name ?? id).join(", ") || dictionary(lang).project },
+        { label: dictionary(lang).status, value: label(latestDecision ? latestDecision.action === "confirm" ? "confirmed" : "returned" : "new", lang) },
+      ]} />
+      {decisions.map(decision => <article className="finding" key={decision.id}>
+        <h4>{decision.action === "confirm" ? dictionary(lang).confirm : dictionary(lang).return}</h4>
+        <Metadata rows={[
+          { label: dictionary(lang).actor, value: decision.actorId },
+          { label: dictionary(lang).role, value: decision.actorRole === "admin" ? dictionary(lang).admin : dictionary(lang).analyst },
+          { label: dictionary(lang).time, value: date(decision.createdAt, lang) },
+          { label: dictionary(lang).version, value: decision.signalVersionId },
+        ]} />
+        <p>{decision.reason}</p>
+      </article>)}
+      <AdminForm endpoint="/api/work" action="signal-review" csrf={csrf} returnTo={returnTo} lang={lang}>
+        <input type="hidden" name="signalId" value={signal.id} />
+        <input type="hidden" name="versionId" value={signalVersion.id} />
+        <ReasonField lang={lang} label={dictionary(lang).reviewReason} />
+        <div className="actions">
+          <button name="decision" value="confirm">{dictionary(lang).confirm}</button>
+          <button name="decision" value="return" className="secondary">{dictionary(lang).return}</button>
+        </div>
+      </AdminForm>
+    </section>}
   </section>;
 }
 

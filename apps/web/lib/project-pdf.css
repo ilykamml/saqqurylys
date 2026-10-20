@@ -66,7 +66,7 @@ table { border-collapse: collapse; width: 100%; }
 .landscape img { width: 100%; height: 37mm; object-fit: cover; object-position: center 44%; display: block; }
 .landscape figcaption { padding: 0; font-size: 8.2pt; line-height: 1.45; }
 .landscape strong { display: block; color: var(--burgundy); font-size: 10pt; margin-bottom: 2mm; }
-.landscape .context-detail { width: 45mm; height: 24mm; object-fit: contain; margin-top: 1.5mm; }
+.landscape .context-detail { width: auto; height: auto; max-width: 45mm; max-height: 24mm; object-fit: contain; margin-top: 1.5mm; }
 .source-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 5mm; row-gap: 0; }
 .source-card { min-width: 0; height: 44.5mm; border-top: .5pt solid var(--line); padding: 3.5mm 0 2mm; display: grid; grid-template-columns: 1fr 30mm; column-gap: 2mm; break-inside: avoid; }
 .source-number { font-size: 8pt; font-weight: 600; color: var(--burgundy); margin-bottom: 1mm; }

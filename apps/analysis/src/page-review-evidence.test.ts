@@ -19,7 +19,7 @@ function resultFor(input: PageReviewInput, evidence: SourceReference): ModelPage
     contentGroups: [], entities: [], mentions: [], dates: [],
     statements: [{ index: 0, kind: 'fact', text: input.capture.text, subjectEntityIndices: [], objectEntityIndices: [], attributedToEntityIndex: null, dateIndices: [], evidence: [evidence] }],
     links: [], images: [], attachments: [],
-    coverage: { blocks: input.capture.blocks.map(block => ({ index: block.index, status: 'processed', reason: null })), unprocessedLinkIndices: [], unprocessedImageIndices: [], unprocessedAttachmentIndices: [], limitations: [] }, unknowns: [],
+    coverage: { blocks: input.capture.blocks.map(block => ({ index: block.index, status: 'processed', reason: null })), limitations: [] }, unknowns: [],
   };
 }
 
@@ -111,6 +111,36 @@ test('foreign optional attachments do not discard supported facts or become sour
   assert.deepEqual(partial.coverage.unprocessedAttachmentIndices, []);
   assert.throws(() => validatePageReview(input, { ...partial, attachments: value.attachments }), /attachment/i);
   assert.throws(() => validateModelPageReview(input, { ...value, attachments: [...value.attachments, ...value.attachments] }), /duplicate/i);
+});
+test('host preserves links while HTML image inventory stays unprocessed by text review', () => {
+  const input = inputFor('Официальный сайт компании.');
+  input.capture.origin.contentType = 'text/html';
+  const urls = ['https://www.instagram.com/tumar.group.astana/', 'https://www.instagram.com/tumar.oskemen/'];
+  input.capture.links = urls.map((rawUrl, offset) => {
+    const index = 47 + offset;
+    return { index, rawUrl, resolvedUrl: rawUrl, text: '', locator: `a:${index}`, blockIndices: [], fetchAllowed: true };
+  });
+  input.capture.images = Array.from({ length: 133 }, (_, index) => ({ index, locator: `img:${index}`, blockIndices: [],
+    candidates: [], alt: null, caption: null, width: null, height: null }));
+  const evidence: SourceReference = { kind: 'block', index: 0 };
+  const value = resultFor(input, evidence);
+  value.links = [47, 48].map(linkIndex => ({ linkIndex, relation: 'context', entityIndices: [], evidence: [evidence] }));
+  const { images: _discarded, ...textOnlyValue } = value;
+  void _discarded;
+
+  const partial = validateModelPageReview(input, textOnlyValue);
+  assert.equal(partial.status, 'partial');
+  assert.deepEqual(partial.coverage.unprocessedImageIndices, input.capture.images.map(image => image.index));
+  assert.deepEqual(partial.images, []);
+  assert.deepEqual(partial.links.map(link => link.linkIndex), [47, 48]);
+  assert.deepEqual(partial.links.map(link => input.capture.links.find(source => source.index === link.linkIndex)?.rawUrl), urls);
+
+  assert.throws(() => validateModelPageReview(input, { ...textOnlyValue, images: [{ imageIndex: 0, role: 'gallery', entityIndices: [], blockIndices: [] }] }));
+  assert.throws(() => validateModelPageReview(input, { ...textOnlyValue, links: [...textOnlyValue.links, textOnlyValue.links[0]!] }), /duplicate link index/);
+  const foreignLink = { linkIndex: 99, relation: 'context' as const, entityIndices: [], evidence: [evidence] };
+  const rejected = validateModelPageReview(input, { ...textOnlyValue, links: [...textOnlyValue.links, foreignLink] });
+  assert.deepEqual(rejected.links.map(link => link.linkIndex), [47, 48]);
+  assert.equal(rejected.reason?.includes('link_source_reference'), true);
 });
 
 test('host materializes metadata and astral text without altering the source or weakening stored validation', () => {
