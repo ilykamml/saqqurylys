@@ -451,9 +451,13 @@ function applySourceProjectFacts(state: StoreState, project: Project, material: 
         // Catalog claims remain source facts; only the native official project record changes its stage.
         if(['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&normalized.project.stage!=='unknown')project.stage=normalized.project.stage==='suspended'?'paused':normalized.project.stage;
       }
-      if(material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id)){
-        if(!project.materialIds.includes(material.id))project.materialIds.push(material.id);
-      }else project.materialIds=project.materialIds.filter(id=>id!==material.id);
+      const projectLink=material.links.find(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id);
+      if(projectLink&&['homeportal-search','homeportal-detail'].includes(normalized.sourceId)&&normalized.project?.parts.length){
+        const nativePartIds=normalized.project.parts.map((part,index)=>`${project.id}-part-${createHash('sha256')
+          .update(part.externalId||part.name||String(index)).digest('hex').slice(0,16)}`)
+          .filter(id=>project.parts.some(part=>part.id===id));
+        if(nativePartIds.length)projectLink.partIds=[...new Set(nativePartIds)].sort();
+      }
       const scopedParticipants=scopedNamedParticipants(normalized,project.id);
       // Generic and DOM parsers may report the same mentioned BIN with different locators.
       // Only the validated target-local assertion owns this newly supported path.
@@ -526,7 +530,7 @@ function applySourceProjectFacts(state: StoreState, project: Project, material: 
           partIds.push(id);
         }
         const link=material.links.find(candidate=>candidate.confirmed&&candidate.subject.type==='project'&&candidate.subject.id===project.id);
-        if(link&&partIds.length)link.partIds=[...new Set([...link.partIds,...partIds])].sort();
+        if(link&&partIds.length)link.partIds=[...new Set(partIds)].sort();
       }
 }
 

@@ -78,7 +78,7 @@ test('source-backed organic promotion persists and replays the same kind without
         const quote = capture.text.slice(block.start, block.end);
         const proof = { kind: 'block' as const, index: block.index, start: 0, end: quote.length, quote };
         if (capture.text.includes(project.name)) review.entities = [{ index: 0, kind: 'project', name: project.name, city: project.city, address: project.address, identifiers: [], evidence: [proof] }];
-        review.contentGroups = [{ label: 'Презентация строящегося ЖК', role: capture.origin.contentType === INSTAGRAM_POST_TYPE ? 'project_presentation' : 'main', blockIndices: [block.index] }];
+        review.contentGroups = [{ label: 'Основное содержание', role: capture.origin.contentType === INSTAGRAM_POST_TYPE ? 'основное содержание' : 'main', blockIndices: [block.index] }];
         if (capture.origin.contentType === INSTAGRAM_POST_TYPE) review.statements = [{ index: 0, kind: 'status',
           text: `ЖК «${project.name}» строится, во дворе завершаются работы.`,
           subjectEntityIndices: [0], objectEntityIndices: [], attributedToEntityIndex: null, dateIndices: [], evidence: [proof] }];
@@ -190,6 +190,17 @@ test('source-backed organic promotion persists and replays the same kind without
     assert.equal(profileNativeMaterial.kind, 'advertisement', 'A current confirmed Instagram project profile supports ordinary project promotion');
     assert.equal(profileNativeMaterial.metadata.socialPromotionProof, undefined, 'Profile-native promotion does not counterfeit website-chain proof');
     await assertConstructionFactor(profileNativeMaterial.id, profileNative.post.saved.sourceVersionId);
+    const publicProfileNativeDto = await getMaterial(profileNativeMaterial.id, { includeReading: true });
+    assert.equal(publicProfileNativeDto?.rights, 'metadata_only');
+    assert.equal(publicProfileNativeDto?.kind, 'advertisement',
+      'The current retained profile proof classifies its native post in the public metadata-only DTO');
+    const publicProfileNativeVersion = publicProfileNativeDto?.versions.find(item => item.id === publicProfileNativeDto.currentVersionId);
+    assert.equal(publicProfileNativeVersion?.metadata?.materialReading, undefined,
+      'Metadata-only profile promotion does not disclose retained semantic reading');
+    assert.equal(publicProfileNativeVersion?.metadata?.pageReview, undefined,
+      'Metadata-only profile promotion does not disclose the private archive pointer');
+    assert.deepEqual(publicProfileNativeVersion?.fragments, [],
+      'Metadata-only profile promotion does not disclose private capture fragments');
 
     const unavailableContext: ConnectorContext = { ...context,
       extractMaterial: async input => unavailablePageReview(input, 'Offline retained-review regression') };

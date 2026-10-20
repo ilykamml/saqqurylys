@@ -5,9 +5,29 @@ import { matchSourceTarget } from '../../../packages/connectors/src/entity-match
 import { IDENTITY_POLICY_VERSION } from './identity-contracts.js';
 import { identityCacheKey, prepareIdentityInput, resolveSourceIdentity, validateIdentityDecision } from './identity.js';
 
+import { nativeCatalogueProjectAffiliation } from '../../../packages/connectors/src/project-location.js';
+
 const target: SourceTarget = { projectId: 'cedar', projectName: 'CEDAR CREST', city: 'Оскемен',
   companies: [{ id: 'builder', names: ['Cedar Builder'], bins: ['220740026935'] }] };
 const limits = { maxMaterialCharacters: 24_000, maxInputTokens: 120_000 };
+test('native KN own-card affiliation uses its captured heading and developer, and is whole-complex-only', () => {
+  const url = 'https://kn.kz/zhilye-kompleksy/ust-kamenogorsk/renesans';
+  const projectTarget: SourceTarget = { projectId: 'renesans', projectName: 'МЖК "Renesans"', projectAliases: ['Renesans'],
+    city: 'Оскемен', address: 'Эсенберлина, 20/1', developerNames: ['TOO "Elit Stroy group"'], projectScope: 'whole_complex' };
+  const name = 'ЖК Renesans в Усть-Каменогорске';
+  const card = { provider: 'kn', sourceUrl: url, name, developers: ['Elit Stroy Group'],
+    nameProvenance: { sourceUrl: url, locator: 'html:h1', quote: name },
+    developerProvenance: [{ sourceUrl: url, locator: 'html:.kn-complex-aside:Застройщик', quote: 'Elit Stroy Group' }],
+    provenance: { sourceUrl: url, locator: 'html:[data-controller~="complex-map"]' }, parts: [] };
+  assert.equal(nativeCatalogueProjectAffiliation({ target: projectTarget, sourceUrl: url, catalogue: card })?.status, 'matched');
+  assert.equal(nativeCatalogueProjectAffiliation({ target: { ...projectTarget, city: 'Семей' }, sourceUrl: url,
+    catalogue: card }), undefined);
+  assert.equal(nativeCatalogueProjectAffiliation({ target: { ...projectTarget, developerNames: ['Другой застройщик'] }, sourceUrl: url,
+    catalogue: card }), undefined);
+  assert.equal(nativeCatalogueProjectAffiliation({ target: { ...projectTarget, projectScope: 'explicit_part' }, sourceUrl: url,
+    catalogue: card }), undefined);
+});
+
 
 function article(text: string): NormalizedSourceRecord {
   const url = 'https://publisher.example.com/news/tourism';

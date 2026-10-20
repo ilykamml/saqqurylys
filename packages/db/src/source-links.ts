@@ -9,7 +9,7 @@ import { matchSourceTarget, projectSearchName } from '../../connectors/src/entit
 import { INSTAGRAM_POST_TYPE } from '../../analysis-contracts/src/structured-facts.js';
 import { nativeAdvertisementImageCapture } from '../../connectors/src/advertisement-image-publication.js';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION, imageReviewVerdictSchema } from '../../../apps/analysis/src/image-review-contracts.js';
-import { isProjectMediaOnly, matchProjectLocation, type ProjectLocationWitness } from '../../connectors/src/project-location.js';
+import { isProjectMediaOnly, matchProjectLocation, nativeCatalogueProjectAffiliation, type ProjectLocationWitness } from '../../connectors/src/project-location.js';
 import { legalNameKey } from '../../connectors/src/legal-identity.js';
 import { canonicalJson, sha256 } from '../../connectors/src/hash.js';
 import type { Company, Material, Project, Subject } from '../../domain/src/index.js';
@@ -406,7 +406,7 @@ export function resolveMaterialIdentities(input: {
       const localTarget: SourceTarget = { projectId: project.id, projectName: project.name,
         projectAliases: project.formerNames.filter(name => name.trim()),
         ...(project.city.trim() ? { city: project.city } : {}), ...(project.address.trim() ? { address: project.address } : {}),
-        ...(target?.projectId === project.id ? { developerNames: target.developerNames, bins: target.bins } : {}) };
+        ...(target?.projectId === project.id ? { developerNames: target.developerNames, bins: target.bins, projectScope: target.projectScope } : {}) };
       // Only explicit entity evidence can join adjacent source blocks. Navigation from another city is never included.
       let promotionFallback = false;
       let promotionConflict = false;
@@ -428,6 +428,14 @@ export function resolveMaterialIdentities(input: {
           identity: locationContext && ['public-web-search', 'project-documents'].includes(normalized.sourceId)
             ? matchProjectLocation(text, localTarget, capture.origin.sourceUrl, input.projectLocationWitnesses)
             : matchSourceTarget(text, localTarget, capture.origin.sourceUrl, 'publication') };
+        if (scoped.identity.status !== 'matched' && normalized.rawHash === capture.origin.rawHash) {
+          scoped.identity = nativeCatalogueProjectAffiliation({ target: localTarget, sourceUrl: capture.origin.sourceUrl,
+            catalogue: normalized.metadata.nativeCatalogue }) ?? scoped.identity;
+        }
+        if (scoped.identity.status === 'matched' && scoped.identity.reasons.some(reason => reason.startsWith('Exact own native housing-card'))) {
+          checks[`project:${project.id}`] = scoped.identity;
+          break;
+        }
         if (scoped.identity.status !== 'matched' && locationContext
           && ['public-web-search', 'project-documents'].includes(normalized.sourceId)) {
           for (const description of descriptions) {
@@ -490,11 +498,16 @@ export function resolveMaterialIdentities(input: {
       checks[`${normalized.identity.subject.type}:${normalized.identity.subject.id}`] = { ...normalized.identity, evidence: proof };
   }
   const association = confirmedMaterialRelevance({ capture,normalized,target,captureHash: capture.captureHash });
+  const catalogueAffiliation = targetProject && target?.projectId === targetProject.id && normalized.rawHash === capture.origin.rawHash
+    ? nativeCatalogueProjectAffiliation({ target: { ...target, projectId: targetProject.id,
+      projectName: targetProject.name, projectAliases: targetProject.formerNames, city: targetProject.city },
+      sourceUrl: capture.origin.sourceUrl, catalogue: normalized.metadata.nativeCatalogue })
+    : undefined;
+  if (catalogueAffiliation) checks[`project:${targetProject!.id}`] = catalogueAffiliation;
   if (association?.subject && (association.subject.type === 'project'
     ? input.projects.some(project => project.id === association.subject!.id && !project.archivedAt && !project.redirectedTo)
-    : input.companies.some(company => company.id === association.subject!.id))) {
+    : input.companies.some(company => company.id === association.subject!.id)))
     checks[`${association.subject.type}:${association.subject.id}`] = association;
-  }
   const krishaAddressIdentity = krishaRadiusAddressIdentity(input);
   const krishaAddressKey = target?.projectId ? `project:${target.projectId}` : undefined;
   if (krishaAddressKey && krishaAddressIdentity && !checks[krishaAddressKey]) checks[krishaAddressKey] = krishaAddressIdentity;
@@ -515,8 +528,6 @@ export function resolveMaterialIdentities(input: {
       ? 'Название упомянуто в разобранном тексте, но собственный город/адрес или конкретный объект не подтверждены источником; совпадение названия не устанавливает связь с ЖК.'
       : review.status === 'reviewed' ? unresolvedMention ? 'Название упомянуто, но собственное местоположение/конкретный объект не подтверждены источником.' : 'Полный разбор не установил отдельного источникового доказательства для предмета запроса.' : 'Неполный/недоступный семантический разбор сохранён; принадлежность не установлена.'] };
   if (key && !checks[key]) checks[key] = fallback;
-  const relevance = rejectedMaterialRelevance(input);
-  if (key && relevance) checks[key] = relevance;
   const imageReview = nativeAdvertisementImageReview({ capture, normalized, target, project: targetProject });
   if (key && imageReview && imageReview.result.verdict.relevance !== 'project') {
     checks[key] = { status: imageReview.result.verdict.relevance === 'unrelated' ? 'unrelated' : 'ambiguous',

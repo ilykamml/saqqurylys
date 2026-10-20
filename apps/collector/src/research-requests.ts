@@ -146,7 +146,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
   const withNativeName = (value: SourceTarget): SourceTarget => krisha
     && ![value.projectName, ...(value.projectAliases ?? [])].some(name => name && exactName(name) === exactName(normalized.project!.name))
     ? { ...value, projectAliases: [...(value.projectAliases ?? []), normalized.project!.name] } : value;
-  let target = withNativeName(projectTarget(currentProject, current.companies));
+  let target = withNativeName(projectTarget(currentProject, current.companies, [], options.target.projectScope));
   // Keep the original hash; accept a new point only after confirming the same native complex is already mapped to this project.
   if (normalized.sourceId === 'krisha-projects' && normalized.kind === 'advertisement'
     && options.target.projectId === currentProject.id && target.projectId === currentProject.id
@@ -201,7 +201,7 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
     const canonical = await readState({ collectionSubject: { type: 'project', id: canonicalId } });
     const project = canonical.projects.find(project => project.id === canonicalId);
     if (project) {
-      target = withNativeName(projectTarget(project, canonical.companies));
+      target = withNativeName(projectTarget(project, canonical.companies, [], options.target.projectScope));
       await mutateState(state => {
         const root = state.jobs.find(job => job.id === options.requestId)!;
         const pending = state.projects.find(project => project.id === currentProject.id);
@@ -415,7 +415,7 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   if (cityCoverage?.supported !== true && !(source.adapterId === 'krisha-projects' && !cityCoverage)) return finish(access('no_coverage', 'Источник не настроен для выбранного города; другой город не подставлялся'));
   const project = snapshot.project;
   if (!project) return finish(access('error', 'Сохраненный предмет исследования не найден'));
-  const target = projectTarget(project, snapshot.state.companies);
+  const target = projectTarget(project, snapshot.state.companies, [], 'whole_complex');
   const city = snapshot.state.regions.find(city => city.id === snapshot.request.cityId)!;
   const coverage = source.coverage.find(coverage => coverage.regionId === city.id);
   if (!progress.targets) {

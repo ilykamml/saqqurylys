@@ -345,9 +345,13 @@ export interface NativeCataloguePart {
   /** Publisher-local identity, never an internal projectPartId or a cross-source join key. */
   sourcePartId: string;
   name?: string;
+  nameProvenance?: Provenance;
   address?: string;
+  addressProvenance?: Provenance;
   status?: string;
+  statusProvenance?: Provenance;
   completion?: { year: number; quarter?: number };
+  completionProvenance?: Provenance;
   floors?: number;
   geometry?: { type: "Point"; coordinates: [number, number] } | { type: "Polygon"; coordinates: [number, number][][] };
   geometryProvenance?: Provenance;
@@ -358,10 +362,13 @@ export interface NativeHousingCatalogue {
   sourceUrl: string;
   sourceProjectId?: string;
   name: string;
+  nameProvenance?: Provenance;
   city?: string;
+  cityProvenance?: Provenance;
   address?: string;
   status?: string;
   developers: string[];
+  developerProvenance?: Provenance[];
   parts: NativeCataloguePart[];
   images: SourceImageCandidate[];
   provenance: Provenance;
@@ -413,6 +420,10 @@ export function extractNativeHousingCatalogue(html: string, sourceUrl: string): 
     const main = nativeObject(card.main);
     const name = nativeText(main.name);
     if (!name || !Number.isSafeInteger(card.buildingId)) return undefined;
+    const developerFields = (Array.isArray(main.developers) ? main.developers : []).flatMap((value, index) => {
+      const name = nativeText(nativeObject(value).name);
+      return name ? [{ name, provenance: { sourceUrl, locator: `json:window.INITIAL_STATE.buildingLandingStore.main.developers[${index}].name`, quote: name } }] : [];
+    });
     const houses = nativeObject(card.houses).houses;
     const mapHouses = nativeObject(card.map).houses;
     const mapById = new Map((Array.isArray(mapHouses) ? mapHouses : []).slice(0, 200).map(value => {
@@ -423,14 +434,16 @@ export function extractNativeHousingCatalogue(html: string, sourceUrl: string): 
       const house = nativeObject(value);
       if (!Number.isSafeInteger(house.houseId)) continue;
       const sourcePartId = String(house.houseId);
-      const provenance = { sourceUrl, locator: `json:window.INITIAL_STATE.buildingLandingStore.houses.houses[houseId=${sourcePartId}]` };
-      const part: NativeCataloguePart = { sourcePartId, provenance,
-        ...(nativeText(house.name) ? { name: nativeText(house.name) } : {}),
-        ...(nativeText(house.address) ? { address: nativeText(house.address) } : {}),
-        ...(nativeText(house.constructionStatus) ? { status: nativeText(house.constructionStatus) } : {}) };
+      const partProvenance: Provenance = { sourceUrl, locator: `json:window.INITIAL_STATE.buildingLandingStore.houses[houseId=${sourcePartId}]` };
+      const part: NativeCataloguePart = { sourcePartId, provenance: partProvenance,
+        ...(nativeText(house.name) ? { name: nativeText(house.name), nameProvenance: { ...partProvenance, locator: `${partProvenance.locator}.name`, quote: nativeText(house.name)! } } : {}),
+        ...(nativeText(house.address) ? { address: nativeText(house.address), addressProvenance: { ...partProvenance, locator: `${partProvenance.locator}.address`, quote: nativeText(house.address)! } } : {}),
+        ...(nativeText(house.constructionStatus) ? { status: nativeText(house.constructionStatus),
+          statusProvenance: { ...partProvenance, locator: `${partProvenance.locator}.constructionStatus`, quote: nativeText(house.constructionStatus)! } } : {}) };
       if (typeof house.endYear === "number" && Number.isInteger(house.endYear) && house.endYear >= 1900 && house.endYear <= 2200) {
         part.completion = { year: house.endYear,
           ...(typeof house.endQuarter === "number" && Number.isInteger(house.endQuarter) && house.endQuarter >= 1 && house.endQuarter <= 4 ? { quarter: house.endQuarter } : {}) };
+        part.completionProvenance = { ...partProvenance, locator: `${partProvenance.locator}.endYear`, quote: String(house.endYear) };
       }
       if (typeof house.floorCount === "number" && Number.isInteger(house.floorCount) && house.floorCount > 0 && house.floorCount <= 200) part.floors = house.floorCount;
       const polygon = mapById.get(house.houseId)?.polygon;
@@ -460,11 +473,14 @@ export function extractNativeHousingCatalogue(html: string, sourceUrl: string): 
           provenance: { sourceUrl, locator: `json:window.INITIAL_STATE.buildingLandingStore.gallery.images[${index}].src` } });
         return candidate ? [candidate] : [];
       });
+    const city = nativeText(main.mainGeoObjectNominative);
     return { provider, sourceUrl, sourceProjectId: String(card.buildingId), name,
-      ...(nativeText(main.mainGeoObjectNominative) ? { city: nativeText(main.mainGeoObjectNominative) } : {}),
+      nameProvenance: { sourceUrl, locator: "json:window.INITIAL_STATE.buildingLandingStore.main.name", quote: name },
+      ...(city ? { city, cityProvenance: { sourceUrl, locator: "json:window.INITIAL_STATE.buildingLandingStore.main.mainGeoObjectNominative", quote: city } } : {}),
       ...(nativeText(main.address) ? { address: nativeText(main.address) } : {}),
       ...(nativeText(main.constructionStatus) ? { status: nativeText(main.constructionStatus) } : {}),
-      developers: [...new Set((Array.isArray(main.developers) ? main.developers : []).flatMap(value => nativeText(nativeObject(value).name) ?? []))],
+      developers: [...new Set(developerFields.map(field => field.name))],
+      developerProvenance: developerFields.map(field => field.provenance),
       parts, images, provenance: { sourceUrl, locator: "json:window.INITIAL_STATE.buildingLandingStore" } };
   }
   const root = $('[data-controller~="complex-map"]');
@@ -481,11 +497,15 @@ export function extractNativeHousingCatalogue(html: string, sourceUrl: string): 
       const content = load(typeof house.content === "string" ? house.content : "");
       const lines = content("body").children().find(".col-12").toArray().map(element => normalizeText(content(element).text())).filter(Boolean);
       const completion = lines.map(line => /^Сдан:\s*((?:19|20|21)\d{2})$/u.exec(line)).find(Boolean);
-      parts.push({ sourcePartId: house.geoId, ...(lines[0] && !/^Сдан:/u.test(lines[0]) ? { address: lines[0] } : {}),
-        ...(completion ? { status: "Сдан", completion: { year: Number(completion[1]) } } : {}),
+      const address = lines[0] && !/^Сдан:/u.test(lines[0]) ? lines[0] : undefined;
+      const partProvenance = { sourceUrl, locator: `html:[data-map][geoId=${house.geoId}]`, quote: lines.join("; ") };
+      const completionProvenance = completion ? { ...partProvenance, locator: `${partProvenance.locator}:completion` } : undefined;
+      parts.push({ sourcePartId: house.geoId, ...(address ? { address, addressProvenance: partProvenance } : {}),
+        ...(completion ? { status: "Сдан", statusProvenance: completionProvenance, completion: { year: Number(completion[1]) },
+          completionProvenance } : {}),
         ...(point ? { geometry: { type: "Point", coordinates: point } as const,
           geometryProvenance: { sourceUrl, locator: `html:[data-map][geoId=${house.geoId}]:latitude,longitude`, quote: `${house.latitude},${house.longitude}` } } : {}),
-        provenance: { sourceUrl, locator: `html:[data-map][geoId=${house.geoId}]`, quote: lines.join("; ") } });
+        provenance: partProvenance });
     }
   });
   const fields = new Map<string, string>();
@@ -496,8 +516,11 @@ export function extractNativeHousingCatalogue(html: string, sourceUrl: string): 
       if (value) fields.set(label, value);
     }
   });
-  return { provider, sourceUrl, name, ...(fields.get("Статус") ? { status: fields.get("Статус") } : {}),
-    developers: fields.get("Застройщик") ? [fields.get("Застройщик")!] : [], parts,
+  const developer = fields.get("Застройщик");
+  return { provider, sourceUrl, name, nameProvenance: { sourceUrl, locator: "html:h1", quote: name },
+    ...(fields.get("Статус") ? { status: fields.get("Статус") } : {}),
+    developers: developer ? [developer] : [],
+    developerProvenance: developer ? [{ sourceUrl, locator: "html:.kn-complex-aside:Застройщик", quote: developer }] : [], parts,
     images: extractHtmlImageCandidates(html, sourceUrl, { regionSelector: ".knSwiperThumbs", placement: "project_gallery", includeMetadata: false }),
     provenance: { sourceUrl, locator: 'html:[data-controller~="complex-map"]' } };
 }

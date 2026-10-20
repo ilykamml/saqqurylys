@@ -7,7 +7,7 @@ import { canonicalJson } from '../../../packages/connectors/src/hash.js';
 import type { AnalysisLimits } from '../../../packages/analysis-contracts/src/types.js';
 import { matchSourceTarget } from '../../../packages/connectors/src/entity-match.js';
 import type { NormalizedSourceRecord, SourceIdentityMatch, SourceTarget } from '../../../packages/connectors/src/types.js';
-import { matchProjectLocation } from '../../../packages/connectors/src/project-location.js';
+import { matchProjectLocation, nativeCatalogueProjectAffiliation } from '../../../packages/connectors/src/project-location.js';
 import { guardResearchPhase } from '../../../packages/db/src/source-links.js';
 import { getAnalysisConfiguration } from './config.js';
 import { IDENTITY_POLICY_VERSION, identityVerdictSchema } from './identity-contracts.js';
@@ -115,6 +115,9 @@ export function identityCacheKey(normalized: NormalizedSourceRecord, input: Iden
 /** The model sees prepared text only; the cache includes both source content and current target identifiers. */
 export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, target: SourceTarget, signal?: AbortSignal,
   limits?: Pick<AnalysisLimits, 'maxMaterialCharacters' | 'maxInputTokens'>): Promise<SourceIdentityMatch> {
+  const nativeCatalogue = nativeCatalogueProjectAffiliation({ target, sourceUrl: normalized.url,
+    catalogue: normalized.metadata.nativeCatalogue });
+  if (nativeCatalogue) return nativeCatalogue;
   const preliminary = normalized.identity ?? matchSourceTarget(normalized.text, target, normalized.url,
     normalized.kind === 'geometry' || normalized.metadata.identityFields || normalized.metadata.registryFields ? 'record' : 'publication');
   if (normalized.kind === 'news' && normalized.metadata.articleTextAvailable === false) {

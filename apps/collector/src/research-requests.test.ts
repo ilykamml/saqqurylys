@@ -42,28 +42,32 @@ test('the keyless Krisha catalogue is an ordinary project source with limited fa
   assert.match(source.rights, /не означает лицензию/);
 });
 
-test('same-name other construction phases and unconfirmed native city/object selection remain candidates', async () => {
-  const target = { projectId: 'pending-project', projectName: 'Берег', city: 'Оскемен' };
+test('generic complex affiliation preserves its own part material while explicit phases reject other phases', async () => {
+  const target = { projectId: 'pending-project', projectName: 'Берег', city: 'Оскемен', projectScope: 'whole_complex' as const };
   const text = 'ЖК Берег в Оскемене. Очередь 2 строится отдельно.';
   const normalized: NormalizedSourceRecord = { sourceId: 'public-web-search', externalId: 'article', url: 'https://example.org/article', title: 'Берег — очередь 2', kind: 'news', fetchedAt: new Date().toISOString(),
     rawHash: 'a'.repeat(64), significantHash: 'b'.repeat(64), normalizedHash: 'c'.repeat(64), parserVersion: 'test', text, pages: [], extractionStatus: 'ready', dates: [], participants: [], geometries: [], provenance: [], metadata: {}, warnings: [],
     identity: matchSourceTarget(text, target, 'https://example.org/article') };
   assert.equal(normalized.identity?.status, 'matched');
   guardResearchPhase(normalized, target);
-  assert.equal(normalized.identity?.status, 'ambiguous');
-  assert.equal(normalized.identity?.subject, null);
+  assert.equal(normalized.identity?.status, 'matched', 'a generic complex target may retain material for its named phase');
   for (const body of ['ЖК Берег в Оскемене, очередь 2, строится отдельно.', 'ЖК Берег в Оскемене. Очередь 2 строится отдельно.']) {
     const article = { ...structuredClone(normalized), title: 'Новости строительства', text: body, identity: matchSourceTarget(body, target, normalized.url) };
     assert.equal(article.identity.status, 'matched');
     guardResearchPhase(article, target);
-    assert.equal(article.identity.status, 'ambiguous', 'a generic title must not hide the phase declared in the target body');
+    assert.equal(article.identity.status, 'matched', 'a generic target does not reject its own part-specific article');
   }
   const otherBody = 'ЖК Берег в Оскемене получил новый парк, рядом ЖК Дальний строит очередь 2.';
   const other = { ...structuredClone(normalized), title: 'Новости строительства', text: otherBody, identity: matchSourceTarget(otherBody, target, normalized.url) };
   guardResearchPhase(other, target);
   assert.equal(other.identity.status, 'matched', 'another named project owns its own phase, not the target article as a whole');
-  const model = { ...structuredClone(normalized), identity: { ...matchSourceTarget(text, target, normalized.url), method: 'model' as const } };
-  guardResearchPhase(model, target);
+  const explicitPart = { ...target, projectName: 'Берег очередь 1', projectAliases: ['Берег'], projectScope: 'explicit_part' as const };
+  const otherPhase = { ...structuredClone(normalized), identity: matchSourceTarget(text, explicitPart, normalized.url) };
+  assert.equal(otherPhase.identity.status, 'matched');
+  guardResearchPhase(otherPhase, explicitPart);
+  assert.equal(otherPhase.identity.status, 'ambiguous', 'an explicit phase request rejects a differently named phase');
+  const model = { ...structuredClone(otherPhase), identity: { ...matchSourceTarget(text, explicitPart, normalized.url), method: 'model' as const } };
+  guardResearchPhase(model, explicitPart);
   assert.equal(model.identity.status, 'ambiguous', 'a semantic verdict cannot promote an explicit other-phase binding');
   for (const sample of [{ cityId: 99, unique: true, name: 'Берег' }, { cityId: 73, unique: false, name: 'Берег' }, { cityId: 73, unique: true, name: 'Берег очередь 2' }]) {
     const native = { ...structuredClone(normalized), sourceId: 'homeportal-search', title: sample.name, project: { name: sample.name, address: null, stage: 'unknown' as const, parts: [] }, metadata: { sourceCity: { id: sample.cityId } } };

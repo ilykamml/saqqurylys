@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { publicWebSearchAdapter, projectDocumentsAdapter } from "./adapters/public-web.js";
 import { pageLinks, reviewedPageLinks } from "./adapters/public-web-links.js";
+import { sourceTargetFromRecord } from "./entity-match.js";
+import { nativeCatalogueProjectAffiliation } from "./project-location.js";
+import { targetRecord } from "../../../apps/collector/src/targets.js";
 import type { ProjectPageFact } from "./adapters/project-page-facts.js";
 import { MAX_DOCUMENT_BYTES } from "./documents.js";
 import { createPageAdapter } from "./adapters/page.js";
@@ -1012,6 +1015,25 @@ test("a private or path-bearing search domain is rejected before networking", as
     assert.deepEqual(result.records, []);
   }
   assert.deepEqual(requests, []);
+});
+
+test("whole-complex scope survives targetRecord, public-web normalization and retained-target parsing", async () => {
+  const url = "https://kn.kz/zhilye-kompleksy/ust-kamenogorsk/renesans";
+  const name = "ЖК Renesans в Усть-Каменогорске";
+  const projectTarget: SourceTarget = { projectId: "renesans", projectName: 'МЖК "Renesans"', projectAliases: ["Renesans"],
+    city: "Оскемен", address: "Эсенберлина, 20/1", developerNames: ['TOO "Elit Stroy group"'], projectScope: "whole_complex" };
+  const record = targetRecord({ externalId: url, url, kind: "project" }, projectTarget);
+  const document = received(url, `<html><head><title>${name}</title></head><body><h1>${name}</h1></body></html>`).document!;
+  const normalized = await publicWebSearchAdapter.normalize({ access: availableAccess, record, document });
+  const persistedTarget = normalized.metadata.target as SourceTarget;
+  assert.equal(persistedTarget.projectScope, "whole_complex");
+  const retainedTarget = sourceTargetFromRecord(targetRecord(record, persistedTarget))!;
+  assert.equal(retainedTarget.projectScope, "whole_complex");
+  const catalogue = { provider: "kn", sourceUrl: url, name, developers: ["Elit Stroy Group"],
+    nameProvenance: { sourceUrl: url, locator: "html:h1", quote: name },
+    developerProvenance: [{ sourceUrl: url, locator: "html:.developer", quote: "Elit Stroy Group" }],
+    provenance: { sourceUrl: url, locator: "html:[data-complex-map]" }, parts: [] };
+  assert.equal(nativeCatalogueProjectAffiliation({ target: retainedTarget, sourceUrl: url, catalogue })?.status, "matched");
 });
 
 test("dedicated CMS pages publish source-backed project and layout claims, not simultaneous deadline revisions", async () => {

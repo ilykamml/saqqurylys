@@ -15,6 +15,7 @@ export const sourceTargetSchema = z.object({
   projectId: identifier.optional(), companyId: identifier.optional(), projectName: text.optional(),
   projectAliases: z.array(text).max(20).optional(), city: text.optional(), address: text.optional(),
   developerNames: z.array(text).max(20).optional(), bins: z.array(z.string().regex(/^\d{12}$/)).max(20).optional(),
+  projectScope: z.enum(['whole_complex', 'explicit_part']).optional(),
   companies: z.array(z.object({ id: identifier, names: z.array(text).max(20), bins: z.array(z.string().regex(/^\d{12}$/)).max(20) }).strict()).max(20).optional(),
   point: z.tuple([z.number().min(-180).max(180), z.number().min(-90).max(90)]).optional(),
   cadastralNumbers: z.array(text).max(10).optional(),
@@ -54,7 +55,8 @@ function names(values: (string | null | undefined)[]): string[] {
   return [...new Set(values.flatMap(value => value?.trim() ? [value.trim().slice(0, 1_000)] : []))].slice(0, 20);
 }
 
-export function projectTarget(project: Project, companies: Company[] = [], sourceBackedDeveloperNames: readonly string[] = []): SourceTarget {
+export function projectTarget(project: Project, companies: Company[] = [], sourceBackedDeveloperNames: readonly string[] = [],
+  projectScope?: SourceTarget['projectScope']): SourceTarget {
   const participants = project.participants.filter(participant => participant.confirmed);
   const developers = participants.filter(participant => ['developer', 'authorized_company', 'brand_owner'].includes(participant.role));
   const related = companies.filter(company => company.dataset === getActiveDataset() && !company.synthetic && (company.id === project.companyId || company.legalEntities.some(entity => participants.some(participant => participant.bin === entity.bin)))).slice(0, 20);
@@ -67,8 +69,11 @@ export function projectTarget(project: Project, companies: Company[] = [], sourc
     return match ? [`https://api.homeportal.kz/api/v1/objects-detail/${match[1]}`] : [];
   }))].sort().slice(0, 20);
   return sourceTargetSchema.parse({
-    projectId: project.id, ...(related.some(company => company.id === project.companyId) ? { companyId: project.companyId } : {}), projectName: project.name.slice(0, 1_000),
-    projectAliases: names(project.formerNames), city: project.city.slice(0, 1_000), ...(project.address.trim() ? { address: project.address.slice(0, 1_000) } : {}),
+    projectId: project.id, ...(related.some(company => company.id === project.companyId) ? { companyId: project.companyId } : {}),
+    projectName: project.name.slice(0, 1_000),
+    projectAliases: names(project.formerNames), city: project.city.slice(0, 1_000),
+    ...(projectScope ? { projectScope } : {}),
+    ...(project.address.trim() ? { address: project.address.slice(0, 1_000) } : {}),
     ...(project.point ? { point: project.point } : {}), ...(project.cadastralNumbers?.length ? { cadastralNumbers: project.cadastralNumbers } : {}),
     ...(sourceUrls.length ? { sourceUrls } : {}),
     developerNames: names([...sourceBackedDeveloperNames, ...developers.map(participant => participant.legalEntityName), ...developerCompanies.flatMap(company => [company.name, ...company.formerNames, ...company.legalEntities.map(entity => entity.name)])]),
@@ -101,7 +106,7 @@ const nativePhaseIdentitySchema = z.object({ status: z.literal('matched'), metho
 
 /** A verified notification bridge permits phase-specific lookup, not a whole-complex parcel assertion. */
 export function researchPhaseParcelTargets(project: Project, companies: Company[], materials: Material[]) {
-  const target = projectTarget(project, companies);
+  const target = projectTarget(project, companies, [], 'whole_complex');
   return materials.flatMap(material => {
     if (!['homeportal-search', 'homeportal-detail'].includes(material.sourceId)) return [];
     const link = nativePhaseParcelSchema.safeParse(material.metadata.researchNativePhaseLink);
@@ -121,7 +126,7 @@ export function researchPhaseParcelTargets(project: Project, companies: Company[
     if (!identity.success || identity.data.subject.id !== project.id) return [];
     const phase = { partName: link.data.partName, sourceVersionId: version.sourceVersionId, sourceUrl: material.url };
     return [{ phase, target: sourceTargetSchema.parse({ ...target,
-      projectName: `${project.name} — ${phase.partName}`, projectAliases: [],
+      projectScope: 'explicit_part',
       address: facts.data.address?.trim() || undefined,
       point: facts.data.coordinates?.length === 1 ? facts.data.coordinates[0]!.coordinates : undefined,
       // The saved phase capture is the query provenance, not a root-project native identity anchor.
@@ -148,7 +153,7 @@ export function scheduledTargets(source: Source, state: TargetDescriptors, now?:
   const projects = state.projects.filter(project => project.dataset === getActiveDataset() && !project.synthetic && !project.redirectedTo && cities.some(city => city.id === project.cityId));
   const scope = collectionScope(source);
   const candidates: CollectionTarget[] = scope === 'project' ? projects.map(project => ({
-    target: projectTarget(project, state.companies), subject: { type: 'project', id: project.id }, regionId: project.cityId,
+    target: projectTarget(project, state.companies, [], 'whole_complex'), subject: { type: 'project', id: project.id }, regionId: project.cityId,
   })) : scope === 'company' ? state.companies.filter(company => company.dataset === getActiveDataset() && !company.synthetic).flatMap(company => {
     const city = cities.find(candidate => projects.some(project => project.cityId === candidate.id && (project.companyId === company.id || company.projectIds.includes(project.id) || project.participants.some(participant => participant.confirmed && company.legalEntities.some(entity => entity.bin === participant.bin)))));
     return city ? [{ target: companyTarget(company, city), subject: { type: 'company' as const, id: company.id }, regionId: city.id }] : [];
@@ -180,7 +185,7 @@ export function requestedTarget(input: Pick<CollectionRequest, 'projectId' | 'co
     const project = state.projects.find(candidate => candidate.id === projectId && candidate.dataset === getActiveDataset() && !candidate.synthetic && !candidate.redirectedTo);
     if (!project) throw new Error('Реальный проект сбора не найден');
     if (input.regionId && input.regionId !== project.cityId) throw new Error('Регион сбора не соответствует городу проекта');
-    const target = projectTarget(project, state.companies);
+    const target = projectTarget(project, state.companies, [], input.target?.projectScope === 'explicit_part' ? 'explicit_part' : 'whole_complex');
     if (companyId && !target.companies?.some(company => company.id === companyId)) throw new Error('Компания цели не связана с проектом');
     return { target, subject: { type: 'project', id: project.id }, regionId: project.cityId };
   }

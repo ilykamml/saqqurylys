@@ -268,7 +268,8 @@ export function validateSocialPromotionProof(review: PageReviewResult, context: 
 }
 export function validateSocialProfilePromotion(review: PageReviewResult, context: SocialProfilePromotionContext): boolean {
   const { capture, scope, profile } = context;
-  const presentation = review.contentGroups.some(group => group.role === 'project_presentation'
+  const presentation = review.contentGroups.some(group =>
+    ['project_presentation', 'основное содержание'].includes(group.role.trim().toLowerCase())
     && group.blockIndices.some(index => review.coverage.blocks.some(block => block.index === index && block.status === 'processed')));
   if (review.status === 'unavailable' || !review.modelObserved || review.captureHash !== capture.captureHash
     || capture.origin.contentType !== INSTAGRAM_POST_TYPE || !presentation || scope.partIds.length > 0

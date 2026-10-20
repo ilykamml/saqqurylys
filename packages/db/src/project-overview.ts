@@ -3,8 +3,11 @@ import { PROJECT_OVERVIEW_POLICY_VERSION, type ProjectOverview, type ProjectOver
 import { canonicalJson } from '../../connectors/src/hash.js';
 import { relevantMaterials, contextFromState, companyLinkSupportsProject } from './analysis-repository.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
-import { readArchivedMaterialReview } from './ingest.js';
+import { isNativeHousingCatalogueCard, type NativeHousingCatalogue, type NativeCataloguePart } from '../../connectors/src/adapters/project-page-facts.js';
+import type { Provenance } from '../../connectors/src/types.js';
+import type { CaptureEvidence, MaterialCapture } from '../../connectors/src/page-review.js';
 import { materialEvidence } from './source-links.js';
+import { readArchivedMaterialReview } from './ingest.js';
 import { createJobInState } from './queue.js';
 import { mutateState, readState, type StoreState } from './state.js';
 import { storage } from './storage.js';
@@ -17,6 +20,41 @@ type OverviewAdditiveProof = {
 };
 type CapturedOverviewInput = { input: ProjectOverviewInput; proof: OverviewAdditiveProof };
 type OverviewSnapshotReference = { key: string; sha256: string };
+
+
+function capturedQuote(capture: MaterialCapture, provenance: Pick<Provenance, 'sourceUrl' | 'quote'>): Provenance | undefined {
+  if (provenance.sourceUrl !== capture.origin.sourceUrl || !provenance.quote) return undefined;
+  for (const block of capture.blocks) {
+    const text = capture.text.slice(block.start, block.end);
+    const start = text.indexOf(provenance.quote);
+    if (start >= 0) {
+      const proof: CaptureEvidence = { kind: 'block', index: block.index, start, end: start + provenance.quote.length, quote: provenance.quote };
+      return materialEvidence(capture, proof);
+    }
+  }
+  for (const field of capture.metadata) {
+    const start = field.rawValue.indexOf(provenance.quote);
+    if (start >= 0) {
+      const proof: CaptureEvidence = { kind: 'metadata', index: field.index, start, end: start + provenance.quote.length, quote: provenance.quote };
+      return materialEvidence(capture, proof);
+    }
+  }
+  return undefined;
+}
+
+function nativePartId(projectId: string, provider: string, sourcePartId: string): string {
+  return `${projectId}-part-${createHash('sha256').update(`${provider}:${sourcePartId}`).digest('hex').slice(0, 16)}`;
+}
+
+function nativePartClaims(part: NativeCataloguePart): { fact: string; value: unknown; provenance: Provenance }[] {
+  return [
+    ...(part.name && part.nameProvenance ? [{ fact: 'sourceReportedPartName', value: part.name, provenance: part.nameProvenance }] : []),
+    ...(part.address && part.addressProvenance ? [{ fact: 'sourceReportedAddress', value: part.address, provenance: part.addressProvenance }] : []),
+    ...(part.status && part.statusProvenance ? [{ fact: 'sourceReportedStatus', value: part.status, provenance: part.statusProvenance }] : []),
+    ...(part.completion && part.completionProvenance
+      ? [{ fact: 'sourceReportedCompletion', value: part.completion, provenance: part.completionProvenance }] : []),
+  ];
+}
 
 /** Current saved readings only: unresolved acquisitions are coverage gaps, never evidence. */
 async function buildProjectOverviewSnapshot(state: StoreState, projectId: string): Promise<CapturedOverviewInput> {
@@ -69,6 +107,28 @@ async function buildProjectOverviewSnapshot(state: StoreState, projectId: string
       if (review.status === 'partial' || capture.completeness.text !== 'complete' || capture.origin.textOrigin === 'index_only' || capture.completeness.missingPages.length)
         gaps.push(`${materialLabel}: неполное чтение. ${[...new Set([review.reason, ...review.coverage.limitations].filter((text): text is string => !!text?.trim()).map(text => text.trim()))].join('; ')}`.trim());
       const processed = new Set(review.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
+      const storedCatalogue = version.metadata?.nativeCatalogue;
+      const nativeCatalogue = isNativeHousingCatalogueCard(material.url ?? '', storedCatalogue)
+        ? storedCatalogue as NativeHousingCatalogue : undefined;
+      if (nativeCatalogue && scope.type === 'project') {
+        for (const part of nativeCatalogue.parts) {
+          const partId = nativePartId(projectId, nativeCatalogue.provider, part.sourcePartId);
+          if (!scope.partIds.includes(partId)) continue;
+          for (const claim of nativePartClaims(part)) {
+            const exact = capturedQuote(capture, claim.provenance);
+            if (!exact?.quote) {
+              gaps.push(`${materialLabel}: утверждение ${claim.fact} об источниковой части «${part.address ?? part.name ?? part.sourcePartId}» не удалось связать с точной цитатой.`);
+              continue;
+            }
+            sources.push({ ...base, scope: { type: 'project', id: projectId, partIds: [partId] },
+              reference: `s${sources.length + 1}`, captureHash: pointer.captureHash, semanticFingerprint: pointer.fingerprint,
+              attribution: review.material.publisher?.name ?? material.author ?? material.sourceName,
+              text: JSON.stringify({ fact: claim.fact, value: claim.value, provider: nativeCatalogue.provider,
+                sourcePartId: part.sourcePartId }), evidence: [{ page: exact.page ?? null, locator: exact.locator, text: exact.quote }],
+              kind: 'source_claim' });
+          }
+        }
+      }
       const projectNames = [project.name, ...project.formerNames].map(name => projectSearchName(name).normalize('NFKC').toLowerCase());
       const isCurrentProject = (name: string) => projectNames.includes(projectSearchName(name).normalize('NFKC').toLowerCase());
       const hasOtherProject = review.entities.some(entity => entity.kind === 'project' && !isCurrentProject(entity.name));
@@ -81,22 +141,70 @@ async function buildProjectOverviewSnapshot(state: StoreState, projectId: string
           names: [company.name, ...company.formerNames, ...legalEntities.flatMap(entity => [entity.name, ...entity.formerNames])].map(legalNameKey) }];
       });
       for (const statement of review.statements) {
-        const mentionedProjects = review.entities.filter(entity => entity.kind === 'project'
-          && (statement.subjectEntityIndices.includes(entity.index) || statement.objectEntityIndices.includes(entity.index)));
-        const subjects = review.entities.filter(entity => statement.subjectEntityIndices.includes(entity.index));
-        const mentionedParts = review.entities.some(entity => entity.kind === 'project_part'
-          && (statement.subjectEntityIndices.includes(entity.index) || statement.objectEntityIndices.includes(entity.index)));
-        const companyOnly = !mentionedProjects.length && !mentionedParts && subjects.length > 0
-          && subjects.every(entity => entity.kind === 'company' || entity.kind === 'legal_entity');
-        const companies = companyOnly ? participantCompanies.filter(company => subjects.every(entity => {
-          const bins = entity.identifiers.filter(identifier => /^(?:бин|bin|бсн)$/iu.test(identifier.kind.trim())).map(identifier => identifier.value);
-          return company.names.includes(legalNameKey(entity.name))
-            && (!bins.length || bins.every(bin => company.legalEntities.some(legal => legal.bin === bin)));
-        })) : [];
+        const mentionedEntities = review.entities.filter(entity =>
+          statement.subjectEntityIndices.includes(entity.index) || statement.objectEntityIndices.includes(entity.index));
+        const mentionedProjects = mentionedEntities.filter(entity => entity.kind === 'project');
+        const partEntities = mentionedEntities.filter(entity => entity.kind === 'project_part');
+        const companyOnly = !mentionedProjects.length && !partEntities.length && mentionedEntities.length > 0
+          && mentionedEntities.filter(entity => statement.subjectEntityIndices.includes(entity.index)).length > 0
+          && mentionedEntities.filter(entity => statement.subjectEntityIndices.includes(entity.index))
+            .every(entity => entity.kind === 'company' || entity.kind === 'legal_entity');
+        const companies = companyOnly ? participantCompanies.filter(company => mentionedEntities
+          .filter(entity => statement.subjectEntityIndices.includes(entity.index))
+          .every(entity => {
+            const bins = entity.identifiers.filter(identifier => /^(?:бин|bin|бсн)$/iu.test(identifier.kind.trim())).map(identifier => identifier.value);
+            return company.names.includes(legalNameKey(entity.name))
+              && (!bins.length || bins.every(bin => company.legalEntities.some(legal => legal.bin === bin)));
+          })) : [];
         if (companyOnly && companies.length !== 1) {
           gaps.push(`${materialLabel}: сведения о компании исключены — её однозначная связь с подтверждённым участником проекта не установлена.`); continue;
         }
-        const statementScope = companyOnly ? { type: 'company' as const, id: companies[0]!.id, partIds: [] } : scope;
+        const partIds = [...new Set(partEntities.flatMap(entity => {
+          const key = projectSearchName(entity.name).normalize('NFKC').toLowerCase();
+          const nativePart = nativeCatalogue?.parts.find(part =>
+            [part.name, part.address].some(name => !!name && projectSearchName(name).normalize('NFKC').toLowerCase() === key));
+          const nativeId = nativePart ? nativePartId(projectId, nativeCatalogue!.provider, nativePart.sourcePartId) : undefined;
+          if (nativeId && scope.type === 'project' && scope.partIds.includes(nativeId)) return [nativeId];
+          return project.parts.filter(part => scope.type === 'project' && scope.partIds.includes(part.id)
+            && projectSearchName(part.name).normalize('NFKC').toLowerCase() === key).map(part => part.id);
+        }))].sort();
+        if (partEntities.length && (!partIds.length || partEntities.some(entity => {
+          const key = projectSearchName(entity.name).normalize('NFKC').toLowerCase();
+          const nativePart = nativeCatalogue?.parts.find(part =>
+            [part.name, part.address].some(name => !!name && projectSearchName(name).normalize('NFKC').toLowerCase() === key));
+          const nativeId = nativePart ? nativePartId(projectId, nativeCatalogue!.provider, nativePart.sourcePartId) : undefined;
+          return !(nativeId && scope.type === 'project' && scope.partIds.includes(nativeId))
+            && !project.parts.some(part => scope.type === 'project' && scope.partIds.includes(part.id)
+              && projectSearchName(part.name).normalize('NFKC').toLowerCase() === key);
+        }))) {
+          const names = partEntities.map(entity => `«${entity.name}»`).join(', ');
+          gaps.push(`${materialLabel}: утверждение${partEntities.length > 1 ? 'я' : ''} об ${names} сохранено как неатрибутированное — эта часть не подтверждена собственным источником; текст: ${statement.text}`);
+          continue;
+        }
+        const normalizedStatement = projectSearchName(statement.text).normalize('NFKC').toLocaleLowerCase('ru').replace(/ё/gu, 'е')
+          .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+        const unboundNativeParts = nativeCatalogue && scope.type === 'project' && scope.partIds.length > 1 && !partEntities.length
+          ? nativeCatalogue.parts.filter(part => [part.name, part.address].some(name => {
+            if (!name) return false;
+            const key = projectSearchName(name).normalize('NFKC').toLocaleLowerCase('ru').replace(/ё/gu, 'е')
+              .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+            return !!key && ` ${normalizedStatement} `.includes(` ${key} `);
+          }))
+          : [];
+        if (unboundNativeParts.length > 1) {
+          gaps.push(`${materialLabel}: утверждение сохранено как неатрибутированное — текст соответствует нескольким источниковым частям; текст: ${statement.text}`);
+          continue;
+        }
+        const addressOrStatus = /(?:адрес|улиц|проспект|статус|сдан|сдач|ввод|эксплуатац|завершен|построен)/iu.test(statement.text);
+        if (nativeCatalogue && scope.type === 'project' && scope.partIds.length > 1 && !partEntities.length
+          && !unboundNativeParts.length && (statement.kind === 'status' || addressOrStatus)) {
+          gaps.push(`${materialLabel}: утверждение об адресе или статусе не привязано к отдельной источниковой части и сохранено как неатрибутированное; текст: ${statement.text}`);
+          continue;
+        }
+        const statementScope = companyOnly ? { type: 'company' as const, id: companies[0]!.id, partIds: [] }
+          : partEntities.length || unboundNativeParts.length ? { type: 'project' as const, id: projectId,
+            partIds: partEntities.length ? partIds : unboundNativeParts.map(part => nativePartId(projectId, nativeCatalogue!.provider, part.sourcePartId)) }
+            : scope;
         if (statementScope.type === 'project' && (mentionedProjects.some(entity => !isCurrentProject(entity.name))
           || hasOtherProject && !mentionedProjects.some(entity => isCurrentProject(entity.name)))) {
           gaps.push(`${materialLabel}: часть утверждений исключена из-за иной или неоднозначной проектной области.`); continue;

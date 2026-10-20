@@ -185,15 +185,39 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
         WHERE dataset=${getActiveDatasetSql()} AND payload#>>'{payload,operation}'='research-request'
           AND payload#>>'{payload,projectId}'=ANY($1::text[])`,[overviewProjectIds]);
       state.jobs=[...new Map([...state.jobs,...requests.rows.map(row=>row.payload)].map(job=>[job.id,job])).values()];
-      const acquired=await client.query<{id:string;url:string|null;title:string}>(`SELECT DISTINCT m.id,m.payload->>'url' AS url,m.payload->>'title' AS title
-        FROM jobs request CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(request.payload#>'{result,materialIds}','[]'::jsonb)) item(id)
-        JOIN materials m ON m.id=item.id AND m.dataset=request.dataset
-        JOIN material_versions v ON v.id=m.current_version_id AND v.material_id=m.id
-        WHERE request.dataset=${getActiveDatasetSql()} AND request.payload#>>'{payload,operation}'='research-request'
-          AND request.payload#>>'{payload,projectId}'=ANY($1::text[])
-          AND NOT COALESCE(m.payload#>>'{metadata,identityContentHash}'=v.payload->>'significantHash'
-            AND m.payload#>>ARRAY['metadata','identityChecks','project:'||(request.payload#>>'{payload,projectId}'),'status']='unrelated',false)`,[overviewProjectIds]);
-      for(const row of acquired.rows)if(!isServiceNavigationLink(row.url??'',row.title))materialIds.add(row.id);
+      // The request payloads are already loaded; keep the candidate set bounded before
+      // consulting material/version identity columns rather than expanding JSONB in SQL.
+      const requestingProjectsByMaterial=new Map<string,Set<string>>();
+      for(const row of requests.rows){
+        const projectId=row.payload.payload.projectId;
+        const result=row.payload.result as {materialIds?:string[]}|null;
+        if(typeof projectId!=='string')continue;
+        for(const materialId of result?.materialIds??[]){
+          const projectIds=requestingProjectsByMaterial.get(materialId)??new Set<string>();
+          projectIds.add(projectId);
+          requestingProjectsByMaterial.set(materialId,projectIds);
+        }
+      }
+      const candidateIds=[...requestingProjectsByMaterial.keys()];
+      if(candidateIds.length){
+        const materials=await client.query<{id:string;url:string|null;title:string;current_version_id:string|null;identity_content_hash:string|null;identity_checks:Record<string,{status?:string}>|null}>(`SELECT id,url,title,current_version_id,
+          payload#>>'{metadata,identityContentHash}' AS identity_content_hash,
+          payload#>'{metadata,identityChecks}' AS identity_checks
+          FROM materials WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[])`,[candidateIds]);
+        const currentVersionIds=materials.rows.flatMap(material=>material.current_version_id?[material.current_version_id]:[]);
+        const versions=currentVersionIds.length?await client.query<{id:string;material_id:string;content_hash:string|null}>(
+          'SELECT id,material_id,content_hash FROM material_versions WHERE id=ANY($1::text[])',[currentVersionIds]):null;
+        const versionById=new Map((versions?.rows??[]).map(version=>[version.id,version]));
+        for(const material of materials.rows){
+          const version=material.current_version_id?versionById.get(material.current_version_id):undefined;
+          if(!version||version.material_id!==material.id)continue;
+          const requestingProjects=requestingProjectsByMaterial.get(material.id)!;
+          const fresh=material.identity_content_hash!==null&&material.identity_content_hash===version.content_hash;
+          const checks=material.identity_checks??{};
+          if(fresh&&[...requestingProjects].every(projectId=>checks[`project:${projectId}`]?.status==='unrelated'))continue;
+          if(!isServiceNavigationLink(material.url??'',material.title))materialIds.add(material.id);
+        }
+      }
     }
   }
   const linkedProjectIds=[...new Set([...(scope.projectIds?.length?[...projectIds]:[]),...(scope.identityIds?.length?state.identityQueue.flatMap(candidate=>candidate.projectId?[candidate.projectId]:[]):[])])];

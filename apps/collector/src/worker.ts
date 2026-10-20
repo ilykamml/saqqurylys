@@ -32,6 +32,12 @@ export type { AutomaticCollectionRequest, CollectionRequest } from './targets.js
 
 
 interface QueuedDiscoveryRecord { record:SourceRecord; discoveryDocument?:StoredDiscoveryDocument }
+function retainedProjectScope(stored:SourceTarget|undefined,current:SourceTarget|undefined):SourceTarget['projectScope']{
+  const sameProject=!!stored?.projectId&&current?.projectId===stored.projectId;
+  const currentScope=sameProject?current?.projectScope:undefined;
+  return stored?.projectScope==='explicit_part'||currentScope==='explicit_part'?'explicit_part'
+    :stored?.projectScope??currentScope;
+}
 
 function assertCollectionScheduleActive(state:StoreState,job:DurableJob):void{
   const current=state.jobs.find(candidate=>candidate.id===job.id);
@@ -151,7 +157,7 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
     const state=await readState({collectionSubject:{type:'project',id:intake.projectId}});
     const project=state.projects.find(project=>project.id===intake.projectId);
     if(!project)throw new Error('Предмет регионального исследования не найден');
-    options.target=projectTarget(project,state.companies);
+    options.target=projectTarget(project,state.companies,[],'whole_complex');
     options.research={requestId:intake.id,sourceJobId:options.jobId??intake.id,regionId:options.regionId,target:options.target};
     options.researchSaved=saved=>recordResearchMaterial(intake.id,options.jobId??intake.id,saved);
     fetched.record=targetRecord(fetched.record,options.target);
@@ -409,7 +415,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
     if(target&&job.regionId&&typeof job.payload.researchSourceJobId==='string')research={
       requestId:root.id,sourceJobId:job.payload.researchSourceJobId,regionId:job.regionId,target};
   }
-  const context=await withTargetWebPresence({...createConnectorContext(source,signal),...(job.kind==='extract'&&typeof job.payload.storageKey==='string'?{}:{extractMaterial:undefined})},source,target);
+  let context=await withTargetWebPresence({...createConnectorContext(source,signal),...(job.kind==='extract'&&typeof job.payload.storageKey==='string'?{}:{extractMaterial:undefined})},source,target);
   const subject=job.subject??(target?targetSubject(target):undefined);
   if(['discovery','history','nightly'].includes(job.kind)){
     if(job.payload.facebookAlbumProfile&&(!source.discoveryEnabled||source.config.automatedCollection!==true
@@ -576,8 +582,14 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       ].includes(key)));
       data.webSearch={references:Array.isArray(snapshot.metadata.searchReferences)?snapshot.metadata.searchReferences:[]};
       const retainedTarget=sourceTargetSchema.safeParse(data.target);
+      const storedTarget=retainedTarget.success?retainedTarget.data:undefined;
+      const projectScope=retainedProjectScope(storedTarget,target);
+      const replayTarget=storedTarget?{...storedTarget,...(projectScope?{projectScope}:{})}:target;
+      const effectiveTarget=research&&target&&storedTarget&&target.projectId===storedTarget.projectId
+        ?{...target,...(projectScope?{projectScope}:{})}:target;
+      if(effectiveTarget){target=effectiveTarget;if(research)research.target=effectiveTarget;}
       const replayRecord=targetRecord({externalId:snapshot.externalId,url:snapshot.url,kind:snapshot.kind,data},
-        research?target:retainedTarget.success?retainedTarget.data:target);
+        research?effectiveTarget:replayTarget);
       normalized=await adapter.normalize({
         access:{status:'available',message:'Повторная нормализация сохранённого HTML',checkedAt:newsSource?document.fetchedAt:new Date().toISOString()},
         ...retainedNewsInput(replayRecord,snapshot.metadata),
@@ -610,7 +622,13 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       const queuedRecord=queuedRecordSchema.safeParse(job.payload.record);
       const retainedTarget=sourceTargetSchema.safeParse(snapshot.metadata.target
         ??(queuedRecord.success?queuedRecord.data.data?.target:job.payload.target));
-      target=snapshot.metadata.publisherIdentificationOnly===true?undefined:retainedTarget.success?retainedTarget.data:undefined;
+      const storedTarget=retainedTarget.success?retainedTarget.data:undefined;
+      const projectScope=retainedProjectScope(storedTarget,target);
+      const retainedScopeTarget=storedTarget?{...storedTarget,...(projectScope?{projectScope}:{})}:undefined;
+      const effectiveTarget=research&&target&&storedTarget&&target.projectId===storedTarget.projectId
+        ?{...target,...(projectScope?{projectScope}:{})}:target;
+      if(research&&effectiveTarget){target=effectiveTarget;research.target=effectiveTarget;}
+      target=snapshot.metadata.publisherIdentificationOnly===true?undefined:research?effectiveTarget:retainedScopeTarget;
       const witnesses=Object.fromEntries(Object.entries(snapshot.metadata).filter(([key])=>[
         'target','discoveredOn','locator','discoveredAt','publicDocument','aiUsePermitted',
         'researchRequestId','pageReview','materialContinuation','publisherIdentificationOnly',

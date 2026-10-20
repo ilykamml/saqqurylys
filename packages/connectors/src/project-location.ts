@@ -1,8 +1,36 @@
 import { matchSourceTarget, projectSearchName } from './entity-match.js';
 import { legalNameKey } from './legal-identity.js';
 import type { Provenance, SourceIdentityMatch, SourceTarget } from './types.js';
+import { isNativeHousingCatalogueCard } from './adapters/project-page-facts.js';
 
-/** A location witness admits project-level media, never address replacement or phase facts. */
+/** A source's own native catalogue may prove whole-complex affiliation, never a part's facts for another part. */
+export function nativeCatalogueProjectAffiliation(input: {
+  target: SourceTarget; sourceUrl: string; catalogue: unknown;
+}): SourceIdentityMatch | undefined {
+  const { target, sourceUrl, catalogue } = input;
+  if (target.projectScope !== 'whole_complex' || !target.projectId || !target.projectName || !target.city
+    || !target.developerNames?.length || phase.test(target.projectName) || !isNativeHousingCatalogueCard(sourceUrl, catalogue)
+    || !catalogue || typeof catalogue !== 'object' || Array.isArray(catalogue)) return undefined;
+  const card = catalogue as { name?: unknown; city?: unknown; developers?: unknown; sourceUrl?: unknown;
+    nameProvenance?: Provenance; cityProvenance?: Provenance; developerProvenance?: Provenance[] };
+  if (typeof card.name !== 'string' || !Array.isArray(card.developers) || card.sourceUrl !== sourceUrl
+    || card.nameProvenance?.sourceUrl !== sourceUrl || card.nameProvenance.quote !== card.name
+    || !Array.isArray(card.developerProvenance)) return undefined;
+  const name = card.nameProvenance;
+  const city = typeof card.city === 'string' && card.cityProvenance?.sourceUrl === sourceUrl
+    && card.cityProvenance.quote === card.city ? card.cityProvenance.quote : '';
+  const cityMatch = matchSourceTarget(`${name.quote}\n${city}`, { ...target, address: undefined }, sourceUrl);
+  if (cityMatch.status !== 'matched' || cityMatch.subject?.type !== 'project') return undefined;
+  const developers = card.developers.filter((value): value is string => typeof value === 'string')
+    .map(value => legalNameKey(value).replace(/^too\s+/u, ''));
+  const developerProofs = card.developerProvenance.filter(proof => proof?.sourceUrl === sourceUrl
+    && typeof proof.quote === 'string' && developers.includes(legalNameKey(proof.quote).replace(/^too\s+/u, '')));
+  if (!target.developerNames.some(targetName => developers.includes(legalNameKey(targetName).replace(/^too\s+/u, '')))
+    || !developerProofs.length) return undefined;
+  return { ...cityMatch, evidence: [name, ...developerProofs], reasons: [...cityMatch.reasons,
+    'Exact own native housing-card name, city and developer corroborate generic whole-complex affiliation; part facts remain source-scoped.'] };
+}
+
 export interface ProjectLocationWitness {
   projectId: string;
   address: string;
@@ -18,7 +46,7 @@ export interface ProjectLocationSource {
   provenance: Provenance[];
 }
 
-const phase = /(?:очеред[ьи]|этап|корпус|блок|строение)\s*(?:№\s*)?(?:\d|[IVX])|\d+\s*[-–—]?\s*(?:я|ая|й|ый)?\s*(?:очеред[ьи]|этап)/iu;
+const phase = /(?:очеред[ьи]|этап|корпус|блок|строение|пятно|участок)\s*(?:№\s*)?(?:\d|[IVX])|\d+\s*[-–—]?\s*(?:я|ая|й|ый)?\s*(?:очеред[ьи]|этап)/iu;
 const key = (value: string) => projectSearchName(value).normalize('NFKC').toLowerCase().replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]/gu, '');
 
 /** Only independently acquired native/card fields can create this bounded bridge. */

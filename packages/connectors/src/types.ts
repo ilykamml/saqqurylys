@@ -153,6 +153,7 @@ export interface SourceTarget {
   address?: string;
   developerNames?: string[];
   bins?: string[];
+  projectScope?: "whole_complex" | "explicit_part";
 }
 export interface SourceIdentityMatch {
   status: "matched" | "ambiguous" | "unrelated";

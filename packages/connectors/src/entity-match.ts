@@ -43,6 +43,10 @@ function parseTarget(value: unknown): SourceTarget | undefined {
     if (key === "bins" && entries.some((entry) => !/^\d{12}$/.test(entry))) return undefined;
     target[key] = [...new Set(entries)];
   }
+  if (value.projectScope !== undefined) {
+    if (value.projectScope !== "whole_complex" && value.projectScope !== "explicit_part") return undefined;
+    target.projectScope = value.projectScope;
+  }
   if (value.point !== undefined) {
     if (!Array.isArray(value.point) || value.point.length !== 2 || !value.point.every(coordinate => typeof coordinate === "number" && Number.isFinite(coordinate))
       || Math.abs(value.point[0]) > 180 || Math.abs(value.point[1]) > 90) return undefined;

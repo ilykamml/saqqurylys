@@ -42,7 +42,7 @@ test('public aggregate analysis excludes private captures without changing sourc
     // Import every storage consumer only after the disposable environment is set.
     const { migrate } = await import('./migrate.js');
     const { getPool, closeDatabase: close } = await import('./client.js');
-    const { mutateState } = await import('./state.js');
+    const { mutateState, readState } = await import('./state.js');
     const { ingestSourceRecord } = await import('./ingest.js');
     const { analysisRepository, refreshProjectRisk } = await import('./analysis-repository.js');
     const { createProject, getProject, getCompany, getMaterial, getPublicMaterialFile, getReport, getSignals, getSignal, getAuditEntries, reviewSignal, DataError } = await import('./service.js');
@@ -119,6 +119,54 @@ test('public aggregate analysis excludes private captures without changing sourc
         assert.deepEqual(repeated, first, 'Read repetition does not add duplicate acquisitions');
         assert.ok(await getMaterial(original.materialId), 'Rejection never deletes the saved original');
       }
+      await mutateState(state => {
+        delete state.materials.find(item => item.id === original.materialId)!.metadata.identityContentHash;
+      }, { scope: { materialIds: [original.materialId] } });
+      assert.ok((await getProject(project.id))!.acquiredMaterialIds!.includes(original.materialId),
+        'A missing current identity hash does not suppress an acquisition');
+      const secondProject = await createProject(actor, { name: 'Второй искусственный тестовый объект', address: 'Другой искусственный адрес', regionId: 'vko', cityId: 'oskemen', companyId: 'public-scope-company', reason: 'Регрессионная проверка области запроса' });
+      const secondRequestId = await mutateState(state => {
+        const job = createJobInState(state, { kind: 'discovery', key: `acquisition-visibility-second-${secondProject.id}`,
+          subject: { type: 'project', id: secondProject.id }, payload: { operation: 'research-request', projectId: secondProject.id } });
+        job.result = { materialIds: [original.materialId] };
+        const material = state.materials.find(item => item.id === original.materialId)!;
+        const version = material.versions.find(item => item.id === material.currentVersionId)!;
+        material.metadata.identityContentHash = version.significantHash;
+        material.metadata.identityChecks = Object.fromEntries([project.id, secondProject.id].map(projectId => [`project:${projectId}`, {
+          status: 'unrelated', subject: null, method: 'programmatic', evidence: [], reasons: ['Synthetic visibility regression'],
+        }]));
+        return job.id;
+      }, { forceDatabase: true });
+      const multiProject = await readState({ subjects: [projectSubject, { type: 'project', id: secondProject.id }],
+        projectIds: [project.id, secondProject.id], expandSubjects: true, projectOverview: true });
+      assert.equal(multiProject.materials.some(material => material.id === original.materialId), false,
+        'A fresh unrelated result for every requesting project is excluded');
+      await mutateState(state => {
+        const material = state.materials.find(item => item.id === original.materialId)!;
+        const checks = material.metadata.identityChecks as Record<string, unknown>;
+        delete checks[`project:${secondProject.id}`];
+      }, { scope: { materialIds: [original.materialId] } });
+      const oneProjectUnresolved = await readState({ subjects: [projectSubject, { type: 'project', id: secondProject.id }],
+        projectIds: [project.id, secondProject.id], expandSubjects: true, projectOverview: true });
+      assert.equal(oneProjectUnresolved.materials.some(material => material.id === original.materialId), true,
+        'One requesting project without an unrelated verdict retains the candidate');
+      const versionsBefore = await getPool().query<{id:string;current_version_id:string}>('SELECT id,current_version_id FROM materials WHERE id=ANY($1::text[])', [[original.materialId, derivative.materialId]]);
+      const wrongOwnerVersionId = versionsBefore.rows.find(row => row.id === derivative.materialId)!.current_version_id;
+      const originalVersionId = versionsBefore.rows.find(row => row.id === original.materialId)!.current_version_id;
+      await getPool().query('UPDATE materials SET current_version_id=$1 WHERE id=$2', [wrongOwnerVersionId, original.materialId]);
+      try {
+        const wrongOwner = await readState({ subjects: [projectSubject, { type: 'project', id: secondProject.id }],
+          projectIds: [project.id, secondProject.id], expandSubjects: true, projectOverview: true });
+        assert.equal(wrongOwner.materials.some(material => material.id === original.materialId), false,
+          'A current version owned by another material is excluded');
+      } finally {
+        await getPool().query('UPDATE materials SET current_version_id=$1 WHERE id=$2', [originalVersionId, original.materialId]);
+      }
+      await mutateState(state => {
+        const material = state.materials.find(item => item.id === original.materialId)!;
+        material.metadata = before.metadata;
+      }, { scope: { materialIds: [original.materialId] } });
+      await getPool().query("DELETE FROM jobs WHERE payload#>>'{payload,projectId}'=$1", [secondProject.id]);
       await mutateState(state => {
         const material = state.materials.find(item => item.id === original.materialId)!;
         material.links = before.links;
@@ -670,6 +718,7 @@ test('public aggregate analysis excludes private captures without changing sourc
       const supervised = await createProject(actor, { name: 'Искусственный объект с надзором', address: 'Тестовая улица, 28', regionId: 'vko', cityId: 'oskemen', companyId: 'public-scope-company', reason: 'Изолированная проверка ролей участников источника' });
       const text = 'Авторский надзор: ТОО «Проект Восток», БИН 510740008285.\nТехнический надзор: ТОО «Контроль Восток», БИН 510740008286.';
       const normalized = document('homeportal-detail', 'source-supervision-roles', text, { publicFactsPermitted: true, publicFactsBasis: 'Искусственные институциональные сведения изолированной проверки ролей, без персональных данных.' });
+      normalized.identity = { status: 'matched', subject: { type: 'project', id: supervised.id }, method: 'programmatic', evidence: [], reasons: ['Authored synthetic project-identity proof'] };
       normalized.participants = [
         { name: 'ТОО «Проект Восток»', bin: '510740008285', role: 'designer_supervisor', provenance: { sourceUrl: normalized.url, locator: 'json:$.companyData.supervisingData', quote: '510740008285' } },
         { name: 'ТОО «Контроль Восток»', bin: '510740008286', role: 'technical_supervisor', provenance: { sourceUrl: normalized.url, locator: 'json:$.companyData.technicalSupervisingData', quote: '510740008286' } },

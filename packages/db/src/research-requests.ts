@@ -611,6 +611,7 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
       && material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id)
       && isNativeHousingCatalogueCard(material.url ?? '', catalogue) && catalogue && typeof catalogue === 'object'
       && !Array.isArray(catalogue) ? catalogue as Record<string, unknown> : undefined;
+    const cataloguePartIds: string[] = [];
     if (project && confirmedCatalogue && Array.isArray(confirmedCatalogue.parts)) {
       for (const rawPart of confirmedCatalogue.parts) {
         if (!rawPart || typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
@@ -619,7 +620,7 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
         const name = typeof part.address === 'string' && part.address.trim() ? part.address.trim()
           : typeof part.name === 'string' && part.name.trim() ? part.name.trim() : undefined;
         if (!sourcePartId || !name) continue;
-        const id = `${project.id}-part-${createHash('sha256').update(`${confirmedCatalogue.provider}:${sourcePartId}`).digest('hex').slice(0, 16)}`;
+        const id = `${project.id}-part-${createHash('sha256').update(`${String(confirmedCatalogue.provider)}:${sourcePartId}`).digest('hex').slice(0, 16)}`;
         const status = typeof part.status === 'string' ? part.status.trim() : '';
         const stage: Project['stage'] = /^(?:сдан(?:а|о|ы)?(?:\s+в эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(status)
           ? 'commissioned' : /^(?:строится|строящийся|строящаяся|строящееся|construction)$/iu.test(status)
@@ -628,13 +629,15 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
         if (existing) {
           existing.name = name;
           if (stage !== 'unknown') existing.stage = stage;
-          continue;
-        }
-        project.parts.push({ id, name, stage, deadlines: [], bases: [], geometries: [] });
+        } else project.parts.push({ id, name, stage, deadlines: [], bases: [], geometries: [] });
+        cataloguePartIds.push(id);
       }
+      const catalogueLink = material.links.find(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id);
+      if (catalogueLink && cataloguePartIds.length) catalogueLink.partIds = [...new Set(cataloguePartIds)].sort();
     }
     if (project && confirmedNative) {
       const facts = material.metadata.sourceReported;
+      const nativePartIds: string[] = [];
       if (facts && typeof facts === 'object' && 'title' in facts && typeof facts.title === 'string'
         && projectSearchName(facts.title).normalize('NFKC').toLocaleLowerCase('ru') === projectSearchName(project.name).normalize('NFKC').toLocaleLowerCase('ru')
         && project.name !== facts.title) {
@@ -642,8 +645,23 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
         project.name = facts.title;
       }
       const parts = facts && typeof facts === 'object' && 'parts' in facts && Array.isArray(facts.parts) ? facts.parts : [];
-      for (const part of parts) if (part && typeof part === 'object' && 'name' in part && typeof part.name === 'string' && part.name.trim() && !project.parts.some(existing => existing.name === part.name)) {
-        project.parts.push({ id: `${project.id}-part-${createHash('sha256').update(part.name).digest('hex').slice(0, 16)}`, name: part.name, stage: project.stage, deadlines: [], bases: [], geometries: [] });
+      const namedParts = parts.filter((part): part is { name: string } => !!part && typeof part === 'object'
+        && 'name' in part && typeof part.name === 'string' && !!part.name.trim());
+      for (const part of namedParts) {
+        const key = projectSearchName(part.name).normalize('NFKC').toLocaleLowerCase('ru');
+        const matchingParts = project.parts.filter(existing =>
+          projectSearchName(existing.name).normalize('NFKC').toLocaleLowerCase('ru') === key);
+        const id = matchingParts.length === 1 ? matchingParts[0]!.id
+          : matchingParts.length === 0 ? `${project.id}-part-${createHash('sha256').update(part.name).digest('hex').slice(0, 16)}`
+            : undefined;
+        if (!id) continue;
+        nativePartIds.push(id);
+        if (!matchingParts.length) project.parts.push({ id, name: part.name, stage: 'unknown', deadlines: [], bases: [], geometries: [] });
+      }
+      const nativeLink = material.links.find(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id);
+      if (nativeLink && namedParts.length) {
+        if (nativePartIds.length === namedParts.length) nativeLink.partIds = [...new Set(nativePartIds)].sort();
+        else nativeLink.confirmed = false;
       }
     }
     if (project && version?.sourceVersionId === saved.sourceVersionId) reconcileHistoricalResearchProjects(state, root, project, material);
