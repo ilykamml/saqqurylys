@@ -7,9 +7,9 @@ export type PerimeterPolicy = "not-found" | "public" | "private-page" | "private
 // Unlisted paths still require a real session; they never become anonymous resources.
 const pages: Readonly<Record<string, true>> = {
   "/": true, "/login": true, "/invite": true, "/compare": true, "/methodology": true, "/demo": true,
-  "/account/passkeys": true, "/research": true, "/work/materials": true,
-  "/admin": true, "/admin/access": true, "/admin/jobs": true,
-  "/admin/audit": true, "/admin/objects": true, "/admin/regions": true, "/admin/sources": true,
+  "/account/passkeys": true, "/research": true, "/work/materials": true, "/pdf-verification": true,
+  "/admin": true, "/admin/access": true, "/admin/jobs": true, "/admin/audit": true,
+  "/admin/objects": true, "/admin/regions": true, "/admin/sources": true,
 };
 const ceremonies: Readonly<Record<string, true>> = {
   "/api/auth/authentication/options": true, "/api/auth/authentication/verify": true,

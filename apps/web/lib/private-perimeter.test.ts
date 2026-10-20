@@ -3,10 +3,10 @@ import test from "node:test";
 import { perimeterPolicy, safeAccessDestination } from "./private-perimeter";
 
 const origins = { public: new URL("https://saqurylys.help"), admin: new URL("https://ozek.saqurylys.help") };
-const pages = ["/", "/compare", "/projects/house", "/companies/company", "/materials/material", "/reports/report", "/laws/law", "/methodology", "/demo", "/admin/jobs", "/research", "/work/materials", "/account/passkeys", "/admin/access"];
+const pages = ["/", "/compare", "/projects/house", "/companies/company", "/materials/material", "/reports/report", "/laws/law", "/methodology", "/demo", "/admin/jobs", "/research", "/work/materials", "/account/passkeys", "/pdf-verification", "/admin/access"];
 const resources = [
   "/api/public/projects", "/api/images/image", "/api/materials/material/file", "/api/materials/material/document-pages/1",
-  "/api/materials/material/advertisement-images/image", "/api/projects/project/neighborhood", "/api/demo/search", "/api/admin/jobs",
+  "/api/materials/material/advertisement-images/image", "/api/projects/project/neighborhood", "/api/demo/search", "/api/admin/jobs", "/api/pdf-verification",
   "/api/work/material-add", "/api/work/material-link", "/api/work/refresh", "/api/work/signal-review", "/api/research", "/api/research/job-123",
   "/work/signals/signal-a", "/work/signals/signal-a/print",
   "/demo-assets/photos/photo.webp", "/demo-assets/banners/banner.jpg", "/map-assets/maplibre-gl.mjs", "/document.pdf",

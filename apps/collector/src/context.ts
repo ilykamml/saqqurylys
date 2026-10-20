@@ -480,7 +480,7 @@ export async function processCollectedMaterial<T>(input: {
   if (target && !retainedRelevance && !relevance && (!nativeIdentity || input.requireTargetRelevance === true) && source.config.aiUse === true
     && normalized.metadata.aiUsePermitted !== false
     && (!input.relevanceOnly || !review || !canReusePageReview(review, capture))
-    && capture.text.trim().length >= 80
+    && (capture.text.trim().length >= 80 || normalized.metadata.residentSubmission === true && capture.text.trim().length > 0)
     && (input.relevanceOnly || visualDocument && !input.deferSemantics
       && capture.completeness.text === 'complete' && !capture.completeness.missingPages.length && !materialHasTargetSupport(capture, target))) {
     const candidate = { ...normalized, text: capture.text,

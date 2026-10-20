@@ -3,6 +3,7 @@ import test from "node:test";
 import { createDemoData } from "../../../packages/domain/src/demo";
 import { renderProjectPdf, sourceQrUrl, type ProjectPdfSnapshot } from "./project-pdf";
 
+process.env.REPORT_STAMP_HMAC_SECRET = Buffer.alloc(32, 1).toString("base64");
 function snapshot(): ProjectPdfSnapshot {
   const project = structuredClone(createDemoData().projects[0]!);
   project.report.report = null;
@@ -10,7 +11,7 @@ function snapshot(): ProjectPdfSnapshot {
   project.parts = [];
   project.deadlines = [];
   project.bases = [];
-  return { project, materials: [], images: [], origin: "https://saq.example.org", capturedAt: "2026-10-20T12:00:00Z" };
+  return { project, materials: [], images: [], origin: "https://saq.example.org", capturedAt: "2026-10-20T12:00:00Z", reportStamp: { exportId: "test-export", exportDate: "2026-10-20T12:00:00Z", report: null, authorName: "Тестовый автор", authorRole: "admin" } };
 }
 
 test("QR destinations preserve source URLs but never internal, credential or attachment destinations", () => {

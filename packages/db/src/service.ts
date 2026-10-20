@@ -852,6 +852,46 @@ export async function linkMaterial(actor: Actor, input: LinkMaterialInput): Prom
   return result;
 }
 
+export async function rejectMaterialLink(actor:Actor,input:{materialId:string;linkId:string;reason:string}):Promise<void>{
+  authorize(actor);
+  const reason=validateReason(input.reason);
+  let projectId='';
+  await mutateState(state=>{
+    const material=state.materials.find(item=>item.id===input.materialId);
+    const link=material?.links.find(item=>item.id===input.linkId);
+    if(!material||!link)throw new DataError('Связь материала не найдена',404);
+    if(link.subject.type!=='project')throw new DataError('Отклонить можно только связь с ЖК');
+    if(!link.confirmed)throw new DataError('Связь уже не участвует в разборе');
+    const project=state.projects.find(item=>item.id===link.subject.id);
+    if(!project)throw new DataError('ЖК не найден',404);
+    projectId=project.id;
+    const before=structuredClone(link);
+    link.confirmed=false;
+    recordOfferFactsInState(state,material);
+    audit(state,actor,'reject_material_link',{type:'material',id:material.id},reason,before,link);
+  },{scope:{materialIds:[input.materialId],expandSubjects:true}});
+  await refreshProjectRisk(projectId);
+}
+
+export async function rejectMaterialRiskBasis(actor:Actor,input:{materialId:string;projectId:string;versionId:string;factor:'R1'|'R2'|'R3'|'R4'|'R5'|'R6';reason:string}):Promise<void>{
+  authorize(actor);
+  const reason=validateReason(input.reason);
+  await mutateState(state=>{
+    const material=state.materials.find(item=>item.id===input.materialId);
+    const version=material?.versions.find(item=>item.id===input.versionId);
+    const project=state.projects.find(item=>item.id===input.projectId);
+    if(!material||!version||!project)throw new DataError('Материал, версия или ЖК не найдены',404);
+    if(!material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id))throw new DataError('Материал не связан с выбранным ЖК');
+    const factor=project.risk?.factors.find(item=>item.code===input.factor&&item.state==='confirmed');
+    const fragmentIds=new Set(version.fragments.filter(fragment=>fragment.materialId===material.id&&fragment.sourceVersionId===version.sourceVersionId&&fragment.extractionVersion===version.extractionVersion).map(fragment=>fragment.id));
+    const evidenceIds=factor?.evidenceIds.filter(id=>fragmentIds.has(id))??[];
+    if(!factor||!evidenceIds.length)throw new DataError('Эта версия материала не подтверждает выбранный фактор в текущем разборе');
+    audit(state,actor,'reject_material_risk_basis',{type:'material',id:material.id},reason,null,
+      {projectId:project.id,versionId:version.id,sourceVersionId:version.sourceVersionId,extractionVersion:version.extractionVersion,factor:factor.code,evidenceIds});
+  },{scope:{materialIds:[input.materialId],projectIds:[input.projectId],subjects:[{type:'project',id:input.projectId}],expandSubjects:true}});
+  await refreshProjectRisk(input.projectId);
+}
+
 export async function updateRegion(actor: Actor, input: RegionUpdate) {
   authorize(actor,true);
   const result=await mutateState(state => {

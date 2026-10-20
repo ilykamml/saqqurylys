@@ -105,6 +105,21 @@ export async function contextFromState(state: StoreState,subject:Subject,request
   const projectIds=project?[project.id]:company?state.projects.filter(project=>!project.redirectedTo&&(project.companyId===company.id||companyParticipates(project,company))).map(project=>project.id):
     material!.metadata.projectLocationScope==='project_media_only'?[]:material!.links.filter(link=>link.confirmed&&link.subject.type==='project').map(link=>link.subject.id);
   const involved=state.projects.filter(p=>projectIds.includes(p.id));
+  const rejected=new Set(state.audit.flatMap(entry=>{
+    if(entry.action!=='reject_material_risk_basis'||entry.subjectType!=='material')return [];
+    const decision=entry.after as {projectId?:unknown;versionId?:unknown;sourceVersionId?:unknown;extractionVersion?:unknown;factor?:unknown;evidenceIds?:unknown};
+    return decision.projectId===project?.id&&typeof decision.versionId==='string'&&typeof decision.sourceVersionId==='string'&&typeof decision.extractionVersion==='string'&&typeof decision.factor==='string'&&Array.isArray(decision.evidenceIds)
+      ?decision.evidenceIds.filter((id):id is string=>typeof id==='string').map(evidenceId=>`${entry.subjectId}\u0000${decision.versionId}\u0000${decision.sourceVersionId}\u0000${decision.extractionVersion}\u0000${decision.factor}\u0000${evidenceId}`):[];
+  }));
+  const withoutRejectedEvidence=<T extends {factor:string;evidence:EvidenceCitation[]}>(fact:T):T|null=>{
+    const kept=fact.evidence.filter(citation=>{
+      const fragment=evidence.find(item=>item.id===citation.evidenceId);
+      const version=fragment&&materials.find(item=>item.id===fragment.materialId)?.versions.find(item=>item.sourceVersionId===citation.sourceVersionId&&item.extractionVersion===fragment.extractionVersion);
+      return !fragment||!version||!rejected.has(`${fragment.materialId}\u0000${version.id}\u0000${citation.sourceVersionId}\u0000${fragment.extractionVersion}\u0000${fact.factor}\u0000${citation.evidenceId}`);
+    });
+    return kept.length?{...fact,evidence:kept}:null;
+  };
+  const filterRejectedFacts=<T extends {factor:string;evidence:EvidenceCitation[]}>(facts:T[])=>facts.flatMap(fact=>{const kept=withoutRejectedEvidence(fact);return kept?[kept]:[];});
   const projects=involved.filter(p=>p.identityStatus==='confirmed'&&!p.redirectedTo).map(({id,name,city,formerNames,parts})=>({id,name,city,formerNames:[...formerNames].sort(),parts:parts.map(part=>({id:part.id,name:part.name})).sort((a,b)=>a.id.localeCompare(b.id))})).sort((a,b)=>a.id.localeCompare(b.id));
   const legalIds=company?company.relations.filter(relation=>relation.confirmed).map(relation=>relation.legalEntityId):[
     ...involved.flatMap(project=>project.participants.filter(participant=>participant.confirmed).map(participant=>participant.legalEntityId)),
@@ -183,7 +198,10 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     }
     return [];
   });
-  const candidates=state.riskFacts.filter(r=>(r.subject.type===subject.type&&r.subject.id===subject.id||r.subject.type==='material'&&materials.some(m=>m.id===r.subject.id))&&r.sourceVersionIds.every(id=>versionIds.has(id))&&r.fact.evidence.every(citation=>evidence.some(fragment=>fragment.id===citation.evidenceId))).sort((a,b)=>Number(b.fact.verifiedBy==='human')-Number(a.fact.verifiedBy==='human')||Number(b.fact.state==='confirmed')-Number(a.fact.state==='confirmed')||a.id.localeCompare(b.id));
+  const candidates=state.riskFacts.flatMap(row=>{
+    if(!(row.subject.type===subject.type&&row.subject.id===subject.id||row.subject.type==='material'&&materials.some(m=>m.id===row.subject.id))||!row.sourceVersionIds.every(id=>versionIds.has(id))||!row.fact.evidence.every(citation=>evidence.some(fragment=>fragment.id===citation.evidenceId)))return [];
+    const fact=withoutRejectedEvidence(row.fact);return fact?[{...row,fact}]:[];
+  }).sort((a,b)=>Number(b.fact.verifiedBy==='human')-Number(a.fact.verifiedBy==='human')||Number(b.fact.state==='confirmed')-Number(a.fact.state==='confirmed')||a.id.localeCompare(b.id));
   const factors=new Map<string,(typeof candidates)[number]['fact']>();for(const row of candidates)if(!factors.has(row.fact.factor))factors.set(row.fact.factor,row.fact);
   // Automatic R1 is re-evaluated against all selected counterevidence, not kept merely because it once confirmed.
   if (factors.get('R1')?.verifiedBy === 'deterministic') factors.delete('R1');
@@ -224,7 +242,7 @@ export async function contextFromState(state: StoreState,subject:Subject,request
       scope:{projectId:boundProject.id,partIds:subject.type === 'material' ? scope.partIds : [],companyBins:scope.companyBins},
       assessmentAt:calendarAssessmentDay(new Date(cutoff)),target:{name:boundProject.name,aliases:boundProject.formerNames,
         city:boundProject.city,address:boundProject.address,parts:boundProject.parts.map(part => ({id:part.id,name:part.name}))},captures});
-    for (const fact of derived) if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
+    for (const fact of filterRejectedFacts(derived)) if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
   const selectedCaptures = (await Promise.all(selected.map(async ({m,v}) => {
     const source = sourceVersions.find(source => source.id === v.sourceVersionId && source.materialId === m.id);
@@ -253,7 +271,7 @@ export async function contextFromState(state: StoreState,subject:Subject,request
       }
       return [{material:m,version:v,source,...(socialReview?{socialReview}:{})}];
     }))).flat();
-  const selectedOfferFacts=deriveSelectedOfferFactors({selected:[...selectedCaptures,...riskOnlyCaptures],projects:involved,evidence:riskEvidence,sourceFacts:riskSourceFacts,readingContexts});
+  const selectedOfferFacts=filterRejectedFacts(deriveSelectedOfferFactors({selected:[...selectedCaptures,...riskOnlyCaptures],projects:involved,evidence:riskEvidence,sourceFacts:riskSourceFacts,readingContexts}));
   for (const factor of ['R2', 'R3']) {
     const current = factors.get(factor);
     if (!current) continue;
@@ -276,9 +294,9 @@ export async function contextFromState(state: StoreState,subject:Subject,request
   }
   const appeals = deriveSelectedCollectiveAppealEvidence({selected:selectedCaptures,projects:involved,readingContexts,evidence});
   if (factors.get('R4')?.verifiedBy === 'deterministic') factors.delete('R4');
-  for (const fact of appeals.facts) if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
+  for (const fact of filterRejectedFacts(appeals.facts)) if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   if (factors.get('R5')?.verifiedBy === 'deterministic') factors.delete('R5');
-  for (const fact of deriveSelectedProgressFactors({selected:selectedCaptures,evidence,observationCutoffAt:cutoff})) {
+  for (const fact of filterRejectedFacts(deriveSelectedProgressFactors({selected:selectedCaptures,evidence,observationCutoffAt:cutoff}))) {
     if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
   const riskFacts=[...factors.values()];

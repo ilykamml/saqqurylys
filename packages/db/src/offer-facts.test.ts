@@ -363,6 +363,40 @@ test('6069 treats retained completed catalogues as source claims with project an
   'A completion claim scoped to another part does not inherit onto this advertisement');
 });
 
+
+test('part commissioning suppresses only matching building risk in a mixed catalogue', () => {
+  const fixture = advertisementFixture();
+  const catalogue = nativeHousingCatalogueCapture(fixture, 'mixed-parts', [], true);
+  const metadata = catalogue.version.metadata!.nativeCatalogue as Record<string, unknown>;
+  delete metadata.status;
+  const partRows = metadata.parts as { sourcePartId: string; status: string; provenance: { sourceUrl: string; locator: string } }[];
+  const url = catalogue.source.sourceUrl!;
+  const partIds = partRows.map(part => `${fixture.project.id}-part-${createHash('sha256')
+    .update(`korter:${part.sourcePartId}`).digest('hex').slice(0, 16)}`);
+  fixture.project.parts.push(...partIds.map((id, index) => ({ id, name: `Дом ${index + 1}`, stage: 'unknown' as const,
+    deadlines: [], bases: [], geometries: [] })));
+  const constructionId = `${fixture.project.id}-part-${createHash('sha256').update('korter:building-84').digest('hex').slice(0, 16)}`;
+  fixture.project.parts.push({ id: constructionId, name: 'Есенберлина, 84', stage: 'unknown', deadlines: [], bases: [], geometries: [] });
+  partRows[0]!.status = 'Сдан';
+  partRows[1]!.status = 'Сдан';
+  partRows.push({ sourcePartId: 'building-84', status: 'Строится', provenance: { sourceUrl: url, locator: 'house-84' } });
+
+  const construction = nativeStageCapture(fixture, 'construction-in-84', 'Строящийся', [constructionId]);
+  const completedPartAd = housingAdCapture(fixture, [partIds[0]!], 'completed-part-ad');
+  const constructionAd = housingAdCapture(fixture, [constructionId], 'construction-part-ad');
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [catalogue, construction, completedPartAd])).some(fact => fact.factor === 'R3'), false);
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [catalogue, construction, constructionAd])).some(fact => fact.factor === 'R3'), true);
+  const scopedCatalogue = structuredClone(catalogue);
+  scopedCatalogue.source.scope.partIds = [partIds[0]!];
+  scopedCatalogue.material.links[0]!.partIds = [partIds[0]!];
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [scopedCatalogue, construction, constructionAd])).some(fact => fact.factor === 'R3'), true);
+  const projectWideConstruction = nativeStageCapture(fixture, 'project-wide-construction', 'Строящийся');
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [catalogue, projectWideConstruction, housingAdCapture(fixture, [], 'unscoped-ad')])).some(fact => fact.factor === 'R3'), true);
+});
 test('6069 keeps catalogue disagreement and ignores stale completed versions', async () => {
   const fixture = advertisementFixture();
   const official = await officialCapture(fixture, { act_date: '' });

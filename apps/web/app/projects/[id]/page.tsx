@@ -164,7 +164,7 @@ export default async function ProjectPage({ params, searchParams }: { params: Pr
       {risk ? <Score value={risk.score} zone={risk.zone} unknownCount={risk.unknownCount} lang={lang} /> : <p>{lang === "kz" ? "Тәуекел бағаланбаған" : "Риск не оценён"}</p>}
       <p className="muted">{savedRisk && report ? <>{lang === "kz" ? "Бағалау деректерінің шекті күні" : "Срез источников оценки"}: {date(report.observationCutoffAt, lang)}, {t.version.toLocaleLowerCase("ru")} {report.version}</> : risk ? <>{lang === "kz" ? "Сақталған бағалау" : "Сохранённая оценка"}: {date(risk.calculatedAt, lang)}</> : (lang === "kz" ? "Материалдар мен нысан деректері төменде қолжетімді." : "Материалы и сведения об объекте доступны ниже.")}</p>
       {report?.runnerVersion === "deterministic-project-risk-1" && <p className="muted">{lang === "kz" ? "Ережелер бойынша есептелген бағалау жаңартылды" : "Оценка по правилам обновлена"}: {date(report.generatedAt, lang)}</p>}
-      {staff && <a className="button secondary no-print" href={`/api/projects/${encodeURIComponent(project.id)}/pdf`} download>{lang === "kz" ? "PDF жүктеу" : "Скачать PDF"}</a>}
+      {staff && <form action={`/api/projects/${encodeURIComponent(project.id)}/pdf`} method="post" style={{ display: "contents" }}><input type="hidden" name="csrf" value={staff.csrf} /><button className="button secondary no-print" type="submit">{lang === "kz" ? "PDF жүктеу" : "Скачать PDF"}</button></form>}
     </aside></div>
     <ProjectContentTabs initialTab={one(query.tab)} parts={parts} scopeLabel={t.scope} lang={lang} projectHref={projectHref} tabs={[
       { id: "overview", label: lang === "kz" ? "Шолу" : "Обзор", content: <>

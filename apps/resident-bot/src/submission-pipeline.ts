@@ -69,19 +69,36 @@ function isMessageNotModified(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /message is not modified/iu.test(message);
 }
-export function residentReceiptText(submission: ResidentSubmission, counts?: Record<string, number>): string {
+export function residentReceiptText(submission: ResidentSubmission, items?: ResidentSubmissionItem[]): string {
   if (submission.status === 'processing') return `Заявка №${submission.receiptNumber} отправлена в обработку.\nЖК: ${submission.projectName}\nМатериалы и их принадлежность проверяются отдельно.`;
-  const accepted = counts?.accepted ?? 0;
-  const unrelated = counts?.unrelated ?? 0;
-  const rejected = counts?.rejected ?? 0;
-  const failed = counts?.failed ?? 0;
-  const partial = counts?.partial ?? 0;
-  const summary = [`Принято материалов: ${accepted}`, `Не относятся к выбранному ЖК: ${unrelated}`,
-    `Отклонено: ${rejected}`, `Не удалось обработать: ${failed}`, `Обработано частично: ${partial}`].join('\n');
-  const state = submission.status === 'accepted' ? 'Заявка обработана.'
-    : submission.status === 'partial' ? 'Заявка обработана частично.'
+  const counts = new Map<string, number>();
+  for (const item of items ?? []) counts.set(item.status, (counts.get(item.status) ?? 0) + 1);
+  const accepted = counts.get('accepted') ?? 0;
+  const unrelated = counts.get('unrelated') ?? 0;
+  const rejected = counts.get('rejected') ?? 0;
+  const failed = counts.get('failed') ?? 0;
+  const partial = counts.get('partial') ?? 0;
+  const summary: string[] = [];
+  if (accepted) summary.push(`Принято материалов: ${accepted}.`);
+  if (unrelated) summary.push(`Не относятся к выбранному ЖК: ${unrelated}.`);
+  if (rejected) summary.push(`Отклонено материалов: ${rejected}.`);
+  if (failed) summary.push(`Не удалось обработать материалов: ${failed}.`);
+  if (partial) {
+    const relevanceUnconfirmed = items?.filter(item => item.status === 'partial' && item.resultCode === 'RELEVANCE_UNCONFIRMED').length ?? 0;
+    const materialForm = partial % 10 === 1 && partial % 100 !== 11 ? 'материала'
+      : partial % 10 >= 2 && partial % 10 <= 4 && (partial % 100 < 12 || partial % 100 > 14) ? 'материала' : 'материалов';
+    if (relevanceUnconfirmed === partial) {
+      summary.push('Оригинал обращения сохранён. Связь материала с выбранным ЖК не подтверждена, поэтому подробный разбор не запускался.');
+      summary.push('Что именно в этом ЖК нужно проверить? Уточните конкретную проблему или событие; если знаете, укажите дом или корпус и дату либо источник. Дополнение можно отправить новой заявкой через /start.');
+    } else {
+      summary.push(`Проверка не завершена для ${partial} ${materialForm}; эти материалы не включены в число принятых.`);
+    }
+  }
+  if (!summary.length) summary.push('Материалы не обработаны.');
+  const state = submission.status === 'accepted' ? 'Обработка заявки завершена.'
+    : submission.status === 'partial' ? 'Обработка заявки завершена не полностью.'
       : submission.status === 'rejected' ? 'Материалы не прошли проверку.' : 'Обработку завершить не удалось.';
-  return `${state}\nЗаявка №${submission.receiptNumber}\nЖК: ${submission.projectName}\n${summary}\nПринятие означает только проверенную тематическую связь с ЖК, не подтверждение истинности утверждений.`;
+  return `${state}\nЗаявка №${submission.receiptNumber}\nЖК: ${submission.projectName}\n${summary.join('\n')}`;
 }
 
 export class ResidentSubmissionPipeline {
@@ -101,11 +118,9 @@ export class ResidentSubmissionPipeline {
     for (const submission of await listResidentReceiptsPending()) {
       if (submission.receiptMessageId === null) continue;
       const items = await listResidentItems(submission.id);
-      const counts: Record<string, number> = { queued: 0, processing: 0, accepted: 0, unrelated: 0, rejected: 0, failed: 0, partial: 0 };
-      for (const item of items) counts[item.status] = (counts[item.status] ?? 0) + 1;
       try {
         await this.api.editMessageText(submission.chatId, submission.receiptMessageId,
-          residentReceiptText(submission, submission.status === 'processing' ? undefined : counts), { reply_markup: { inline_keyboard: [] } });
+          residentReceiptText(submission, submission.status === 'processing' ? undefined : items), { reply_markup: { inline_keyboard: [] } });
         await markResidentReceiptDelivered(submission.id);
       } catch (error) {
         if (isMessageNotModified(error)) await markResidentReceiptDelivered(submission.id);

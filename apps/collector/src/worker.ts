@@ -676,6 +676,7 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       &&relevanceCapture.captureHash===job.payload.materialRelevanceCaptureHash
       ?confirmedMaterialRelevance({normalized,target,captureHash:relevanceCapture.captureHash,capture:relevanceCapture}):undefined;
     const residentSubmission=job.payload.residentSubmission===true;
+    if(residentSubmission)normalized.metadata.residentSubmission=true;
     const relevanceOnly=job.payload.purpose==='material_semantics'&&!!target&&(!nativeIdentity||residentSubmission)
       &&!(job.payload.materialRelevanceChecked===true&&association);
     const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,relevanceOnly,confirmedOnly:!!target,

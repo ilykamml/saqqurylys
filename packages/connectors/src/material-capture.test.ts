@@ -99,6 +99,42 @@ test("Google reading accepts only the selected native copy and image provenance,
   await assert.rejects(buildMaterialCapture({ document: original, normalized: wrongMedia }), /text proof/);
 });
 
+test("HTML inventories omit technical resources and browser metadata but retain semantic sources and attachments", async () => {
+  const capture = await buildMaterialCapture({ document: document(`<html lang="ru"><head><title>ЖК Источник</title>
+    <link rel="stylesheet" href="/site.css"><link rel="preload" as="font" href="/brand.woff2">
+    <link rel="modulepreload" href="/bundle.js"><link rel="icon" href="/favicon.ico">
+    <link rel="prefetch" href="/next-page"><link rel="canonical" href="/projects/source">
+    <link rel="author" href="/authors/editor"><link rel="alternate" type="application/json" title="API" href="/api/source">
+    <meta name="viewport" content="width=device-width"><meta name="theme-color" content="#fff">
+    <meta name="robots" content="index,follow"><meta http-equiv="refresh" content="0;url=/redirect">
+    <meta name="author" content="Редакция"><meta property="article:published_time" content="2026-10-17">
+    <meta property="og:title" content="ЖК Источник"><meta property="og:description" content="Сведения от издателя">
+    <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","url":"/structured-source"}</script>
+    </head><body><main><p>Native article summary.</p><a href="/permit.pdf">Разрешение</a>
+    <a href="/download?file=notice" type="application/pdf" download>Официальное уведомление</a></main></body></html>`) });
+  const urls = capture.links.map(link => link.rawUrl);
+  for (const technical of ["/site.css", "/brand.woff2", "/bundle.js", "/favicon.ico", "/next-page", "/redirect"]) {
+    assert.ok(!urls.includes(technical), technical);
+  }
+  for (const source of ["/projects/source", "/authors/editor", "/api/source", "/structured-source", "/permit.pdf", "/download?file=notice"]) {
+    assert.ok(urls.includes(source), source);
+  }
+  assert.ok(capture.metadata.some(item => item.key === "author" && item.rawValue === "Редакция"));
+  assert.ok(capture.metadata.some(item => item.key === "article:published_time" && item.rawValue === "2026-10-17"));
+  assert.ok(capture.metadata.some(item => item.key === "og:title" && item.rawValue === "ЖК Источник"));
+  assert.ok(capture.metadata.some(item => item.key === "og:description" && item.rawValue === "Сведения от издателя"));
+  for (const browserOnly of ["viewport", "theme-color", "robots", "refresh"]) {
+    assert.ok(!capture.metadata.some(item => item.key === browserOnly), browserOnly);
+  }
+  assert.deepEqual(capture.links.map(link => link.index), capture.links.map((_link, index) => index));
+  assert.deepEqual(capture.attachments.map(attachment => attachment.linkIndices[0]), [
+    capture.links.find(link => link.rawUrl === "/permit.pdf")!.index,
+    capture.links.find(link => link.rawUrl === "/download?file=notice")!.index,
+  ]);
+  assert.match(capture.text, /Native article summary/u);
+  assertOffsets(capture);
+});
+
 test("HTML preserves readable content and independent complete reference inventories", async () => {
   const html = `<header><p>Publisher</p></header><main id="same"><h1>First project</h1><p>Own description</p></main>
     <article id="same"><h2>Second project</h2><p>Independent body</p></article>

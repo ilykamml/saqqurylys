@@ -121,7 +121,8 @@ export async function resolveSourceIdentity(normalized: NormalizedSourceRecord, 
     return preliminary.status === 'matched' ? { ...preliminary, status: 'ambiguous', subject: null,
       reasons: [...preliminary.reasons, 'News-index metadata is only a candidate; publisher article text is unavailable.'] } : preliminary;
   }
-  if (preliminary.status !== 'ambiguous' || normalized.metadata.aiUsePermitted === false || normalized.text.trim().length < 80) return preliminary;
+  if (preliminary.status !== 'ambiguous' || normalized.metadata.aiUsePermitted === false
+    || (normalized.metadata.residentSubmission === true ? normalized.text.trim().length === 0 : normalized.text.trim().length < 80)) return preliminary;
   const config = await getAnalysisConfiguration();
   const input = prepareIdentityInput(normalized, target, limits ?? config.limits);
   if (!input.passages.length) return { ...preliminary, reasons: [...preliminary.reasons, 'Настроенного лимита недостаточно для сопоставления текста.'] };

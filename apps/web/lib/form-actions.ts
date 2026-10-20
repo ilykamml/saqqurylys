@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { addMaterial, addProjectPart, cancelJob, controlProjectResearch, createProject, createRegion, DataError, enableAllKazakhstan, getRegions, getSources, importGeometry, linkMaterial, mergeProjects, requestRefresh, resolveIdentityCandidate, retryJob, reviewSignal, setDemoVisibility, splitProject, updateRegion, updateSource } from "@saq/db";
+import { addMaterial, addProjectPart, cancelJob, controlProjectResearch, createProject, createRegion, DataError, enableAllKazakhstan, getRegions, getSources, importGeometry, linkMaterial, mergeProjects, rejectMaterialLink, rejectMaterialRiskBasis, requestRefresh, resolveIdentityCandidate, retryJob, reviewSignal, setDemoVisibility, splitProject, updateRegion, updateSource } from "@saq/db";
 import { recordViewedVersion } from "@saq/db";
 import { readOpenedVersionToken } from "./view-receipts";
 import type { Geometry, JobKind, MaterialKind, Role, SourceCoverage, Stage, SubjectType } from "@saq/domain";
@@ -9,7 +9,7 @@ import { InputError, readForm } from "./http";
 import { externalUrl } from "./present";
 import { safeAccessDestination } from "./private-perimeter";
 
-const permissions: Record<string, Role> = { "demo-visibility": "admin", "version-seen": "analyst", "region": "admin", "region-create": "admin", "regions-enable-all": "admin", "source": "admin", "project-create": "admin", "project-part-add": "admin", "project-stop": "admin", "project-archive": "admin", "material-add": "analyst", "material-link": "analyst", "identity-resolve": "admin", "project-merge": "admin", "project-split": "admin", "geometry-import": "admin", "job-retry": "admin", "job-cancel": "admin", "refresh": "analyst", "signal-review": "analyst" };
+const permissions: Record<string, Role> = { "demo-visibility": "admin", "version-seen": "analyst", "region": "admin", "region-create": "admin", "regions-enable-all": "admin", "source": "admin", "project-create": "admin", "project-part-add": "admin", "project-stop": "admin", "project-archive": "admin", "material-add": "analyst", "material-link": "analyst", "material-reject-link": "analyst", "material-reject-basis": "analyst", "identity-resolve": "admin", "project-merge": "admin", "project-split": "admin", "geometry-import": "admin", "job-retry": "admin", "job-cancel": "admin", "refresh": "analyst", "signal-review": "analyst" };
 const materialKinds: MaterialKind[] = ["document", "advertisement", "news", "telegram", "court_act", "official_notice", "law", "observation"];
 const stages: Stage[] = ["announced", "design", "construction", "paused", "commissioned", "cancelled", "unknown"];
 
@@ -151,6 +151,12 @@ export async function handleFormAction(request: Request, action: string, surface
         break;
       }
       case "material-link": await linkMaterial(actor, { materialId: field("materialId", true), subject: subject(), partIds: list("partIds"), legalEntityId: field("legalEntityId") || null, basis: field("basis", true, 2000), confirmed: form.has("confirmed"), reason, replaceLinkId: field("replaceLinkId") || undefined }); break;
+      case "material-reject-link": await rejectMaterialLink(actor, { materialId: field("materialId", true), linkId: field("linkId", true), reason }); break;
+      case "material-reject-basis": {
+        const [projectId, factor, extra] = field("choice", true).split("|");
+        if (extra || !projectId || !["R1","R2","R3","R4","R5","R6"].includes(factor ?? "")) throw new InputError("Выберите основание риска");
+        await rejectMaterialRiskBasis(actor, { materialId: field("materialId", true), projectId, versionId: field("versionId", true), factor: factor as "R1"|"R2"|"R3"|"R4"|"R5"|"R6", reason }); break;
+      }
       case "identity-resolve": {
         const decision = field("decision");
         if (decision !== "confirm" && decision !== "dismiss") throw new InputError("Неизвестное решение по идентичности");

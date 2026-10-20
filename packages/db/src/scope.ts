@@ -74,7 +74,7 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   const sourceMaterialIds=[...(scope.materialIds||[]),...(scope.subjects||[]).filter(s=>s.type==='material').map(s=>s.id),...(scope.record?.materialId?[scope.record.materialId]:[])];
   if(write&&sourceMaterialIds.length){const rows=await client.query<{source_id:string}>('SELECT source_id FROM materials WHERE id=ANY($1::text[])',[sourceMaterialIds]);sourceIds=[...new Set([...sourceIds,...rows.rows.map(r=>r.source_id)])];}
   if(scope.schedulerAt){const timestamp=new Date(scope.schedulerAt).getTime();sourceIds=state.sources.filter(s=>s.enabled&&(s.discoveryEnabled&&['project','company'].includes(String(s.config.collectionScope))||s.config.lastScheduledSlot!==Math.floor(timestamp/(s.schedule.intervalHours*3600000)))).map(s=>s.id);}
-  if(write&&sourceIds.length){const rows=await client.query('SELECT payload FROM sources WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE',[sourceIds]);for(const row of rows.rows){const index=state.sources.findIndex(s=>s.id===row.payload.id);state.sources[index]=row.payload;}}
+  if(write&&sourceIds.length){const rows=await client.query('SELECT payload FROM sources WHERE id=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE',[sourceIds]);for(const row of rows.rows){const index=state.sources.findIndex(s=>s.id===row.payload.id);state.sources[index]=row.payload;}}
   const subjects=scope.subjects||[];
   const projectIds=new Set([...(scope.projectIds||[]),...subjects.filter(s=>s.type==='project').map(s=>s.id)]);
   const materialIds=new Set([...(scope.materialIds||[]),...subjects.filter(s=>s.type==='material').map(s=>s.id)]);
@@ -209,7 +209,7 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
     const types=entitySubjects.map(s=>s.type);const ids=entitySubjects.map(s=>s.id);
     const jobs=await client.query<{payload:DurableJob}>(`SELECT j.payload FROM jobs j JOIN unnest($1::text[],$2::text[]) target(type,id) ON j.subject_type=target.type AND j.subject_id=target.id WHERE j.dataset=${getActiveDatasetSql()}`,[types,ids]);state.jobs=[...new Map([...state.jobs,...jobs.rows.map(r=>r.payload)].map(j=>[j.id,j])).values()];
     const signals=await client.query('SELECT payload FROM signals WHERE project_id=ANY($1::text[])',[state.projects.map(p=>p.id)]);state.signals=[...new Map([...state.signals,...signals.rows.map(r=>r.payload)].map(s=>[s.id,s])).values()];
-    const facts=await client.query('SELECT f.payload FROM verified_risk_facts f JOIN unnest($1::text[],$2::text[]) target(type,id) ON f.subject_type=target.type AND f.subject_id=target.id WHERE f.dataset=$3',[types,ids,getActiveDataset()]);state.riskFacts=facts.rows.map(r=>r.payload);
+    const audits=await client.query<{payload:StoreState['audit'][number]}>(`SELECT payload FROM audit_entries WHERE dataset=${getActiveDatasetSql()} AND ((subject_type='project' AND subject_id=ANY($1::text[])) OR (subject_type='material' AND subject_id=ANY($2::text[]))) ORDER BY created_at,id`,[state.projects.map(project=>project.id),loadedMaterialIds]);state.audit=audits.rows.map(row=>row.payload);
   }
   if(scope.namedCompanyProofs){
     const ownedClaimIds=new Set(state.projects.flatMap(project=>project.participants.filter(participant=>participant.confirmed).flatMap(participant=>/^auto:named-company:([a-f0-9]{64});/u.exec(participant.basis)?.[1]??[])));

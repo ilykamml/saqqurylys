@@ -164,8 +164,10 @@ export interface RiskE2eFixture {
 /** One call per test file: real PostgreSQL, private storage and Redis, all owned and disposable.
  * Only source descriptors/regions are initialized; projects, identities, bindings and facts must come
  * from each test's ordinary research/collection flow. No model or network transport is mocked here.
+ * Set `retainDatabaseOnSuccess` only for a deliberately persistent isolated run; failed setup still drops its database.
  */
-export async function withRiskE2e(prefix: string, sourceIds: readonly string[], run: (fixture: RiskE2eFixture) => Promise<void>): Promise<void> {
+export async function withRiskE2e(prefix: string, sourceIds: readonly string[], run: (fixture: RiskE2eFixture) => Promise<void>,
+  options: { retainDatabaseOnSuccess?: boolean } = {}): Promise<void> {
   assert.match(prefix, /^[a-z][a-z0-9_]{0,15}$/);
   const environment = { ...process.env };
   const suffix = randomUUID().replaceAll('-', '');
@@ -177,6 +179,7 @@ export async function withRiskE2e(prefix: string, sourceIds: readonly string[], 
   let redisCreated = false;
   let closeDatabase: (() => Promise<void>) | undefined;
   let closeQueues: (() => Promise<void>) | undefined;
+  let runCompleted = false;
   try {
     await admin.connect();
     await admin.query(`CREATE DATABASE ${databaseName}`);
@@ -254,13 +257,14 @@ export async function withRiskE2e(prefix: string, sourceIds: readonly string[], 
       return { report, body: persisted.analysis_body, context };
     };
     await run({ ...runtime, publish, publishProject, finishCollection });
+    runCompleted = true;
   } finally {
     const errors: unknown[] = [];
     for (const cleanup of [
       async () => { await closeQueues?.(); },
       async () => { await closeDatabase?.(); },
       async () => { if (redisCreated) await execute('docker', ['stop', redisName]); },
-      async () => { if (databaseCreated) await admin.query(`DROP DATABASE ${databaseName} WITH (FORCE)`); },
+      async () => { if (databaseCreated && !(options.retainDatabaseOnSuccess && runCompleted)) await admin.query(`DROP DATABASE ${databaseName} WITH (FORCE)`); },
       async () => { await admin.end(); },
       async () => { await rm(directory, { recursive: true, force: true }); },
     ]) {

@@ -111,6 +111,8 @@ main { padding-block: 34px 64px; min-height: 60vh; }
 .field.wide { grid-column: 1/-1; }
 .check { display: flex; align-items: center; gap: 8px; }
 .admin-form { display: grid; gap: 24px; }
+.material-review-actions { display: grid; justify-items: end; gap: 28px; margin: 28px 0 36px; }
+.material-review-actions > .admin-form { width: min(100%, 430px); }
 .admin-form > button { justify-self: start; }
 .admin-form.inline { display: flex; flex-wrap: wrap; align-items: end; }
 .empty-state { padding: 42px 36px; margin-block: 24px; background: var(--surface); border-radius: var(--radius); }

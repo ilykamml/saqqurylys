@@ -5,6 +5,8 @@ import { isIP } from "node:net";
 import { chromium } from "playwright";
 import QRCode from "qrcode";
 import type { Material, Project, RiskFactor } from "@saq/domain";
+import type { ReportStampInput } from "./report-stamp";
+import { reportStampSvg, stampPlacement } from "./report-stamp";
 import { readStructuredFacts, structuredFactGroupTitle, structuredFactLabel, structuredFactValue } from "../../../packages/analysis-contracts/src/structured-facts";
 import { reportSourceFactViews } from "./report-source-facts";
 
@@ -22,6 +24,8 @@ export interface ProjectPdfSnapshot {
   images: ProjectPdfImage[];
   origin: string;
   capturedAt: string;
+  reportStamp: ReportStampInput;
+  onPdfPhase?: (phase: "stamp" | "render") => void;
 }
 interface PdfSource {
   number: number;
@@ -84,7 +88,7 @@ export function sourceQrUrl(value: string | null): { url: string; caption: strin
 }
 
 /** Render only an ordinary reader's persisted snapshot. Chromium receives local data URIs, never source URLs. */
-export async function renderProjectPdf({ project, materials, images, origin, capturedAt }: ProjectPdfSnapshot) {
+export async function renderProjectPdf({ project, materials, images, origin, capturedAt, reportStamp, onPdfPhase }: ProjectPdfSnapshot) {
   const started = performance.now();
   const report = project.report.report;
   const risk = report?.body.riskAssessment ?? report?.body.projectSnapshot?.risk ?? project.risk;
@@ -236,7 +240,7 @@ export async function renderProjectPdf({ project, materials, images, origin, cap
   if (passportRows.length) addSection(0, "Паспорт, продолжение", passport.slice(7).map(row => `<p class="claim"><strong>${esc(row.label)}:</strong> ${row.value}</p>`));
   const zoneLabels = { green: "Зелёная зона", yellow: "Жёлтая зона", red: "Красная зона" };
   const ruleDate = risk?.rulesVersion.match(/(\d{4}-\d{2}-\d{2})$/)?.[1];
-  const assessment = risk ? `<section class="assessment zone-${risk.zone}" data-score="${risk.score}" data-zone="${risk.zone}"><div class="assessment-top"><div class="score">${risk.score} <small>баллов</small></div><div><div class="score-label">${zoneLabels[risk.zone]}</div><div class="assessment-date">Расчёт ${esc(date(risk.calculatedAt))}, Алматы</div></div></div>${ruleDate ? `<p>Правила оценки от ${esc(date(ruleDate).replace(/ г\.$/, " года"))}.</p>` : ""}</section>` : `<p class="claim">Сохранённая оценка отсутствует.</p>`;
+  const assessment = risk ? `<section class="assessment zone-${risk.zone}" data-score="${risk.score}" data-zone="${risk.zone}" style="position:relative;min-height:41.1mm;padding-right:52mm"><div class="assessment-top"><div class="score">${risk.score} <small>баллов</small></div><div><div class="score-label">${zoneLabels[risk.zone]}</div><div class="assessment-date">Расчёт ${esc(date(risk.calculatedAt))}, Алматы</div></div></div>${ruleDate ? `<p>Правила оценки от ${esc(date(ruleDate).replace(/ г\.$/, " года"))}.</p>` : ""}<div class="assessment-stamp-zone" style="position:absolute;top:2mm;right:4mm;width:44.1mm;height:37mm"></div></section>` : `<p class="claim">Сохранённая оценка отсутствует.</p>`;
   const factorTable = (rows: string) => `<div class="factor-heading"><h2>Оценка R1–R6</h2></div><table class="factors"><thead><tr><th>Код</th><th>Фактор</th><th>Состояние оценки</th><th>Вес</th><th>Сведения по фактору</th></tr></thead><tbody>${rows}</tbody></table>`;
   const coverImage = hero ? imageHtml(hero) : "";
   const cover = `<div class="kicker">Справка о жилом комплексе</div><h1>${esc(project.name)}</h1><div class="subline">${esc(project.address || project.city)}</div><div class="hero${hero ? "" : " no-image"}"><div><h3>Краткий паспорт</h3><dl class="passport">${coverRows.join("")}</dl></div>${hero ? `<figure>${coverImage}<figcaption>${imageCaption(hero)}</figcaption></figure>` : ""}</div>${assessment}${factors ? factorTable(factors) : ""}`;
@@ -263,8 +267,11 @@ export async function renderProjectPdf({ project, materials, images, origin, cap
   for (const filename of new Set([...fonts.matchAll(/url\(([^)]+)\)/g)].map(match => match[1]!))) fonts = fonts.replaceAll(`url(${filename})`, `url(${uri("font/woff2", await readFile(join(publicDir, "fonts", filename)))})`);
   const logo = uri("image/svg+xml", await readFile(join(publicDir, "identity/saq-qurylys-mark.svg")));
   const owl = uri("image/svg+xml", await readFile(join(publicDir, "identity/saq-qurylys-crest.svg")));
+  onPdfPhase?.("stamp");
+  const artwork = await reportStampSvg(reportStamp);
+  const stampMarkup = `<img class="report-stamp" src="${uri("image/svg+xml", Buffer.from(artwork))}" alt="Визуальный штамп экспорта" style="position:absolute;width:31.16mm;height:31.16mm;transform-origin:top left;z-index:3">`;
   const header = `<header class="header"><div class="brand"><img src="${logo}" alt="Логотип SAQ QURYLYS"><span class="wordmark">saq qurylys</span></div><div class="header-meta">${esc(project.name.length > 90 ? `${project.name.slice(0, 87)}…` : project.name)}<br><span class="subtitle"></span><br>Срез данных ${esc(new Intl.DateTimeFormat("ru-RU", { timeZone: "Asia/Almaty", dateStyle: "short" }).format(new Date(capturedAt)))}</div></header>`;
-  const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(project.name)} — SAQ QURYLYS</title><style>${fonts}\n${styles}</style></head><body><template id="page-template"><section class="sheet"><img class="watermark" src="${owl}" alt="">${header}<main class="content"></main><footer class="footer"><span>SAQ QURYLYS</span><span class="page-number"></span></footer></section></template><div id="saved-cover">${cover}</div><div id="saved-groups">${bodyGroups.filter(Boolean).map(group => `<section data-title="${esc(group.title)}">${group.blocks.join("")}</section>`).join("")}</div><div id="saved-photos">${photoBands.join("")}</div><div id="saved-sources">${sourceCards.join("")}</div></body></html>`;
+  const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(project.name)} — SAQ QURYLYS</title><style>${fonts}\n${styles}</style></head><body><template id="page-template"><section class="sheet"><img class="watermark" src="${owl}" alt="">${header}<main class="content"></main><footer class="footer"><span>SAQ QURYLYS</span><span class="page-number"></span></footer></section></template><div id="saved-cover">${cover}</div><div id="saved-groups">${bodyGroups.filter(Boolean).map(group => `<section data-title="${esc(group.title)}">${group.blocks.join("")}</section>`).join("")}</div><div id="saved-photos">${photoBands.join("")}</div><div id="saved-sources">${sourceCards.join("")}</div><div id="saved-stamp" hidden>${stampMarkup}</div></body></html>`;
   const browser = await chromium.launch({ headless: true });
   let networkAttempts = 0;
   try {
@@ -366,9 +373,63 @@ export async function renderProjectPdf({ project, materials, images, origin, cap
       const sheets = [...document.querySelectorAll('.sheet')]; for (const [index, sheet] of sheets.entries()) { sheet.dataset.page = index + 1; sheet.querySelector('.page-number').textContent = (index + 1) + ' из ' + sheets.length; }
     })()`);
     await tab.evaluate(async () => { await Promise.all([...document.images].map(image => image.decode())); });
+    const stampZones = await tab.evaluate(() => {
+      const sheets = [...document.querySelectorAll<HTMLElement>(".sheet")];
+      const pxPerMm = sheets[0]!.getBoundingClientRect().width / 210;
+      const cover = sheets[0]!;
+      const coverPage = cover.getBoundingClientRect();
+      const coverRect = cover.querySelector(".assessment-stamp-zone")?.getBoundingClientRect();
+      const first = coverRect ? { x: 0, y: 0, width: coverRect.width / pxPerMm, height: coverRect.height / pxPerMm } : null;
+      const last = sheets[sheets.length - 1]!;
+      const page = last.getBoundingClientRect();
+      const content = last.querySelector("main")!;
+      const footer = last.querySelector("footer")!.getBoundingClientRect();
+      const lastTextBottom = Math.max(content.getBoundingClientRect().top, ...[...content.children].map(element => element.getBoundingClientRect().bottom));
+      const y = (lastTextBottom - page.top) / pxPerMm + 3;
+      const bottom = (footer.top - page.top) / pxPerMm - 3;
+      const height = bottom - y;
+      const final = height >= 44.1
+        ? { x: 13, y, width: 184, height, dedicated: false }
+        : { x: 13, y: 230, width: 184, height: 50, dedicated: true };
+      return { first, final };
+    });
+    onPdfPhase?.("stamp");
+    const firstPlacement = stampZones.first ? await stampPlacement(reportStamp, stampZones.first) : null;
+    const finalPlacement = await stampPlacement(reportStamp, stampZones.final);
+    const placement = firstPlacement ? { ...finalPlacement, angle: firstPlacement.angle } : finalPlacement;
+    await tab.evaluate(({ firstPlacement, placement, stampZones }) => {
+      if (firstPlacement) {
+        const firstZone = document.querySelector<HTMLElement>(".assessment-stamp-zone")!;
+        const firstStamp = document.querySelector<HTMLImageElement>("#saved-stamp img")!.cloneNode(true) as HTMLImageElement;
+        firstStamp.style.left = `${firstPlacement.x}mm`;
+        firstStamp.style.top = `${firstPlacement.y}mm`;
+        firstStamp.style.transform = `rotate(${firstPlacement.angle}deg)`;
+        firstZone.append(firstStamp);
+      }
+      let sheet = [...document.querySelectorAll<HTMLElement>(".sheet")].at(-1)!;
+      if (stampZones.final.dedicated) {
+        const template = document.querySelector<HTMLTemplateElement>("#page-template")!;
+        sheet = template.content.firstElementChild!.cloneNode(true) as HTMLElement;
+        sheet.classList.add("stamp-only");
+        sheet.querySelector(".subtitle")!.textContent = "Визуальный штамп экспорта";
+        sheet.querySelector(".watermark")!.remove();
+        document.body.append(sheet);
+      }
+      const stamp = document.querySelector<HTMLImageElement>("#saved-stamp img")!.cloneNode(true) as HTMLImageElement;
+      stamp.style.left = `${placement.x}mm`;
+      stamp.style.top = `${placement.y}mm`;
+      stamp.style.transform = `rotate(${placement.angle}deg)`;
+      document.querySelector("#saved-stamp")!.remove();
+      const sheets = [...document.querySelectorAll<HTMLElement>(".sheet")];
+      for (const [index, page] of sheets.entries()) {
+        page.dataset.page = String(index + 1);
+        page.querySelector(".page-number")!.textContent = `${index + 1} из ${sheets.length}`;
+      }
+    }, { firstPlacement, placement, stampZones });
+    onPdfPhase?.("render");
     const layout = await tab.evaluate(String.raw`(() => {
       const rect = element => { const r = element.getBoundingClientRect(); return { x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom,right:r.right }; };
-      return { pages: [...document.querySelectorAll('.sheet')].map(sheet => { const page = rect(sheet), footer = rect(sheet.querySelector('footer')); return { number:Number(sheet.dataset.page), rect:page, outside:[...sheet.querySelectorAll('main *,header *')].filter(element=> { const r=rect(element); return r.width>0 && r.height>0 && (r.x<page.x+47 || r.right>page.right-47 || r.bottom>footer.y-3); }).length }; }), qrs:[...document.querySelectorAll('.qr')].map(element=>({number:Number(element.dataset.source),page:Number(element.closest('.sheet').dataset.page),rect:rect(element),pageRect:rect(element.closest('.sheet'))})), factorStates:[...document.querySelectorAll('[data-factor]')].map(element=>({code:element.dataset.factor,state:element.dataset.state})), images:[...document.querySelectorAll('[data-project-image]')].map(element=>({id:element.dataset.projectImage,page:Number(element.closest('.sheet').dataset.page),contextDetail:element.classList.contains('context-detail'),rect:rect(element),naturalWidth:element.naturalWidth,naturalHeight:element.naturalHeight,objectFit:getComputedStyle(element).objectFit})), fonts:{golos:document.fonts.check('10pt "Golos Text"'),serif:document.fonts.check('700 16pt "PT Serif"')} };
+      return { pages: [...document.querySelectorAll('.sheet')].map(sheet => { const page = rect(sheet), footer = rect(sheet.querySelector('footer')); return { number:Number(sheet.dataset.page), rect:page, outside:[...sheet.querySelectorAll('main *,header *, .report-stamp')].filter(element=> { const r=rect(element); return r.width>0 && r.height>0 && (r.x<page.x+47 || r.right>page.right-47 || r.bottom>footer.y-3); }).length }; }), qrs:[...document.querySelectorAll('.qr')].map(element=>({number:Number(element.dataset.source),page:Number(element.closest('.sheet').dataset.page),rect:rect(element),pageRect:rect(element.closest('.sheet'))})), factorStates:[...document.querySelectorAll('[data-factor]')].map(element=>({code:element.dataset.factor,state:element.dataset.state})), images:[...document.querySelectorAll('[data-project-image]')].map(element=>({id:element.dataset.projectImage,page:Number(element.closest('.sheet').dataset.page),contextDetail:element.classList.contains('context-detail'),rect:rect(element),naturalWidth:element.naturalWidth,naturalHeight:element.naturalHeight,objectFit:getComputedStyle(element).objectFit})), fonts:{golos:document.fonts.check('10pt "Golos Text"'),serif:document.fonts.check('700 16pt "PT Serif"')} };
     })()`) as { pages: { number: number; rect: { x: number; y: number; width: number; height: number }; outside: number }[]; qrs: { number: number; page: number; rect: { x: number; y: number; width: number; height: number }; pageRect: { x: number; y: number; width: number; height: number } }[]; factorStates: { code: string; state: string }[]; images: { id: string; page: number; contextDetail: boolean; rect: { x: number; y: number; width: number; height: number }; naturalWidth: number; naturalHeight: number; objectFit: string }[]; fonts: { golos: boolean; serif: boolean } };
     if (networkAttempts || !layout.fonts.golos || !layout.fonts.serif || layout.pages.some(page => page.outside)) throw new Error("Нарушены границы или загрузка шрифтов локального PDF");
     const pdf = await tab.pdf({ format: "A4", printBackground: true, preferCSSPageSize: true, displayHeaderFooter: false, tagged: true, outline: true });

@@ -17,6 +17,7 @@ import { extractAdvertisementImageCandidates } from "./image-candidates.js";
 import { FACEBOOK_PHOTO_TYPE, readFacebookPhoto } from "./facebook-gallery.js";
 
 export const MATERIAL_CAPTURE_VERSION = "material-capture-5";
+const HTML_CAPTURE_VERSION = "material-capture-6";
 
 export interface BuildMaterialCaptureInput {
   document: FetchedDocument;
@@ -39,6 +40,27 @@ function element(node: AnyNode): node is Element {
 
 function readable(value: string): string {
   return value.replace(/[\t\r\n\f \u00a0]+/gu, " ").trim();
+}
+const TECHNICAL_LINK_RELATIONS: Record<string, true> = {
+  stylesheet: true, icon: true, "apple-touch-icon": true, "mask-icon": true, preload: true, prefetch: true, prerender: true,
+  modulepreload: true, "dns-prefetch": true, preconnect: true, manifest: true, search: true, serviceworker: true,
+};
+
+function keepSemanticMeta(key: string, schemaProperty: boolean): boolean {
+  const value = key.trim().toLowerCase();
+  return schemaProperty || value.startsWith("og:") || value.startsWith("article:")
+    || /^(?:twitter:(?:title|description|site|creator)|description|author|byl|byline|publisher|creator|dc\.(?:creator|date|date\.issued)|date|pub_?date|pubdate|publication(?:_?date|_?time)?|publish(?:ed)?(?:_time|_date)?|publishdate|publishedat|date(?:published|created|modified)|citation_(?:author|publication_date|date)|keywords|news_keywords|language|content-language)$/u.test(value);
+}
+
+function isTechnicalResourceLink(node: AnyNode): boolean {
+  if (!element(node) || node.name !== "link") return false;
+  const attributes = node.attribs;
+  const relations = (attributes.rel ?? "").toLowerCase().split(/\s+/u).filter(Boolean);
+  if (relations.some(relation => Object.hasOwn(TECHNICAL_LINK_RELATIONS, relation))) return true;
+  const as = (attributes.as ?? "").toLowerCase();
+  if (["font", "image", "script", "style"].includes(as)) return true;
+  return /^(?:text\/css|(?:text|application)\/(?:x-)?(?:java|ecma)script|font\/|image\/|application\/(?:x-font-|font-|vnd\.ms-fontobject))/u.test(
+    (attributes.type ?? "").split(";", 1)[0]!.trim().toLowerCase());
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -201,7 +223,6 @@ async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: str
   let base = sourceUrl;
   const declaredBase = $("base[href]").first().attr("href");
   if (declaredBase !== undefined) {
-    builder.meta("base", declaredBase, `${locator($("base[href]").first().get(0)!)}@href`);
     try { base = new URL(declaredBase, sourceUrl).toString(); } catch { /* An invalid HTML base is ignored by the browser as well. */ }
   }
   $("html[lang],title,meta,[itemprop][content],time[datetime]").each((_index, node) => {
@@ -210,12 +231,17 @@ async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: str
     else if (current.is("title")) builder.meta("title", current.text(), locator(node));
     else if (current.is("time")) builder.meta("datetime", current.attr("datetime")!, `${locator(node)}@datetime`);
     else {
-      const key = current.attr("property") ?? current.attr("name") ?? current.attr("http-equiv") ?? current.attr("itemprop") ?? (current.attr("charset") !== undefined ? "charset" : "meta");
-      builder.meta(key, current.attr("content") ?? current.attr("charset") ?? "", `${locator(node)}@${current.attr("charset") !== undefined ? "charset" : "content"}`);
+      const itemprop = current.attr("itemprop");
+      const key = current.attr("property") ?? current.attr("name") ?? itemprop;
+      if (key && keepSemanticMeta(key, itemprop !== undefined)) {
+        const value = current.attr("content");
+        if (value !== undefined) builder.meta(key, value, `${locator(node)}@content`);
+      }
     }
   });
 
   $("a[href],area[href],link[href],iframe[src],object[data],embed[src],audio[src],video[src],source[src]").each((_index, node) => {
+    if (isTechnicalResourceLink(node)) return;
     const current = $(node);
     const attribute = current.attr("href") !== undefined ? "href" : current.attr("data") !== undefined ? "data" : "src";
     const raw = current.attr(attribute)!;
@@ -609,7 +635,7 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
   const builder = new CaptureBuilder();
   const mediaType = document.contentType.split(";")[0]!.trim().toLowerCase();
   const pdf = isPdfDocument(document) || mediaType === "application/pdf";
-  // v4 changes HTML alternate links only; unchanged PDF captures retain their
+  // HTML inventory policy changes invalidate semantic reviews; unchanged PDF captures retain their
   // exact v3 identity so already validated document batches remain reusable.
   let parserVersion = pdf ? "material-capture-3" : MATERIAL_CAPTURE_VERSION;
   let textOrigin: MaterialCapture["origin"]["textOrigin"] = "document_text";
@@ -736,6 +762,7 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
       }
       if (textOrigin === "ocr") builder.limit("Creative copy is OCR of the acquired image, not a complete visual or video reading. Image hashes identify acquisition, not permission or project ownership.");
     } else if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
+      parserVersion = HTML_CAPTURE_VERSION;
       const excludedTexts = new Set<string>();
       const nativeSaleCapture = krishaSaleLocationMetadata(builder, document, input.normalized, text, excludedTexts);
       await htmlCapture(builder, text, document.url, "html", null, document.body, excludedTexts);

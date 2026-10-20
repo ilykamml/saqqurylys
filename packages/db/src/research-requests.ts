@@ -3,8 +3,9 @@ import { z } from 'zod';
 import { getActiveDatasetSql } from '../../config/src/index.js';
 import { validatePublicUrl } from '../../connectors/src/http.js';
 import { canonicalUrl, normalizeText } from '../../connectors/src/hash.js';
-import { cityAliases, projectSearchName } from '../../connectors/src/entity-match.js';
 import { isServiceNavigationLink } from '../../connectors/src/adapters/public-web-links.js';
+import { cityAliases, projectSearchName } from '../../connectors/src/entity-match.js';
+import { isNativeHousingCatalogueCard } from '../../connectors/src/adapters/project-page-facts.js';
 import type { Actor, Company, DurableJob, Material, Project, Source } from '../../domain/src/index.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
 import { INSTAGRAM_POST_TYPE, isStructuredFactInput } from '../../analysis-contracts/src/structured-facts.js';
@@ -598,9 +599,41 @@ export async function recordResearchMaterial(requestId: string, sourceJobId: str
         if (material.url && !project.sourceUrls.includes(material.url)) project.sourceUrls.push(material.url);
       }
     }
+    const catalogue = version?.metadata?.nativeCatalogue;
+    const catalogueIdentity = project && version && version.sourceVersionId === saved.sourceVersionId
+      && material.metadata.identityContentHash === version.significantHash
+      ? sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks) : null;
+    const catalogueMatch = catalogueIdentity?.success ? catalogueIdentity.data[`project:${project!.id}`] : undefined;
+    const confirmedCatalogue = project && project.identityStatus === 'confirmed' && version?.sourceVersionId === saved.sourceVersionId
+      && ['public-web', 'public-web-search'].includes(material.sourceId) && material.metadata.identityContentHash === version.significantHash
+      && catalogueMatch?.status === 'matched' && catalogueMatch.method === 'programmatic'
+      && catalogueMatch.subject?.type === 'project' && catalogueMatch.subject.id === project.id
+      && material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id)
+      && isNativeHousingCatalogueCard(material.url ?? '', catalogue) && catalogue && typeof catalogue === 'object'
+      && !Array.isArray(catalogue) ? catalogue as Record<string, unknown> : undefined;
+    if (project && confirmedCatalogue && Array.isArray(confirmedCatalogue.parts)) {
+      for (const rawPart of confirmedCatalogue.parts) {
+        if (!rawPart || typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
+        const part = rawPart as Record<string, unknown>;
+        const sourcePartId = typeof part.sourcePartId === 'string' && part.sourcePartId.trim() ? part.sourcePartId.trim() : undefined;
+        const name = typeof part.address === 'string' && part.address.trim() ? part.address.trim()
+          : typeof part.name === 'string' && part.name.trim() ? part.name.trim() : undefined;
+        if (!sourcePartId || !name) continue;
+        const id = `${project.id}-part-${createHash('sha256').update(`${confirmedCatalogue.provider}:${sourcePartId}`).digest('hex').slice(0, 16)}`;
+        const status = typeof part.status === 'string' ? part.status.trim() : '';
+        const stage: Project['stage'] = /^(?:сдан(?:а|о|ы)?(?:\s+в эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(status)
+          ? 'commissioned' : /^(?:строится|строящийся|строящаяся|строящееся|construction)$/iu.test(status)
+            ? 'construction' : 'unknown';
+        const existing = project.parts.find(candidate => candidate.id === id);
+        if (existing) {
+          existing.name = name;
+          if (stage !== 'unknown') existing.stage = stage;
+          continue;
+        }
+        project.parts.push({ id, name, stage, deadlines: [], bases: [], geometries: [] });
+      }
+    }
     if (project && confirmedNative) {
-      project.identityStatus = 'confirmed';
-      if (material.url && !project.sourceUrls.includes(material.url)) project.sourceUrls.push(material.url);
       const facts = material.metadata.sourceReported;
       if (facts && typeof facts === 'object' && 'title' in facts && typeof facts.title === 'string'
         && projectSearchName(facts.title).normalize('NFKC').toLocaleLowerCase('ru') === projectSearchName(project.name).normalize('NFKC').toLocaleLowerCase('ru')

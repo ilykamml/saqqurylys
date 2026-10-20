@@ -98,12 +98,12 @@ function projectKeyboard(items: { id: string; name: string }[], page: number, to
   return keyboard;
 }
 function composerKeyboard(): InlineKeyboard {
-  return new InlineKeyboard().text('Отправить заявку', 'res:send').text('Отменить', 'res:cancel');
+  return new InlineKeyboard().text('Отправить обращение', 'res:send').text('Отменить', 'res:cancel');
 }
 function composerText(messages: ResidentMessageInput[]): string {
   try {
     const items = buildResidentItems(messages);
-    return `Черновик заявки. Отдельных материалов: ${items.length}.\nДобавьте текст, документы, фотографии или ссылки; затем нажмите «Отправить заявку».`;
+    return `Черновик заявки. Отдельных материалов: ${items.length}.\nДобавьте текст, документы, фотографии или ссылки; затем нажмите «Отправить обращение».`;
   } catch (error) {
     if (error instanceof Error && error.message === 'RESIDENT_ITEM_LIMIT') {
       return 'В заявке может быть не больше 20 материалов. Черновик можно отменить и начать заново.';
@@ -236,7 +236,7 @@ export function createResidentBot(options: ResidentBotOptions): ResidentBotRunti
       // A replay after the selection transaction restores the same composer rather than losing the draft.
       draft = existing.submission;
     }
-    const body = 'Заявка выбрана. Добавьте текст обращения, документы, фотографии и/или ссылки; затем отправьте явно кнопкой ниже или командой /send.';
+    const body = `Вы выбрали: ${draft.projectName}.\n\n1. Отправьте в этот чат текст обращения и все материалы: ссылки, документы и фотографии. Можно отправить несколько сообщений.\n2. Когда всё добавите, нажмите «Отправить обращение» или отправьте команду /send.`;
     const keyboard = composerKeyboard();
     let messageId = ctx.callbackQuery.message.message_id;
     try { await ctx.editMessageText(body, { reply_markup: keyboard }); }
@@ -268,7 +268,7 @@ export function createResidentBot(options: ResidentBotOptions): ResidentBotRunti
     }
     if (draft.composeMessageId === null) {
       await refreshComposer(identity.userId, identity.chatId);
-      await ctx.reply('Черновик восстановлен. Нажмите «Отправить заявку» ещё раз, чтобы подтвердить отправку.');
+      await ctx.reply('Черновик восстановлен. Нажмите «Отправить обращение» ещё раз, чтобы подтвердить отправку.');
       return;
     }
     let submission;
@@ -293,7 +293,7 @@ export function createResidentBot(options: ResidentBotOptions): ResidentBotRunti
     const identity = userAndChat(ctx);
     if (!identity) return;
     await startResidentSession(identity.userId, identity.chatId);
-    await ctx.reply('Здравствуйте! Напишите город, например: Оскемен, Өскемен или Усть-Каменогорск.');
+    await ctx.reply('Здравствуйте! Я бот для обращений граждан в акимат по вопросам жилой застройки. Здесь можно сообщить о проблеме с жилым комплексом и передать документы, фотографии или ссылки.\n\nВ каком городе находится жилой комплекс?');
   });
   bot.command('cancel', async ctx => {
     const identity = userAndChat(ctx);

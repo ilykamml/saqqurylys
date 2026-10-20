@@ -25,3 +25,5 @@ export {
 } from './resident-submissions.js';
 export type { ResidentItemInput, ResidentItemKind, ResidentItemStatus, ResidentMessageInput, ResidentPhase,
   ResidentSession, ResidentSubmission, ResidentSubmissionItem, ResidentSubmissionStatus } from './resident-submissions.js';
+export { findPdfExports, registerPdfExport } from './pdf-exports.js';
+export type { RegisteredPdfExport } from './pdf-exports.js';

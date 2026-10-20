@@ -2,7 +2,7 @@ import Link from "next/link";
 import type { Evidence } from "@saq/domain";
 import { notFound } from "next/navigation";
 import { DataError, getCompany, getMaterial, getProject, getDocumentPreview, getPublicMaterialFileMetadata, getReport, listAcceptedProjectImages, listMaterialAdvertisementImages, listMaterialFacebookPhotos, type AcceptedProjectImage } from "@saq/db";
-import { Badge, EvidenceList, Metadata, Panel, Timeline } from "@saq/ui";
+import { AdminForm, Badge, EvidenceList, Field, Metadata, Panel, Timeline } from "@saq/ui";
 import { StoredReport } from "../../../components/stored-report";
 import { SourceReader } from "../../../components/source-reader";
 import { MaterialReturnLink } from "../../../components/material-return-link";
@@ -19,6 +19,7 @@ import { OpenedVersion } from "../../../components/opened-version";
 import { openedVersionToken } from "../../../lib/view-receipts";
 import { NativeAdReading } from "../../../components/native-ad-reading";
 
+import { ReasonField } from "../../../components/admin-fields";
 function materialReadingMetadata(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const reading = value as Record<string, unknown>;
@@ -104,8 +105,13 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     const name = "name" in subject ? subject.name : "title" in subject ? subject.title : null;
     if (!name) return null;
     const scope = "parts" in subject ? subject.parts.filter(part => link.partIds.includes(part.id)).map(part => part.name).join(", ") : "";
-    return { link, name, scope };
+    return { link, name, scope, risk: "risk" in subject ? subject.risk : null };
   }))).filter(item => item !== null);
+  const factorNames = { R1: "Основания привлечения денег", R2: "Предложение оплаты", R3: "Реклама строящегося жилья", R4: "Коллективное обращение", R5: "Расхождение готовности", R6: "Срыв сроков или простой" } as const;
+  const basisChoices = version ? related.flatMap(item => item.link.subject.type === "project" && item.risk
+    ? item.risk.factors.filter(factor => factor.state === "confirmed" && factor.evidenceIds.some(id => version.fragments.some(fragment => fragment.id === id)))
+      .map(factor => ({ value: `${item.link.subject.id}|${factor.code}`, label: `${item.name} — ${lang === "kz" ? factor.code : factorNames[factor.code]}` }))
+    : []) : [];
   const attribution = version?.fragments.find(fragment => fragment.attribution)?.attribution;
   const original = externalUrl(attribution?.sourceUrl ?? material.url);
   const isNativeAdvertisement = material.kind === "advertisement" && ["google-ads", "meta-ads"].includes(material.sourceId);
@@ -185,6 +191,18 @@ export default async function MaterialPage({ params, searchParams }: { params: P
     {version && <OpenedVersion csrf={staff.csrf} token={openedVersionToken(staff, { kind: "material", subjectId: material.id, versionId: version.id })} />}
     <MaterialReturnLink fallback={from ?? reportHref ?? href("/", lang)} lang={lang}>{reportHref ? (lang === "kz" ? "Есепке оралу" : "Вернуться в отчёт") : t.catalogue}</MaterialReturnLink>
     <div className="page-heading source-heading"><div><h1>{reading?.title ?? attribution?.title ?? version?.title ?? material.title}</h1><div className="page-meta"><span>{isListing ? `${lang === "kz" ? "Жинау көзі" : "Источник сбора"}: ${material.sourceName}` : attribution?.publisher ?? material.sourceName}</span><span>{isListing ? (lang === "kz" ? "Хабарландыру" : "Объявление") : label(material.kind, lang)}</span>{version && <span>{t.version} {version.version}</span>}{material.synthetic && <Badge tone="demo">{t.synthetic}</Badge>}</div></div><div className="actions">{fileHref && <a className="button secondary" href={fileHref}>{lang === "kz" ? "Түпнұсқаны жүктеу" : "Скачать оригинал"}</a>}{original && <a className="button secondary" href={original} target="_blank" rel="noreferrer">{t.original} ↗</a>}</div></div>
+    {staff && version && related.some(item => item.link.subject.type === "project" && item.link.confirmed) && <div className="material-review-actions">
+      <AdminForm endpoint="/api/work" action="material-reject-link" csrf={staff.csrf} returnTo={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, ...(from ? { from } : {}) })} lang={lang} submitLabel={lang === "kz" ? "Материалды ЖК талдауынан шығару" : "Отклонить материал"}>
+        <input type="hidden" name="materialId" value={material.id} />
+        <Field label={lang === "kz" ? "Тұрғын үй кешенімен байланыс" : "Связь с ЖК"}><select name="linkId" required defaultValue=""><option value="">{lang === "kz" ? "ЖК таңдаңыз" : "Выберите ЖК"}</option>{related.filter(item => item.link.subject.type === "project" && item.link.confirmed).map(item => <option key={item.link.id} value={item.link.id}>{item.name}{item.scope ? ` — ${item.scope}` : ""}</option>)}</select></Field>
+        <ReasonField lang={lang} />
+      </AdminForm>
+      {basisChoices.length > 0 && <AdminForm endpoint="/api/work" action="material-reject-basis" csrf={staff.csrf} returnTo={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: version.id, ...(from ? { from } : {}) })} lang={lang} submitLabel={lang === "kz" ? "Ұпай негізін қабылдамау" : "Отклонить основание балла"}>
+        <input type="hidden" name="materialId" value={material.id} /><input type="hidden" name="versionId" value={version.id} />
+        <Field label={lang === "kz" ? "ЖК және тәуекел факторы" : "ЖК и фактор риска"}><select name="choice" required defaultValue=""><option value="">{lang === "kz" ? "Негізді таңдаңыз" : "Выберите основание"}</option>{basisChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></Field>
+        <ReasonField lang={lang} />
+      </AdminForm>}
+    </div>}
     {material.versions.length > 1 && <nav className="part-switch" aria-label={t.versions}>{material.versions.map(item => <Link replace key={item.id} href={href(`/materials/${encodeURIComponent(material.id)}`, lang, { version: item.id, ...(from ? { from } : {}), ...(contextReport?.inputVersionIds.includes(item.sourceVersionId) ? { report: contextReport.id } : {}) })} aria-current={item.id === version?.id ? "page" : undefined}>{t.version} {item.version} — {date(item.fetchedAt, lang)}</Link>)}</nav>}
     {citedVersions.length > 0 && contextReport && <aside className="notice">
       <p>{lang === "kz" ? "Бұл есепте дереккөздің басқа нұсқасы пайдаланылған. Оның жарияланған негіздерін дәл сол нұсқадан ашыңыз." : "В этом отчёте использована другая версия источника. Опубликованные основания отчёта доступны в той версии."}</p>

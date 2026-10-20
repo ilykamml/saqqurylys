@@ -107,6 +107,34 @@ function isHtmlPageCapture(capture: MaterialCapture): boolean {
   const mediaType = capture.origin.contentType.split(';')[0]!.trim().toLowerCase();
   return mediaType === 'text/html' || mediaType === 'application/xhtml+xml';
 }
+const GENERIC_NAVIGATION = /(?:^| > )(?:header|nav|footer):nth-child\(\d+\)/iu;
+const RECOMMENDATION_LINK = /(?:recommend(?:ed|ation)?|related|similar|also-read|more-like-this|похожие|рекоменду|вам будет интересно|читайте также|также по теме|другие (?:статьи|материалы|проекты|жк))/iu;
+const CONTACT_LINK = /(?:contact|контакт|обратн(?:ая|ой) связ|связаться|телефон|phone|e-?mail)/iu;
+const SOCIAL_HOST = /(?:^|\.)(?:facebook\.com|instagram\.com|linkedin\.com|tiktok\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|vk\.com|telegram\.me|t\.me|whatsapp\.com)$/iu;
+
+function textReviewLinks(capture: MaterialCapture): MaterialCapture['links'] {
+  if (!isHtmlPageCapture(capture)) return capture.links;
+  const attachedLinks = new Set(capture.attachments.flatMap(attachment => attachment.linkIndices));
+  let source: URL;
+  try { source = new URL(capture.origin.sourceUrl); } catch { return capture.links; }
+  return capture.links.filter(link => {
+    if (attachedLinks.has(link.index)) return true;
+    const locator = link.locator.toLowerCase();
+    const rawUrl = link.resolvedUrl ?? link.rawUrl;
+    let target: URL;
+    try { target = new URL(rawUrl, source); } catch { return true; }
+    if (target.protocol === 'mailto:' || target.protocol === 'tel:') return true;
+    const isCanonicalOrSource = /(?:^| > )link:nth-child\(\d+\)/iu.test(link.locator);
+    if (target.origin === source.origin && target.pathname === source.pathname && target.search === source.search && !isCanonicalOrSource) return false;
+    const contact = CONTACT_LINK.test(`${link.text} ${target.pathname}`);
+    const social = SOCIAL_HOST.test(target.hostname) || /(?:facebook|instagram|linkedin|tiktok|twitter|telegram|whatsapp)/iu.test(link.text);
+    if (contact || social) return true;
+    if (GENERIC_NAVIGATION.test(locator)) return false;
+    if (RECOMMENDATION_LINK.test(`${link.text} ${target.pathname}`)) return false;
+    return true;
+  });
+}
+
 
 /** Provider-visible source allowlists prevent batch-local renumbering before validation. */
 export function scopedPageReviewModelSchema(scope: PageReviewScope, capture?: MaterialCapture) {
@@ -192,7 +220,7 @@ export function validateMaterialCapture(value: unknown): MaterialCapture {
 }
 
 export function fullPageReviewScope(capture: MaterialCapture): PageReviewScope {
-  return { blockIndices: capture.blocks.map(item => item.index), metadataIndices: capture.metadata.map(item => item.index), linkIndices: capture.links.map(item => item.index), imageIndices: capture.images.map(item => item.index), attachmentIndices: capture.attachments.map(item => item.index) };
+  return { blockIndices: capture.blocks.map(item => item.index), metadataIndices: capture.metadata.map(item => item.index), linkIndices: textReviewLinks(capture).map(item => item.index), imageIndices: capture.images.map(item => item.index), attachmentIndices: capture.attachments.map(item => item.index) };
 }
 
 function validDay(value: string): boolean {
@@ -592,7 +620,7 @@ export function buildPageReviewBatches(capture: MaterialCapture, maxCharacters: 
     unit.blockIndices.push(block.index);
     addCharacters(unit, block.index, promptBlock(capture, block), { index: block.index, status: 'processed', reason: null });
   }
-  for (const link of capture.links) {
+  for (const link of textReviewLinks(capture)) {
     const unit = unitFor(`link:${link.index}`);
     unit.linkIndices.push(link.index);
     addCharacters(unit, link.index, promptLink(link), { linkIndex: link.index, relation: 'unknown', entityIndices: [], evidence: [] });
@@ -756,7 +784,7 @@ export function mergePageReviewBatches(input: PageReviewInput, batches: { scope:
   const links = new Set(merged.links.map(item => item.linkIndex));
   const images = new Set(merged.images.map(item => item.imageIndex));
   const attachments = new Set(merged.attachments.map(item => item.attachmentIndex));
-  merged.coverage.unprocessedLinkIndices = input.capture.links.filter(item => !links.has(item.index)).map(item => item.index);
+  merged.coverage.unprocessedLinkIndices = textReviewLinks(input.capture).filter(item => !links.has(item.index)).map(item => item.index);
   merged.coverage.unprocessedImageIndices = input.capture.images.filter(item => !images.has(item.index)).map(item => item.index);
   merged.coverage.unprocessedAttachmentIndices = input.capture.attachments.filter(item => !attachments.has(item.index)).map(item => item.index);
   merged.coverage.limitations = [...new Set(merged.coverage.limitations)];

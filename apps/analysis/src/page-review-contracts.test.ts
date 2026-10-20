@@ -242,6 +242,31 @@ test('ordinary captures need one parse and budget-omitted indivisible blocks rem
   assert.equal(mergePageReviewBatches(input, [], 'No budget.').status, 'unavailable');
 });
 
+test('HTML text review projects out self, navigation and recommendation links without shrinking capture inventory', () => {
+  const input = fixture();
+  input.capture.links = [
+    { index: 0, rawUrl: '#details', resolvedUrl: 'https://publisher.example/article#details', text: 'Details', locator: 'main > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
+    { index: 1, rawUrl: '/housing', resolvedUrl: 'https://publisher.example/housing', text: 'Жилые комплексы', locator: 'html > body > header:nth-child(1) > nav:nth-child(1) > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
+    { index: 2, rawUrl: '/related', resolvedUrl: 'https://publisher.example/related', text: 'Похожие материалы', locator: 'html > body > footer:nth-child(1) > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
+    { index: 3, rawUrl: 'mailto:press@publisher.example', resolvedUrl: 'mailto:press@publisher.example', text: 'Контакты редакции', locator: 'html > body > footer:nth-child(1) > a:nth-child(2)', blockIndices: [], fetchAllowed: true },
+    { index: 4, rawUrl: 'https://www.instagram.com/publisher', resolvedUrl: 'https://www.instagram.com/publisher', text: 'Instagram', locator: 'html > body > footer:nth-child(1) > a:nth-child(3)', blockIndices: [], fetchAllowed: true },
+    { index: 5, rawUrl: 'https://publisher.example/report', resolvedUrl: 'https://publisher.example/report', text: 'Материал о проекте', locator: 'html > body > main:nth-child(1) > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
+    { index: 6, rawUrl: 'https://publisher.example/article', resolvedUrl: 'https://publisher.example/article', text: '', locator: 'html > head > link:nth-child(1)@href', blockIndices: [], fetchAllowed: true },
+  ];
+  const originalIndices = input.capture.links.map(link => link.index);
+  const scopes = buildPageReviewBatches(input.capture, 24_000);
+  assert.deepEqual(fullPageReviewScope(input.capture).linkIndices, [3, 4, 5, 6]);
+  assert.deepEqual(scopes.flatMap(scope => scope.linkIndices), [3, 4, 5, 6]);
+  const prompt = pageReviewPrompt(input, scopes[0]!, 0, scopes.length);
+  const data = JSON.parse(prompt.slice(prompt.indexOf('{')));
+  assert.deepEqual(data.capture.links.map((link: { index: number }) => link.index), [3, 4, 5, 6]);
+  assert.deepEqual(input.capture.links.map(link => link.index), originalIndices);
+  const result = semantic(input, scopes[0]!);
+  result.coverage.unprocessedLinkIndices = [];
+  result.links = scopes[0]!.linkIndices.map(linkIndex => ({ linkIndex, relation: 'navigation', entityIndices: [], evidence: [] }));
+  assert.equal(mergePageReviewBatches(input, [{ scope: scopes[0]!, result }]).status, 'reviewed');
+});
+
 test('semantic validation does not impose old link, fact or result-byte cutoffs', () => {
   const input = fixture(['Доказательство.']);
   input.capture.links = Array.from({ length: 301 }, (_, index) => ({ index, rawUrl: `/link/${index}`, resolvedUrl: `https://publisher.example/link/${index}`, text: 'Доказательство', locator: `a:${index}`, blockIndices: [0], fetchAllowed: true }));

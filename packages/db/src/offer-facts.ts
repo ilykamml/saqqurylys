@@ -161,15 +161,27 @@ function nativeHomeportalNotCommissioned(selected: AdmittedOfferSource, facts: r
       ...(Object.hasOwn(provenance, 'quote') ? { quote: provenance.quote } : {}) } } };
 }
 
-/** A retained, current native catalogue makes a completion claim only at its own project status field. */
-function nativeCatalogueCommissioned(selected: AdmittedOfferSource): boolean {
+/** A retained current catalogue can assert completion for its whole selected scope or identified parts. */
+function nativeCatalogueCommissionedScopes(selected: AdmittedOfferSource): SourceVersionInput['scope'][] {
   const catalogue = selected.version.metadata?.nativeCatalogue;
-  if (selected.material.sourceId !== 'public-web' || selected.material.currentVersionId !== selected.version.id ||
-    !isNativeHousingCatalogueCard(selected.source.sourceUrl ?? '', catalogue) || !record(catalogue)) return false;
+  if (!['public-web', 'public-web-search'].includes(selected.material.sourceId) || selected.material.currentVersionId !== selected.version.id ||
+    !isNativeHousingCatalogueCard(selected.source.sourceUrl ?? '', catalogue) || !record(catalogue)) return [];
   const provenance = catalogue.provenance;
-  if (!record(provenance) || provenance.sourceUrl !== selected.source.sourceUrl) return false;
-  return typeof catalogue.status === 'string' &&
-    /^(?:сдан(?:а|о|ы)?(?:\s+в\s+эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(catalogue.status.trim());
+  if (!record(provenance) || provenance.sourceUrl !== selected.source.sourceUrl) return [];
+  const scopes: SourceVersionInput['scope'][] = typeof catalogue.status === 'string' &&
+    /^(?:сдан(?:а|о|ы)?(?:\s+в эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(catalogue.status.trim())
+    ? [selected.source.scope] : [];
+  if (Array.isArray(catalogue.parts)) for (const rawPart of catalogue.parts) {
+    if (!record(rawPart) || typeof rawPart.status !== 'string' ||
+      !/^(?:сдан(?:а|о|ы)?(?:\s+в эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(rawPart.status.trim()) ||
+      !record(rawPart.provenance) || rawPart.provenance.sourceUrl !== selected.source.sourceUrl ||
+      typeof rawPart.sourcePartId !== 'string' || !rawPart.sourcePartId.trim()) continue;
+    const id = `${selected.source.scope.projectId}-part-${createHash('sha256')
+      .update(`${String(catalogue.provider)}:${rawPart.sourcePartId.trim()}`).digest('hex').slice(0, 16)}`;
+    if (selected.source.scope.partIds.length && !selected.source.scope.partIds.includes(id)) continue;
+    scopes.push({ projectId: selected.source.scope.projectId, partIds: [id], companyBins: [] });
+  }
+  return scopes;
 }
 
 /** Explicit current completion claims conflict with the date-absence inference. */
@@ -221,15 +233,15 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
   });
   const officialCommissionedScopes = admitted.filter(selected => nativeHomeportalCommissioned(selected, input.sourceFacts))
     .map(selected => selected.source.scope);
-  const catalogueCommissionedScopes = admitted.filter(nativeCatalogueCommissioned)
-    .map(selected => selected.source.scope);
+  const catalogueCommissionedScopes = admitted.flatMap(nativeCatalogueCommissionedScopes);
   const explicitStageScopes = catalogueCommissionedScopes;
   const commissionedScopes = [...officialCommissionedScopes,
     ...nativeStages.filter(stage => stage.fact.value === 'Сдан в эксплуатацию').map(stage => stage.fact.scope),
     ...catalogueCommissionedScopes];
   const serviceStages = admitted.flatMap(selected => {
     const stage = nativeHomeportalNotCommissioned(selected, input.sourceFacts);
-    return stage && !explicitStageScopes.some(scope => scopesConflict(scope, selected.source.scope)) ? [stage] : [];
+    return stage && !explicitStageScopes.some(scope => scope.projectId === selected.source.scope.projectId &&
+      (!scope.partIds.length || sameProjectScope(scope, selected.source.scope))) ? [stage] : [];
   });
   const ads = admitted.filter(selected => selected.material.kind === 'advertisement' && !krishaHousingPageKind(selected.material.url))
     .sort((left, right) => Number(left.material.sourceId === 'krisha-projects') - Number(right.material.sourceId === 'krisha-projects') ||
