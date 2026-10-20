@@ -73,6 +73,39 @@ function homeportalObjectAnchor(externalId: string, metadata: Record<string, unk
   return !!target.address?.trim() && 'address' in reported && typeof reported.address === 'string'
     && normalizeText(target.address).toLocaleLowerCase('ru') === normalizeText(reported.address).toLocaleLowerCase('ru');
 }
+function verifiedKrishaSaleProofForProject(normalized: NormalizedSourceRecord, projectId: string): boolean {
+  if (normalized.sourceId !== 'krisha-projects' || normalized.kind !== 'advertisement'
+    || normalized.metadata.nativeIdentityVerified !== true
+    || normalized.identity?.status !== 'matched' || normalized.identity.method !== 'programmatic'
+    || normalized.identity.subject?.type !== 'project' || normalized.identity.subject.id !== projectId) return false;
+  const sale = normalized.metadata.krishaSale;
+  if (!sale || typeof sale !== 'object' || Array.isArray(sale)) return false;
+  const saleFacts = sale as Record<string, unknown>;
+  const complexId = typeof saleFacts.complexId === 'string' ? saleFacts.complexId : '';
+  if (!/^\d+$/u.test(complexId) || saleFacts.nativeId !== normalized.externalId) return false;
+  const evidence = normalized.identity.evidence;
+  const cardLinkLocator = `html:.complex-cards--search .complex-card[data-complex-id="${complexId}"] a.complex-card__main-block`;
+  const catalogueLinks = evidence.filter(proof => proof.locator === cardLinkLocator);
+  const cardIds = evidence.filter(proof => proof.locator === 'json:window.data.complex.id' && proof.quote === complexId);
+  const saleLinks = evidence.filter(proof => proof.sourceUrl === normalized.url
+    && proof.locator === 'html:.offer__advert-short-info a[href]');
+  const saleIds = evidence.filter(proof => proof.sourceUrl === normalized.url
+    && proof.locator === 'json:window.data.advert.complexId' && proof.quote === complexId);
+  if (catalogueLinks.length !== 1 || cardIds.length !== 1 || saleLinks.length !== 1 || saleIds.length !== 1) return false;
+  try {
+    const cardUrl = new URL(cardIds[0]!.sourceUrl);
+    const catalogueSourceUrl = new URL(catalogueLinks[0]!.sourceUrl);
+    const catalogueUrl = new URL(catalogueLinks[0]!.quote!, catalogueSourceUrl);
+    const saleUrl = new URL(saleLinks[0]!.quote!, normalized.url);
+    const saleSourceUrl = new URL(normalized.url);
+    return [cardUrl, catalogueSourceUrl, catalogueUrl, saleUrl, saleSourceUrl].every(url => url.protocol === 'https:' && url.hostname === 'krisha.kz')
+      && /^\/complex\/show\/[^/]+\/[^/]+\/?$/u.test(cardUrl.pathname)
+      && catalogueSourceUrl.pathname === '/complex/search/'
+      && saleSourceUrl.pathname === `/a/show/${normalized.externalId}`
+      && catalogueUrl.pathname === cardUrl.pathname && saleUrl.pathname === cardUrl.pathname
+      && catalogueUrl.origin === cardUrl.origin && saleUrl.origin === cardUrl.origin;
+  } catch { return false; }
+}
 
 /** Native IDs and source-side city distinguish a discovered object from a same-name/phase candidate. */
 export async function prepareResearchNormalized(normalized: NormalizedSourceRecord, options: ResearchIngestOptions): Promise<SourceTarget> {
@@ -114,6 +147,39 @@ export async function prepareResearchNormalized(normalized: NormalizedSourceReco
     && ![value.projectName, ...(value.projectAliases ?? [])].some(name => name && exactName(name) === exactName(normalized.project!.name))
     ? { ...value, projectAliases: [...(value.projectAliases ?? []), normalized.project!.name] } : value;
   let target = withNativeName(projectTarget(currentProject, current.companies));
+  // Keep the original hash; accept a new point only after confirming the same native complex is already mapped to this project.
+  if (normalized.sourceId === 'krisha-projects' && normalized.kind === 'advertisement'
+    && options.target.projectId === currentProject.id && target.projectId === currentProject.id
+    && verifiedKrishaSaleProofForProject(normalized, currentProject.id)) {
+    const originalScope = { ...options.target };
+    const canonicalScope = { ...target };
+    const originalPoint = originalScope.point;
+    const canonicalPoint = canonicalScope.point;
+    let pointCompatible = isDeepStrictEqual(originalPoint, canonicalPoint);
+    if (!pointCompatible && originalPoint === undefined && canonicalPoint) {
+      const complexId = String((normalized.metadata.krishaSale as Record<string, unknown>).complexId);
+      const nativeProject = await getPool().query<{ verified: boolean }>(
+        `SELECT EXISTS(SELECT 1 FROM source_records r JOIN materials m ON m.id=r.material_id
+          WHERE r.dataset=$3 AND r.project_id=$1 AND r.source_id='krisha-projects' AND r.external_id=$2
+            AND m.payload#>>'{metadata,nativeIdentityVerified}'='true'
+            AND m.payload#>>'{metadata,sourceReported,id}'=$2) AS verified`,
+        [currentProject.id, complexId, getActiveDataset()]);
+      pointCompatible = nativeProject.rows[0]?.verified === true;
+    }
+    if (pointCompatible) {
+      for (const scope of [originalScope, canonicalScope]) {
+        delete scope.projectName;
+        delete scope.projectAliases;
+        delete scope.address;
+        delete scope.point;
+      }
+      if (isDeepStrictEqual(originalScope, canonicalScope)) {
+        guardResearchPhase(normalized, target);
+        if (normalized.identity?.status === 'matched' && normalized.identity.subject?.type === 'project'
+          && normalized.identity.subject.id === currentProject.id) return options.target;
+      }
+    }
+  }
   if (!native && !krisha) {
     const previous = normalized.identity;
     if (options.target.companyId && !options.target.projectId) {

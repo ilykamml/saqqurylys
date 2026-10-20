@@ -101,6 +101,55 @@ test('Krisha native identity cannot be manufactured from matching advertising te
   }
 });
 
+test('verified native Krisha sale proof survives only same-project representation changes', {
+  skip: process.env.SAQ_KRISHA_NATIVE_SALE_IDENTITY_INTEGRATION !== '1', timeout: 120_000,
+}, async () => {
+  // This fixture import is delayed because it imports database configuration; the fixture must install isolated env first.
+  const { withRiskE2e } = await import('../../../packages/db/src/test-support/risk-e2e-fixture.js');
+  await withRiskE2e('krisha_saleid', ['krisha-projects'], async f => {
+    const request = await f.createResearchRequest({ id: 'native-sale-proof-test', role: 'admin' }, { name: 'ASYLTAS', cityId: 'oskemen' });
+    const snapshot = await f.research.loadResearchSnapshot(request.id);
+    assert.ok(snapshot?.project);
+    const originalTarget = projectTarget(snapshot.project, snapshot.state.companies);
+    assert.ok(originalTarget.projectId);
+    await f.mutateState(state => {
+      const project = state.projects.find(candidate => candidate.id === originalTarget.projectId);
+      assert.ok(project);
+      project.address = 'Увалиева 8/3';
+    });
+    const catalogueUrl = 'https://krisha.kz/complex/search/?regionAlias=ust-kamenogorsk&mapComplexId=3975';
+    const complexUrl = 'https://krisha.kz/complex/show/ust-kamenogorsk/asyltas/';
+    const listingUrl = 'https://krisha.kz/a/show/1016623270';
+    const evidence = [
+      { sourceUrl: catalogueUrl, locator: 'html:.complex-cards--search .complex-card[data-complex-id="23169746"] a.complex-card__main-block', quote: '/complex/show/ust-kamenogorsk/asyltas/' },
+      { sourceUrl: complexUrl, locator: 'json:window.data.complex.id', quote: '23169746' },
+      { sourceUrl: listingUrl, locator: 'html:.offer__advert-short-info a[href]', quote: '/complex/show/ust-kamenogorsk/asyltas/' },
+      { sourceUrl: listingUrl, locator: 'json:window.data.advert.complexId', quote: '23169746' },
+    ];
+    const normalized: NormalizedSourceRecord = {
+      sourceId: 'krisha-projects', externalId: '1016623270', url: listingUrl, title: 'Продаётся квартира', kind: 'advertisement',
+      fetchedAt: new Date().toISOString(), rawHash: 'a'.repeat(64), significantHash: 'b'.repeat(64), normalizedHash: 'c'.repeat(64),
+      parserVersion: 'krisha-apartment-sale-1', text: 'Объявление о продаже квартиры.', pages: [], extractionStatus: 'ready',
+      dates: [], participants: [], geometries: [], provenance: [], warnings: [],
+      metadata: { nativeIdentityVerified: true, krishaSale: { nativeId: '1016623270', complexId: '23169746' } },
+      identity: { status: 'matched', method: 'programmatic', subject: { type: 'project', id: originalTarget.projectId },
+        evidence, reasons: ['Native sale listing and catalogue identify the exact project.'] },
+    };
+    const prepared = await prepareResearchNormalized(normalized, { requestId: request.id, sourceJobId: request.id,
+      regionId: 'oskemen', target: originalTarget });
+    assert.deepEqual(prepared, originalTarget);
+    assert.equal(normalized.identity?.status, 'matched');
+    assert.equal(normalized.identity?.subject?.id, originalTarget.projectId);
+
+    const staleProof = structuredClone(normalized);
+    staleProof.identity!.evidence = staleProof.identity!.evidence.filter(proof => proof.locator !== 'json:window.data.advert.complexId');
+    const stalePrepared = await prepareResearchNormalized(staleProof, { requestId: request.id, sourceJobId: request.id,
+      regionId: 'oskemen', target: originalTarget });
+    assert.notDeepEqual(stalePrepared, originalTarget);
+    assert.notEqual(staleProof.identity?.status === 'matched' ? staleProof.identity.subject?.id : null, originalTarget.projectId);
+  });
+});
+
 test('a phase-scoped parcel query remains candidate evidence instead of asserting a whole-project parcel', async () => {
   const target = { projectId: 'root-project', projectName: 'Берег — Очередь 1', city: 'Оскемен', cadastralNumbers: ['05-085-102-2617'] };
   const normalized: NormalizedSourceRecord = {
