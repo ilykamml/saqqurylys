@@ -420,13 +420,16 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       if (!acquired.inventory) return failedDiscovery(acquired.access, coverage);
       const inventory = acquired.inventory;
       const documents = instagramInventoryDocuments(inventory, acquired.access.checkedAt);
+      const stories = new URL(inventory.sourceUrl).pathname.startsWith("/stories/");
+      const relation = stories ? "instagram_story" : "instagram_post";
+      const locatorKind = stories ? "stories" : "posts";
       return { access: acquired.access, coverage, records: documents.map((document, index) => ({
         ...recordFor(document.url, target, "document", [], {
-          discoveredOn: inventory.sourceUrl, linkRelation: "instagram_post",
+          discoveredOn: inventory.sourceUrl, linkRelation: relation,
           profileInventory: { sourceUrl: inventory.sourceUrl, tool: inventory.tool, toolVersion: inventory.toolVersion,
             complete: false, pagination: inventory.nextCursor ? "native_cursor" : "not_confirmed", sourceOrder: index },
-          discoveryChain: [{ sourceUrl: inventory.sourceUrl, locator: `tool:gallery-dl:posts:${index}`,
-            quote: inventory.posts[index]!.caption, url: document.url, relation: "instagram_post", status: "candidate" }],
+          discoveryChain: [{ sourceUrl: inventory.sourceUrl, locator: `tool:gallery-dl:${locatorKind}:${index}`,
+            quote: inventory.posts[index]!.caption, url: document.url, relation, status: "candidate" }],
         }), document,
       })), ...(inventory.nextCursor ? { nextCursor: `instagram-gallery-1.${Buffer.from(JSON.stringify({
         scope, nativeCursor: inventory.nextCursor })).toString("base64url")}` } : {}) };
