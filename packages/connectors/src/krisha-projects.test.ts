@@ -878,7 +878,7 @@ test("targeted apartment sales retain primary page tails, all seller roles and n
       queries.push(url);
       const second = parsed.searchParams.get("page") === "2";
       const ids = second ? [103] : [101, 102];
-      return received(url, `<script>window.data=${JSON.stringify({ search: { ids, currentPage: second ? 2 : 1, nbTotal: "3",
+      return received(url, `<script>window.data=${JSON.stringify({ search: { ids, nbTotal: "3",
         parameters: { section: "prodazha", category: "kvartiry", "das[map.complex]": "3297" } } })};</script>
         <div class="a-search-list">${ids.map((id, index) => `<div class="a-card a-storage-live" data-id="${id}"><a href="/a/show/${id}">Apartment</a>
         <div class="a-card__footer user-${second ? "specialist" : index ? "owner" : "complex"}"></div></div>`).join("")}</div>
@@ -927,6 +927,80 @@ test("targeted apartment sales retain primary page tails, all seller roles and n
   assert.match(result.access.message, /native query were enumerated/u);
   assert.equal(result.coverage.complete, false, "Native query exhaustion is not whole-market completeness");
 });
+test("native sale pagination infers only an absent requested page and rejects malformed or conflicting page numbers", async () => {
+  const attempt = async (saleLink: string, pageValue?: unknown, includePageValue = false) => {
+    const card = nativeCard({ ...NATIVE_CARDS["20173115"]!, secondary: { sell: { link: saleLink } } }, URLS["20173115"]!);
+    const protocol = fixture({ cardHtml: card });
+    const http: HttpClient = { async request(requestUrl, options) {
+      if (new URL(requestUrl).pathname.startsWith("/prodazha/")) {
+        const search = { ids: [], ...(includePageValue ? { currentPage: pageValue } : {}), nbTotal: "0",
+          parameters: { section: "prodazha", category: "kvartiry", "das[map.complex]": "3297" } };
+        return received(requestUrl, `<script>window.data=${JSON.stringify({ search })};</script><div class="a-search-list"></div>`);
+      }
+      return protocol.http.request(requestUrl, options);
+    } };
+    const saved = new Map<string, unknown>();
+    const context = { http, async saveDiscoveryContinuation(value: unknown) {
+      const key = `private/aa/${sha256(canonicalJson(value))}`;
+      saved.set(key, JSON.parse(JSON.stringify(value)));
+      return key;
+    }, async loadDiscoveryContinuation(key: string) {
+      const value = saved.get(key);
+      return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+    } };
+    let result = await krishaProjectsAdapter.discover({ target: target(), limit: 1 }, context);
+    while (result.nextCursor) result = await krishaProjectsAdapter.discover({ target: target(), limit: 1, cursor: result.nextCursor }, context);
+    return result;
+  };
+  for (const [link, page] of [
+    [`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`, undefined],
+    [`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297&page=2`, undefined],
+  ] as const) {
+    const result = await attempt(link, page);
+    assert.equal(result.access.status, "available");
+  }
+  for (const page of [null, "", 0, 1.5]) {
+    const result = await attempt(`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`, page, true);
+    assert.notEqual(result.access.status, "available");
+  }
+  const malformed = await attempt(`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297&page=0`);
+  assert.notEqual(malformed.access.status, "available");
+  const conflicting = await attempt(`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297&page=2`, 1, true);
+  assert.notEqual(conflicting.access.status, "available");
+});
+test("native sale pagination rejects duplicate page values in next links", async () => {
+  const link = `/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`;
+  const protocol = fixture({ cardHtml: nativeCard({ ...NATIVE_CARDS["20173115"]!, secondary: { sell: { link } } }, URLS["20173115"]!) });
+  const requested: string[] = [];
+  const http: HttpClient = { async request(url, options) {
+    if (new URL(url).pathname.startsWith("/prodazha/")) {
+      requested.push(url);
+      return received(url, `<script>window.data=${JSON.stringify({ search: { ids: [101], nbTotal: "1", currentPage: 1,
+        parameters: { section: "prodazha", category: "kvartiry", "das[map.complex]": "3297" } } })};</script>
+        <div class="a-search-list"><div class="a-card a-storage-live" data-id="101"><a href="/a/show/101">Apartment</a></div></div>
+        <div class="pagination"><a href="${htmlAttribute(link + "&page=2&page=3")}">Next</a></div>`);
+    }
+    return protocol.http.request(url, options);
+  } };
+  const saved = new Map<string, unknown>();
+  const context = { http, async saveDiscoveryContinuation(value: unknown) {
+    const key = `private/aa/${sha256(canonicalJson(value))}`;
+    saved.set(key, JSON.parse(JSON.stringify(value)));
+    return key;
+  }, async loadDiscoveryContinuation(key: string) {
+    const value = saved.get(key);
+    return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  } };
+  let result = await krishaProjectsAdapter.discover({ target: target(), limit: 1 }, context);
+  for (let step = 0; result.nextCursor && requested.length === 0 && step < 10; step++) {
+    result = await krishaProjectsAdapter.discover({ target: target(), limit: 1, cursor: result.nextCursor }, context);
+  }
+  assert.equal(requested.length, 1, "A malformed native next-page link is not persisted as a continuation");
+  assert.equal(result.access.status, "available");
+  assert.equal(result.nextCursor, undefined);
+});
+
+
 
 test("native apartment details retain live/archive and reject other categories and neighboring houses", async () => {
   const requestedTarget = { ...target(), address: "ул. Казыбек би, 1/3" };

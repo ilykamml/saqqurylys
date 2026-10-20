@@ -463,13 +463,24 @@ async function discoverSales(input: DiscoveryInput, state: SaleState, context?: 
     const ids = [...new Set(search.ids.map(nativeId))];
     const total = Number(String(search.nbTotal).replace(/\s/gu, ""));
     if (!Number.isSafeInteger(total) || total < 0) throw new Error("Krisha: missing native sale-query total.");
-    const page = Number(search.currentPage);
-    if (!Number.isSafeInteger(page) || page < 1) throw new Error("Krisha: missing native page number.");
+    const requestedPageValues = url.searchParams.getAll("page");
+    if (requestedPageValues.length > 1 || requestedPageValues.some(value => !/^[1-9]\d*$/u.test(value) || !Number.isSafeInteger(Number(value)))) {
+      throw new Error("Krisha: invalid requested sale page.");
+    }
+    const requestedPage = requestedPageValues.length ? Number(requestedPageValues[0]) : 1;
+    const pageValue = search.currentPage;
+    const page = pageValue === undefined ? requestedPage
+      : typeof pageValue === "number" && Number.isSafeInteger(pageValue) && pageValue > 0 ? pageValue
+        : typeof pageValue === "string" && /^[1-9]\d*$/u.test(pageValue) && Number.isSafeInteger(Number(pageValue)) ? Number(pageValue) : NaN;
+    if (!Number.isSafeInteger(page) || page < 1 || page !== requestedPage) throw new Error("Krisha: missing or conflicting native page number.");
     const nextLinks = $("a[rel='next'], .paginator a[href], .pagination a[href]").toArray().flatMap(node => {
       const href = $(node).attr("href");
       if (!href) return [];
       const candidate = new URL(href, queryUrl);
-      return Number(candidate.searchParams.get("page")) === page + 1 ? [saleUrl(candidate.toString())] : [];
+      const nextPages = candidate.searchParams.getAll("page");
+      const nextPage = nextPages.length === 1 && /^[1-9]\d*$/u.test(nextPages[0]!) && Number.isSafeInteger(Number(nextPages[0]))
+        ? Number(nextPages[0]) : NaN;
+      return nextPage === page + 1 ? [saleUrl(candidate.toString())] : [];
     });
     const next = [...new Set(nextLinks)];
     if (next.length > 1) throw new Error("Krisha: ambiguous next sale page.");

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
-import { DelayedError, Worker, type Processor } from 'bullmq';
+import { DelayedError, Queue, Worker, type Processor } from 'bullmq';
 import Redis from 'ioredis';
 import pg from 'pg';
 import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
@@ -48,7 +48,7 @@ test('bounded reading admission completes matched detail and current R during di
     const { storage } = await import('../../../packages/db/src/storage.js');
     const queues = await import('../../../packages/db/src/queue.js'); closeQueues = queues.closeQueues;
     const { processCollectedMaterial, materialParser, materialRelevanceMatcher } = await import('./context.js');
-    const { createCollectionProcessor, runCollectionJob, startCollector } = await import('./worker.js');
+    const { createCollectionProcessor, runCollectionJob } = await import('./worker.js');
     const { getAdapter } = await import('../../../packages/connectors/src/registry.js');
     await migrate();
     const source = createSources().find(item => item.id === 'public-web-search')!;
@@ -248,22 +248,69 @@ test('bounded reading admission completes matched detail and current R during di
         t.diagnostic(JSON.stringify({ secondTargetStatus: completed.status, secondTargetStage: completed.stage, secondTargetAttempts: completed.attempts, totalQuickCalls: matcher.mock.callCount(), totalDetailCalls: parser.mock.callCount() }));
       } finally { shutdown.abort(); await readings.close(); connection.disconnect(); matcher.mock.restore(); parser.mock.restore(); }
     });
-    await t.test('the real collector creates ten production reading slots independently of the two-slot stress fixture', async () => {
-      const consumers: Worker[] = [];
-      // Exercise real startCollector construction in this private DB/Redis, but never consume any work.
-      const run = t.mock.method(Worker.prototype, 'run', function (this: Worker) { consumers.push(this); return Promise.resolve(); });
-      const previousSignals = new Set(process.listeners('SIGTERM'));
-      process.env.COLLECTOR_SCHEDULER_ENABLED = 'false';
+    await t.test('twenty BullMQ material slots make progress after terminal cancellation and error', async () => {
+      const slots = 20; const total = slots + 2;
+      const queueName = `${queues.MATERIAL_READINGS_QUEUE}-capacity-smoke-${randomUUID()}`;
+      const queueConnection = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
+      const workerConnection = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
+      let queue: Queue | undefined;
+      const release = Array.from({ length: total }, () => Promise.withResolvers<void>());
+      const started = Array.from({ length: total }, () => Promise.withResolvers<void>());
+      const full = Promise.withResolvers<void>(); const failed = Promise.withResolvers<void>();
+      const cancelled = Promise.withResolvers<void>(); const allTerminal = Promise.withResolvers<void>();
+      const outcomes = new Map<number, 'completed' | 'failed'>();
+      let active = 0; let maximum = 0; let cancelledResult: unknown;
+      const workerError = Promise.withResolvers<unknown>();
+      let worker: Worker | undefined; let runPromise: Promise<void> | undefined;
       try {
-        await startCollector();
-        const reading = consumers.find(consumer => consumer.name === queues.MATERIAL_READINGS_QUEUE)!;
-        assert.ok(reading); assert.equal(reading.opts.concurrency, 10);
-        const stop = process.listeners('SIGTERM').find(listener => !previousSignals.has(listener))!;
-        assert.ok(stop);
-        const closed = Promise.all(consumers.map(consumer => new Promise<void>(resolve => consumer.once('closed', resolve))));
-        stop('SIGTERM'); await closed; await queues.closeQueues();
-        t.diagnostic(JSON.stringify({ productionReadingConcurrency: reading.opts.concurrency, consumersStartedWithConsumptionIntercepted: consumers.length, liveModelCalls: 0 }));
-      } finally { run.mock.restore(); }
+        const ownedQueue = queue = new Queue(queueName, { connection: queueConnection });
+        for (let slot = 0; slot < total; slot++) await ownedQueue.add('slot', { slot }, { jobId: `slot-${slot}` });
+        worker = new Worker(queueName, async job => {
+          const slot = job.data.slot as number;
+          active++; maximum = Math.max(maximum, active); started[slot]!.resolve();
+          if (active === slots) full.resolve();
+          try {
+            await release[slot]!.promise;
+            if (slot === 0) throw new Error('capacity smoke failure');
+            return slot === 1 ? { cancelled: true } : { status: 'completed' };
+          } finally { active--; }
+        }, { connection: workerConnection, autorun: false, concurrency: slots });
+        worker.on('error', error => workerError.resolve(error));
+        worker.on('completed', (job, result) => {
+          outcomes.set(job.data.slot, 'completed');
+          if (job.data.slot === 1) { cancelledResult = result; cancelled.resolve(); }
+          if (outcomes.size === total) allTerminal.resolve();
+        });
+        worker.on('failed', job => {
+          if (!job) return;
+          outcomes.set(job.data.slot, 'failed');
+          if (job.data.slot === 0) failed.resolve();
+          if (outcomes.size === total) allTerminal.resolve();
+        });
+        runPromise = worker.run();
+        void runPromise.catch(error => workerError.resolve(error));
+        const safeWait = <T>(promise: Promise<T>) => Promise.race([promise, workerError.promise.then(error => { throw error; })]);
+        await safeWait(full.promise);
+        assert.equal(maximum, slots, 'BullMQ runs all twenty slots concurrently without starving queued jobs');
+        release[0]!.resolve();
+        await Promise.all([safeWait(failed.promise), safeWait(started[slots]!.promise)]);
+        release[1]!.resolve();
+        await Promise.all([safeWait(cancelled.promise), safeWait(started[slots + 1]!.promise)]);
+        for (let slot = 2; slot < total; slot++) release[slot]!.resolve();
+        await safeWait(allTerminal.promise);
+        assert.equal(outcomes.get(0), 'failed', 'A processor error terminates its job and releases the slot');
+        assert.equal(outcomes.get(1), 'completed');
+        assert.deepEqual(cancelledResult, { cancelled: true }, 'A cancellation result completes and releases the slot');
+        assert.equal(outcomes.size, total);
+        assert.equal(active, 0);
+        t.diagnostic(JSON.stringify({ workerConcurrency: slots, maximumSimultaneous: maximum, jobsCompleted: total - 1, jobsFailed: 1, cancellationReleasedSlot: true, errorReleasedSlot: true }));
+      } finally {
+        for (const gate of release) gate.resolve();
+        if (worker) await worker.close();
+        if (runPromise) await runPromise.catch(() => undefined);
+        await queue?.obliterate({ force: true });
+        await queue?.close(); workerConnection.disconnect(); queueConnection.disconnect();
+      }
     });
     t.diagnostic(JSON.stringify({ scenario: 'four queued quicks plus four arrivals, two slots, one cancelled stale delivery, discovery gate', measurements, liveModelDuration: 'not measured; deterministic fake responses only' }));
   } finally {

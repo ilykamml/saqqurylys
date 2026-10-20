@@ -229,6 +229,7 @@ async function fetchAndIngest(source:Source,adapter:SourceAdapter,context:Connec
   // Commit acquisition and its cancellation lineage before starting independent reading work.
   await dispatchPendingJobs();
   await enqueueImageCandidates({normalized,saved,target:options.target,researchRequestId:options.research?.requestId});
+  if(!options.research)await dispatchPendingJobs();
   const attachments=record.data?.materialContinuation===true?[]:processed.attachments;
   if(!options.research&&attachments.length)await mutateState(state=>{
     for(const attachment of attachments)createJobInState(state,{kind:'fetch',
@@ -913,8 +914,8 @@ export async function startCollector():Promise<void>{
   const connection=new Redis(requireRedisUrl(),{maxRetriesPerRequest:null});
   const processJob=createCollectionProcessor(shutdown.signal);
   const worker=new Worker(COLLECTOR_QUEUE,processJob,{connection,autorun:false,concurrency:config.collectorConcurrency,limiter:{max:1,duration:250},lockDuration:120_000});
-  // Ten reading admissions are independent of network crawl slots; each runs at most quick + one detail.
-  const readingWorker=new Worker(MATERIAL_READINGS_QUEUE,processJob,{connection,autorun:false,concurrency:10,lockDuration:120_000});
+  // Twenty reading admissions are independent of network crawl slots; each runs at most quick + one detail.
+  const readingWorker=new Worker(MATERIAL_READINGS_QUEUE,processJob,{connection,autorun:false,concurrency:20,lockDuration:120_000});
   for(const consumer of [worker,readingWorker]){
     consumer.on('error',error=>console.error('Ошибка сборщика:',error.message));
     consumer.on('failed',(job,error)=>console.error(`Ошибка задания ${job?.id||''}: ${error.message}`));

@@ -438,6 +438,12 @@ export async function processCollectedMaterial<T>(input: {
   // transient extraction's parser/status/warnings omit adapter normalization.
   const captureExtraction = input.extraction ? { ...input.extraction, parserVersion: normalized.parserVersion,
     status: normalized.extractionStatus, warnings: normalized.warnings } : undefined;
+  // A prepared PDF extraction may stay partial after OCR (for example, low
+  // confidence) while still resolving its pending pages. Keep the persisted
+  // OCR state aligned with the pages used to build this exact capture.
+  if (input.extraction && hasPdfSignature(document.body)) {
+    normalized.metadata.needsOcrPages = input.extraction.needsOcrPages;
+  }
   const capture = await buildMaterialCapture({ document, normalized, extraction: captureExtraction });
   if (capture.origin.rawHash !== normalized.rawHash) throw new Error('MATERIAL_CAPTURE_RAW_HASH_MISMATCH');
   const visualDocument = hasPdfSignature(document.body)
@@ -471,7 +477,9 @@ export async function processCollectedMaterial<T>(input: {
     && normalized.identity.subject?.id === (target?.projectId ?? target?.companyId)
     && (normalized.metadata.nativeIdentityVerified === true || normalized.metadata.researchNativeIdentityConfirmed === true);
   if (target && !retainedRelevance && !relevance && !nativeIdentity && source.config.aiUse === true
-    && normalized.metadata.aiUsePermitted !== false && capture.text.trim().length >= 80
+    && normalized.metadata.aiUsePermitted !== false
+    && (!input.relevanceOnly || !review || !canReusePageReview(review))
+    && capture.text.trim().length >= 80
     && (input.relevanceOnly || visualDocument && !input.deferSemantics
       && capture.completeness.text === 'complete' && !capture.completeness.missingPages.length && !materialHasTargetSupport(capture, target))) {
     const candidate = { ...normalized, text: capture.text,

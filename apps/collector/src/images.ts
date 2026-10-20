@@ -416,7 +416,7 @@ export function startImageWorker(): Worker {
       }
       throw error;
     } finally { clearInterval(poll); await checking; }
-  },{ connection, autorun: false, concurrency: 1, lockDuration: 180_000 });
+  },{ connection, autorun: false, concurrency: 4, lockDuration: 180_000 });
   worker.on('error',error => console.error('Ошибка очереди изображений:',error.message));
   worker.on('failed',(job,error) => console.error(`Ошибка задания изображения ${job?.id ?? ''}: ${error.message}`));
   worker.once('closing',() => {
