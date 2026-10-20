@@ -18,8 +18,8 @@ const pendingSources: Record<string, true> = { queued: true, waiting: true, coll
 export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId, canManage, managementOrigin }: { csrf: string; initial: ResearchRequestSummary[]; cities: { id: string; name: string }[]; lang: Language; initialRequestId?: string; canManage: boolean; managementOrigin?: string }) {
   const t = dictionary(lang);
   const router = useRouter();
-  const [requests, setRequests] = useState(initial);
-  const [selectedId, setSelectedId] = useState(initialRequestId || initial[0]?.id || "");
+  const [requests, setRequests] = useState(canManage ? initial : []);
+  const [selectedId, setSelectedId] = useState(canManage ? initialRequestId || initial[0]?.id || "" : "");
   const [detail, setDetail] = useState<ResearchRequestDetail | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -29,7 +29,7 @@ export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId, 
   const postController = useRef<AbortController | null>(null);
   useEffect(() => () => postController.current?.abort(), []);
   useEffect(() => {
-    if (!selectedId) { setDetail(null); return; }
+    if (!canManage || !selectedId) { setDetail(null); return; }
     let disposed = false;
     let timeout: number | undefined;
     let loading = false;
@@ -54,7 +54,7 @@ export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId, 
     void load();
     document.addEventListener("visibilitychange", onVisibility);
     return () => { disposed = true; controller.abort(); clearTimeout(timeout); document.removeEventListener("visibilitychange", onVisibility); };
-  }, [selectedId, refresh]);
+  }, [canManage, selectedId, refresh]);
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -67,7 +67,7 @@ export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId, 
       if (!parsed.success) throw new Error("Не удалось прочитать подтверждение заявки.");
       const body = parsed.data;
       if (!response.ok || !body.id || !body.projectUrl) throw new Error(response.status === 401 ? "Сессия истекла. Войдите снова." : response.status === 403 ? "Нет доступа. Обновите страницу и войдите снова." : body.error ?? "Не удалось сохранить поручение");
-      setAccepted(true); setSelectedId(body.id);
+      setAccepted(true);
       router.push(href(body.projectUrl, lang, { tab: "documents" }));
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Не удалось сохранить поручение");
@@ -77,8 +77,9 @@ export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId, 
   const selected = detail?.id === selectedId ? detail : null;
   const completedSources = selected?.sources.filter(source => !pendingSources[source.status]).length ?? 0;
   return <div className="agent-tasks-grid">
-    <section><h2>{lang === "kz" ? "Жаңа тапсырма" : "Новое поручение"}</h2><form onSubmit={submit} className="admin-form"><label className="field"><span>{lang === "kz" ? "ЖК атауы" : "Название ЖК"}</span><input name="name" required minLength={2} maxLength={200} autoComplete="off" /></label><label className="field"><span>{lang === "kz" ? "ЖК сайты" : "Сайт ЖК"}</span><input name="website" type="url" maxLength={4096} placeholder="https://" /></label><label className="field"><span>{lang === "kz" ? "Қала" : "Город"}</span><select name="cityId" defaultValue=""><option value="">{lang === "kz" ? "Белсенді қала" : "Активный город"}</option>{cities.map(city => <option value={city.id} key={city.id}>{city.name}</option>)}</select></label><label className="field"><span>{lang === "kz" ? "Қосымша мәліметтер" : "Дополнительные сведения"}</span><textarea name="knownFacts" maxLength={8000} placeholder={lang === "kz" ? "Расталмаған мәліметтер: мекенжай, компания, сілтемелер" : "Неподтверждённые подсказки: адрес, компания, ссылки"} /></label><button type="submit" disabled={submitting}>{submitting ? (lang === "kz" ? "Жіберу" : "Отправляем") : (lang === "kz" ? "Зерттеуді тапсыру" : "Поручить исследование")}</button>{error && <p role="alert" className="notice error">{error}</p>}</form></section>
-    <section><div className="card-heading"><h2>{lang === "kz" ? "Соңғы тапсырмалар" : "Последние поручения"}</h2><button className="text-button" type="button" onClick={async () => { try { const response = await fetch("/api/research", { cache: "no-store" }); if (!response.ok) throw new Error("Не удалось обновить список"); const body = await response.json() as { items: ResearchRequestSummary[] }; setRequests(body.items); setRefresh(value => value + 1); } catch (failure) { setLoadError(failure instanceof Error ? failure.message : "Не удалось обновить список"); } }}>{lang === "kz" ? "Жаңарту" : "Обновить"} ↻</button></div>
+    <section><h2>{lang === "kz" ? "Жаңа тапсырма" : "Новое поручение"}</h2><form onSubmit={submit} className="admin-form"><label className="field"><span>{lang === "kz" ? "ЖК атауы" : "Название ЖК"}</span><input name="name" required minLength={2} maxLength={200} autoComplete="off" /></label><label className="field"><span>{lang === "kz" ? "ЖК сайты" : "Сайт ЖК"}</span><input name="website" type="url" maxLength={4096} placeholder="https://" /></label><label className="field"><span>{lang === "kz" ? "Қала" : "Город"}</span><select name="cityId" defaultValue=""><option value="">{lang === "kz" ? "Белсенді қала" : "Активный город"}</option>{cities.map(city => <option value={city.id} key={city.id}>{city.name}</option>)}</select></label><label className="field"><span>{lang === "kz" ? "Қосымша мәліметтер" : "Дополнительные сведения"}</span><textarea name="knownFacts" maxLength={8000} placeholder={lang === "kz" ? "Расталмаған мәліметтер: мекенжай, компания, сілтемелер" : "Неподтверждённые подсказки: адрес, компания, ссылки"} /></label><button type="submit" disabled={submitting}>{submitting ? (lang === "kz" ? "Жіберу" : "Отправляем") : (lang === "kz" ? "Зерттеуді тапсыру" : "Поручить исследование")}</button>{error && <p role="alert" className="notice error">{error}</p>}{accepted && <p role="status">{lang === "kz" ? "Тапсырма қабылданды" : "Поручение принято"}</p>}</form></section>
+    {canManage && <section>
+    <div className="card-heading"><h2>{lang === "kz" ? "Соңғы тапсырмалар" : "Последние поручения"}</h2><button className="text-button" type="button" onClick={async () => { try { const response = await fetch("/api/research", { cache: "no-store" }); if (!response.ok) throw new Error("Не удалось обновить список"); const body = await response.json() as { items: ResearchRequestSummary[] }; setRequests(body.items); setRefresh(value => value + 1); } catch (failure) { setLoadError(failure instanceof Error ? failure.message : "Не удалось обновить список"); } }}>{lang === "kz" ? "Жаңарту" : "Обновить"} ↻</button></div>
       {requests.length ? requests.map(request => <button className="agent-queue-row" type="button" aria-pressed={selectedId === request.id} data-active={selectedId === request.id} key={request.id} onClick={() => { setSelectedId(request.id); const address = new URL(window.location.href); address.searchParams.set("request", request.id); window.history.replaceState(null, "", address); }}><span className="row-heading"><span><strong>{request.name}</strong><small>{request.city}</small></span><span>{request.stopping ? (lang === "kz" ? "Тоқтатылуда" : "Останавливается") : lang === "kz" ? label(request.status, lang) : requestLabels[request.status]}<small>{date(request.createdAt, lang)}</small></span></span></button>) : <p className="muted">{lang === "kz" ? "Тапсырмалар әлі жоқ" : "Поручений пока нет"}</p>}
       {accepted && <p role="status">{lang === "kz" ? "Тапсырма қабылданды" : "Поручение принято"}</p>}
       {loadError && <p className="notice error" role="alert">{loadError} <button className="text-button" type="button" onClick={() => setRefresh(value => value + 1)}>{t.retry}</button></p>}
@@ -89,6 +90,6 @@ export function ResearchIntake({ csrf, initial, cities, lang, initialRequestId, 
         {selected.error && <p className="notice error">{selected.error}</p>}
         {!!selected.materials.length && <section style={{ marginTop: 36 }}><h3>{lang === "kz" ? "Табылған материалдар" : "Найденные материалы"} <small>{selected.materialCount}</small></h3>{selected.materials.map(material => <article className="research-material" key={material.id} data-reveal><Link className="source-row" href={href(`/materials/${encodeURIComponent(material.id)}`, lang)}><Icon name="document" /><div><strong>{material.title}</strong><small>{material.sourceName} — {date(material.observedAt, lang)}</small></div><Icon name="arrow" size={16} /></Link>{material.association === "candidate" && <p className="eyebrow">{lang === "kz" ? "Үміткер" : "Кандидат"}</p>}{material.readingStatus && <p className="muted">{lang === "kz" ? "Қысқаша сипаттама" : "Краткое описание"}: {material.readingStatus === "reviewed" ? (lang === "kz" ? "дайын" : "готово") : material.readingStatus === "partial" ? (lang === "kz" ? "толық емес" : "неполное") : (lang === "kz" ? "қолжетімсіз" : "недоступно")}</p>}{material.excerpt && <blockquote>{material.excerpt}</blockquote>}{material.url && <a href={material.url} target="_blank" rel="noreferrer">{t.original} ↗</a>}</article>)}</section>}
       </>}</section>}
-    </section>
+    </section>}
   </div>;
 }
