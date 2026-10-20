@@ -1,0 +1,32 @@
+name: saq-search
+
+services:
+  searxng:
+    container_name: saq-searxng
+    image: ${SEARXNG_IMAGE:?set an official image pinned by digest}
+    restart: unless-stopped
+    env_file:
+      - /etc/saq-warp-search/searxng.env
+    environment:
+      SEARXNG_BIND_ADDRESS: 0.0.0.0
+      SEARXNG_PORT: "8080"
+    ports:
+      - "127.0.0.1:8085:8080"
+    volumes:
+      - /etc/saq-warp-search/searxng/settings.yml:/etc/searxng/settings.yml
+      - /var/lib/saq-searxng:/var/cache/searxng
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 128
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      search:
+        ipv4_address: ${SEARXNG_CONTAINER_IP:?set the container IP}
+
+networks:
+  search:
+    external: true
+    name: ${SEARXNG_NETWORK:?set the dedicated bridge name}

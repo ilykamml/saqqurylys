@@ -1,10 +1,31 @@
 #!/usr/bin/env python3
 """Bounded SearXNG-only TCP bridge to the host's loopback WARP proxy."""
 import asyncio
+import ipaddress
+import os
 
-LISTEN_HOST = "172.18.0.1"
+_PRIVATE_V4 = tuple(
+    ipaddress.ip_network(network)
+    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+
+
+def private_ipv4(name, default):
+    value = os.environ.get(name, default)
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a private IPv4 address") from exc
+    if not isinstance(address, ipaddress.IPv4Address) or not any(
+        address in network for network in _PRIVATE_V4
+    ):
+        raise ValueError(f"{name} must be a private IPv4 address")
+    return str(address)
+
+
+LISTEN_HOST = private_ipv4("WARP_RELAY_LISTEN_HOST", "172.18.0.1")
 LISTEN_PORT = 40001
-ALLOWED_CLIENT = "172.18.0.2"
+ALLOWED_CLIENT = private_ipv4("WARP_RELAY_ALLOWED_CLIENT", "172.18.0.2")
 TARGET = ("127.0.0.1", 40000)
 MAX_CONNECTIONS = 32
 CONNECT_TIMEOUT = 5

@@ -4,7 +4,28 @@
   engine: bing
   shortcut: bw
   timeout: 5.0
-  disabled: true
+  categories: reserve
+  disabled: false
+  proxies:
+    'all://':
+      - http://172.18.0.1:40001
+
+- name: google-warp
+  engine: google
+  shortcut: gw
+  timeout: 5.0
+  categories: reserve
+  disabled: false
+  proxies:
+    'all://':
+      - http://172.18.0.1:40001
+
+- name: duckduckgo-warp
+  engine: duckduckgo
+  shortcut: dgw
+  timeout: 5.0
+  categories: reserve
+  disabled: false
   proxies:
     'all://':
       - http://172.18.0.1:40001

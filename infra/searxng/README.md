@@ -4,9 +4,11 @@ This package adds an explicitly selected WARP-backed Bing engine to the existing
 
 ## Prerequisites and network scope
 
-- Reuse the host's already-installed and registered Cloudflare WARP client. For a new Debian/Ubuntu host, first add Cloudflare's official APT repository as documented below; `--install-warp-client` then installs `cloudflare-warp` from that configured repository. On a new machine only, register with `sudo scripts/install-warp-search.sh --register-warp --accept-tos`; both flags explicitly authorize the new registration and Terms of Service.
-- The existing SearXNG container must use `172.18.0.2` on the `172.18.0.0/16` Docker bridge, whose host gateway is `172.18.0.1`. The relay binds only `172.18.0.1:40001`, accepts only `172.18.0.2`, and forwards to the host's loopback WARP proxy. It is not a LAN/public proxy and does not change host routes or DNS.
-- Keep SearXNG's API bound to its existing local address/port (`127.0.0.1:8085` on the host). Do not use host networking or bind this relay to `0.0.0.0`.
+- Reuse the host's already-installed and registered Cloudflare WARP client. For a new Debian/Ubuntu host, first add Cloudflare's official APT repository as documented below; `--install-warp-client` then installs `cloudflare-warp` from that configured repository. On an unregistered machine only, register with `sudo scripts/install-warp-search.sh --register-warp --accept-tos`; both flags explicitly authorize registration and Terms of Service.
+- The relay's bind and allowed-client IPv4 addresses are configured per host with root-owned `/etc/saq-warp-search/relay.env` (`WARP_RELAY_LISTEN_HOST` and `WARP_RELAY_ALLOWED_CLIENT`). Values must be RFC1918 IPv4 addresses; public, loopback, wildcard, and malformed values are rejected. Choose an unused dedicated Docker bridge after checking existing networks/routes; never reuse another project's bridge.
+- Keep SearXNG's API bound only to `127.0.0.1:8085` on the host. Do not use host networking or bind the relay to `0.0.0.0`. The relay accepts only the selected SearXNG container IP and forwards to the host's loopback WARP proxy; it does not change host routes or DNS.
+
+For this Fin deployment, `172.18.0.0/16` is used by `nginx_default` and `172.30.0.0/29` by QCD. The dedicated SearXNG bridge is `172.28.0.0/29`, gateway `172.28.0.1`, container `172.28.0.2`; recheck availability before using these values on another host.
 
 ### New Debian/Ubuntu host: Cloudflare's official APT repository
 
@@ -43,37 +45,85 @@ Do not use the registration command for an existing registration. The installer'
 
 ## Package files and installation
 
-- `warp-relay-bounded.py` and `../systemd/warp-relay.service` implement the resource-bounded host bridge.
-- `warp-engines.yml` is a single engine-entry fragment to merge into the existing `engines:` list in the SearXNG `settings.yml`; it is not a replacement for the instance's settings file. Preserve existing engine entries and secrets. The exact entry is:
+- `warp-relay-bounded.py` and `../systemd/warp-relay.service` implement the resource-bounded host bridge. `relay.env` is optional with the 172.18 defaults and required when selecting another dedicated bridge.
+- `warp-engines.yml` contains optional `bing-warp`, `google-warp`, and `duckduckgo-warp` entries to merge into SearXNG's existing `engines:` list; it is not a replacement for settings. They use the non-default `reserve` category and are reached only when a caller explicitly requests the alias. Each has its own engine instance and only that instance uses the WARP relay; ordinary engines remain direct. The proxy URL uses the 172.18 default; on Fin, use the bridge host gateway `172.28.0.1`.
 
 ```yaml
 - name: bing-warp
   engine: bing
   shortcut: bw
   timeout: 5.0
-  disabled: true
+  categories: reserve
+  disabled: false
   proxies:
     'all://':
-      - http://172.18.0.1:40001
-```
+      - http://172.28.0.1:40001
 
-- `../systemd/saq-demo-collector-warp.conf` is an optional collector service drop-in that sets `SEARXNG_WARP_ENGINES=bing-warp`. If multiple aliases are intentionally configured, the variable is a comma-separated list of their exact SearXNG engine names. Keep the existing `SEARXNG_URL` unchanged. Normal direct calls omit the `engines` query parameter; the reserve call passes `engines=bing-warp`.
+- name: google-warp
+  engine: google
+  shortcut: gw
+  timeout: 5.0
+  categories: reserve
+  disabled: false
+  proxies:
+    'all://':
+      - http://172.28.0.1:40001
 
-`infra/searxng/openssl.cnf` is the OpenSSL configuration used by the working SearXNG container: it limits supported groups to `prime256v1:X25519`. It does not turn off TLS certificate verification. `docker-compose-openssl.fragment.yml` mounts that file read-only and sets `OPENSSL_CONF` only in the SearXNG container; it does not alter host OpenSSL settings. The installer stages both files by default. After the checkpoint, `sudo scripts/install-warp-search.sh --activate` installs them under `/etc/saq-warp-search/`, installs the relay and collector drop-in, saves prior host files in its mode-0700 backup directory with mode-0600 copies, and reloads systemd. It does not restart SearXNG or the collector or start the relay.
+- name: duckduckgo-warp
+  engine: duckduckgo
+  shortcut: dgw
+  timeout: 5.0
+  categories: reserve
+  disabled: false
+  proxies:
+    'all://':
+      - http://172.28.0.1:40001
 
-After the collection checkpoint, back up the host Compose file and apply the loopback patch. The example below uses this host's `/home/ilya/searxng`; set `COMPOSE_DIR` to the directory containing `docker-compose.yml` on another host. Run it from the repository root:
+- `../systemd/saq-demo-collector-warp.conf` is an optional root-owned collector drop-in setting `SEARXNG_URL=http://127.0.0.1:8085` and `SEARXNG_WARP_ENGINES=google-warp,duckduckgo-warp,bing-warp`. Keep any existing `SEARXNG_URL` unchanged if it already points to the intended local service. Normal direct calls omit the `engines` query parameter; the reserve call explicitly passes configured aliases only after direct search fails or returns no useful results.
+
+`infra/searxng/openssl.cnf` is the OpenSSL configuration used by the SearXNG container: it limits supported groups to `prime256v1:X25519`. It does not turn off TLS certificate verification. `docker-compose-openssl.fragment.yml` mounts that file read-only and sets `OPENSSL_CONF` only inside SearXNG. The installer stages both files by default. After the checkpoint, `sudo scripts/install-warp-search.sh --activate` installs them under `/etc/saq-warp-search/`, installs the relay and collector drop-in, saves prior host files in its mode-0700 backup directory with mode-0600 copies, and reloads systemd. It does not restart SearXNG or the collector or start the relay.
+
+For a new instance, `docker-compose.saq.yml` binds the API only to `127.0.0.1:8085`, uses the dedicated bridge, and limits the container to 512 MiB, 1 CPU, and 128 tasks. The verified official Fin image is `docker.io/searxng/searxng:2026.10.19-81371861f@sha256:5ed0323b5f5f8701264ef65e239a2bd83cb57098f2b971fa30bf79c06eeae271`. Store the image reference, network name, and container IP in root-owned mode-0600 `/etc/saq-warp-search/searxng.compose.env`:
 
 ```sh
-COMPOSE_DIR=/home/ilya/searxng
-COMPOSE_FILE="$COMPOSE_DIR/docker-compose.yml"
-backup_dir="/var/backups/saq-warp-search/manual/$(date -u +%Y%m%dT%H%M%SZ)"
-sudo install -d -o root -g root -m 0700 "$backup_dir"
-sudo install -o root -g root -m 0600 "$COMPOSE_FILE" "$backup_dir/docker-compose.yml"
-sudo patch --dry-run -p0 -d "$COMPOSE_DIR" < infra/searxng/docker-compose-loopback.patch
-sudo patch -p0 -d "$COMPOSE_DIR" < infra/searxng/docker-compose-loopback.patch
+SEARXNG_IMAGE=docker.io/searxng/searxng:2026.10.19-81371861f@sha256:5ed0323b5f5f8701264ef65e239a2bd83cb57098f2b971fa30bf79c06eeae271
+SEARXNG_NETWORK=saq-search
+SEARXNG_CONTAINER_IP=172.28.0.2
 ```
 
-The patch changes `"8085:8080"` to `"127.0.0.1:8085:8080"` and leaves container IP `172.18.0.2` unchanged. After the approved restart window, use the existing Compose file plus the installed TLS fragment: `docker compose -f /home/ilya/searxng/docker-compose.yml -f /etc/saq-warp-search/docker-compose-openssl.fragment.yml up -d` (replace the Compose path on another host). Start the relay only after confirming the registered WARP service is active, with `sudo systemctl enable --now warp-relay.service`. Restart the collector only after its environment drop-in is installed and the checkpoint has cleared. Keep SearXNG JSON format enabled.
+Put only `SEARXNG_SECRET` in root-owned mode-0600 `/etc/saq-warp-search/searxng.env`.
+
+Install the reviewed Compose file as `/etc/saq-warp-search/docker-compose.saq.yml`. Its settings file at `/etc/saq-warp-search/searxng/settings.yml` should preserve defaults while enabling JSON and adding the explicitly disabled reserve engine:
+
+```yaml
+use_default_settings: true
+search:
+  formats:
+    - html
+    - json
+engines:
+  - name: bing-warp
+    engine: bing
+    shortcut: bw
+    timeout: 5.0
+    disabled: true
+    proxies:
+      'all://':
+        - http://172.28.0.1:40001
+```
+
+Create root-owned mode-0700 `/etc/saq-warp-search/searxng/` and `/var/lib/saq-searxng/`; keep `SEARXNG_SECRET` out of settings and source control. Google and DuckDuckGo remain direct; do not set `outgoing.proxies`.
+
+Create the bridge only after confirming the CIDR is unused. Example for the verified Fin network:
+
+```sh
+sudo docker network create --driver bridge --subnet 172.28.0.0/29 --gateway 172.28.0.1 saq-search
+sudo docker compose --env-file /etc/saq-warp-search/searxng.compose.env -f /etc/saq-warp-search/docker-compose.saq.yml -f /etc/saq-warp-search/docker-compose-openssl.fragment.yml up -d
+```
+
+Configure `/etc/saq-warp-search/relay.env` with `WARP_RELAY_LISTEN_HOST=172.28.0.1` and `WARP_RELAY_ALLOWED_CLIENT=172.28.0.2` (root-owned, mode 0600). Start the relay only after confirming `warp-svc.service` is active. Verify actual `google` and `duckduckgo` engine queries separately; `bing-warp` success is not evidence for direct engines. Do not restart the collector until the approved release cutover.
+
+For an existing SearXNG instance, back up its Compose file and settings before applying the loopback patch. Keep its API at `127.0.0.1:8085` and JSON enabled. Restart SearXNG only in the approved window.
 
 ## Rollback
 
