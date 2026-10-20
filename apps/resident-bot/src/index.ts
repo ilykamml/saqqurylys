@@ -19,19 +19,23 @@ async function main(): Promise<void> {
   const runtime = createResidentBot({ token, automaticProcessing: false });
   const botInfo = await runtime.bot.api.getMe();
   console.info(`Resident Telegram bot ready: @${botInfo.username ?? botInfo.id}`);
-  await runtime.restoreUpdates();
 
   let processing = false;
+  let updatesRestored = false;
   const processPending = async (): Promise<void> => {
     if (processing) return;
     processing = true;
     try {
+      if (!updatesRestored) {
+        await runtime.restoreUpdates();
+        updatesRestored = true;
+      }
       await runtime.pipeline.processPending();
     } catch {
       console.error('Resident bot processing pass failed; pending work will be retried.');
     } finally { processing = false; }
   };
-  await processPending();
+  void processPending();
   const interval = setInterval(() => { void processPending(); }, 5_000);
   interval.unref();
   await runtime.bot.start({ allowed_updates: ['message', 'callback_query'] });

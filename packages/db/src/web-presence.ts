@@ -36,6 +36,7 @@ export interface TargetWebPresence {
 export function currentOwnProjectWebsiteCaptureSql(projectAlias: 'p' | 'project' = 'p'): string {
   return `source.adapter_id IN ('public-web-search','project-documents')
     AND link.subject_type='project' AND link.subject_id=${projectAlias}.id AND link.confirmed AND cardinality(link.part_ids)=0
+    AND origin.source_version_id=capture.id AND origin.source_id=capture.source_id AND origin.source_url=material.url
     AND version.payload#>>'{metadata,websitePresence,role}'='project'
     AND version.payload#>>'{metadata,websitePresence,selfIdentification,sourceUrl}'=material.url
     AND version.payload#>>'{metadata,websitePresence,selfIdentification,rawHash}'=version.payload->>'rawHash'
@@ -44,7 +45,10 @@ export function currentOwnProjectWebsiteCaptureSql(projectAlias: 'p' | 'project'
     AND version.payload#>>'{metadata,websitePresence,selfIdentification,identity,subject,type}'='project'
     AND version.payload#>>'{metadata,websitePresence,selfIdentification,identity,subject,id}'=${projectAlias}.id
     AND version.payload#>>'{metadata,websitePresence,originRawHash}' ~ '^[a-f0-9]{64}$'
-    AND EXISTS(SELECT 1 FROM jsonb_array_elements(version.payload#>'{metadata,websitePresence,selfIdentification,provenance}') proof
+    AND version.payload#>>'{metadata,websitePresence,provenance,sourceUrl}' ~ '^https?://[^[:space:]]+$'
+    AND EXISTS(SELECT 1 FROM jsonb_array_elements(
+      CASE WHEN jsonb_typeof(version.payload#>'{metadata,websitePresence,selfIdentification,provenance}')='array'
+        THEN version.payload#>'{metadata,websitePresence,selfIdentification,provenance}' ELSE '[]'::jsonb END) proof
       WHERE proof->>'sourceUrl'=material.url AND length(btrim(proof->>'quote'))>0)
     AND length(btrim(version.payload#>>'{metadata,websitePresence,provenance,quote}'))>0`;
 }
@@ -237,6 +241,7 @@ export async function loadTargetWebPresence(target: SourceTarget): Promise<Targe
           && typeof origin.locator === 'string' && !!origin.locator && typeof origin.quote === 'string' && !!origin.quote.trim();
         // Either the existing incoming link or a current independent native contact supports this exact capture.
         discovered = proof.role === 'project' && !!target.projectId && own?.sourceUrl === row.url
+          && row.source_url === row.url && row.source_raw_hash === row.raw_hash
           && own.rawHash === row.raw_hash && /^[a-f0-9]{64}$/.test(String(proof.originRawHash))
           && identity?.status === 'matched' && identity.subject?.type === 'project' && identity.subject.id === target.projectId
           && (linkedSupport || !!nativeSupport)

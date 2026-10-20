@@ -11,7 +11,7 @@ import { requireDatabaseUrl } from '../../../packages/config/src/index.js';
 import { SafeHttpClient } from '../../../packages/connectors/src/http.js';
 import { extractHomeportalImageCandidates } from '../../../packages/connectors/src/image-candidates.js';
 import type { NormalizedSourceRecord, SourceImageCandidate } from '../../../packages/connectors/src/types.js';
-import { claimImageReview, completeImageReview, type ImageOrigin } from '../../../packages/db/src/image-repository.js';
+import { completeImageReview, type ImageOrigin } from '../../../packages/db/src/image-repository.js';
 import { createRegions } from '../../../packages/domain/src/demo.js';
 import { createSources } from '../../../packages/domain/src/sources.js';
 import type { DurableJob } from '../../../packages/domain/src/index.js';
@@ -57,9 +57,12 @@ test('photo policy cutover revisits saved current native galleries without sourc
       await migrate();
       await mutateState(state => {
         state.regions.push(...createRegions().map(region => ({ ...region,publicEnabled: true,discoveryEnabled: true,schedulesEnabled: true })));
-        const source = createSources().find(source => source.id === 'homeportal-detail')!;
+        const sources = createSources();
+        const source = sources.find(source => source.id === 'homeportal-detail')!;
         source.config = { ...source.config,aiUse: true,publicImages: true,publicDisplay: true };
-        state.sources.push(source);
+        const websiteSource = sources.find(source => source.id === 'public-web-search')!;
+        websiteSource.config = { ...websiteSource.config,aiUse: true,publicImages: true,publicDisplay: true };
+        state.sources.push(source,websiteSource);
       },{ forceDatabase: true });
       const bytes = (await execute('python3',['-c',
         'import io,sys; from PIL import Image,ImageDraw; im=Image.new("RGB",(800,600),(80,120,160)); d=ImageDraw.Draw(im); d.rectangle((150,100,600,550),fill=(190,180,150)); d.text((175,200),"FIXTURE",fill=(20,20,20)); out=io.BytesIO(); im.save(out,format="JPEG"); sys.stdout.buffer.write(out.getvalue())',
@@ -108,7 +111,41 @@ test('photo policy cutover revisits saved current native galleries without sourc
         if (options.current) await addReview(IMAGE_REVIEW_POLICY_VERSION,'unrelated');
         return { normalized,saved,projectId: saved.projectId,assetId,jobs,origins,addReview };
       };
-      const fastPending = await makePhoto('fast-native-pending',{ pending: true });
+      const makeOwnSitePending = async () => {
+        const base = await makePhoto('own-site-pending',{ pending: true });
+        await getPool().query('UPDATE image_origins SET public_display_permitted=false WHERE project_id=$1',[base.projectId]);
+        const sourceUrl = 'https://towers-oskemen.kz/projects/policy-cutover-own-site';
+        const text = 'Тұрғын үй кешені: ресми жоба туралы ақпарат';
+        const rawHash = createHash('sha256').update(text).digest('hex');
+        const provenance = { sourceUrl,locator: 'html:main',quote: text };
+        const normalized: NormalizedSourceRecord = {
+          sourceId: 'public-web-search',externalId: 'policy-cutover-own-site',url: sourceUrl,title: text,kind: 'official_notice',
+          fetchedAt: new Date().toISOString(),rawHash,normalizedHash: rawHash,significantHash: rawHash,parserVersion: 'photo-cutover-fixture-1',
+          text,pages: [],extractionStatus: 'ready',dates: [],participants: [],geometries: [],provenance: [provenance],warnings: [],
+          identity: { status: 'matched',method: 'programmatic',subject: { type: 'project',id: base.projectId },evidence: [provenance],reasons: [] },
+          metadata: { aiUsePermitted: true,publicImagesPermitted: true,publicDisplayPermitted: true,websitePresence: {
+            role: 'project',originRawHash: createHash('sha256').update('saved official project website capture').digest('hex'),provenance,
+            selfIdentification: { sourceId: 'public-web-search',sourceUrl,rawHash,
+              identity: { status: 'matched',subject: { type: 'project',id: base.projectId } },provenance: [provenance] },
+          } },
+          imageCandidates: [{ url: 'https://images.example.org/policy-cutover/own-site-pending.jpg',placement: 'project_gallery',
+            provenance: { sourceUrl,locator: 'html:img:1',quote: 'Рендер проекта' },width: 800,height: 600 }],
+        };
+        const saved = await ingestSourceRecord({ normalized,projectId: base.projectId,regionId: 'oskemen' });
+        await enqueueImageCandidates({ normalized,saved });
+        const jobs = (await getPool().query<{ payload: DurableJob }>(
+          "SELECT payload FROM jobs WHERE subject_id=$1 AND payload#>>'{payload,operation}'='image' ORDER BY created_at DESC LIMIT 1",[base.projectId])).rows.map(row => row.payload);
+        assert.equal(jobs.length,1);
+        const origins = await readImageJobOrigins(jobs[0]!.id);
+        assert.equal(origins.length,1);
+        assert.equal(origins[0]!.sourceId,'public-web-search');
+        assert.equal(origins[0]!.sourceVersionId,saved.sourceVersionId);
+        assert.equal(origins[0]!.sourceUrl,sourceUrl);
+        assert.equal(origins[0]!.nativeProjectGallery,true);
+        assert.equal(origins[0]!.identityStatus,'matched');
+        return { ...base,normalized,saved,jobs,origins };
+      };
+      const fastPending = await makeOwnSitePending();
       const fastFetch = t.mock.method(SafeHttpClient.prototype,'request',async (url: string) => ({
         access: { status: 'available' as const,message: 'Synthetic fast-path fixture',checkedAt: new Date().toISOString() },
         document: { url,requestedUrl: url,contentType: 'image/jpeg',body: bytes,fetchedAt: new Date().toISOString(),status: 200,headers: {} },
@@ -145,7 +182,8 @@ test('photo policy cutover revisits saved current native galleries without sourc
         const context = JSON.parse(text.slice(text.indexOf('\n')+1,text.lastIndexOf('\n'))) as {
           project: { id: string };origin: { sourceId: string;placement: string;nativeProjectGallery: boolean;identityStatus: string };
         };
-        assert.equal(context.origin.sourceId,'homeportal-detail'); assert.equal(context.origin.placement,'project_gallery');
+        assert.equal(context.origin.sourceId,context.project.id === fastPending.projectId ? 'public-web-search' : 'homeportal-detail');
+        assert.equal(context.origin.placement,'project_gallery');
         assert.equal(context.origin.nativeProjectGallery,true); assert.equal(context.origin.identityStatus,'matched');
         assert.ok([positive.projectId,banner.projectId,fastPending.projectId].includes(context.project.id),'Only current eligible native photos reach the model');
         modelCalls.set(context.project.id,(modelCalls.get(context.project.id) ?? 0)+1);
@@ -164,11 +202,13 @@ test('photo policy cutover revisits saved current native galleries without sourc
           const original = (await getPool().query<{ storage_key: string }>('SELECT storage_key FROM image_assets WHERE id=$1',[fastPending.assetId])).rows[0]!;
           assert.deepEqual(await storage.get(original.storage_key),bytes,'The display derivative must not replace retained source bytes');
           const observedSha256 = createHash('sha256').update(bytes).digest('hex');
-          const derivative = (await getPool().query<{ observed_sha256: string;sha256: string;storage_key: string }>(
-            'SELECT observed_sha256,sha256,storage_key FROM image_display_derivatives WHERE asset_id=$1',[fastPending.assetId])).rows[0]!;
+          const derivative = (await getPool().query<{ observed_sha256: string;sha256: string;storage_key: string;media_type: string;byte_length: number }>(
+            'SELECT observed_sha256,sha256,storage_key,media_type,byte_length FROM image_display_derivatives WHERE asset_id=$1',[fastPending.assetId])).rows[0]!;
           const origin = (await getPool().query<{ observed_sha256: string }>('SELECT observed_sha256 FROM image_origins WHERE job_id=$1',[fastPending.jobs[0]!.id])).rows[0]!;
           assert.equal(origin.observed_sha256,observedSha256);
           assert.equal(derivative.observed_sha256,origin.observed_sha256,'A display derivative is keyed to the exact observed source image');
+          assert.equal(derivative.media_type,'image/jpeg');
+          assert.ok(derivative.byte_length > 0 && derivative.byte_length <= 2 * 1024 * 1024,'The compressed JPEG display copy stays within its storage bound');
           assert.match(derivative.storage_key,/^private\//);
           assert.ok(Math.max(gallery.items[0]!.width,gallery.items[0]!.height)>=720,'The decoded display copy retains a long side of at least 720px');
           const displayed = await readPublicProjectImage(fastPending.projectId,fastPending.assetId);
@@ -255,6 +295,7 @@ test('photo policy cutover revisits saved current native galleries without sourc
             [current.projectId,IMAGE_REVIEW_POLICY_VERSION])).rows[0]!.result,currentBefore);
         });
         await t.test('policy review preserves active leases and can reclaim an expired in-flight lease',async () => {
+          const gatewayCallsBefore = gateway.mock.callCount();
           const contextHash = createHash('sha256').update('synthetic-policy-lease-context').digest('hex');
           const claim = () => claimImageReview(corrupt.projectId,corrupt.assetId,corrupt.origins[0]!.id,contextHash,{ reopenChangedContext: false });
           const first = await claim();
@@ -266,23 +307,32 @@ test('photo policy cutover revisits saved current native galleries without sourc
           assert.equal(recovered.status,'claimed');
           if (recovered.status !== 'claimed') throw new Error('Expected the expired image review lease');
           await failImageReview(corrupt.projectId,corrupt.assetId,recovered.token,'Recorded lease-recovery fixture');
-          assert.equal(gateway.mock.callCount(),2);
+          assert.equal(gateway.mock.callCount(),gatewayCallsBefore);
         });
         await t.test('corrupt saved bytes and operator cancellation cannot enter review or reopen the queue',async () => {
           const corruptJob = await policyJob(corrupt.projectId);
+          const gatewayCallsBefore = gateway.mock.callCount();
           const read = t.mock.method(storage,'get',async () => new Uint8Array([0xff,0xd8,0xff,0]));
           try { await assert.rejects(runCollectionJob(corruptJob.id),/SHA-256/); }
           finally { read.mock.restore(); }
           const cancelledJob = await policyJob(cancelled.projectId);
+          const reviewJobsBefore = (await getPool().query<{ count: string }>(
+            "SELECT count(*) AS count FROM jobs WHERE subject_id=$1 AND payload#>>'{payload,purpose}'='image_policy_review'",[cancelled.projectId])).rows[0]!.count;
           await getPool().query("UPDATE jobs SET cancel_requested=true,payload=jsonb_set(payload,'{cancelRequested}','true'::jsonb) WHERE id=$1",[cancelledJob.id]);
           await setJobState(cancelledJob.id,{ status: 'cancelled' });
           assert.deepEqual(await runCollectionJob(cancelledJob.id),{ cancelled: true });
+          assert.equal((await getPool().query<{ status: string }>('SELECT status FROM jobs WHERE id=$1',[cancelledJob.id])).rows[0]?.status,'cancelled');
+          assert.equal((await getPool().query<{ count: string }>(
+            "SELECT count(*) AS count FROM jobs WHERE subject_id=$1 AND payload#>>'{payload,purpose}'='image_policy_review'",[cancelled.projectId])).rows[0]!.count,reviewJobsBefore);
+          assert.equal(Number((await getPool().query<{ count: string }>(
+            'SELECT count(*) AS count FROM image_reviews WHERE project_id=$1 AND policy_version=$2',[cancelled.projectId,IMAGE_REVIEW_POLICY_VERSION])).rows[0]?.count),0);
           assert.equal(await enqueueSavedNativeGalleryPolicyReviews(),0);
           assert.equal(modelCalls.has(corrupt.projectId),false); assert.equal(modelCalls.has(cancelled.projectId),false);
-          assert.equal(gateway.mock.callCount(),2); assert.equal(sourceHttp.mock.callCount(),0);
+          assert.equal(gateway.mock.callCount(),gatewayCallsBefore); assert.equal(sourceHttp.mock.callCount(),0);
           assert.deepEqual((await getPool().query('SELECT id,payload FROM source_versions ORDER BY id')).rows,immutableBefore);
           assert.deepEqual((await getPool().query('SELECT * FROM image_origins ORDER BY id')).rows,originsBefore);
-          assert.equal((await getPool().query('SELECT project_id FROM image_reviews WHERE policy_version=$1 AND relevance=\'project\'',[oldPolicy])).rowCount,10);
+          assert.equal((await getPool().query<{ relevance: string }>(
+            'SELECT relevance FROM image_reviews WHERE project_id=$1 AND policy_version=$2',[cancelled.projectId,oldPolicy])).rows[0]?.relevance,'project');
         });
       } finally { sourceHttp.mock.restore(); gateway.mock.restore(); }
     } finally {

@@ -26,12 +26,18 @@ export async function readCompany(id:string):Promise<Company|null>{
   return row.payload;
 }
 export async function readMaterial(id:string):Promise<Material|null>{
+  const materials=await readMaterials([id]);
+  return materials[0]??null;
+}
+export async function readMaterials(ids:string[]):Promise<Material[]>{
+  if(!ids.length)return [];
   const dataset=getActiveDataset();
   const visible=dataset!=='demo'||await getDemoVisibility();
-  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT e.payload,r.analysis_body FROM materials e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=$1 AND e.dataset=$2 AND ($3::boolean OR COALESCE(e.payload->>'synthetic','false') <> 'true')",[id,dataset,visible]);
-  const row=result.rows[0];if(!row)return null;
-  if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
-  return row.payload;
+  const result=await getPool().query<{payload:Material;analysis_body:ReportProjectionSource|null}>("SELECT e.id,e.payload,r.analysis_body FROM materials e LEFT JOIN report_versions r ON r.id=e.payload#>>'{report,report,id}' AND r.dataset=e.dataset WHERE e.id=ANY($1::text[]) AND e.dataset=$2 AND ($3::boolean OR COALESCE(e.payload->>'synthetic','false') <> 'true')",[ids,dataset,visible]);
+  return result.rows.map(row=>{
+    if(row.payload.report.report)row.payload.report.report=projectReport(row.payload.report.report,row.analysis_body);
+    return row.payload;
+  });
 }
 export async function readReport(id:string):Promise<ReportVersion|null>{
   const dataset=getActiveDataset();

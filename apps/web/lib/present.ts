@@ -1,5 +1,5 @@
 import "server-only";
-import { getMaterial, getMaterialsForReport, getProject, getReport } from "@saq/db";
+import { getMaterials, getMaterialsForReport, getProject, getReport } from "@saq/db";
 import type { Geometry, Material, Project, ProjectSummary, ReportVersion, SourcedDate, TimelineEvent } from "@saq/domain";
 import type { CatalogueItemView, EvidenceView, FindingView, MapGeometryView, ReportView, TimelineView } from "@saq/ui";
 import { date, dictionary, href, label, type Language } from "./i18n";
@@ -33,10 +33,10 @@ export function mapGeometryView(geometry: Geometry): MapGeometryView {
 export async function loadMaterials(ids: string[], reportId?: string): Promise<Material[]> {
   const actor = await requireStaff();
   const [results, reportMaterials] = await Promise.all([
-    Promise.all([...new Set(ids)].map(id => getMaterial(id, { readingActor: actor }))),
+    getMaterials(ids, { readingActor: actor }),
     reportId ? getMaterialsForReport(reportId, actor) : Promise.resolve([] as Material[]),
   ]);
-  const combined = [...results.filter((item): item is Material => item !== null), ...reportMaterials];
+  const combined = [...results, ...reportMaterials];
   return combined.filter((item, index) => combined.findIndex(other => other.id === item.id) === index);
 }
 export function evidenceViews(materials: Material[], lang: Language, reportId?: string, from?: string): EvidenceView[] {

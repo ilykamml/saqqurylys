@@ -1,0 +1,2 @@
+# Narrow capabilities used by the authenticated admin update API.
+saq-demo ALL=(root) NOPASSWD: /usr/local/sbin/saq-demo-deploy check, /usr/local/sbin/saq-demo-deploy status, /usr/bin/systemctl start --no-block saq-demo-update.service, /usr/bin/journalctl -u saq-demo-update.service -n 12 --no-pager -o cat

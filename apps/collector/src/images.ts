@@ -262,7 +262,12 @@ export async function collectImageJob(received: DurableJob, signal?: AbortSignal
     }
     if (!savedReview) {
       const nativeCandidate = permittedOrigins.find(item => item.nativeProjectGallery && item.placement === 'project_gallery' && item.identityStatus === 'matched');
-      if (nativeCandidate && ['homeportal-search','homeportal-detail','krisha-projects'].includes(context.source.adapterId)
+      const ownSiteFastPath = nativeCandidate && ['public-web-search','project-documents'].includes(context.source.adapterId)
+        ? (await loadTargetWebPresence({ projectId: origin.projectId })).verifiedProjectWebsiteCaptures?.some(proof =>
+          proof.sourceId === nativeCandidate.sourceId && proof.sourceVersionId === nativeCandidate.sourceVersionId
+          && proof.url === nativeCandidate.sourceUrl) === true
+        : false;
+      if (nativeCandidate && (['homeportal-search','homeportal-detail','krisha-projects'].includes(context.source.adapterId) || ownSiteFastPath)
         && origin.publicDisplayPermitted && mayUseMaterialInAi(context.source,context.metadata ?? {})) {
         const prepared = await prepareImageForReview(bytes,signal);
         if (Math.max(prepared.width,prepared.height) < 720) {

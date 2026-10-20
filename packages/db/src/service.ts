@@ -11,7 +11,7 @@ import { mutateState, type StoreState } from './state.js';
 import { storage } from './storage.js';
 import { validateGeometry } from '../../connectors/src/adapters/wfs.js';
 import { getPool } from './client.js';
-import { readCatalog, readCompany, readJob, readMaterial, readProject, readReferenceRows, readReport } from './reads.js';
+import { readCatalog, readCompany, readJob, readMaterial, readMaterials, readProject, readReferenceRows, readReport } from './reads.js';
 import { getDemoVisibility } from './demo-visibility.js';
 import type { ProjectPhaseSource } from './project-location.js';
 import type { LegalChunk } from '../../analysis-contracts/src/types.js';
@@ -535,6 +535,16 @@ export async function getMaterial(id: string, options?: {versionId?:string; incl
   }
   return result;
 }
+export async function getMaterials(ids: string[], options?: {readingActor?:Actor}): Promise<Material[]> {
+  if (options?.readingActor) authorize(options.readingActor);
+  const uniqueIds=[...new Set(ids)];
+  if (!uniqueIds.length) return [];
+  const materials=await readMaterials(uniqueIds);
+  const byId=new Map(materials.map(material=>[material.id,material]));
+  const ordered=uniqueIds.map(id=>byId.get(id)).filter((material): material is Material=>material!==undefined);
+  const sources=await readReferenceRows('sources');
+  return Promise.all(ordered.map(material=>options?.readingActor ? staffMaterial(material) : publicMaterial(material,sources)));
+}
 export async function getReport(id: string) { const report=await readReport(id);if(report?.body.projectSnapshot)redactGeometryOriginals(report.body.projectSnapshot);return report; }
 export async function getMaterialsForReport(reportId: string,actor?: Actor): Promise<Material[]> {
   if (actor) authorize(actor);
@@ -825,6 +835,7 @@ export async function linkMaterial(actor: Actor, input: LinkMaterialInput): Prom
     if (input.subject.type==='project') for (const id of input.partIds || []) if (!(entity as Project).parts.some(p => p.id===id)) throw new DataError('Блок не относится к проекту');
     const before=structuredClone(material.links);
     if (input.replaceLinkId && !material.links.some(l => l.id===input.replaceLinkId)) throw new DataError('Исправляемая связь не найдена');
+    const refreshAnalysis=input.confirmed||material.links.some(link=>link.id===input.replaceLinkId&&link.confirmed);
     const affected=material.links.filter(l => l.id===input.replaceLinkId).map(l => l.subject);
     material.links=material.links.filter(l => l.id!==input.replaceLinkId);
     material.links.push({id:randomUUID(),subject:input.subject,partIds:input.partIds || [],legalEntityId:input.legalEntityId || null,basis:input.basis.trim(),confirmed:input.confirmed,validFrom:null,validTo:null});
@@ -832,7 +843,7 @@ export async function linkMaterial(actor: Actor, input: LinkMaterialInput): Prom
     for (const subject of affected) { const prior=subjectEntity(state,subject); if ('materialIds' in prior && !material.links.some(l=>l.subject.id===subject.id&&l.subject.type===subject.type)) prior.materialIds=prior.materialIds.filter(id=>id!==material.id); }
     const current=material.versions.find(v=>v.id===material.currentVersionId);const versions=current?[current.sourceVersionId]:[];
     recordOfferFactsInState(state,material);
-    enqueueAnalysisInState(state,{type:'material',id:material.id},versions,{immediate:true});
+    if(refreshAnalysis)enqueueAnalysisInState(state,{type:'material',id:material.id},versions,{immediate:true});
     for (const subject of [...affected,input.subject]) if(subject.type!=='project')subjectEntity(state,subject).report.status='queued';
     audit(state,actor,'link_material',{type:'material',id:material.id},input.reason,before,material.links);
     return publicMaterial(material,state.sources);
@@ -1088,7 +1099,7 @@ export const listJobs=getJobs;
 export const listSignals=getSignals;
 export const getAudit=getAuditEntries;
 export function getService() {
-  return { getCatalog,listProjects,getAdminProjects,searchStaffMaterials,getProject,getCompany,getMaterial,getReport,getMaterialsForReport,getPublicMaterialFile,compareProjects,getRegions,listRegions,getSources,listSources,getJob,getJobs,listJobs,getSignals,listSignals,getSignal,getAuditEntries,getAudit,getIdentityQueue,resolveIdentityCandidate,getLegalChunk,getAdminOverview,createProject,addProjectPart,createRegion,addMaterial,importMaterial:addMaterial,linkMaterial,updateRegion,enableAllKazakhstan,updateSource,requestRefresh,retryJob,cancelJob,controlProjectResearch,reviewSignal,mergeProjects,splitProject,importGeometry };
+  return { getCatalog,listProjects,getAdminProjects,searchStaffMaterials,getProject,getCompany,getMaterial,getMaterials,getReport,getMaterialsForReport,getPublicMaterialFile,compareProjects,getRegions,listRegions,getSources,listSources,getJob,getJobs,listJobs,getSignals,listSignals,getSignal,getAuditEntries,getAudit,getIdentityQueue,resolveIdentityCandidate,getLegalChunk,getAdminOverview,createProject,addProjectPart,createRegion,addMaterial,importMaterial:addMaterial,linkMaterial,updateRegion,enableAllKazakhstan,updateSource,requestRefresh,retryJob,cancelJob,controlProjectResearch,reviewSignal,mergeProjects,splitProject,importGeometry };
 }
 
 export async function addProjectPart(actor:Actor,input:{projectId:string;name:string;stage?:Project['stage'];reason:string}):Promise<Project['parts'][number]>{

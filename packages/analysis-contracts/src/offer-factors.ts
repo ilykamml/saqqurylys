@@ -47,41 +47,62 @@ export function findDirectPaymentOffer(text: string): { quote: string; start: nu
     for (const line of context.matchAll(/[^\n]+/gu)) {
       const lineStart = line.index ?? 0;
       if (lineStart < consumedUntil || !line[0].trim()) continue;
-      const clauseStart = context.indexOf(line[0].trim(), lineStart);
-      const remaining = context.slice(clauseStart);
-      const paymentTerms = remaining.match(paymentTermsPattern);
-      const affirmative = paymentTerms && remaining.slice(paymentTerms[0].length).match(affirmativePattern);
-      const termsEnd = clauseStart + (paymentTerms?.[0].length ?? 0) +
-        (/^при\s/iu.test(remaining) ? affirmative?.[0].length ?? 0 : 0);
-      let clauseEnd = lineStart + line[0].length;
-      // Join only grammar-attached terms, never an instruction and an unrelated price on another line.
-      if (termsEnd > clauseEnd) {
-        const nextLine = context.indexOf("\n", termsEnd);
-        clauseEnd = nextLine < 0 ? context.length : nextLine;
+      const starts = [lineStart];
+      for (const comma of line[0].matchAll(/,(?=\s*(?:(?:первоначальн\S*\s+взнос|предоплат\S*|депозит\S*|бастапқы\s+жарна|алғашқы\s+жарна)|(?:но|однако)\s+(?:внесите|оплатите|перечислите|төлеңіз|аударыңыз|енгізіңіз)))/giu)) {
+        starts.push(lineStart + (comma.index ?? 0) + 1);
       }
-      consumedUntil = clauseEnd;
-      const clause = context.slice(clauseStart, clauseEnd).trim();
-      if (clause.length > 1_200) continue;
-      // Headings and wrapped tails must not hide a warning, quotation, negation or hypothetical.
-      const safetyContext = paymentTerms ? context : clause;
-      if (/бесплатн|предупрежд|остерег|запрещ|цитат|(?:написал|сообщил|пример)\S*\s/iu.test(safetyContext)) continue;
-      if (paymentTerms && /(?:^|\s)(?:(?:если|бы)(?=\s|$)|можно\s+(?:было|ли)(?=\s|$))/iu.test(safetyContext)) continue;
-      // A line-wrapped account of an earlier purchase is not an advertising heading.
-      if (paymentTerms && /(?:^|\s)(?:вн[её]с(?:ла|ли|ло)?|вносил[аио]?|оплатил[аио]?|перечислил[аио]?|купил[аио]?|приобр[её]л(?:а|и|о)?|приобретал[аио]?)(?=$|[^\p{L}])/iu.test(context.slice(0, clauseStart))) continue;
-      const imperative = clause.match(/(?:^|[^\p{L}])(?:внесите|оплатите|перечислите|төлеңіз|аударыңыз|енгізіңіз)(?=$|[^\p{L}])/iu);
-      const monetary = /\d[\d\s.,]*(?:(?:тыс|млн|млрд)\.?\s*)?(?:₸|тенге|теңге|тг|kzt|%)|первоначальн\S*\s+взнос|предоплат|денежн\S*\s+(?:средств|перевод)|ақша|төлем|жарна/iu.test(clause);
-      const paidBooking = clause.match(/платн\S*\s+брон|ақылы\s+брон|брон\S*\s+(?:квартир\S*\s+)?(?:—|-|:)?\s*\d[\d\s.,]*(?:(?:тыс|млн|млрд)\.?\s*)?(?:₸|тенге|теңге|тг|kzt)/iu);
-      const affirmativeCondition = !/^при\s/iu.test(clause) || affirmative;
-      const explicitTerms = paymentTerms && affirmativeCondition && Number(paymentTerms[1]!.replace(/\s/gu, "").replace(",", ".")) > 0;
-      // Deferring the remaining balance is not a denial of an affirmative initial payment.
-      // All warning/quotation checks still see the complete context; no other negation is removed.
-      const negationContext = explicitTerms ? safetyContext.replace(/(?:оставш\S*\s+сумм\S*|остат\S*\s+платеж\S*)\s+не\s+оплачивать\s+ежемесячно/giu, "") : safetyContext;
-      if (/(?:^|\s)(?:не|нет|без)(?=\s)/iu.test(negationContext)) continue;
-      const directPayment = imperative && monetary && hasNonzeroPaymentAmount(clause.slice(imperative.index));
-      const bookingPayment = paidBooking && hasNonzeroPaymentAmount(clause.slice(paidBooking.index));
-      if (!directPayment && !bookingPayment && !explicitTerms) continue;
-      const start = contextStart + clauseStart;
-      return { quote: clause, start, end: start + clause.length };
+
+      for (const candidateStart of starts) {
+        const clauseStart = candidateStart + (context.slice(candidateStart).search(/\S/u));
+        const remaining = context.slice(clauseStart);
+        const paymentTerms = remaining.match(paymentTermsPattern);
+        const postTerms = paymentTerms ? remaining.slice(paymentTerms[0].length) : "";
+        const affirmative = paymentTerms && postTerms.match(affirmativePattern);
+        const localPrefix = context.slice(Math.max(context.lastIndexOf(",", clauseStart - 1), context.lastIndexOf(";", clauseStart - 1)) + 1, clauseStart);
+        if (paymentTerms && /(?:^|\s)(?:не|нет|без|жоқ|емес)(?=$|[^\p{L}])/iu.test(localPrefix)) continue;
+        if (paymentTerms && /^\s*,?\s*(?:(?:но|однако|а|бірақ)\s+)?(?:не|нет|без|жоқ|емес|отсутств\S*|можно\s+(?:было|ли)|(?:внес(?:ла|ли|ено|ен|ена)?|оплатил(?:а|и)?|оплачен(?:а|о|ы)?|перечислил(?:а|и)?|купил(?:а|и)?)(?=$|[^\p{L}]))/iu.test(postTerms)) continue;
+        let clauseEnd = lineStart + line[0].length;
+        const termsEnd = clauseStart + (paymentTerms?.[0].length ?? 0) +
+          (/^при\s/iu.test(remaining) ? affirmative?.[0].length ?? 0 : 0);
+        if (termsEnd > clauseEnd) {
+          const nextLine = context.indexOf("\n", termsEnd);
+          clauseEnd = nextLine < 0 ? context.length : nextLine;
+        }
+        const nextClauseStart = starts.find(start => start > candidateStart);
+        if (nextClauseStart !== undefined && nextClauseStart - 1 < clauseEnd) {
+          clauseEnd = nextClauseStart - 1;
+        }
+        const clause = context.slice(clauseStart, clauseEnd).trim();
+        if (clause.length > 1_200) continue;
+        const safetyStart = Math.max(context.lastIndexOf(",", clauseStart - 1), context.lastIndexOf(";", clauseStart - 1)) + 1;
+        let safetyEnd = context.length;
+        for (const comma of context.matchAll(/,/gu)) {
+          const position = comma.index ?? 0;
+          if (position > clauseEnd && !/\d,\d/u.test(context.slice(position - 1, position + 1))) {
+            safetyEnd = position;
+            break;
+          }
+        }
+        const safetyContext = paymentTerms ? context.slice(safetyStart, safetyEnd) : clause;
+        if (/бесплатн|тегін|предупрежд|остерег|запрещ|цитат|(?:написал|сообщил|пример)\S*\s/iu.test(safetyContext)) continue;
+        if (paymentTerms && /(?:^|\s)(?:(?:если|бы)(?=\s|$)|можно\s+(?:было|ли)(?=\s|$))/iu.test(safetyContext)) continue;
+        if (paymentTerms && /(?:^|\s)(?:вн[её]с(?:ла|ли|ло)?|вносил[аио]?|оплатил[аио]?|перечислил[аио]?|купил[аио]?|приобр[её]л(?:а|и|о)?|приобретал[аио]?)(?=$|[^\p{L}])/iu.test(localPrefix)) continue;
+        const imperative = clause.match(/(?:^|[^\p{L}])(?:внесите|оплатите|перечислите|төлеңіз|аударыңыз|енгізіңіз)(?=$|[^\p{L}])/iu);
+        const monetary = /\d[\d\s.,]*(?:(?:тыс|млн|млрд)\.?\s*)?(?:₸|тенге|теңге|тг|kzt|%)|первоначальн\S*\s+взнос|предоплат|денежн\S*\s+(?:средств|перевод)|ақша|төлем|жарна/iu.test(clause);
+        const paidBooking = clause.match(/платн\S*\s+брон|ақылы\s+брон|брон\S*\s+(?:квартир\S*\s+)?(?:—|-|:)?\s*\d[\d\s.,]*(?:(?:тыс|млн|млрд)\.?\s*)?(?:₸|тенге|теңге|тг|kzt)/iu);
+        const affirmativeCondition = !/^при\s/iu.test(clause) || affirmative;
+        const explicitTerms = paymentTerms && affirmativeCondition && Number(paymentTerms[1]!.replace(/\s/gu, "").replace(",", ".")) > 0;
+        const negationContext = explicitTerms
+          ? clause.replace(/(?:оставш\S*\s+сумм\S*|остат\S*\s+платеж\S*)\s+не\s+оплачивать\s+ежемесячно/giu, "")
+          : clause;
+        if (/(?:^|\s)(?:не|нет|без|жоқ|емес)(?=$|[^\p{L}])|отсутств\S*|(?:брон\S*|брондау)\s+(?:бесплатн\S*|тегін)/iu.test(negationContext)) continue;
+        if (paymentTerms && /(?:^|\s)(?:ранее|раньше|вчера|в прошлом)\b/iu.test(clause)) continue;
+        const directPayment = imperative && monetary && hasNonzeroPaymentAmount(clause.slice(imperative.index));
+        const bookingPayment = paidBooking && hasNonzeroPaymentAmount(clause.slice(paidBooking.index));
+        if (!directPayment && !bookingPayment && !explicitTerms) continue;
+        const start = contextStart + clauseStart;
+        return { quote: clause, start, end: start + clause.length };
+      }
     }
   }
   return undefined;

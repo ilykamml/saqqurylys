@@ -424,7 +424,7 @@ INTERNAL_DB_PATH=/var/lib/saq-demo/auth/internal.sqlite
 До запуска candidate отдельно проверяются PostgreSQL/Redis, настроенный серверный доступ к точной модели через `/models` и Python HTML extractor из устанавливаемого выпуска (либо из `HTML_PYTHON_EXECUTABLE`). Проверка модели не выполняет генерацию и не доказывает успешное выполнение анализа; отсутствие доступа к аккаунту/модели блокирует переключение без подмены модели. Eve instructions и `eve-runner.ts` попадают из одного SHA main в один архив и собираются вместе (`analysis:eve build`); нельзя переносить их по отдельности. Collector template дополнительно принудительно выключает только proactive scheduler, не заявки аналитика и дочерние продолжения.
 Сборка выпуска устанавливает закреплённые Python-зависимости HTML и изображений в собственные `.eve/html-venv` и `.eve/images-venv`, а Chromium Playwright — в `.eve/browsers`; collector использует браузер из текущего выпуска. Оператор заранее устанавливает системные `poppler-utils`, Tesseract с `rus`, `kaz`, `eng` и системные зависимости Chromium. Проверка candidate требует доступные `/usr/bin/pdfinfo`, `/usr/bin/pdftoppm`, `/usr/bin/tesseract` и импортируемый image runtime; наличие файлов не доказывает успешную обработку реального документа. Отдельные доступы источников (например, собственная Telegram-сессия или ключи ограниченных API) также готовит оператор; конфигурация модели не заменяет их.
 
-Установка управляющих файлов выполняется администратором **из уже опубликованного и принятого main**, а не из рабочего `dev`. На fin требуется существующий Node 24 по `/opt/node-v24.21.0-linux-x64/bin`, npm, Git, curl и systemd. **Перед первой публикацией закрытой версии** оператор приостанавливает существующий `saq-demo-update.timer` и убеждается, что update/build/candidate уже не выполняются: остановка таймера не прерывает начатый update. Сам работающий сайт на этом этапе не останавливают. Затем публикуют принятый main, устанавливают новые управляющие файлы, явно готовят постоянное хранилище и bootstrap, вручную активируют проверенный private candidate и только после реального входа возвращают таймер. Ниже команды для существующего fin; ссылка `current` не переустанавливается архивом.
+Установка управляющих файлов выполняется администратором **из уже опубликованного и принятого main**, а не из рабочего `dev`. На целевом хосте требуется существующий Node 24 по `/opt/node-v24.21.0-linux-x64/bin`, npm, Git, curl и systemd. Если там ранее установлен `saq-demo-update.timer`, перед заменой unit отключите его и убедитесь, что update/build/candidate не выполняются; остановка таймера не прерывает уже начатый update. Новая установка использует только ручной `saq-demo-update.service`: таймера и автоматического следования `main` нет. Сайт сам по себе на этом этапе не останавливают. После подготовки хранилища и доступа текущая сборка может быть запущена оператором из принятого main; последующие обновления доступны администратору панели. Ниже описаны действия оператора для установки, они не выполняются автоматически.
 
 До клонирования создайте `ed25519` key от пользователя `saq-demo` в `/var/lib/saq-demo-deploy/id_ed25519` (private `0600`, никогда не копируется с fin). Только `.pub` добавляется в **Deploy keys** этого репозитория без права записи; рабочий ключ fin называется `fin-saq-demo-main-readonly`. Файл `/var/lib/saq-demo-deploy/known_hosts` содержит ключ `github.com`, полученный из официального HTTPS `https://api.github.com/meta` (`ssh_keys`), а не слепо принятый `ssh-keyscan`. Владелец known_hosts — root, режим `0644`.
 
@@ -469,14 +469,15 @@ sudo runuser -u saq-demo -- env \
 sudo install -d /usr/local/lib/saq-demo /etc/systemd/system/saq-demo.service.d
 sudo install -m 755 /var/lib/saq-demo-deploy/controls/scripts/deploy-demo.sh /usr/local/sbin/saq-demo-deploy
 sudo install -m 644 /var/lib/saq-demo-deploy/controls/scripts/deploy-demo-smoke.mjs /usr/local/lib/saq-demo/
-sudo install -m 644 /var/lib/saq-demo-deploy/controls/infra/systemd/saq-demo-update.{service,timer} /etc/systemd/system/
+sudo install -m 644 /var/lib/saq-demo-deploy/controls/infra/systemd/saq-demo-update.service /etc/systemd/system/
+sudo install -m 440 /var/lib/saq-demo-deploy/controls/infra/sudoers/saq-demo-web-update /etc/sudoers.d/saq-demo-web-update
 sudo install -m 644 /var/lib/saq-demo-deploy/controls/infra/systemd/saq-demo-{collector,analysis,analysis-eve}.service /etc/systemd/system/
 sudo install -m 644 /var/lib/saq-demo-deploy/controls/infra/systemd/saq-demo-git.conf \
   /etc/systemd/system/saq-demo.service.d/git.conf
 sudo systemctl daemon-reload
 ```
 
-Повторная установка не должна заменять `current` архивом. Управляющие файлы root-owned; приложение не может менять updater или ссылки активации. При изменении самих deploy scripts администратор обновляет отдельный checkout `controls` через `git pull --ff-only origin main` от `saq-demo` с тем же явным `GIT_SSH_COMMAND`, повторяет команды `install` и `daemon-reload`; автоматический updater меняет только release приложения, не собственный привилегированный код. Updater жестко задает repo-specific key и pinned known_hosts при каждом fetch.
+Повторная установка не должна заменять `current` архивом. Управляющие файлы root-owned; приложение может только сравнить установленную ревизию с `main` и запросить фиксированный ручной unit через узкие `sudoers`-права, без произвольных команд, параметров или refs. При изменении deploy scripts администратор обновляет отдельный checkout `controls` через `git pull --ff-only origin main` от `saq-demo` с тем же явным `GIT_SSH_COMMAND`, повторяет команды `install` и `daemon-reload`. Ручной updater применяет только release приложения, не собственный привилегированный код. Updater жестко задает repo-specific key и pinned known_hosts при каждом fetch.
 
 Первый закрытый переход: сначала добавьте `INTERNAL_DB_PATH` в root-owned `/etc/saq-demo.env` и явно инициализируйте хранилище. Новый CLI берётся из принятого checkout `controls`, а установленный `tsx` — из текущего release; это позволяет выполнить init до первой закрытой сборки, не запуская приложение или установку зависимостей от root. Для уже существующего хранилища bootstrap повторять нельзя; необходимая миграция выполняется оператором отдельно.
 
@@ -497,13 +498,10 @@ sudo runuser -u saq-demo -- env -i -C /var/lib/saq-demo-deploy/controls \
 sudo /usr/local/sbin/saq-demo-deploy update
 ```
 
-После успешного candidate и активации владелец открывает сохранённое приглашение на **`https://ozek.saqurylys.help`**, регистрирует свой настоящий ключ, проверяет выход и повторный вход, каталог, материалы и управление доступом. Приглашение не публикуется в журнале или переписке. Наличие файла SQLite или успешный guest smoke не доказывает, что первый ключ уже зарегистрирован. Только после этой приёмки возобновляют автоматическое следование main:
+После успешного candidate и активации владелец открывает сохранённое приглашение на **`https://ozek.saqurylys.help`**, регистрирует свой настоящий ключ, проверяет выход и повторный вход, каталог, материалы и управление доступом. Приглашение не публикуется в журнале или переписке. Наличие файла SQLite или успешный guest smoke не доказывает, что первый ключ уже зарегистрирован. После установки точного `sudoers`-файла администратор может проверить `main` и вручную запросить обновление из раздела администратора. Проверка версии не запускает сборку; локальная разработка не имеет привилегии запуска. Журнал systemd приложения фиксирует actor ID, время и SHA запроса, а журнал update unit — фактический результат. Автоматический timer не устанавливается и не включается.
 
-```sh
-sudo systemctl enable --now saq-demo-update.timer
-```
 
-Таймер проверяет `main` раз в пять минут с небольшим jitter. Один `flock` исключает конкурирующие update/rollback. Для обычного update SHA уже активного release — немедленный выход без сборки и перезапуска. SHA неудачной попытки сохраняется и не собирается бесконечно: новый main разрешен автоматически, повтор того же SHA — только явной командой `retry`. Retry также пересобирает текущий SHA, если его активация завершилась остановкой службы.
+Один `flock` исключает конкурирующие update/rollback. Для ручного update SHA уже активного release — немедленный выход без сборки и перезапуска. SHA неудачной попытки сохраняется и не собирается повторно автоматически: новый SHA `main` применяется только после явного нажатия кнопки установки; повтор ранее неудачного SHA требует явной команды `retry`.
 
 Для обновления только названий **уже существующих вымышленных демо-ЖК и компаний** используйте `node --import tsx packages/db/src/seed.ts --demo-names-only` в принятом выпуске с окружением изолированного демо. Этот режим не добавляет fixtures, не меняет справочники источников, цитаты, баллы, происхождение или историю; явная отметка вымышленных демонстрационных данных остаётся. Не заменяйте его обычным `--demo` для такой операции. Операторская метка `Project.archivedAt` скрывает карточку из каталога и списка проектов компании, но оставляет прямую страницу с отметкой архива, материалы и отчёты. Архивные карточки исключены из сопоставления нового явного исследования; это не интерфейс удаления или общая остановка дерева задач — соответствующая операторская операция отдельно останавливает только выбранные незавершённые задания.
 
@@ -525,7 +523,6 @@ Candidate останавливается перед активацией. Пос
 # Обновить сейчас / посмотреть состояние и журнал
 sudo systemctl start saq-demo-update.service
 sudo /usr/local/sbin/saq-demo-deploy status
-sudo systemctl list-timers saq-demo-update.timer
 sudo journalctl -u saq-demo-update -u saq-demo-build -u saq-demo-candidate -u saq-demo --since today
 
 # Повторить ранее отклоненный main после устранения причины
@@ -537,9 +534,6 @@ sudo /usr/local/sbin/saq-demo-deploy activate-built /opt/saq-demo/releases/git-<
 # Проверить previous через private candidate и только затем вернуть; отклоненный SHA не вернется таймером
 sudo /usr/local/sbin/saq-demo-deploy rollback
 
-# Приостановить / возобновить автоматическое следование main
-sudo systemctl stop saq-demo-update.timer
-sudo systemctl start saq-demo-update.timer
 ```
 
 Идентичность сборки: `/opt/saq-demo/current/REVISION` и `apps/web/.next/BUILD_ID`; активный/предыдущий release — ссылки `/opt/saq-demo/{current,previous}`, отклоненный SHA — `/opt/saq-demo/state/failed-sha`. Блокировка — `state/update.lock`, Git object store — `/var/lib/saq-demo-deploy/repository.git`. Успешная активация удаляет только более старые **собственные** `releases/git-<40hex>-<UTC>` директории, на которые не ссылаются `current` и `previous`. Оба release и все прежние архивные release сохраняются; наличие старого архива или ссылки `previous` само по себе не разрешает откат к нему. Общей очистки диска нет. Неудачные build artifacts остаются для диагностики до следующей успешной активации.

@@ -643,7 +643,17 @@ export const analysisRepository:AnalysisRepository={
       }
       const existing=state.reportArchive.find(r=>r.subject.type===input.subject.type&&r.subject.id===input.subject.id&&r.rulesVersion===input.rulesVersion&&r.runnerVersion===input.body.runner_version&&JSON.stringify([...r.inputVersionIds].sort())===JSON.stringify([...input.inputVersionIds].sort())&&state.analysisBodies[r.id]?.analysis_version===input.body.analysis_version&&state.runs.find(item=>item.reportId===r.id)?.idempotencyKey===run.idempotencyKey);
       if(existing){run.status='published';run.reportId=existing.id;run.finishedAt=new Date().toISOString();run.leaseUntil=null;if(job){job.status='completed';job.progress=100;job.finishedAt=run.finishedAt;job.error=null;job.result={status:'already_published',reportId:existing.id};}return {reportId:existing.id,status:'already_published'};}
-      for(const item of [...input.body.findings,...input.body.source_facts??[]])for(const citation of item.evidence){const fragment=state.materials.flatMap(m=>m.versions.flatMap(v=>v.fragments)).find(e=>e.id===citation.evidenceId);if(!fragment?.public)throw new Error(`Публичная публикация не разрешена для фрагмента ${citation.evidenceId}. Нужна разрешенная обезличенная копия.`);}
+      const internalMaterial=input.subject.type==='material'?state.materials.find(material=>material.id===input.subject.id):undefined;
+      for(const item of [...input.body.findings,...input.body.source_facts??[]])for(const citation of item.evidence){
+        const fragment=state.materials.flatMap(material=>material.versions.flatMap(version=>version.fragments)).find(evidence=>evidence.id===citation.evidenceId);
+        const exactResidentLeaf=internalMaterial?.metadata.residentSubmission===true&&fragment?.materialId===internalMaterial.id
+          &&input.inputVersionIds.includes(fragment.sourceVersionId)
+          &&internalMaterial.versions.some(version=>version.sourceVersionId===fragment.sourceVersionId
+            &&version.fragments.some(evidence=>evidence.id===fragment.id&&evidence.materialId===internalMaterial.id
+              &&evidence.sourceVersionId===version.sourceVersionId&&evidence.extractionVersion===version.extractionVersion
+              &&evidence.extractionVersion===fragment.extractionVersion));
+        if(!fragment?.public&&!exactResidentLeaf)throw new Error(`Публичная публикация не разрешена для фрагмента ${citation.evidenceId}. Нужна разрешенная обезличенная копия.`);
+      }
       const now=new Date().toISOString();
       const version=Math.max(0,...state.reportArchive.filter(r=>r.subject.type===input.subject.type&&r.subject.id===input.subject.id).map(r=>r.version))+1;
       const riskAssessment:NonNullable<ReportBody['riskAssessment']>={rulesVersion:input.risk.rulesVersion,score:input.risk.score,zone:input.risk.zone,factors:input.risk.factors.map(f=>({code:f.id,weight:f.weight,state:f.state==='not_confirmed'?'refuted':f.state,explanation:f.explanation,evidenceIds:f.evidence.map(e=>e.evidenceId)})),unknownCount:input.risk.unknownFactors.length,calculatedAt:now};

@@ -11,10 +11,12 @@ export GIT_SSH_COMMAND="/usr/bin/ssh -i $HOME_DIR/id_ed25519 -o IdentitiesOnly=y
 NODE=/opt/node-v24.21.0-linux-x64/bin/node
 SMOKE=/usr/local/lib/saq-demo/deploy-demo-smoke.mjs
 [[ $EUID == 0 ]] || { echo 'Run as root' >&2; exit 1; }
-install -d -m 755 "$STATE"
-exec 9>"$STATE/update.lock"
-flock -n 9 || { echo 'Another demo update holds the lock'; exit 0; }
 command=${1:-update}
+if [[ $command != status ]]; then
+  install -d -m 755 "$STATE"
+  exec 9>"$STATE/update.lock"
+  flock -n 9 || { echo 'Another demo update holds the lock' >&2; exit 75; }
+fi
 sha=
 old=
 switched=false
@@ -88,7 +90,7 @@ failed() {
     systemctl stop "${runtime_units[@]}" || echo 'CRITICAL: could not stop the failed demo runtime' >&2
   fi
   if [[ -n $sha ]]; then printf '%s\n' "$sha" > "$STATE/failed-sha"; fi
-  echo "Demo deployment failed (status $result); active=$(readlink -f "$ROOT/current")" >&2
+  echo "Demo deployment failed (status $result); main=${sha:-unknown}; active=$(readlink -f "$ROOT/current")" >&2
   exit 1
 }
 trap cleanup EXIT
@@ -100,10 +102,10 @@ case "$command" in
     echo "build=$(cat "$ROOT/current/apps/web/.next/BUILD_ID")"
     echo "previous=$(readlink -f "$ROOT/previous" || true)"
     echo "failed_sha=$(cat "$STATE/failed-sha" 2>/dev/null || true)"
-    systemctl --no-pager status "${runtime_units[@]}" saq-demo-update.timer
+    systemctl show saq-demo-update.service --property=ActiveState --property=SubState --property=Result --property=ExecMainStatus --property=ExecMainStartTimestamp --property=ExecMainExitTimestamp --no-pager
     exit 0 ;;
-  update|retry|rollback|activate-built) ;;
-  *) echo 'Usage: saq-demo-deploy [update|retry|status|rollback|activate-built RELEASE]' >&2; exit 2 ;;
+  update|retry|rollback|activate-built|check) ;;
+  *) echo 'Usage: saq-demo-deploy [update|retry|status|check|rollback|activate-built RELEASE]' >&2; exit 2 ;;
 esac
 # Root-controlled live-demo isolation: dedicated SQL/Redis and external storage, never a development .env.
 set -a
@@ -113,6 +115,23 @@ set +a
   echo 'Configure DEMO_MODE=true, dedicated demo DATABASE_URL and REDIS_URL in /etc/saq-demo.env; offline JSON mode is not supported' >&2
   false
 }
+if [[ $command == check ]]; then
+  trap - ERR INT TERM
+  [[ -L $ROOT/current ]]
+  install -d -o saq-demo -g saq-demo -m 750 "$HOME_DIR"
+  if [[ ! -d $REPO ]]; then
+    runuser -u saq-demo -- git init --bare "$REPO"
+    runuser -u saq-demo -- git --git-dir="$REPO" remote add origin "$REMOTE"
+  fi
+  [[ $(runuser -u saq-demo -- git --git-dir="$REPO" remote get-url origin) == "$REMOTE" ]]
+  timeout 120 runuser -u saq-demo -- env GIT_TERMINAL_PROMPT=0 git --git-dir="$REPO" fetch --depth=1 origin +refs/heads/main:refs/heads/main
+  sha=$(runuser -u saq-demo -- git --git-dir="$REPO" rev-parse refs/heads/main)
+  [[ $sha =~ ^[0-9a-f]{40}$ ]]
+  old=$(readlink -f "$ROOT/current")
+  installed=$(revision "$old")
+  printf 'installed_sha=%s\nmain_sha=%s\nchanged=%s\n' "$installed" "$sha" "$([[ $installed == "$sha" ]] && echo false || echo true)"
+  exit 0
+fi
 if [[ -z ${ANALYSIS_API_KEY:-} ]]; then
   [[ ${ANALYSIS_API_KEY_FILE:-} == /* && -s ${ANALYSIS_API_KEY_FILE:-} ]] || {
     echo 'Model prerequisite: configure an existing absolute ANALYSIS_API_KEY_FILE outside releases in /etc/saq-demo.env (or a server ANALYSIS_API_KEY); never copy a local key into a release' >&2

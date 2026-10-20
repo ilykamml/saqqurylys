@@ -4,6 +4,7 @@ import { projectSearchName } from '../../connectors/src/entity-match.js';
 import { validateSocialPromotionProof, type MaterialCapture, type PageReviewResult } from '../../connectors/src/page-review.js';
 import { deriveVerifiedOfferFactors, findDirectHousingOffer } from '../../analysis-contracts/src/index.js';
 import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
+import { isNativeHousingCatalogueCard } from '../../connectors/src/adapters/project-page-facts.js';
 import type { EvidenceCitation, EvidenceFragment, SourceFact, SourceReadingContext, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import { RISK_CRITERIA } from '../../analysis-contracts/src/scoring.js';
 
@@ -160,9 +161,28 @@ function nativeHomeportalNotCommissioned(selected: AdmittedOfferSource, facts: r
       ...(Object.hasOwn(provenance, 'quote') ? { quote: provenance.quote } : {}) } } };
 }
 
-/** Native sale metadata is useful only together with its admitted current capture and exact native field provenance. */
-function nativeApartmentSaleOffer(selected: AdmittedOfferSource): VerifiedRiskFact | undefined {
-  if (krishaHousingPageKind(selected.material.url) !== 'listing') return;
+/** A retained, current native catalogue makes a completion claim only at its own project status field. */
+function nativeCatalogueCommissioned(selected: AdmittedOfferSource): boolean {
+  const catalogue = selected.version.metadata?.nativeCatalogue;
+  if (selected.material.sourceId !== 'public-web' || selected.material.currentVersionId !== selected.version.id ||
+    !isNativeHousingCatalogueCard(selected.source.sourceUrl ?? '', catalogue) || !record(catalogue)) return false;
+  const provenance = catalogue.provenance;
+  if (!record(provenance) || provenance.sourceUrl !== selected.source.sourceUrl) return false;
+  return typeof catalogue.status === 'string' &&
+    /^(?:сдан(?:а|о|ы)?(?:\s+в\s+эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(catalogue.status.trim());
+}
+
+/** Explicit current completion claims conflict with the date-absence inference. */
+function scopesConflict(left: SourceVersionInput['scope'], right: SourceVersionInput['scope']): boolean {
+  return coversScope([left], right) || coversScope([right], left);
+}
+
+
+/**
+ * R2 учитывает прямое предложение денежной сделки с квартирой в объекте, не введённом в эксплуатацию, а не только наличие слов «бронь», «депозит» или «первоначальный взнос». Поэтому действующее объявление Krisha в категории продажи квартир, достоверно связанное с таким объектом, является основанием для R2: предложение купить по смыслу предполагает оплату. Площадка публикации не меняет квалификацию признака. R3 фиксирует рекламное продвижение, R2 — конкретное предложение продажи; имиджевая реклама сама по себе R2 не образует. Это осознанное расширение базовой модели, допускаемое ТЗ при сохранении объяснимости и проверяемости. Начисление означает приоритет проверки условий сделки, а не установленное нарушение
+ */
+function nativeApartmentSaleOffer(selected: AdmittedOfferSource, uncommissionedScope: boolean): VerifiedRiskFact | undefined {
+  if (!uncommissionedScope || krishaHousingPageKind(selected.material.url) !== 'listing') return;
   const sale = selected.version.metadata?.krishaSale, listing = selected.version.metadata?.saleListing;
   if (!record(sale) || !record(listing) || sale.section !== 'prodazha' || sale.category !== 'kvartiry' ||
     sale.active !== true || sale.storage !== 'live' || typeof listing.sourceUrl !== 'string' ||
@@ -201,13 +221,16 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
   });
   const officialCommissionedScopes = admitted.filter(selected => nativeHomeportalCommissioned(selected, input.sourceFacts))
     .map(selected => selected.source.scope);
+  const catalogueCommissionedScopes = admitted.filter(nativeCatalogueCommissioned)
+    .map(selected => selected.source.scope);
+  const explicitStageScopes = catalogueCommissionedScopes;
   const commissionedScopes = [...officialCommissionedScopes,
-    ...nativeStages.filter(stage => stage.fact.value === 'Сдан в эксплуатацию').map(stage => stage.fact.scope)];
+    ...nativeStages.filter(stage => stage.fact.value === 'Сдан в эксплуатацию').map(stage => stage.fact.scope),
+    ...catalogueCommissionedScopes];
   const serviceStages = admitted.flatMap(selected => {
     const stage = nativeHomeportalNotCommissioned(selected, input.sourceFacts);
-    return stage ? [stage] : [];
+    return stage && !explicitStageScopes.some(scope => scopesConflict(scope, selected.source.scope)) ? [stage] : [];
   });
-  // Native housing catalogues and listings are not first-party developer advertising.
   const ads = admitted.filter(selected => selected.material.kind === 'advertisement' && !krishaHousingPageKind(selected.material.url))
     .sort((left, right) => Number(left.material.sourceId === 'krisha-projects') - Number(right.material.sourceId === 'krisha-projects') ||
       left.material.id.localeCompare(right.material.id));
@@ -220,16 +243,22 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
   }
   if (!factors.some(factor => factor.factor === 'R2')) {
     for (const listing of admitted) {
-      const sale = nativeApartmentSaleOffer(listing);
+      const uncommissionedScope = !commissionedScopes.some(scope => coversScope([scope], listing.source.scope)) &&
+        (serviceStages.some(stage => sameProjectScope(stage.selected.source.scope, listing.source.scope)) ||
+          nativeStages.some(stage => ['Строящийся', 'Приостановлен'].includes(stage.fact.value) &&
+            sameProjectScope(stage.fact.scope, listing.source.scope)));
+      const sale = nativeApartmentSaleOffer(listing, uncommissionedScope);
       if (sale) { factors.push(sale); break; }
     }
   }
   for (const ad of ads) {
-    if (coversScope(officialCommissionedScopes, ad.source.scope)) continue;
-    const serviceStage = serviceStages.find(stage => sameProjectScope(stage.selected.source.scope, ad.source.scope));
-    if (!serviceStage && coversScope(commissionedScopes, ad.source.scope)) continue;
-    const native = serviceStage ?? nativeStages.find(stage => sameProjectScope(stage.fact.scope, ad.source.scope) &&
+    const nativeStage = nativeStages.find(stage => sameProjectScope(stage.fact.scope, ad.source.scope) &&
       ['Строящийся', 'Приостановлен'].includes(stage.fact.value));
+    const serviceStage = serviceStages.find(stage => sameProjectScope(stage.selected.source.scope, ad.source.scope));
+    if (coversScope(officialCommissionedScopes, ad.source.scope)) continue;
+    if (!serviceStage && coversScope(commissionedScopes, ad.source.scope) &&
+      !(nativeStage && coversScope(catalogueCommissionedScopes, ad.source.scope))) continue;
+    const native = serviceStage ?? nativeStage;
     const socialEvidence = retainedSocialConstruction(ad, input.projects);
     if (!native && socialEvidence.length) {
       const factor = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'construction', bindingVerified: true,

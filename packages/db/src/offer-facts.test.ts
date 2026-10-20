@@ -108,6 +108,20 @@ function nativeStageCapture(fixture: AdvertisementFixture, id: string, stateText
     metadata: { publicTextOnly: true, nativeIdentityVerified: true, sourceReported: { stateText } } }, partIds);
 }
 
+function nativeHousingCatalogueCapture(fixture: AdvertisementFixture, id: string, partIds: string[] = [],
+  completedParts = false): SelectedOfferSource {
+  const url = 'https://korter.kz/жк-fixture-усть-каменогорск';
+  const sourceUrl = url;
+  const nativeCatalogue = { provider: 'korter', sourceUrl, name: fixture.project.name, developers: [], status: 'Построен',
+    ...(completedParts ? { parts: [
+      { sourcePartId: 'one', status: 'Построен', provenance: { sourceUrl, locator: 'house-one' } },
+      { sourcePartId: 'two', status: 'Построен', provenance: { sourceUrl, locator: 'house-two' } },
+    ] } : { parts: [] }), images: [], provenance: { sourceUrl, locator: 'catalogue' } };
+  return selectedCapture(fixture, id, { sourceId: 'public-web', url, text: fixture.project.name,
+    parserVersion: 'public-web-fixture-1', fetchedAt: '2026-10-16T09:00:00Z', metadata: { nativeCatalogue } }, partIds);
+}
+
+
 /** An independent advertising capture, never an implicit reclassification of the stage catalogue. */
 function housingAdCapture(fixture: AdvertisementFixture, partIds: string[] = [], id = 'independent-housing-ad'): SelectedOfferSource {
   return selectedCapture(fixture, id, { sourceId: 'document-import', url: `https://example.test/${id}`,
@@ -322,6 +336,48 @@ test('6069 never transfers an object-card interpretation to another part or a wi
   });
 });
 
+test('6069 treats retained completed catalogues as source claims with project and part scope', async () => {
+  const fixture = advertisementFixture();
+  const official = await officialCapture(fixture, { act_date: '' });
+  const wholeCatalogue = nativeHousingCatalogueCapture(fixture, 'completed-whole', [], true);
+  const wholeAd = housingAdCapture(fixture);
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [official, wholeCatalogue, wholeAd])), [],
+    'The current project-level catalogue status covers a project-wide ad without requiring address equality');
+  const partialInventory = nativeHousingCatalogueCapture(fixture, 'partial-inventory', [], true);
+  delete (partialInventory.version.metadata!.nativeCatalogue as Record<string, unknown>).status;
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [official, partialInventory, wholeAd])).some(fact => fact.factor === 'R3'), true,
+  'A list of completed parts without a whole-project status is not evidence that the inventory is complete');
+  const krishaCompleted = nativeStageCapture(fixture, 'completed-krisha', 'Сдан в эксплуатацию');
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [official, krishaCompleted, wholeCatalogue, wholeAd])), [],
+  'Independent current Krisha/Korter completion claims suppress R3 despite an empty Homeportal date');
+
+  const partA = fixture.project.parts[0]!.id, partB = fixture.project.parts[1]!.id;
+  const scopedOfficial = await officialCapture(fixture, { act_date: '' }, {}, [partA]);
+  const scopedCatalogue = nativeHousingCatalogueCapture(fixture, 'completed-part-a', [partA]);
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [scopedOfficial, scopedCatalogue, housingAdCapture(fixture, [partA])])), []);
+  assert.equal(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [scopedOfficial, scopedCatalogue, housingAdCapture(fixture, [partB])])).some(fact => fact.factor === 'R3'), false,
+  'A completion claim scoped to another part does not inherit onto this advertisement');
+});
+
+test('6069 keeps catalogue disagreement and ignores stale completed versions', async () => {
+  const fixture = advertisementFixture();
+  const official = await officialCapture(fixture, { act_date: '' });
+  const construction = nativeStageCapture(fixture, 'construction-claim', 'Строящийся');
+  const completed = nativeHousingCatalogueCapture(fixture, 'completed-catalogue', [], true);
+  const disagreement = deriveSelectedOfferFactors(selectedInput(fixture.project, [official, construction, completed, housingAdCapture(fixture)]));
+  assert.equal(disagreement.some(fact => fact.factor === 'R3' && fact.details?.projectStage === 'construction'), true);
+  assert.equal(disagreement.some(fact => fact.details?.verificationMethod === 'selected_khc_missing_actual_completion_6069'), false);
+
+  const stale = nativeHousingCatalogueCapture(fixture, 'stale-completed-catalogue', [], true);
+  stale.material.currentVersionId = 'newer-version';
+  const current = deriveSelectedOfferFactors(selectedInput(fixture.project, [official, stale, housingAdCapture(fixture)]));
+  assert.equal(current.some(fact => fact.details?.verificationMethod === 'selected_khc_missing_actual_completion_6069'), true);
+});
+
 test('6069 keeps one R3 weight for multiple independent ads and prefers its service interpretation over the native catalogue stage', async () => {
   const fixture = advertisementFixture();
   const official = await officialCapture(fixture, { act_date: '' });
@@ -513,6 +569,30 @@ test('selected R2 is independent of missing construction stage and selected offi
   const official = await officialCapture(fixture, { act_number: 'Акт 40', act_date: '2020-01-02' });
   assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [payment, official])).map(fact => fact.factor), ['R2']);
 });
+test('selected negative booking claims do not add R2, while separate affirmative payment terms do', () => {
+  const fixture = advertisementFixture();
+  const cases = [
+    ['Платная бронь отсутствует.', false],
+    ['Ақылы бронь жоқ.', false],
+    ['Бронь бесплатная, ақылы бронь емес.', false],
+    ['Бронь бесплатная, первоначальный взнос 30%.', true],
+    ['Покупатель внес первоначальный взнос 20%, но внесите первоначальный взнос 30%.', true],
+  ] as const;
+  for (const [text, paymentConfirmed] of cases) {
+    const capture = selectedCapture(fixture, `payment-${paymentConfirmed}`, { sourceId: 'meta-ads',
+      url: 'https://www.facebook.com/ads/library/?id=123456&country=KZ', text, metadata: {},
+      parserVersion: 'meta-ads-negation-fixture-1', fetchedAt: '2026-10-16T09:00:00Z' });
+    const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [capture]));
+    assert.equal(factors.some(fact => fact.factor === 'R2'), paymentConfirmed, text);
+    assert.equal(scoreRisk(factors).score, paymentConfirmed ? 25 : 0, text);
+    const payment = factors.find(fact => fact.factor === 'R2');
+    if (paymentConfirmed) {
+      const evidence = payment!.evidence[0]!;
+      assert.equal(text.slice(evidence.start, evidence.end), evidence.quote);
+      assert.match(evidence.quote, /(?:взнос|жарна)/iu);
+    }
+  }
+});
 
 test('selected R2 never borrows a payment fragment from a sibling or unselected extraction', () => {
   const fixture = advertisementFixture();
@@ -613,7 +693,7 @@ test('project-media-only binding cannot produce cached or aggregate risk facts b
   assert.deepEqual(leaf.riskFacts, []);
 });
 
-test('6104 a native apartment sale produces only R2 from its bound public source, never a payment fact or catalogue R3', () => {
+test('6104 a native apartment sale produces only R2 from its bound public source, never a payment fact or catalogue R3', async () => {
   const fixture = advertisementFixture();
   fixture.project.stage = 'unknown';
   const url = 'https://krisha.kz/a/show/888888';
@@ -628,11 +708,24 @@ test('6104 a native apartment sale produces only R2 from its bound public source
   assert.equal(normalized.identity?.status, 'matched', 'Native offer still needs exact project/address identity');
   const projection = normalized.metadata.publicProjection as { text: string };
   const capture = selectedCapture(fixture, 'native-sale', { ...normalized, text: projection.text });
-  const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [capture]));
+  const uncommissioned = await officialCapture(fixture, { act_date: '' });
+  const factors = deriveSelectedOfferFactors(selectedInput(fixture.project, [uncommissioned, capture]));
   assert.deepEqual(factors.map(factor => factor.factor), ['R2']);
   assert.match(factors[0]!.explanation, /предложение продажи, не подтверждение внесения или получения денег/u);
   assert.equal(factors[0]!.details?.nativeId, '888888');
   assert.equal(factors[0]!.evidence[0]?.quote, url);
+  const commissioned = nativeStageCapture(fixture, 'commissioned-sale-project', 'Сдан в эксплуатацию');
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [commissioned, capture])), [],
+    'A current completion claim in the same scope blocks this native Krisha R2');
+  const partA = fixture.project.parts[0]!.id, partB = fixture.project.parts[1]!.id;
+  const partSale = structuredClone(capture);
+  partSale.material.links[0]!.partIds = [partA];
+  partSale.source.scope.partIds = [partA];
+  const scopedFallback = await officialCapture(fixture, { act_date: '' }, {}, [partA]);
+  const otherPartCompleted = nativeStageCapture(fixture, 'completed-other-sale-part', 'Сдан в эксплуатацию', [partB]);
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project,
+    [scopedFallback, otherPartCompleted, partSale])).map(factor => factor.factor), ['R2'],
+  'Completion of another part does not block an otherwise supported sale R2');
   for (const invalid of ['inactive', 'rental', 'foreign-id', 'foreign-provenance', 'unconfirmed', 'foreign-version', 'private-fragment'] as const) {
     const rejected = structuredClone(capture);
     const sale = rejected.version.metadata!.krishaSale as Record<string, unknown>;
@@ -649,7 +742,7 @@ test('6104 a native apartment sale produces only R2 from its bound public source
     if (invalid === 'unconfirmed') rejected.material.links[0]!.confirmed = false;
     if (invalid === 'foreign-version') rejected.source.id = 'not-the-selected-source-version';
     if (invalid === 'private-fragment') rejected.version.fragments[0]!.public = false;
-    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [rejected])), [], invalid);
+    assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project, [uncommissioned, rejected])), [], invalid);
   }
   const rental = { ...fetched, document: { ...fetched.document, body: Buffer.from(`<script>window.data=${JSON.stringify({ advert: { ...native, sectionAlias: 'arenda' } })};</script>`) } };
   assert.equal(normalizeKrishaApartmentSale(rental, 'krisha-projects'), undefined, 'A rental does not enter the native sale contract');

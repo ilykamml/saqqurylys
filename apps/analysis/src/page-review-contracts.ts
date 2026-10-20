@@ -302,9 +302,10 @@ export function validatePageReview(input: PageReviewInput, value: unknown, scope
 /** Resolve exact source locations; isolate unsupported claims without losing the rest of a page. */
 export function validateModelPageReview(input: PageReviewInput, value: unknown, scope: PageReviewScope = fullPageReviewScope(input.capture)): PageReviewSemanticResult {
   const htmlPage = isHtmlPageCapture(input.capture);
-  const parsed = htmlPage ? pageReviewModelSchema.omit({ images: true }).parse(value) : pageReviewModelSchema.parse(value);
-  const images = htmlPage ? [] : 'images' in parsed ? parsed.images : [];
-  const result = { ...parsed, images, coverage: { ...parsed.coverage,
+  const parsed = htmlPage
+    ? { ...pageReviewModelSchema.omit({ images: true }).parse(value), images: [] }
+    : pageReviewModelSchema.parse(value);
+  const result = { ...parsed, coverage: { ...parsed.coverage,
     unprocessedLinkIndices: [] as number[], unprocessedImageIndices: htmlPage ? [...scope.imageIndices] : [] as number[], unprocessedAttachmentIndices: [] as number[] } };
   const allowedBlocks = new Set(scope.blockIndices);
   const allowedMetadata = new Set(scope.metadataIndices);

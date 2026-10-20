@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { IMAGE_REVIEW_MODEL, IMAGE_REVIEW_POLICY_VERSION } from '../../../apps/analysis/src/image-review-contracts.js';
 import { getActiveDatasetSql } from '../../config/src/index.js';
 import type { DurableJob } from '../../domain/src/index.js';
+import { getPool } from './client.js';
 import { currentOwnProjectWebsiteCaptureSql } from './web-presence.js';
 import { readImageJobOrigins } from './image-repository.js';
 import type { ImageAsset, ImageOrigin } from './image-repository.js';
