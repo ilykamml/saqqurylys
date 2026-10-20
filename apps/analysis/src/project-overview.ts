@@ -50,11 +50,29 @@ export async function runProjectOverview(input: ProjectOverviewInput, parentSign
       return stopExhaustedProviderRetries(await fetch(url, { ...init, redirect: 'error' }), String(url));
     },
   });
-  // Host IDs, hashes, URLs and version records are not model-authored; no source is truncated or silently dropped.
+  // A material often contributes several statements. Keep the complete evidence per
+  // reference, but serialize their shared source header once.
+  const sourceGroups = new Map<string, {
+    title: string;
+    sourceName: string;
+    scope: ProjectOverviewInput['sources'][number]['scope'];
+    attribution: string | null;
+    kind: ProjectOverviewInput['sources'][number]['kind'];
+    statements: Array<{ reference: string; text: string; evidence: ProjectOverviewInput['sources'][number]['evidence'] }>;
+  }>();
+  for (const source of input.sources) {
+    const header = { title: source.title, sourceName: source.sourceName, scope: source.scope,
+      attribution: source.attribution, kind: source.kind };
+    const key = JSON.stringify(header);
+    let group = sourceGroups.get(key);
+    if (!group) {
+      group = { ...header, statements: [] };
+      sourceGroups.set(key, group);
+    }
+    group.statements.push({ reference: source.reference, text: source.text, evidence: source.evidence });
+  }
   const prompt = JSON.stringify({ projectName: input.projectName, parts: input.parts, gaps: input.gaps,
-    sources: input.sources.map(({ reference, title, sourceName, scope, attribution, text, evidence, kind }) =>
-      ({ reference, title, sourceName, scope, attribution, text, evidence, kind })),
-  });
+    sources: [...sourceGroups.values()] });
   const result = await generateText({
     model: provider(config.model), system: instructions, prompt,
     output: Output.object({ schema: projectOverviewDraftSchema, name: 'project_overview' }),
