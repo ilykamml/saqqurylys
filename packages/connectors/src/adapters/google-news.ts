@@ -367,10 +367,14 @@ function extractSaleListing($: CheerioAPI, document: FetchedDocument): SaleListi
         { sourceUrl, locator: "html:.offer__price:0", quote: priceText });
     }
   }
-  const description = text($(".offer__description .js-description").first().text());
+  const descriptionHeadings = $(".offer__bio-title").filter((_, node) => text($(node).text()) === "Описание");
+  const descriptionCandidates = descriptionHeadings.length === 1 ? descriptionHeadings.next(".text").find(".js-description") : $();
+  const descriptions = descriptionCandidates.toArray().filter(node => !$(node).closest("[hidden],[aria-hidden='true'],.hidden").length);
+  const descriptionNode = descriptions.length === 1 ? descriptions[0] : undefined;
+  const description = descriptionNode ? text($(descriptionNode).text()) : "";
   if (description) {
     metadata.description = description;
-    provenance.push({ sourceUrl, locator: "html:.offer__description .js-description:0", quote: description });
+    provenance.push({ sourceUrl, locator: 'html:.offer__bio-title:contains("Описание") + .text > .js-description:0', quote: description });
   }
   const imageCandidates: SourceImageCandidate[] = [];
   const seen = new Set<string>();
@@ -403,7 +407,7 @@ export function normalizeKrishaApartmentSale(fetched: FetchResult, sourceId: str
   const fields = [
     { text: text($("h1").first().text()), locator: "html:h1:0" },
     { text: text($(".offer__short-description").first().text()), locator: "html:.offer__short-description:0" },
-    ...(sale.metadata.description ? [{ text: sale.metadata.description, locator: "html:.offer__description .js-description:0" }] : []),
+    ...(sale.metadata.description ? [{ text: sale.metadata.description, locator: 'html:.offer__bio-title:contains("Описание") + .text > .js-description:0' }] : []),
     ...(sale.metadata.price ? [{ text: text($(".offer__price").first().text()), locator: "html:.offer__price:0" }] : []),
   ].filter(field => field.text);
   const value = fields.map(field => field.text).join("\n\n");

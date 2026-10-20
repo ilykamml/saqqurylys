@@ -8,7 +8,7 @@ import { isNativeHousingCatalogueCard } from '../../../packages/connectors/src/a
 import { buildMaterialCapture } from '../../../packages/connectors/src/material-capture.js';
 import { canonicalJson, canonicalUrl, sha256 } from '../../../packages/connectors/src/hash.js';
 import { isDocumentFileLink, isServiceNavigationLink, safeUrl } from '../../../packages/connectors/src/adapters/public-web-links.js';
-import { projectSearchName } from '../../../packages/connectors/src/entity-match.js';
+import { cityAliases, projectSearchName } from '../../../packages/connectors/src/entity-match.js';
 import { canReusePageReview, unavailablePageReview, validateStoredPageReview } from '../../analysis/src/page-review-contracts.js';
 import { archiveMaterialReview, findReusableMaterialReview, readArchivedMaterialReview } from '../../../packages/db/src/ingest.js';
 import { confirmedMaterialRelevance, findNativeAdvertisementImageReview, loadMaterialIdentityCandidates, materialEvidence, materialHasTargetSupport, nativeAdvertisementImageContext, nativeAdvertisementImageReview, rejectedMaterialRelevance, resolveMaterialIdentities } from '../../../packages/db/src/source-links.js';
@@ -282,6 +282,7 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
   }
   const nameKey=(value:string)=>projectSearchName(value).normalize('NFKC').toLowerCase();
   const targetProjectNames=new Set([target.projectName,...target.projectAliases??[]].filter((value):value is string=>!!value).map(nameKey).filter(Boolean));
+  const targetCityNames=new Set(cityAliases(target.city).map(nameKey));
   const verifiedEvidence=(evidence:CaptureEvidence[],sourceCapture:MaterialCapture,sourceReview:PageReviewResult)=>
     evidence.filter(proof=>materialEvidence(sourceCapture,proof)
       &&(proof.kind!=='block'||sourceReview.coverage.blocks.find(block=>block.index===proof.index)?.status==='processed'));
@@ -297,9 +298,12 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
         ||homepage.pointer.rawHash!==candidate.homepage.rawHash||homepage.pointer.captureHash!==homepage.capture.captureHash
         ||homepage.pointer.retryable||!homepage.pointer.modelObserved||homepage.capture.origin.rawHash!==candidate.homepage.rawHash
         ||homepage.capture.origin.sourceUrl!==candidate.homepage.sourceUrl||candidate.landing.destinationUrl!==candidate.homepage.sourceUrl) continue;
-      const rootLink=landing.capture.links.find(link=>link.locator===candidate.landing.provenance.locator
-        &&link.resolvedUrl===candidate.homepage.sourceUrl&&link.fetchAllowed);
-      if (!rootLink||candidate.landing.provenance.sourceUrl!==candidate.landing.sourceUrl
+      // Map the canonical raw-HTML anchor ordinal to its node in this exact captured DOM.
+      const candidateAnchor=/^html:a:(\d+)$/u.exec(candidate.landing.provenance.locator);
+      const captureAnchors=landing.capture.links.filter(link=>/^html:(?:.* > )?a:nth-child\(\d+\)@href$/u.test(link.locator));
+      const rootLink=candidateAnchor?captureAnchors[Number(candidateAnchor[1])]:undefined;
+      if (!rootLink||rootLink.resolvedUrl!==candidate.homepage.sourceUrl||!rootLink.fetchAllowed
+        ||candidate.landing.provenance.sourceUrl!==candidate.landing.sourceUrl
         ||candidate.landing.provenance.quote!==candidate.homepage.sourceUrl) continue;
       const postLandingProjectEntities=landing.review.entities.filter(entity=>entity.kind==='project'||entity.kind==='project_part');
       const projects=postLandingProjectEntities.filter(entity=>entity.kind==='project'&&targetProjectNames.has(nameKey(entity.name)));
@@ -307,13 +311,13 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
         ||landing.review.material.subtype!=='real_estate_project_page'||postLandingProjectEntities.length!==1||projects.length!==1
         ||!landing.review.material.title||![...targetProjectNames].some(name=>nameKey(landing.review.material.title!).includes(name))) continue;
       const project=projects[0]!;
-      if (!project.city||target.city&&nameKey(project.city)!==nameKey(target.city)) continue;
+      if (!project.city||target.city&&!cityAliases(project.city).some(city=>targetCityNames.has(nameKey(city)))) continue;
       const landingPublisher=landing.review.material.publisher;
       if (!landingPublisher) continue;
       const companies=landing.review.entities.filter(entity=>entity.kind==='company'&&nameKey(entity.name)===nameKey(landingPublisher.name));
       if (companies.length!==1) continue;
       const company=companies[0]!;
-      const projectEvidence=verifiedEvidence(project.evidence,landing.capture,landing.review);
+      const landingProjectEvidence=verifiedEvidence(project.evidence,landing.capture,landing.review);
       const publisherEvidence=verifiedEvidence([...company.evidence,...landingPublisher.evidence],landing.capture,landing.review);
       const offerStatements=landing.review.statements.filter(statement=>statement.kind==='offer'
         &&statement.subjectEntityIndices.includes(company.index)&&statement.objectEntityIndices.includes(project.index));
@@ -321,8 +325,8 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
       const sourceLink=landing.review.links.some(link=>link.relation==='primary_source'&&link.entityIndices.includes(company.index)
         &&link.entityIndices.includes(project.index)&&verifiedEvidence(link.evidence,landing.capture,landing.review)
           .some(proof=>proof.kind==='block'&&offerEvidence.some(offer=>offer.kind==='block'&&offer.index===proof.index)));
-      if (!projectEvidence.length||!publisherEvidence.length||!offerEvidence.length||!sourceLink
-        ||!projectEvidence.some(projectProof=>projectProof.kind==='block'
+      if (!landingProjectEvidence.length||!publisherEvidence.length||!offerEvidence.length||!sourceLink
+        ||!landingProjectEvidence.some(projectProof=>projectProof.kind==='block'
           &&offerEvidence.some(offer=>offer.kind==='block'&&offer.index===projectProof.index)
           &&publisherEvidence.some(publisherProof=>publisherProof.kind==='block'&&publisherProof.index===projectProof.index))) continue;
       const homepagePublisher=homepage.review.material.publisher;
@@ -333,20 +337,26 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
         &&nameKey(entity.name)===nameKey(landingPublisher.name));
       const homepagePublisherEvidence=verifiedEvidence(homepagePublisher.evidence,homepage.capture,homepage.review);
       const homepageCompanyEvidence=verifiedEvidence(homepageCompanyEntities[0]?.evidence??[],homepage.capture,homepage.review);
-      if (homepageCompanyEntities.length!==1||!homepagePublisherEvidence.length||!homepageCompanyEvidence.length
-        ||!homepagePublisherEvidence.some(publisherProof=>homepageCompanyEvidence.some(companyProof=>companyProof.kind==='block'
-          &&publisherProof.kind==='block'&&companyProof.index===publisherProof.index))) continue;
+      // These homepage facts may be on separate processed blocks; the immutable page and exact profile link are bound below.
+      if (homepageCompanyEntities.length!==1||!homepagePublisherEvidence.length||!homepageCompanyEvidence.length) continue;
       const homepageProfiles=extractSocialProfiles(homepage.capture.links.map(link=>({
         url:link.resolvedUrl??link.rawUrl,text:link.text,locator:link.locator
       })),homepage.capture.origin.sourceUrl);
+      // Bind the retained raw anchor ordinal to its unique node in this exact captured homepage.
+      const homepageProfileAnchor=/^html:a:(\d+)$/u.exec(candidate.homepage.profileProvenance.locator);
+      const homepageCaptureAnchors=homepage.capture.links.filter(link=>/^html:(?:.* > )?a:nth-child\(\d+\)@href$/u.test(link.locator));
+      const mappedHomepageProfile=homepageProfileAnchor?homepageCaptureAnchors[Number(homepageProfileAnchor[1])]:undefined;
       const exactProfile=homepageProfiles.find(profile=>profile.platform==='instagram'&&profile.url.toLowerCase()===profileUrl
-        &&profile.provenance.locator===candidate.homepage.profileProvenance.locator
+        &&mappedHomepageProfile?.fetchAllowed===true
+        &&profile.provenance.locator===mappedHomepageProfile.locator
+        &&mappedHomepageProfile.resolvedUrl!==undefined
+        &&mappedHomepageProfile.text===candidate.homepage.profileProvenance.quote
         &&profile.provenance.quote===candidate.homepage.profileProvenance.quote
         &&profile.provenance.sourceUrl===candidate.homepage.profileProvenance.sourceUrl);
       const profileQuote=exactProfile?.provenance.quote;
       const landingQuote=candidate.landing.provenance.quote;
       if (!exactProfile||!profileQuote||!landingQuote) continue;
-      const profileLink={...exactProfile.provenance,quote:profileQuote};
+      const profileLink={...candidate.homepage.profileProvenance,quote:profileQuote};
       const rootLinkProvenance={...candidate.landing.provenance,quote:landingQuote};
       const proof:SocialPromotionProof={version:1,captureHash:capture.captureHash,rawHash:capture.origin.rawHash,
         scope:{projectId:target.projectId,partIds:[]},profileUrl,
@@ -361,7 +371,7 @@ async function sourceBackedSocialPromotion(normalized: NormalizedSourceRecord,ca
             sourceUrl:candidate.landing.sourceUrl,rootLink:rootLinkProvenance,
             confirmedProjectLink:candidate.landing.confirmedProjectLink,
             classification:{kind:'website',subtype:'real_estate_project_page',projectName:project.name,city:project.city,
-              publisherName:landingPublisher.name,projectEvidence,publisherEvidence,offerEvidence}},
+              publisherName:landingPublisher.name,projectEvidence:landingProjectEvidence,publisherEvidence,offerEvidence}},
           homepage:{materialId:candidate.homepage.materialId,materialVersionId:candidate.homepage.materialVersionId,
             sourceVersionId:candidate.homepage.sourceVersionId,rawHash:candidate.homepage.rawHash,
             captureHash:homepage.capture.captureHash,reviewSha256:homepage.pointer.sha256,reviewFingerprint:homepage.pointer.fingerprint,

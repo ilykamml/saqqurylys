@@ -165,9 +165,14 @@ class CaptureBuilder {
 }
 
 async function htmlCapture(builder: CaptureBuilder, html: string, sourceUrl: string, prefix = "html", structuredGroup: string | null = null,
-  bytes: Uint8Array = Buffer.from(html)): Promise<void> {
+  bytes: Uint8Array = Buffer.from(html), excludedTexts?: ReadonlySet<string>): Promise<void> {
   const extracted = await readableHtml(bytes, sourceUrl);
+  let excludedDuplicateConsumed = false;
   for (const block of extracted.blocks) {
+    if (!excludedDuplicateConsumed && excludedTexts?.has(readable(block.text))) {
+      excludedDuplicateConsumed = true;
+      continue;
+    }
     const kind: BlockKind = block.tag === "head" ? "heading" : block.tag === "table" ? "table"
       : block.tag === "list" ? "list" : "paragraph";
     builder.block(block.text, `${prefix}/trafilatura:${block.locator}`, kind, structuredGroup ?? "main:trafilatura");
@@ -519,7 +524,8 @@ function indexOrigin(document: FetchedDocument, value?: unknown): boolean {
   } catch { return false; }
 }
 
-function krishaSaleLocationMetadata(builder: CaptureBuilder, document: FetchedDocument, normalized: NormalizedSourceRecord | undefined, html: string): boolean {
+function krishaSaleLocationMetadata(builder: CaptureBuilder, document: FetchedDocument, normalized: NormalizedSourceRecord | undefined, html: string,
+  excludedTexts: Set<string>): boolean {
   if (!normalized || normalized.sourceId !== "krisha-projects" || normalized.kind !== "advertisement") return false;
   const url = new URL(document.url);
   const advertId = /^\/a\/show\/([1-9]\d{0,11})\/?$/u.exec(url.pathname)?.[1];
@@ -528,7 +534,8 @@ function krishaSaleLocationMetadata(builder: CaptureBuilder, document: FetchedDo
     !advertId || normalized.externalId !== advertId || normalized.url !== document.url ||
     normalized.rawHash !== sha256(document.body) || !record(sale) ||
     sale.nativeId !== advertId || sale.section !== "prodazha" || sale.category !== "kvartiry") return false;
-  const data = windowData(load(html));
+  const $ = load(html);
+  const data = windowData($);
   const advert = record(data.advert) ? data.advert : undefined;
   if (!advert || String(advert.id) !== advertId || advert.sectionAlias !== "prodazha" || advert.categoryAlias !== "kvartiry" ||
     !Array.isArray(data.adverts) || data.adverts.length > 100) return false;
@@ -552,6 +559,32 @@ function krishaSaleLocationMetadata(builder: CaptureBuilder, document: FetchedDo
   for (const [key, value, locator] of fields) {
     if (!value) continue;
     builder.meta(key, value, locator);
+    captured = true;
+  }
+  const descriptionHeadings = $(".offer__bio-title").filter((_, node) => readable($(node).text()) === "Описание");
+  const descriptionCandidates = descriptionHeadings.length === 1 ? descriptionHeadings.next(".text").find(".js-description") : $();
+  const descriptions = descriptionCandidates.toArray().filter(node => !$(node).closest("[hidden],[aria-hidden='true'],.hidden").length);
+  const description = descriptions.length === 1 ? readable($(descriptions[0]!).text()) : "";
+  const descriptionLocator = 'html:.offer__bio-title:contains("Описание") + .text > .js-description:0';
+  const labelledDescription = `Описание объявления по Krisha: ${description}`;
+  if (description && !builder.parts.includes(labelledDescription)) {
+    builder.block(labelledDescription, descriptionLocator, "structured_field", "krisha-sale");
+    excludedTexts.add(description);
+    captured = true;
+  }
+  const fullAddress = publisherText(own.fullAddress);
+  if (fullAddress && !builder.parts.includes(`Адрес по Krisha: ${fullAddress}`)) {
+    builder.block(`Адрес по Krisha: ${fullAddress}`, `json:window.data.adverts[${data.adverts.indexOf(own)}].fullAddress`, "structured_field", "krisha-sale");
+    captured = true;
+  }
+  const complexId = typeof advert.complexId === "number" && Number.isSafeInteger(advert.complexId) && advert.complexId > 0
+    ? String(advert.complexId) : undefined;
+  if (complexId && sale.complexId === complexId && !builder.parts.includes(`Нативный ID ЖК по Krisha: ${complexId}`)) {
+    builder.block(`Нативный ID ЖК по Krisha: ${complexId}`, "json:window.data.advert.complexId", "structured_field", "krisha-sale");
+    captured = true;
+  }
+  if (complexId && sale.complexId === complexId) {
+    builder.meta("krisha-sale:own-complex-id", complexId, "json:window.data.advert.complexId");
     captured = true;
   }
   const map = record(advert.map) ? advert.map : undefined;
@@ -703,9 +736,10 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
       }
       if (textOrigin === "ocr") builder.limit("Creative copy is OCR of the acquired image, not a complete visual or video reading. Image hashes identify acquisition, not permission or project ownership.");
     } else if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
-      textOrigin = indexOrigin(document) ? "index_only" : document.headers["x-saq-capture-origin"] === "browser_dom" ? "browser_dom" : "publisher_body";
-      await htmlCapture(builder, text, document.url, "html", null, document.body);
-      if (krishaSaleLocationMetadata(builder, document, input.normalized, text)) parserVersion += "/krisha-sale-location-1";
+      const excludedTexts = new Set<string>();
+      const nativeSaleCapture = krishaSaleLocationMetadata(builder, document, input.normalized, text, excludedTexts);
+      await htmlCapture(builder, text, document.url, "html", null, document.body, excludedTexts);
+      if (nativeSaleCapture) parserVersion += "/krisha-sale-location-1";
     } else if (mediaType === "application/json" || mediaType.endsWith("+json") || /^\)\]\}'/u.test(text)) {
       textOrigin = "api";
       try {

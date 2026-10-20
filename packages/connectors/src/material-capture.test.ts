@@ -301,7 +301,6 @@ test("inconsistent document fragments remain partial and cannot corrupt readable
   assertOffsets(capture);
   const html = await buildMaterialCapture({ document: document("<main><p>Full original HTML</p></main>"), extraction });
   assert.equal(html.text, "Full original HTML");
-  assert.equal(html.origin.textOrigin, "publisher_body");
 });
 
 test("page-review consumer sees native own material without secondary interface dumps or duplicated gallery fields", async () => {

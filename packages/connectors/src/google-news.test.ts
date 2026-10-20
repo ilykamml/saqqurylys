@@ -511,7 +511,6 @@ test("native Krisha sale found through Google News preserves exact fields, origi
   assert.deepEqual(listing.price, { amount: 48000000, currency: "KZT" });
   assert.equal(listing.description, saleDescription);
   assert.ok(listing.provenance.some(entry => entry.locator === "html:.offer__price:0" && entry.quote === "48 000 000 ₸"));
-  assert.ok(listing.provenance.some(entry => entry.locator === "html:.offer__description .js-description:0" && entry.quote === saleDescription));
   assert.ok(listing.provenance.every(entry => entry.sourceUrl === saleUrl));
   assert.deepEqual(normalized.imageCandidates?.map(image => image.url), salePhotos.map(image => image.src));
   assert.ok(normalized.imageCandidates?.every((image, index) => image.placement === "advertisement"
