@@ -1,6 +1,12 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { mergePageReviewBatches, pageReviewFailureReason, validatePageReview, type PageReviewInput, type PageReviewScope, type PageReviewSemanticResult } from './page-review-contracts.js';
+import { persistPageReviewValidationFailure } from './page-review-eve.js';
+import { PAGE_REVIEW_INSTRUCTION_FINGERPRINT, PAGE_REVIEW_MODEL } from './page-review-contracts.js';
 
 const input: PageReviewInput = { capture: {
   captureHash: 'a'.repeat(64), parserVersion: 'fixture',
@@ -50,6 +56,64 @@ test('schema failure identifies validation path without echoing invalid values',
     return true;
   });
 });
+
+test('validator invariant diagnostics expose a safe check without echoing response data', () => {
+  const invalid = structuredClone(semantic);
+  invalid.coverage.blocks[0]!.reason = 'SECRET_RESPONSE_VALUE';
+  assert.throws(() => validatePageReview(input, invalid, scope), error => {
+    const reason = pageReviewFailureReason(error, 'batch_validation', 0);
+    assert.match(reason, /kind=contract_validation_failed; check=coverage_reason_must_describe_every_excluded_or_unprocessed_block/);
+    assert.doesNotMatch(reason, /SECRET_RESPONSE_VALUE/);
+    return true;
+  });
+});
+test('private validator artifacts are opt-in and preserve rejected response without weakening validation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'saq-page-review-diagnostics-'));
+  const directory = join(root, 'page-reviews');
+  const scopeHash = 'c'.repeat(64);
+  const invalid = structuredClone(semantic);
+  invalid.coverage.blocks[0]!.reason = 'PRIVATE_SOURCE_VALUE';
+  let validationError: unknown;
+  try { validatePageReview(input, invalid, scope); } catch (error) { validationError = error; }
+  assert.ok(validationError);
+  const usage = { inputTokens: 12, outputTokens: 3, costUsd: 0, durationMs: 50, toolCalls: 0, accounting: 'provider' as const };
+  const priorSetting = process.env.ANALYSIS_PAGE_REVIEW_FAILURE_DIAGNOSTICS;
+  try {
+    delete process.env.ANALYSIS_PAGE_REVIEW_FAILURE_DIAGNOSTICS;
+    await persistPageReviewValidationFailure(directory, scopeHash, input, scope, invalid, validationError, usage, 0);
+    await assert.rejects(readdir(join(directory, 'validation-failures')), { code: 'ENOENT' });
+
+    process.env.ANALYSIS_PAGE_REVIEW_FAILURE_DIAGNOSTICS = '1';
+    await assert.rejects(
+      persistPageReviewValidationFailure(directory, '../' + scopeHash, input, scope, invalid, validationError, usage, 0),
+      /scope hash is invalid/,
+    );
+    await assert.rejects(readdir(join(directory, 'validation-failures')), { code: 'ENOENT' });
+    await persistPageReviewValidationFailure(directory, scopeHash, input, scope, invalid, validationError, usage, 0);
+    const failureDirectory = join(directory, 'validation-failures');
+    assert.equal((await stat(failureDirectory)).mode & 0o777, 0o700);
+    const [filename] = await readdir(failureDirectory);
+    assert.ok(filename);
+    const artifactPath = join(failureDirectory, filename);
+    assert.equal((await stat(artifactPath)).mode & 0o777, 0o600);
+    const artifact = JSON.parse(await readFile(artifactPath, 'utf8')) as Record<string, unknown>;
+    assert.equal(artifact.captureHash, input.capture.captureHash);
+    assert.equal(artifact.scopeHash, scopeHash);
+    assert.equal(artifact.model, PAGE_REVIEW_MODEL);
+    assert.equal(artifact.instructionFingerprint, PAGE_REVIEW_INSTRUCTION_FINGERPRINT);
+    assert.deepEqual(artifact.scope, scope);
+    assert.deepEqual(artifact.usage, usage);
+    assert.deepEqual(artifact.structuredResponse, invalid);
+    assert.equal(artifact.responseSha256, createHash('sha256').update(JSON.stringify(invalid)).digest('hex'));
+    assert.match(String(artifact.failure), /check=coverage_reason_must_describe_every_excluded_or_unprocessed_block/);
+    assert.doesNotMatch(String(artifact.failure), /PRIVATE_SOURCE_VALUE/);
+  } finally {
+    if (priorSetting === undefined) delete process.env.ANALYSIS_PAGE_REVIEW_FAILURE_DIAGNOSTICS;
+    else process.env.ANALYSIS_PAGE_REVIEW_FAILURE_DIAGNOSTICS = priorSetting;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 
 test('model, local budget, provider refusal and runtime failures remain distinguishable without raw messages', () => {
   assert.match(pageReviewFailureReason(new Error('PAGE_REVIEW_MODEL_MISMATCH'), 'model_stream', 0), /kind=model_mismatch/);

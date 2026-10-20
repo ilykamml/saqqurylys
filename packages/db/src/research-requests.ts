@@ -119,29 +119,50 @@ export async function createRegionalResearchRequest(normalized: NormalizedSource
   }, { scope: { record: { sourceId: normalized.sourceId, externalId: normalized.externalId }, jobIds: [jobId], researchKey: key, regionIds: [regionId] } });
 }
 
-export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot | null> {
+async function loadResearchSnapshots(ids?: string[]): Promise<ResearchSnapshot[]> {
   return transaction(async client => {
     await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const rootRows = await client.query<{ payload: DurableJob }>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()} AND id=$1`, [id]);
-    const root = rootRows.rows[0]?.payload;
-    if (!root || !isResearchRequest(root)) return null;
-    const request = root.payload.request as PersistedResearchInput;
-    const progress = researchProgress(root);
-    const sourceJobIds = Array.isArray(root.payload.sourceJobIds) ? root.payload.sourceJobIds.filter((value): value is string => typeof value === 'string') : [];
+    const rootRows = ids
+      ? await client.query<{ payload: DurableJob }>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[]) ORDER BY array_position($1::text[], id)`, [ids])
+      : await client.query<{ payload: DurableJob }>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()} AND payload->'payload'->>'operation'='research-request' ORDER BY created_at DESC LIMIT 50`);
+    const roots = rootRows.rows.map(row => row.payload).filter(isResearchRequest);
+    if (!roots.length) return [];
+    const rootIds = roots.map(root => root.id);
+    const sourceJobIds = [...new Set(roots.flatMap(root => Array.isArray(root.payload.sourceJobIds) ? root.payload.sourceJobIds.filter((value): value is string => typeof value === 'string') : []))];
     const rows = await client.query<{ payload: DurableJob }>(`SELECT payload FROM jobs WHERE dataset=${getActiveDatasetSql()}
-      AND id<>$2 AND (id=ANY($1::text[]) OR payload#>>'{payload,researchRequestId}'=$2 OR payload#>'{payload,researchRequestIds}' ? $2)
-      ORDER BY created_at,id`, [sourceJobIds,id]);
+      AND id<>ALL($1::text[]) AND (id=ANY($2::text[]) OR payload#>>'{payload,researchRequestId}'=ANY($1::text[]) OR payload#>'{payload,researchRequestIds}' ?| $1::text[])
+      ORDER BY created_at,id`, [rootIds, sourceJobIds]);
     const jobs = rows.rows.map(row => row.payload);
-    const materialIds = [...new Set([...progress.materialIds, ...jobs.flatMap(job => {
-      const result = job.result as { materials?: unknown; materialId?: unknown } | null;
-      return [...(Array.isArray(result?.materials) ? result.materials.filter((value): value is string => typeof value === 'string') : []), ...(typeof result?.materialId === 'string' ? [result.materialId] : [])];
-    })])];
-    const projectId = typeof root.payload.projectId === 'string' ? root.payload.projectId : undefined;
-    const state = await loadScopedState(client, { jobIds: [id, ...jobs.map(job => job.id)], projectIds: projectId ? [projectId] : [], subjects: projectId ? [{ type: 'project', id: projectId }] : [], expandSubjects: true, materialIds });
-    const project = state.projects.find(candidate => candidate.id === projectId);
-    const lineageJobs = [...new Map([...jobs, ...state.jobs.filter(job => job.id !== id && job.payload.researchRequestId === id)].map(job => [job.id, job])).values()];
-    return { root, request, progress, jobs: lineageJobs, state, project };
+    const projectIds = [...new Set(roots.flatMap(root => typeof root.payload.projectId === 'string' ? [root.payload.projectId] : []))];
+    const materialIds = [...new Set([
+      ...roots.flatMap(root => researchProgress(root).materialIds),
+      ...jobs.flatMap(job => {
+        const result = job.result as { materials?: unknown; materialId?: unknown } | null;
+        return [...(Array.isArray(result?.materials) ? result.materials.filter((value): value is string => typeof value === 'string') : []), ...(typeof result?.materialId === 'string' ? [result.materialId] : [])];
+      }),
+    ])];
+    const state = await loadScopedState(client, {
+      jobIds: [...rootIds, ...jobs.map(job => job.id)],
+      projectIds,
+      subjects: projectIds.map(id => ({ type: 'project' as const, id })),
+      expandSubjects: true,
+      materialIds,
+    });
+    return roots.map(root => {
+      const request = root.payload.request as PersistedResearchInput;
+      const progress = researchProgress(root);
+      const requestSourceJobIds = new Set(Array.isArray(root.payload.sourceJobIds) ? root.payload.sourceJobIds.filter((value): value is string => typeof value === 'string') : []);
+      const requestJobs = jobs.filter(job => requestSourceJobIds.has(job.id) || job.payload.researchRequestId === root.id
+        || Array.isArray(job.payload.researchRequestIds) && job.payload.researchRequestIds.includes(root.id));
+      const lineageJobs = [...new Map([...requestJobs, ...state.jobs.filter(job => job.id !== root.id && job.payload.researchRequestId === root.id)].map(job => [job.id, job])).values()];
+      const projectId = typeof root.payload.projectId === 'string' ? root.payload.projectId : undefined;
+      return { root, request, progress, jobs: lineageJobs, state, project: state.projects.find(candidate => candidate.id === projectId) };
+    });
   });
+}
+
+export async function loadResearchSnapshot(id: string): Promise<ResearchSnapshot | null> {
+  return (await loadResearchSnapshots([id]))[0] ?? null;
 }
 
 const researchAnalysisResultSchema = z.object({ status: z.string().optional(), reportId: z.string().optional(), message: z.string().optional() }).passthrough();
@@ -281,10 +302,10 @@ export async function readResearchRequest(id: string): Promise<ResearchRequestDe
   return detail;
 }
 export async function listResearchRequests(): Promise<ResearchRequestSummary[]> {
-  const roots = await getPool().query<{ id: string }>(`SELECT id FROM jobs WHERE dataset=${getActiveDatasetSql()} AND payload->'payload'->>'operation'='research-request' ORDER BY created_at DESC LIMIT 50`);
-  const summaries: ResearchRequestSummary[] = [];
-  for (const { id } of roots.rows) { const item = await readResearchRequest(id); if (item) { const { materials: _materials, ...summary } = item; summaries.push(summary); } }
-  return summaries;
+  return (await loadResearchSnapshots()).map(snapshot => {
+    const { materials: _materials, ...summary } = researchDetail(snapshot);
+    return summary;
+  });
 }
 
 /** One current attempt per request/selection, shared while running; a new request may replace an old failure. */

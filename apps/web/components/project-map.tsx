@@ -40,8 +40,10 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
   const panel = useRef<HTMLElement>(null);
   const selectRef = useRef<(id: string) => void>(() => {});
   const placeSelectRef = useRef(onPlaceSelect);
-  const camera = useRef<{ center: [number, number]; zoom: number; bearing: number; pitch: number } | null>(null);
   const focusedProject = useRef<string | null>(null);
+  const cameraKey = items.map(item => item.id).join(",");
+  const storedCamera = typeof window === "undefined" ? null : window.history.state?.catalogueCamera as { key: string; camera: { center: [number, number]; zoom: number; bearing: number; pitch: number } } | undefined;
+  const camera = useRef(storedCamera?.key === cameraKey ? storedCamera.camera : null);
   // Server refreshes recreate arrays even when all persisted map data is unchanged.
   const mapDataKey = JSON.stringify([items, neighborhood]);
   const [selectedId, setSelectedId] = useState<string | null>(items.some(item => item.id === initialSelectedId) ? initialSelectedId! : items.length === 1 ? items[0]!.id : null);
@@ -114,6 +116,12 @@ export function ProjectMap({ items, lang, styleUrl, catalogue = false, from, ini
       maplibre.setWorkerUrl(new URL("/map-assets/maplibre-gl-worker.mjs", window.location.origin).href);
       map = new maplibre.Map({ container: element, style, center: [82.61, 49.96], zoom: 11, ...(catalogue ? camera.current : null), attributionControl: { compact: true }, cooperativeGestures: !catalogue });
       mapRef.current = map;
+      if (catalogue) map.on("moveend", () => {
+        if (!map || disposed) return;
+        const center = map.getCenter();
+        const saved = { key: cameraKey, camera: { center: [center.lng, center.lat] as [number, number], zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() } };
+        window.history.replaceState({ ...window.history.state, catalogueCamera: saved }, "", window.location.href);
+      });
       map.addControl(new maplibre.NavigationControl({ showCompass: false }), "top-right");
       let geometryLoaded = false;
       const addGeometry = () => {

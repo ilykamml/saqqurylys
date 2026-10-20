@@ -10,6 +10,7 @@ export interface AnalysisConfiguration {
   eveUrl: string;
   serviceToken: string;
   storageDir: string;
+  maxPageReviewCharacters: number;
   limits: AnalysisLimits;
   missing: string[];
 }
@@ -47,6 +48,7 @@ export async function getAnalysisConfiguration(): Promise<AnalysisConfiguration>
   return {
     model: process.env.ANALYSIS_MODEL || "gpt-6-luna", baseUrl, apiKey, eveUrl, serviceToken,
     storageDir: runtime.storageDir,
+    maxPageReviewCharacters: positive("ANALYSIS_MAX_PAGE_REVIEW_CHARACTERS", 100_000, 100_000),
     missing,
     limits: {
       maxDurationMs: positive("ANALYSIS_MAX_DURATION_MS", 180_000, 900_000),

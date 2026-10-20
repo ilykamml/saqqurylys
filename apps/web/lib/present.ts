@@ -204,6 +204,10 @@ export function materialContextViews(material: Material, versionId: string | und
   const version = material.versions.find(item => item.id === versionId);
   const metadata: Record<string, unknown> = version?.metadata ?? (version?.id === material.currentVersionId ? material.metadata : {});
   const views: MaterialContextView[] = [];
+  if (version?.manualContext?.trim()) views.push({
+    title: lang === "kz" ? "Қызметкердің ескертпесі" : "Заметка аналитика",
+    rows: [{ label: lang === "kz" ? "Қолмен енгізілген контекст (бастапқы мәтін емес)" : "Контекст сотрудника (не текст источника)", value: version.manualContext.trim() }],
+  });
   const field = (record: Record<string, unknown>, key: string): string => typeof record[key] === "string" && record[key] ? String(record[key]) : t.notEstablished;
   if (material.kind === "court_act") {
     const court = metadata.court && typeof metadata.court === "object" && !Array.isArray(metadata.court) ? metadata.court as Record<string, unknown> : {};

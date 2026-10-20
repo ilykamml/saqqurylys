@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { addMaterial, addProjectPart, cancelJob, controlProjectResearch, createProject, createRegion, DataError, enableAllKazakhstan, importGeometry, linkMaterial, mergeProjects, requestRefresh, resolveIdentityCandidate, retryJob, reviewSignal, setDemoVisibility, splitProject, updateRegion, updateSource } from "@saq/db";
+import { addMaterial, addProjectPart, cancelJob, controlProjectResearch, createProject, createRegion, DataError, enableAllKazakhstan, getRegions, getSources, importGeometry, linkMaterial, mergeProjects, requestRefresh, resolveIdentityCandidate, retryJob, reviewSignal, setDemoVisibility, splitProject, updateRegion, updateSource } from "@saq/db";
 import { recordViewedVersion } from "@saq/db";
 import { readOpenedVersionToken } from "./view-receipts";
 import type { Geometry, JobKind, MaterialKind, Role, SourceCoverage, Stage, SubjectType } from "@saq/domain";
@@ -43,8 +43,8 @@ export async function handleFormAction(request: Request, action: string, surface
     const desiredReturn = field("returnTo", false, 500);
     const safeReturnDestination = safeAccessDestination(desiredReturn);
     if (!safeReturnDestination.startsWith("/admin") || (actor.role === "admin" && isAdminHost(request.headers))) returnTo = safeReturnDestination;
-    const reason = field("reason", true, 2000);
-    const list = (key: string): string[] => field(key, false, 4000).split(/[\n,]/).map(value => value.trim()).filter(Boolean);
+    const reason = field("reason", action !== "material-add", 2000) || (action === "material-add" ? (lang === "kz" ? "Қызметкердің материалды қолмен қосуы" : "Добавление материала сотрудником через обычную форму") : "");
+    const list = (key: string): string[] => form.getAll(key).flatMap(raw => typeof raw === "string" ? raw.split(/[\n,]/) : []).map(value => value.trim()).filter(Boolean);
     const number = (key: string, minimum: number, maximum: number): number => {
       const value = Number(field(key, true));
       if (!Number.isInteger(value) || value < minimum || value > maximum) throw new InputError(`Проверьте число: ${key}`);
@@ -97,7 +97,7 @@ export async function handleFormAction(request: Request, action: string, surface
       case "project-stop":
       case "project-archive": await controlProjectResearch(actor, { projectId: field("projectId", true), action: action === "project-archive" ? "archive" : "stop", reason }); break;
       case "material-add": {
-        const kind = field("kind");
+        const kind = field("kind") || "document";
         if (!materialKinds.includes(kind as MaterialKind)) throw new InputError("Неизвестный тип материала");
         const url = field("url", false, 3000);
         if (url && !externalUrl(url)) throw new InputError("Укажите полный HTTP или HTTPS адрес без пароля");
@@ -115,12 +115,34 @@ export async function handleFormAction(request: Request, action: string, surface
         }
         const text = field("text", false, 500000);
         if (!text && !url && !bytes) throw new InputError("Добавьте текст, ссылку или файл");
+        const enteredTitle = field("title", false, 500);
+        const titleFromFilename = filename ? (filename.replace(/\.[^.]+$/u, "").trim() || filename) : "";
+        const titleFromText = text.split(/\r?\n/u).map(line => line.trim()).find(Boolean)?.slice(0, 500) || "";
+        let titleFromUrl = "";
+        if (url) {
+          const parsedUrl = new URL(url);
+          const lastSegment = parsedUrl.pathname.split("/").filter(Boolean).at(-1) || "";
+          try { titleFromUrl = decodeURIComponent(lastSegment).slice(0, 500); } catch { titleFromUrl = lastSegment.slice(0, 500); }
+          if (!titleFromUrl) titleFromUrl = parsedUrl.hostname;
+        }
+        const title = enteredTitle || titleFromFilename || titleFromText || titleFromUrl;
+        if (!title) throw new InputError("Добавьте название или материал с которого его можно определить");
+        const subjectId = field("subjectId");
+        const targetSubject = subjectId ? subject() : undefined;
+        const basis = field("basis", false, 2000) || (targetSubject?.type === "project" && form.has("cardIntake")
+          ? (lang === "kz" ? "Материал қызметкер ЖК карточкасынан қосты" : "Материал добавлен сотрудником из карточки ЖК") : "");
         const rights = "metadata_only";
         const issued = field("sourceCreatedAt"); const published = field("publishedAt");
         for (const value of [issued, published]) if (value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) throw new InputError("Проверьте дату");
-        const metadata = json("metadata", 32000);
-        if (metadata !== undefined && (!metadata || typeof metadata !== "object" || Array.isArray(metadata))) throw new InputError("Дополнительные сведения должны быть объектом JSON");
-        const savedMaterial = await addMaterial(actor, { materialId: field("materialId") || undefined, title: field("title", true, 500), kind: kind as MaterialKind, text: text || undefined, url: url || undefined, bytes, filename, contentType, sourceId: field("sourceId") || undefined, author: field("author", false, 300) || undefined, language: field("language") === "kk" ? "kk" : "ru", rights: rights as "public" | "metadata_only" | "restricted", sourceCreatedAt: { value: issued || null, precision: issued ? "day" : "unknown", provenance: "Ввод сотрудника" }, publishedAt: { value: published || null, precision: published ? "day" : "unknown", provenance: "Ввод сотрудника" }, subject: field("subjectId") ? subject() : undefined, partIds: list("partIds"), legalEntityId: field("legalEntityId") || undefined, basis: field("basis", false, 2000), metadata: metadata as Record<string, unknown> | undefined, reason });
+        const enteredFields = (fields: Record<string, string>): Record<string, string> => Object.fromEntries(Object.entries(fields).filter(([, value]) => value));
+        const court: Record<string, unknown> = enteredFields({ caseNumber: field("courtCaseNumber", false, 200), companyRole: field("courtCompanyRole", false, 200), subject: field("courtSubject", false, 1000), instance: field("courtInstance", false, 200), outcome: field("courtOutcome", false, 1000), appeal: field("courtAppeal", false, 500) });
+        const effective = field("courtEffective");
+        if (effective === "true") court.effective = true;
+        if (effective === "false") court.effective = false;
+        const procedure = enteredFields({ authority: field("procedureAuthority", false, 500), procedure: field("procedureType", false, 500), projectName: field("procedureProjectName", false, 500), parcel: field("procedureParcel", false, 500), result: field("procedureResult", false, 1000) });
+        const publication = enteredFields({ account: field("publicationAccount", false, 500), externalId: field("publicationExternalId", false, 500), messageType: field("publicationMessageType", false, 200), firstShownAt: field("publicationFirstShownAt", false, 100), lastShownAt: field("publicationLastShownAt", false, 100), activeObservedAt: field("publicationActiveObservedAt", false, 100) });
+        const metadata = { ...(Object.keys(court).length ? { court } : {}), ...(Object.keys(procedure).length ? { procedure } : {}), ...(Object.keys(publication).length ? { publication } : {}) };
+        const savedMaterial = await addMaterial(actor, { materialId: field("materialId") || undefined, title, kind: kind as MaterialKind, text: bytes ? undefined : text || undefined, manualContext: bytes && text ? text : undefined, url: url || undefined, bytes, filename, contentType, sourceId: field("sourceId") || undefined, author: field("author", false, 300) || undefined, language: field("language") === "kk" ? "kk" : "ru", rights: rights as "public" | "metadata_only" | "restricted", sourceCreatedAt: { value: issued || null, precision: issued ? "day" : "unknown", provenance: "Ввод сотрудника" }, publishedAt: { value: published || null, precision: published ? "day" : "unknown", provenance: "Ввод сотрудника" }, subject: targetSubject, partIds: list("partIds"), legalEntityId: field("legalEntityId") || undefined, basis, metadata: Object.keys(metadata).length ? metadata : undefined, reason });
         createdMaterialId = savedMaterial.id;
         break;
       }
@@ -137,7 +159,6 @@ export async function handleFormAction(request: Request, action: string, surface
         const geometryFile = form.get("geometryFile");
         let geometryText = field("geojson", false, 3000000);
         if (geometryFile instanceof File && geometryFile.size > 0) {
-          if (geometryText || geometryFile.size > 3 * 1024 * 1024 || !/\.(geojson|json)$/i.test(geometryFile.name)) throw new InputError("Выберите один файл GeoJSON до 3 МБ или вставьте текст, не оба варианта");
           geometryText = await geometryFile.text();
         }
         try { geojson = JSON.parse(geometryText); } catch { throw new InputError("Некорректный GeoJSON"); }
@@ -150,9 +171,22 @@ export async function handleFormAction(request: Request, action: string, surface
       case "refresh": {
         const kind = field("kind") || "analysis";
         if (!["discovery", "fetch", "extract", "analysis", "history", "nightly"].includes(kind)) throw new InputError("Неизвестный тип задачи");
+        const sourceChoice = field("sourceName");
+        const sourceOptions = sourceChoice ? (await getSources()).filter(source => source.name === sourceChoice) : [];
+        if (sourceChoice && sourceOptions.length !== 1) throw new InputError(sourceOptions.length ? "Уточните источник: найдено несколько совпадений" : "Выберите источник из списка");
+        const regionChoice = field("regionName");
+        const regions = regionChoice ? await getRegions() : [];
+        const regionLabel = (region: (typeof regions)[number], useKk: boolean) => {
+          const parent = regions.find(item => item.id === region.parentId);
+          const ownName = useKk ? region.nameKk : region.name;
+          const parentName = parent ? (useKk ? parent.nameKk : parent.name) : "";
+          return parentName ? `${ownName} — ${parentName}` : ownName;
+        };
+        const regionOptions = regionChoice ? regions.filter(region => regionLabel(region, lang === "kz") === regionChoice) : [];
+        if (regionChoice && regionOptions.length !== 1) throw new InputError(regionOptions.length ? "Уточните регион: найдено несколько совпадений" : "Выберите регион из списка");
         const target = field("subjectId") ? subject() : undefined;
         if (kind === "analysis" && (!target || target.type === "project")) throw new InputError("Анализ доступен только для материала или компании. Сведения ЖК обновляются по сохраненным источникам.");
-        await requestRefresh(actor, { kind: kind as JobKind, subject: target, sourceId: field("sourceId") || undefined, regionId: field("regionId") || undefined, reason }); break;
+        await requestRefresh(actor, { kind: kind as JobKind, subject: target, sourceId: sourceOptions[0]?.id || field("sourceId") || undefined, regionId: regionOptions[0]?.id || field("regionId") || undefined, reason }); break;
       }
       case "signal-review": {
         const decision = field("decision");

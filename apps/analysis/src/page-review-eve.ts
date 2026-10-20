@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile, unlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
@@ -31,6 +31,89 @@ function canReuseScopedBatch(result: PageReviewSemanticResult): boolean {
     && result.coverage.unprocessedImageIndices.length === 0
     && result.coverage.unprocessedAttachmentIndices.length === 0
     && !result.coverage.limitations.includes('Some captured metadata remains unprocessed.');
+}
+export async function persistPageReviewValidationFailure(directory: string, scopeHash: string, input: PageReviewInput, scope: PageReviewScope, response: unknown, error: unknown, usage: PageReviewResult['usage'], batch: number): Promise<void> {
+  if (process.env.ANALYSIS_PAGE_REVIEW_FAILURE_DIAGNOSTICS !== '1') return;
+  if (!/^[a-f0-9]{64}$/u.test(scopeHash)) throw new Error('Page review validation diagnostic scope hash is invalid');
+  const failureDirectory = join(directory, 'validation-failures');
+  await mkdir(failureDirectory, { recursive: true, mode: 0o700 });
+  if ((await stat(failureDirectory)).mode & 0o077) throw new Error('Page review validation diagnostic storage is not private');
+  const path = join(failureDirectory, `${scopeHash}.${randomUUID()}.json`);
+  const temporary = `${path}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify({
+      version: 1, captureHash: input.capture.captureHash, scopeHash, scope,
+      model: PAGE_REVIEW_MODEL, instructionFingerprint: PAGE_REVIEW_INSTRUCTION_FINGERPRINT,
+      batch, failure: pageReviewFailureReason(error, 'batch_validation', batch), usage,
+      responseSha256: createHash('sha256').update(JSON.stringify(response ?? null)).digest('hex'),
+      structuredResponse: response ?? null,
+    }), { flag: 'wx', mode: 0o600 });
+    await rename(temporary, path);
+  } finally {
+    await unlink(temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
+  }
+}
+
+const cachedScopeCoverageSchema = z.object({
+  links: z.array(z.object({ linkIndex: z.number().int().nonnegative() })),
+  images: z.array(z.object({ imageIndex: z.number().int().nonnegative() })),
+  attachments: z.array(z.object({ attachmentIndex: z.number().int().nonnegative() })),
+  coverage: z.object({
+    blocks: z.array(z.object({ index: z.number().int().nonnegative() })),
+    unprocessedLinkIndices: z.array(z.number().int().nonnegative()),
+    unprocessedImageIndices: z.array(z.number().int().nonnegative()),
+    unprocessedAttachmentIndices: z.array(z.number().int().nonnegative()),
+  }),
+}).passthrough();
+
+function sortedUniqueIndices(values: number[]): number[] | undefined {
+  const indices = [...values].sort((left, right) => left - right);
+  return indices.some((index, position) => position > 0 && indices[position - 1] === index) ? undefined : indices;
+}
+
+/** Recover only cache scopes whose exact legacy scope hash is provable from their result. */
+async function readReusableScopedBatches(directory: string, key: string, input: PageReviewInput): Promise<{ scope: PageReviewScope; result: PageReviewSemanticResult }[]> {
+  const names = await readdir(directory).catch(() => []);
+  const cacheNames = names.filter(name => name.startsWith(`${key}.`) && name.endsWith('.batch.json')).sort();
+  const reused: { scope: PageReviewScope; result: PageReviewSemanticResult }[] = [];
+  const covered = {
+    blockIndices: new Set<number>(), metadataIndices: new Set<number>(), linkIndices: new Set<number>(),
+    imageIndices: new Set<number>(), attachmentIndices: new Set<number>(),
+  };
+  const indexKeys = Object.keys(covered) as (keyof typeof covered)[];
+  for (const name of cacheNames) {
+    const namedHash = name.slice(key.length + 1, -'.batch.json'.length);
+    if (!/^[a-f0-9]{64}$/.test(namedHash)) continue;
+    try {
+      const cached = scopedBatchCacheSchema.parse(JSON.parse(await readFile(join(directory, name), 'utf8')));
+      if (cached.cacheKey !== key || cached.captureHash !== input.capture.captureHash || cached.scopeHash !== namedHash) continue;
+      const found = cachedScopeCoverageSchema.safeParse(cached.result);
+      if (!found.success || input.capture.metadata.length > 16) continue;
+      const blockIndices = sortedUniqueIndices(found.data.coverage.blocks.map(item => item.index));
+      const linkIndices = sortedUniqueIndices([...found.data.links.map(item => item.linkIndex), ...found.data.coverage.unprocessedLinkIndices]);
+      const imageIndices = sortedUniqueIndices([...found.data.images.map(item => item.imageIndex), ...found.data.coverage.unprocessedImageIndices]);
+      const attachmentIndices = sortedUniqueIndices([...found.data.attachments.map(item => item.attachmentIndex), ...found.data.coverage.unprocessedAttachmentIndices]);
+      if (!blockIndices || !linkIndices || !imageIndices || !attachmentIndices) continue;
+      const scopeBase = { blockIndices, metadataIndices: [] as number[], linkIndices, imageIndices, attachmentIndices };
+      let matchedScope: PageReviewScope | undefined;
+      const metadata = [...input.capture.metadata].map(item => item.index).sort((left, right) => left - right);
+      const combinations = 1 << metadata.length;
+      for (let mask = 0; mask < combinations; mask++) {
+        const metadataIndices = metadata.filter((_index, position) => (mask & (1 << position)) !== 0);
+        const candidate = { ...scopeBase, metadataIndices };
+        if (createHash('sha256').update(JSON.stringify(candidate)).digest('hex') !== namedHash) continue;
+        if (matchedScope) { matchedScope = undefined; break; }
+        matchedScope = candidate;
+      }
+      if (!matchedScope || indexKeys.every(keyName => matchedScope![keyName].length === 0)) continue;
+      if (indexKeys.some(keyName => matchedScope![keyName].some(index => covered[keyName].has(index)))) continue;
+      const result = validatePageReview(input, cached.result, matchedScope);
+      if (!canReuseScopedBatch(result)) continue;
+      for (const keyName of indexKeys) for (const index of matchedScope[keyName]) covered[keyName].add(index);
+      reused.push({ scope: matchedScope, result });
+    } catch { /* Invalid, stale, incomplete, overlapping or unprovable legacy work is never reused. */ }
+  }
+  return reused;
 }
 
 function pageReviewTurnFailure(type: 'turn.failed' | 'session.failed', rawMessage: unknown): Error {
@@ -81,35 +164,53 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
       const cached = validateStoredPageReview(input, JSON.parse(await readFile(file, 'utf8')));
       if (canReusePageReview(cached)) return cached;
     } catch { /* Missing, obsolete or invalid entries are reparsed, never trusted. */ }
-    phase = 'readiness';
-    const ready = await checkAnalysisReadiness(PAGE_REVIEW_MODEL);
-    if (ready.status !== 'ready') return unavailablePageReview(input, ready.message);
-    const expiresAt = startedAt + config.limits.maxDurationMs;
-    const remainingMs = expiresAt - Date.now();
-    if (remainingMs <= 0) return unavailablePageReview(input, 'Configured material parsing duration was exhausted during readiness checks.');
-    deadlineSignal = AbortSignal.timeout(remainingMs);
-    const signal = AbortSignal.any([...(input.signal ? [input.signal] : []), deadlineSignal]);
     phase = 'batch_planning';
-    const scopes = buildPageReviewBatches(input.capture, config.limits.maxMaterialCharacters);
-    for (const [batchIndex, scope] of scopes.entries()) {
-      activeBatch = batchIndex;
+    const scopes = buildPageReviewBatches(input.capture, config.maxPageReviewCharacters);
+    const cachedBatches = await readReusableScopedBatches(directory, key, input);
+    batches.push(...cachedBatches);
+    if (cachedBatches.length) modelObserved = PAGE_REVIEW_MODEL;
+    const covered = {
+      blockIndices: new Set(cachedBatches.flatMap(batch => batch.scope.blockIndices)),
+      metadataIndices: new Set(cachedBatches.flatMap(batch => batch.scope.metadataIndices)),
+      linkIndices: new Set(cachedBatches.flatMap(batch => batch.scope.linkIndices)),
+      imageIndices: new Set(cachedBatches.flatMap(batch => batch.scope.imageIndices)),
+      attachmentIndices: new Set(cachedBatches.flatMap(batch => batch.scope.attachmentIndices)),
+    };
+    const scopeKeys = Object.keys(covered) as (keyof typeof covered)[];
+    const remainingScopes = scopes.map(scope => ({
+      blockIndices: scope.blockIndices.filter(index => !covered.blockIndices.has(index)),
+      metadataIndices: scope.metadataIndices.filter(index => !covered.metadataIndices.has(index)),
+      linkIndices: scope.linkIndices.filter(index => !covered.linkIndices.has(index)),
+      imageIndices: scope.imageIndices.filter(index => !covered.imageIndices.has(index)),
+      attachmentIndices: scope.attachmentIndices.filter(index => !covered.attachmentIndices.has(index)),
+    })).filter(scope => scopeKeys.some(keyName => scope[keyName].length > 0));
+    const expiresAt = startedAt + config.limits.maxDurationMs;
+    let signal = input.signal;
+    if (remainingScopes.length) {
+      phase = 'readiness';
+      const ready = await checkAnalysisReadiness(PAGE_REVIEW_MODEL);
+      if (ready.status !== 'ready') failureReason = ready.message;
+      else {
+        const remainingMs = expiresAt - Date.now();
+        if (remainingMs <= 0) failureReason = 'Configured material parsing duration was exhausted during readiness checks.';
+        else {
+          deadlineSignal = AbortSignal.timeout(remainingMs);
+          signal = AbortSignal.any([...(input.signal ? [input.signal] : []), deadlineSignal]);
+        }
+      }
+    }
+    const totalBatchCount = cachedBatches.length + remainingScopes.length;
+    for (const scope of remainingScopes) {
+      if (failureReason) break;
+      const batchNumber = batches.length;
+      activeBatch = batchNumber;
       phase = 'batch_cache_read';
       const scopeHash = createHash('sha256').update(JSON.stringify(scope)).digest('hex');
       const batchFile = join(directory, `${key}.${scopeHash}.batch.json`);
-      try {
-        const cached = scopedBatchCacheSchema.parse(JSON.parse(await readFile(batchFile, 'utf8')));
-        if (cached.cacheKey !== key || cached.scopeHash !== scopeHash || cached.captureHash !== input.capture.captureHash) throw new Error('Page review cached batch identity mismatch');
-        const semantic = validatePageReview(input, cached.result, scope);
-        if (canReuseScopedBatch(semantic)) {
-          batches.push({ scope, result: semantic });
-          modelObserved = PAGE_REVIEW_MODEL;
-          continue;
-        }
-      } catch { /* Obsolete, incomplete or invalid scoped work is never reused. */ }
-      const prompt = pageReviewPrompt(input, scope, batchIndex, scopes.length);
-      // maxMaterialCharacters is a packing target, not a source cutoff. An indivisible
+      const prompt = pageReviewPrompt(input, scope, batchNumber, totalBatchCount);
+      // maxPageReviewCharacters is a packing target, not a source cutoff. An indivisible
       // record is admitted only if the actual provider body's token/cost reservation fits.
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       const limits = { ...config.limits, maxDurationMs: expiresAt - Date.now(), maxInputTokens: config.limits.maxInputTokens - usage.inputTokens, maxOutputTokens: config.limits.maxOutputTokens - usage.outputTokens, maxCostUsd: config.limits.maxCostUsd - usage.costUsd, maxToolCalls: 0, maxToolCharacters: 0 };
       if (limits.maxDurationMs <= 0 || limits.maxInputTokens <= 0 || limits.maxOutputTokens < 256 || limits.maxCostUsd <= 0) {
         failureReason = 'The total configured material parsing budget was exhausted; remaining batches were not processed.';
@@ -150,8 +251,14 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
       }
       phase = 'budget_validation';
       if (!completed || !observed || !accounted || usage.inputTokens > config.limits.maxInputTokens || usage.outputTokens > config.limits.maxOutputTokens || !Number.isFinite(usage.costUsd) || usage.costUsd < 0 || usage.costUsd > config.limits.maxCostUsd) throw new Error('Material parsing did not complete within the total configured budget');
-      phase = 'batch_validation';
-      const semantic = validateModelPageReview(input, result, scope);
+      let semantic: PageReviewSemanticResult;
+      try { semantic = validateModelPageReview(input, result, scope); }
+      catch (error) {
+        if (process.env.ANALYSIS_PAGE_REVIEW_FAILURE_DIAGNOSTICS === '1') {
+          await persistPageReviewValidationFailure(directory, scopeHash, input, scope, result, error, usage, batchNumber);
+        }
+        throw error;
+      }
       batches.push({ scope, result: semantic });
       if (canReuseScopedBatch(semantic)) {
         phase = 'batch_cache_write';
@@ -172,9 +279,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
     phase = 'merge';
     activeBatch = null;
     const semantic = mergePageReviewBatches(input, batches, failureReason);
-    // A complete multi-part document needs one overview, not a concatenation of local
-    // descriptions. Incomplete attempts retain their scoped descriptions for continuation.
-    if (!failureReason && scopes.length > 1 && batches.length === scopes.length
+    if (!failureReason && batches.length > 1
       && batches.every(batch => canReuseScopedBatch(batch.result))
       && (input.capture.origin.textOrigin === 'document_text' || input.capture.origin.textOrigin === 'ocr')) {
       phase = 'document_summary';
@@ -196,7 +301,8 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
       try { summary = pageReviewSummarySchema.parse(JSON.parse(await readFile(summaryFile, 'utf8'))); }
       catch { /* Only an exact complete-content summary is reusable. */ }
       if (!summary) {
-        signal.throwIfAborted();
+        const summarySignal = signal ?? AbortSignal.timeout(Math.max(1, expiresAt - Date.now()));
+        summarySignal.throwIfAborted();
         if (!config.apiKey || config.model !== PAGE_REVIEW_MODEL) throw new Error('PAGE_REVIEW_MODEL_MISMATCH');
         const maxOutputTokens = Math.min(2400, config.limits.maxOutputTokens - usage.outputTokens);
         if (Date.now() >= expiresAt) throw new Error('ANALYSIS_TIME_LIMIT: document summary deadline expired');
@@ -219,8 +325,7 @@ export async function runEvePageReview(input: PageReviewInput): Promise<PageRevi
         const result = streamText({
           model: provider(PAGE_REVIEW_MODEL), system: PAGE_REVIEW_SUMMARY_INSTRUCTIONS,
           prompt, output: Output.object({ schema: pageReviewSummarySchema, name: 'document_summary' }),
-          maxOutputTokens, maxRetries: 0, abortSignal: signal,
-          onError: ({ error }) => { streamError = error; },
+          maxOutputTokens, maxRetries: 0, abortSignal: summarySignal,
         });
         await result.consumeStream({ onError: error => { streamError = error; } });
         if (streamError !== undefined) throw streamError;

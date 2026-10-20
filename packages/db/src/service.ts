@@ -168,6 +168,7 @@ async function publicMaterial(material: Material, sources: StoreState['sources']
   const nativeImageQuotations = await readPublicNativeAdImageQuotations(result);
   for (const version of result.versions) {
     if (version.metadata) delete version.metadata.internalSourceReading;
+    delete version.manualContext;
     const hasNativeQuotation = hasNativeAdvertisementQuotationPurpose(version);
     const nativeQuotation = nativeQuotations.get(version.id);
     const hasNativeImageQuotation = hasNativeAdImageQuotationPurpose(version);
@@ -644,6 +645,46 @@ export async function getAdminProjects(actor:Actor,filters:CatalogFilters={}):Pr
   authorize(actor);
   return readCatalog(filters,true);
 }
+export interface StaffMaterialSearchResult {
+  id: string;
+  title: string;
+  sourceName: string;
+  date: string | null;
+  dateKind: 'published' | 'received' | null;
+}
+
+export async function searchStaffMaterials(actor: Actor, query: string): Promise<StaffMaterialSearchResult[]> {
+  authorize(actor);
+  const term = query.trim().slice(0, 120);
+  if (term.length < 2) return [];
+  const visibleDemo = getActiveDataset() !== 'demo' || await getDemoVisibility();
+  const rows = await getPool().query<{
+    id: string;
+    title: string;
+    sourceName: string;
+    date: string | null;
+    dateKind: 'published' | 'received' | null;
+  }>(`SELECT m.id,
+       COALESCE(current_version.payload->>'title', m.payload->>'title', '') AS title,
+       COALESCE(source.payload->>'name', m.payload->>'sourceName', '') AS "sourceName",
+       COALESCE(current_version.payload#>>'{publishedAt,value}', current_version.payload->>'fetchedAt') AS date,
+       CASE WHEN current_version.payload#>>'{publishedAt,value}' IS NOT NULL THEN 'published'
+            WHEN current_version.payload->>'fetchedAt' IS NOT NULL THEN 'received'
+            ELSE NULL END AS "dateKind"
+    FROM materials m
+    LEFT JOIN sources source ON source.dataset=m.dataset AND source.id=m.payload->>'sourceId'
+    LEFT JOIN LATERAL (
+      SELECT versions.value AS payload FROM jsonb_array_elements(COALESCE(m.payload->'versions','[]'::jsonb)) AS versions(value)
+      WHERE versions.value->>'id'=m.payload->>'currentVersionId' LIMIT 1
+    ) current_version ON true
+    WHERE m.dataset=$1 AND ($2::boolean OR COALESCE(m.payload->>'synthetic','false') <> 'true')
+      AND (m.id=$3 OR position(lower($3) in lower(COALESCE(current_version.payload->>'title', m.payload->>'title', ''))) > 0
+        OR position(lower($3) in lower(COALESCE(source.payload->>'name', m.payload->>'sourceName', ''))) > 0)
+    ORDER BY (m.id=$3) DESC, lower(COALESCE(current_version.payload->>'title', m.payload->>'title', ''))
+    LIMIT 20`, [getActiveDataset(), visibleDemo, term]);
+  return rows.rows;
+}
+
 
 export async function resolveIdentityCandidate(actor:Actor,input:{id:string;action:'confirm'|'dismiss';reason:string}){
   authorize(actor,true);
@@ -726,9 +767,10 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
     const metadata=structuredClone(input.metadata||prior?.versions.at(-1)?.metadata||{});
     if(hasSensitiveKeys(metadata))throw new DataError('Не добавляйте секреты, ИИН и личные контакты в публичный контекст документа');
     const extractionVersion=`${extraction?.parserVersion||'pending-ocr-1'}-context-${createHash('sha256').update(JSON.stringify(metadata)).digest('hex').slice(0,16)}`;
-    const duplicate = prior?.versions.find(v=>v.rawHash===hash&&v.extractionVersion===extractionVersion);
+    const manualContext=input.manualContext?.trim()||undefined;
+    const duplicate = prior?.versions.find(v=>v.rawHash===hash&&v.extractionVersion===extractionVersion&&(v.manualContext||undefined)===manualContext);
     if(duplicate)return publicMaterial(prior!,state.sources);
-    const sameInput = !input.materialId && state.materials.find(m=>m.sourceId===sourceId&&m.title===input.title.trim()&&m.versions.some(v=>v.rawHash===hash));
+    const sameInput = !input.materialId && state.materials.find(m=>m.sourceId===sourceId&&m.title===input.title.trim()&&m.versions.some(v=>v.rawHash===hash&&(v.manualContext||undefined)===manualContext));
     if(sameInput)return publicMaterial(sameInput,state.sources);
     const id=prior?.id||randomUUID();
     const oldRecord=prior?state.records.find(r=>r.materialId===prior.id):undefined;
@@ -737,7 +779,7 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
     const significantHash=extraction?.status==='ready'?createHash('sha256').update(extraction.text.replace(/\s+/g,' ').trim()).digest('hex'):hash;
     const sameSource=state.sourceVersions.find(v=>v.sourceRecordId===recordId&&v.significantHash===significantHash);
     const sourceVersionId=sameSource?.id||`source-${id}-${createHash('sha256').update(significantHash).digest('hex').slice(0,24)}`;
-    if(sameSource&&prior?.versions.some(v=>v.sourceVersionId===sameSource.id&&v.extractionVersion===extractionVersion))return publicMaterial(prior,state.sources);
+    if(sameSource&&prior?.versions.some(v=>v.sourceVersionId===sameSource.id&&v.extractionVersion===extractionVersion&&(v.manualContext||undefined)===manualContext))return publicMaterial(prior,state.sources);
     const versionNumber=(prior?.versions.length||0)+1;
     const versionId=`material-${id}-${versionNumber}`;
     const links=prior?.links||[];
@@ -754,7 +796,7 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
       if(!sameSource)state.sourceVersions.push({id:sourceVersionId,sourceRecordId:recordId,sourceId,externalId,url:url||oldRecord?.url||`import:${id}`,rawHash:hash,significantHash,normalizedHash:significantHash,storageKey:original.key,publicStorageKey:publicCopy?.key||null,contentType,byteLength:bytes.byteLength,fetchedAt:now,sourceCreatedAt:input.sourceCreatedAt||UNKNOWN_DATE,publishedAt:input.publishedAt||UNKNOWN_DATE,sourceModifiedAt:UNKNOWN_DATE,status:'available',metadata:{manual:true}});
       if(!sameSource)source.versionsCount++;
       const fragments=(extraction?.pages||[]).flatMap(page=>page.fragments.length?page.fragments.map((fragment,index)=>({id:`${versionId}-p${page.number}-${index}`,materialId:id,sourceVersionId,extractionVersion,page:page.number,locator:fragment.locator||`page:${page.number}:text:${fragment.start}-${fragment.end}`,text:fragment.text,bbox:fragment.bounds||null,public:material.rights==='public'})):page.text?[{id:`${versionId}-p${page.number}-0`,materialId:id,sourceVersionId,extractionVersion,page:page.number,locator:`page:${page.number}`,text:page.text,bbox:null,public:material.rights==='public'}]:[]);
-      material.versions.push({id:versionId,sourceVersionId,version:versionNumber,title:material.title,text:extraction?.text||'',extractionVersion,extractionStatus:extraction?.status==='ready'?'ready':image||extraction?.needsOcrPages.length?'needs_ocr':'partial',fragments,createdAt:now,sourceCreatedAt:input.sourceCreatedAt||UNKNOWN_DATE,publishedAt:input.publishedAt||UNKNOWN_DATE,fetchedAt:now,storageKey:original.key,publicStorageKey:publicCopy?.key||null,contentType,rawHash:hash,significantHash,metadata,terms:[]});
+      material.versions.push({id:versionId,sourceVersionId,version:versionNumber,title:material.title,text:extraction?.text||'',...(manualContext?{manualContext}:{}),extractionVersion,extractionStatus:extraction?.status==='ready'?'ready':image||extraction?.needsOcrPages.length?'needs_ocr':'partial',fragments,createdAt:now,sourceCreatedAt:input.sourceCreatedAt||UNKNOWN_DATE,publishedAt:input.publishedAt||UNKNOWN_DATE,fetchedAt:now,storageKey:original.key,publicStorageKey:publicCopy?.key||null,contentType,rawHash:hash,significantHash,metadata,terms:[]});
       material.currentVersionId=versionId;
       recordOfferFactsInState(state,material);
       if(image||extraction?.needsOcrPages.length)createJobInState(state,{kind:'extract',key:`extract-${sourceVersionId}-${extractionVersion}`,sourceId,subject:{type:'material',id},payload:{storageKey:original.key,contentType,filename:input.filename||null,recordId,materialId:id,sourceVersionId}});
@@ -1046,7 +1088,7 @@ export const listJobs=getJobs;
 export const listSignals=getSignals;
 export const getAudit=getAuditEntries;
 export function getService() {
-  return { getCatalog,listProjects,getAdminProjects,getProject,getCompany,getMaterial,getReport,getMaterialsForReport,getPublicMaterialFile,compareProjects,getRegions,listRegions,getSources,listSources,getJob,getJobs,listJobs,getSignals,listSignals,getSignal,getAuditEntries,getAudit,getIdentityQueue,resolveIdentityCandidate,getLegalChunk,getAdminOverview,createProject,addProjectPart,createRegion,addMaterial,importMaterial:addMaterial,linkMaterial,updateRegion,enableAllKazakhstan,updateSource,requestRefresh,retryJob,cancelJob,controlProjectResearch,reviewSignal,mergeProjects,splitProject,importGeometry };
+  return { getCatalog,listProjects,getAdminProjects,searchStaffMaterials,getProject,getCompany,getMaterial,getReport,getMaterialsForReport,getPublicMaterialFile,compareProjects,getRegions,listRegions,getSources,listSources,getJob,getJobs,listJobs,getSignals,listSignals,getSignal,getAuditEntries,getAudit,getIdentityQueue,resolveIdentityCandidate,getLegalChunk,getAdminOverview,createProject,addProjectPart,createRegion,addMaterial,importMaterial:addMaterial,linkMaterial,updateRegion,enableAllKazakhstan,updateSource,requestRefresh,retryJob,cancelJob,controlProjectResearch,reviewSignal,mergeProjects,splitProject,importGeometry };
 }
 
 export async function addProjectPart(actor:Actor,input:{projectId:string;name:string;stage?:Project['stage'];reason:string}):Promise<Project['parts'][number]>{
