@@ -140,7 +140,10 @@ function searchQueries(input: DiscoveryInput, target: SourceTarget | undefined, 
   bases.push(...names.slice(1, 3).map(name => `${quote(name)}${city}`));
   const distinct = unique(bases);
   const clues = identifiers.map(quote);
-  if (!documents) return unique([...distinct.slice(0, 1), ...clues, ...distinct.slice(1)]).slice(0, maximum);
+  if (!documents) {
+    const instagramQuery = names[0] ? `${quote(names[0])}${city} Instagram` : undefined;
+    return unique([...distinct.slice(0, 1), ...(instagramQuery ? [instagramQuery] : []), ...clues, ...distinct.slice(1)]).slice(0, maximum);
+  }
   if (!distinct.length) return clues.slice(0, maximum);
   const documentsQuery = '(документы OR презентация OR договор OR декларация OR лицензия OR экспертиза OR разрешение)';
   // Identifiers are search keys, never source facts; include brochures and text attachments as well as permits.
@@ -531,7 +534,9 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
           if (provider === "searxng") useWarpSearxng = Boolean(warpEngines.length &&
             (result.access.status === "available" ? result.hits.length === 0 : result.access.status !== "needs_configuration"));
           const hits = result.hits.filter(hit => !domain || new URL(hit.url).hostname === domain).map(hit => ({ hit, match: target ? matchSourceTarget(`${hit.reference.title}\n\n${hit.reference.description}`, target, hit.reference.indexUrl ?? hit.url, "publication") : undefined }));
-          const candidates = hits.filter(({ match }) => !match || match.status !== "unrelated");
+          const candidates = hits.filter(({ hit, match }) => !match || match.status !== "unrelated" ||
+            isInstagramInventoryUrl(hit.url) && /^\/[A-Za-z0-9_.]+\/?$/u.test(new URL(hit.url).pathname) &&
+              match.reasons.some(reason => reason.startsWith("No target project name, exact street/house, company name or BIN occurs")));
           const corroborated = candidates.some(({ match }) => !match || match.status === "matched");
           corroboratedIndexHit ||= corroborated;
           const excess = records.size + new Set(candidates.map(({ hit }) => hit.url).filter(url => !records.has(url))).size - 80;
@@ -540,7 +545,14 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
           attempts.push({ provider, indexUrl: result.indexUrl, query, access: result.access, returned: result.hits.length, candidates: candidates.length,
             ...(result.limitations?.length ? { limitations: result.limitations } : {}) });
           if (result.access.status !== "available") disabled.add(provider); // Never retry a CAPTCHA/rate limit within this discovery.
-          for (const { hit } of candidates) add(hit);
+          for (const { hit, match } of candidates) {
+            add(hit);
+            if (match?.status === "unrelated" && isInstagramInventoryUrl(hit.url) &&
+              /^\/[A-Za-z0-9_.]+\/?$/u.test(new URL(hit.url).pathname)) {
+              const candidate = records.get(hit.url);
+              if (candidate) candidate.data!.unverifiedInstagramProfileCandidate = true;
+            }
+          }
           if (context?.signal?.aborted) break;
           if (corroborated) break;
         }
@@ -580,6 +592,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     // A same-name foreign result must not displace the reserved search's candidates.
     const orderedRecords = [...records.values()].sort((left, right) =>
       Number(right.data?.knownTargetWebsite === true) - Number(left.data?.knownTargetWebsite === true) ||
+      Number(right.data?.unverifiedInstagramProfileCandidate === true) - Number(left.data?.unverifiedInstagramProfileCandidate === true) ||
       Number(references(right).some(ref => ref.provider === "native-web-search")) - Number(references(left).some(ref => ref.provider === "native-web-search")));
     const roots = orderedRecords.filter(record => !record.data?.linkRelation && !record.data?.projectTraversal && !isDocumentFileLink(record.url));
     const landingRecords = roots.filter(record => !visited.has(record.url)).slice(0, input.url ? Math.max(1, inspectPages) : inspectPages);

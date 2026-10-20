@@ -113,6 +113,42 @@ test("SearXNG retries an empty direct result once through configured WARP engine
   assert.equal(search.references[0]!.provider, "searxng-warp");
 });
 
+test("targeted Instagram profile search keeps an unverified profile candidate but not unrelated posts", async t => {
+  const previousUrl = process.env.SEARXNG_URL;
+  const previousExecutable = process.env.DDGS_PYTHON_EXECUTABLE;
+  process.env.SEARXNG_URL = "http://searxng.test";
+  process.env.DDGS_PYTHON_EXECUTABLE = "/bin/false";
+  t.after(() => {
+    if (previousUrl === undefined) delete process.env.SEARXNG_URL;
+    else process.env.SEARXNG_URL = previousUrl;
+    if (previousExecutable === undefined) delete process.env.DDGS_PYTHON_EXECUTABLE;
+    else process.env.DDGS_PYTHON_EXECUTABLE = previousExecutable;
+  });
+  const profile = "https://www.instagram.com/an.groups/";
+  const unrelatedPost = "https://www.instagram.com/p/Abcde12345/";
+  const queries: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const query = url.searchParams.get("q") ?? "";
+    queries.push(query);
+    const results = query.toLowerCase().includes("instagram")
+      ? [{ url: profile, title: "Instagram", content: "Profile" },
+        { url: unrelatedPost, title: "Unrelated post", content: "Unrelated publication" }]
+      : [];
+    return new Response(JSON.stringify({ results }), { headers: { "content-type": "application/json" } });
+  });
+  const context: ConnectorContext = {
+    http: fixture({ pages: { [profile]: { body: "<title>Instagram</title><main>Profile snapshot</main>" } } }).http,
+    searxngUrl: "http://searxng.test", settings: { maxQueries: 2, maxLandingPages: 1, maxLinkedPages: 0 },
+  };
+  const discovered = await publicWebSearchAdapter.discover({ target }, context);
+  assert.match(queries[1]!, /Cedar Meadow.*Instagram/u);
+  const candidate = discovered.records.find(record => record.url === profile);
+  assert.ok(candidate, "the source-backed profile candidate is fetched and emitted");
+  assert.equal(candidate.data?.unverifiedInstagramProfileCandidate, true);
+  assert.equal(discovered.records.some(record => record.url === unrelatedPost), false);
+});
+
 test("a SearXNG configuration error does not enable WARP on later queries", async t => {
   const previousExecutable = process.env.DDGS_PYTHON_EXECUTABLE;
   process.env.DDGS_PYTHON_EXECUTABLE = "/bin/false";
