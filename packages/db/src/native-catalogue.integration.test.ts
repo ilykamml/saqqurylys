@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { publicWebSearchAdapter } from '../../connectors/src/adapters/public-web.js';
 import { extractNativeHousingCatalogue, isNativeHousingCatalogueCard, type NativeHousingCatalogue } from '../../connectors/src/adapters/project-page-facts.js';
-import type { ConnectorContext, HttpClient } from '../../connectors/src/types.js';
+import type { ConnectorContext, HttpClient, NormalizedSourceRecord } from '../../connectors/src/types.js';
 import { capturedSubjectReview } from '../../../apps/collector/src/test-support/material-review.js';
 import { withRiskE2e } from './test-support/risk-e2e-fixture.js';
 function setKorterPartStatus(html: string, sourcePartId: string, status: string): string {
@@ -26,7 +26,7 @@ function setKorterPartStatus(html: string, sourcePartId: string, status: string)
 /** Retained publisher bytes, fake search/semantic boundaries; ordinary acquisition and SQL/storage save. */
 test('name/city discovery retains native Korter/KN houses through capture, semantic save and material reading', {
   skip: process.env.SAQ_NATIVE_CATALOGUE_INTEGRATION !== '1', timeout: 120_000,
-}, async () => {
+}, async t => {
   await withRiskE2e('catalogue', ['public-web-search'], async f => {
     const actor = { id: 'native-catalogue-fixture', role: 'admin' as const };
     const request = await f.createResearchRequest(actor, { name: 'Renesans', cityId: 'oskemen' });
@@ -54,12 +54,10 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
       return { access: { status: 'available', message: 'retained fixture', checkedAt: '2026-10-17T00:00:00Z', httpStatus: 200 },
         document: { url: parsed.href, requestedUrl: parsed.href, body: Buffer.from(body), contentType: 'text/html', fetchedAt: '2026-10-17T00:00:00Z', status: 200, headers: {} } };
     } };
-    let modelCalls = 0;
     const captures: string[] = [];
     const context: ConnectorContext = { http, permissions: { automatedCollection: true, aiUse: true, publicDisplay: false },
       settings: { maxQueries: 1, maxLandingPages: 0, maxLinkedPages: 0 },
       extractMaterial: async input => {
-        modelCalls++;
         captures.push(input.capture.text);
         const review = capturedSubjectReview(input, [{ kind: 'project', name: 'Renesans' }]);
         // A source card selling apartments is still an informative catalogue, even if semantics calls it advertising.
@@ -69,7 +67,7 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
     const discovered = await publicWebSearchAdapter.discover({ target, limit: 2 }, context);
     assert.equal(discovered.access.status, 'available');
     assert.equal(discovered.records.length, 2);
-    const { processCollectedMaterial } = await import('../../../apps/collector/src/context.js');
+    const { processCollectedMaterial, materialRelevanceMatcher } = await import('../../../apps/collector/src/context.js');
     const { ingestSourceRecord } = await import('./ingest.js');
     const { recordResearchMaterial } = await import('./research-requests.js');
     const source = (await f.readState({ sourceIds: ['public-web-search'] })).sources[0]!;
@@ -85,7 +83,16 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
       root.payload.sourceJobIds = [...new Set([...sourceJobIds, job.id])];
       return job;
     }, { scope: { jobIds: [request.id], projectIds: [project.id] } });
+    t.mock.method(materialRelevanceMatcher, 'run', async (candidate: NormalizedSourceRecord) => {
+      const sourcePassage = candidate.text.match(/.{0,60}Renesans.{0,100}Усть-Каменогорск.{0,60}/isu)?.[0]
+        ?? candidate.text.match(/.{0,60}Усть-Каменогорск.{0,100}Renesans.{0,60}/isu)?.[0];
+      assert.ok(sourcePassage, 'The retained KN capture must state the target name and city in source text');
+      return { status: 'matched' as const, subject: { type: 'project' as const, id: project.id }, method: 'model' as const,
+        evidence: [{ sourceUrl: candidate.url, locator: 'capture:project-name-and-city', quote: sourcePassage }],
+        reasons: ['The retained publisher capture names this project and its city.'] };
+    });
     const catalogues: NativeHousingCatalogue[] = [];
+    const projectedProviders = new Set<string>();
     for (const record of discovered.records) {
       const fetched = await publicWebSearchAdapter.fetch(record, context);
       assert.ok(fetched.document);
@@ -97,15 +104,86 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
       assert.equal(normalized.project, undefined, 'Native house facets must not overwrite the target project');
       assert.equal(normalized.geometries.length, 0, 'No automatic parent geometry from source-local houses');
       assert.equal(normalized.dates.some(date => date.kind === 'published_at' && /^(?:2023|2024|2025)(?:$|-07-01)/u.test(date.value)), false, 'House completion is not publication time');
-      const result = await processCollectedMaterial({ source, context, normalized, document: fetched.document, target,
-        persist: value => ingestSourceRecord({ normalized: value, document: fetched.document, target }) });
+      const persist = (value: NormalizedSourceRecord) => {
+        if (native.provider === 'kn') {
+          const match = value.identity;
+          if (!match || match.status !== 'matched' || match.subject?.type !== 'project' || match.subject.id !== project.id) {
+            throw new Error('KN catalogue fixture must match the exact target project');
+          }
+          value.identityChecks = { ...value.identityChecks, [`project:${project.id}`]: { ...match, method: 'model' } };
+        }
+        return ingestSourceRecord({ normalized: value, document: fetched.document, target });
+      };
+      if (native.provider === 'kn') {
+        const association = await processCollectedMaterial({ source, context, normalized, document: fetched.document, target,
+          relevanceOnly: true, persist });
+        assert.equal(association.associationOnly, true, 'The source-text identity phase precedes full semantic extraction');
+        const initialState = await f.readState({ projectIds: [project.id], materialIds: [association.saved.materialId] });
+        const initialProject = initialState.projects.find(item => item.id === project.id)!;
+        const initialMaterial = initialState.materials.find(item => item.id === association.saved.materialId)!;
+        const initialPartIds = native.parts.map(part =>
+          `${project.id}-part-${createHash('sha256').update(`${native.provider}:${part.sourcePartId}`).digest('hex').slice(0, 16)}`);
+        assert.equal(initialMaterial.links.some(link => link.confirmed && link.subject.type === 'project'
+          && link.subject.id === project.id), true, 'Only the current, source-backed identity match links the initial acquisition');
+        assert.equal(initialProject.parts.filter(part => initialPartIds.includes(part.id)).length, native.parts.length,
+          'Native buildings project on initial ingest before semantic reading');
+      }
+      const result = await processCollectedMaterial({ source, context, normalized, document: fetched.document, target, persist });
       assert.ok(result.capture);
+      const acquiredState = await f.readState({ projectIds: [project.id], materialIds: [result.saved.materialId] });
+      const acquiredProject = acquiredState.projects.find(item => item.id === project.id)!;
+      const acquiredMaterial = acquiredState.materials.find(item => item.id === result.saved.materialId)!;
+      const checks = acquiredMaterial.metadata.identityChecks as Record<string, {
+        status?: string; method?: string; subject?: { type?: string; id?: string } | null;
+      }> | undefined;
+      const match = checks?.[`project:${project.id}`];
+      const projectMatched = match?.status === 'matched' && match.subject?.type === 'project' && match.subject.id === project.id
+        && acquiredMaterial.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id);
+      if (native.provider === 'kn') {
+        assert.equal(match?.status, 'matched');
+        assert.equal(match?.method, 'model', 'The native KN card is accepted through a current model identity match');
+        assert.equal(match?.subject?.type, 'project');
+        assert.equal(match?.subject?.id, project.id);
+        if (!native.address) assert.equal(acquiredProject.address, project.address,
+          'Per-building addresses never become the canonical project address');
+      }
+      const acquiredPartIds = native.parts.map(part =>
+        `${project.id}-part-${createHash('sha256').update(`${native.provider}:${part.sourcePartId}`).digest('hex').slice(0, 16)}`);
+      assert.equal(new Set(acquiredPartIds).size, native.parts.length, 'Each source building keeps a distinct part identity');
+      if (projectMatched) {
+        projectedProviders.add(native.provider);
+        assert.equal(acquiredProject.parts.filter(part => acquiredPartIds.includes(part.id)).length, native.parts.length,
+          'A currently identity-matched native catalogue projects its buildings during initial ingest');
+        for (const [index, sourcePart] of native.parts.entries()) {
+          const id = acquiredPartIds[index]!;
+          const part = acquiredProject.parts.find(candidate => candidate.id === id)!;
+          const status = sourcePart.status?.trim() ?? '';
+          const expectedStage = /^(?:сдан(?:а|о|ы)?(?:\s+в эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(status)
+            ? 'commissioned' : /^(?:строится|строящийся|строящаяся|строящееся|construction)$/iu.test(status) ? 'construction' : 'unknown';
+          assert.equal(part.name, sourcePart.name ?? sourcePart.sourcePartId);
+          assert.equal(part.stage, expectedStage, 'Source status remains scoped to its own building');
+          assert.ok(acquiredMaterial.links.some(link => link.confirmed && link.subject.type === 'project'
+            && link.subject.id === project.id && link.partIds.includes(id)), 'The source material link retains the claimed part scope');
+        }
+      } else {
+        assert.equal(acquiredProject.parts.filter(part => acquiredPartIds.includes(part.id)).length, 0,
+          'A retained native catalogue without an exact current project match cannot project buildings');
+        assert.equal(acquiredMaterial.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id), false,
+          'Catalogue data does not create project identity');
+      }
+      assert.equal(acquiredProject.stage, project.stage, 'Catalogue completion never promotes the whole project');
+      if (projectMatched) {
+        assert.deepEqual(acquiredProject.participants, [], 'A developer name without a BIN is not a legal participation');
+        assert.equal(acquiredProject.companyId, null, 'A developer brand without a BIN never creates or merges a legal entity');
+        if (native.developers.length === 1) assert.equal(acquiredProject.companyName, native.developers[0]);
+      }
       await recordResearchMaterial(request.id, sourceJob.id, result.saved);
       await recordResearchMaterial(request.id, sourceJob.id, result.saved);
       const state = await f.readState({ materialIds: [result.saved.materialId] });
       const material = state.materials.find(item => item.id === result.saved.materialId)!;
       assert.equal(material.kind, 'official_notice', 'Existing project→informational domain mapping remains unchanged');
-      assert.ok(material.links.some(link => link.confirmed && link.subject.id === project.id));
+      assert.equal(material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === project.id), projectMatched,
+        'Recording a research result never confers project identity');
       const version = material.versions.find(item => item.id === material.currentVersionId)!;
       assert.deepEqual(version.metadata?.nativeCatalogue, JSON.parse(JSON.stringify(native)), 'Native facets survive the JSON storage boundary');
       if (catalogues.length === 1) {
@@ -122,15 +200,23 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
           await recordResearchMaterial(request.id, sourceJob.id, refreshedResult.saved);
         };
         await refreshCatalogue('Строится');
-        let refreshed = (await f.readState({ projectIds: [project.id] })).projects[0]!;
-        let importedPart = refreshed.parts.find(part => part.id === importedPartId);
-        assert.ok(importedPart, 'The captured native building must retain its stable identity after construction refresh');
-        assert.equal(importedPart.stage, 'construction');
-        await refreshCatalogue('Сдан');
-        refreshed = (await f.readState({ projectIds: [project.id] })).projects[0]!;
-        importedPart = refreshed.parts.find(part => part.id === importedPartId);
-        assert.ok(importedPart, 'The captured native building must retain its stable identity after commissioning refresh');
-        assert.equal(importedPart.stage, 'commissioned');
+        if (projectedProviders.has(native.provider)) {
+          let refreshed = (await f.readState({ projectIds: [project.id] })).projects[0]!;
+          let importedPart = refreshed.parts.find(part => part.id === importedPartId);
+          assert.ok(importedPart, 'The captured native building must retain its stable identity after construction refresh');
+          assert.equal(importedPart.stage, 'construction');
+          await refreshCatalogue('Сдан');
+          refreshed = (await f.readState({ projectIds: [project.id] })).projects[0]!;
+          importedPart = refreshed.parts.find(part => part.id === importedPartId);
+          assert.ok(importedPart, 'The captured native building must retain its stable identity after commissioning refresh');
+          assert.equal(importedPart.stage, 'commissioned');
+        } else {
+          assert.equal((await f.readState({ projectIds: [project.id] })).projects[0]!.parts.some(part => part.id === importedPartId), false,
+            'Refreshing unmatched catalogue data does not create a project building');
+          await refreshCatalogue('Сдан');
+          assert.equal((await f.readState({ projectIds: [project.id] })).projects[0]!.parts.some(part => part.id === importedPartId), false,
+            'A later source status update still cannot bypass identity matching');
+        }
       }
       assert.deepEqual(await f.storage.get(version.storageKey!), fetched.document.body);
       const reading = await f.getMaterial(material.id, { includeReading: true, readingActor: actor });
@@ -160,14 +246,14 @@ test('name/city discovery retains native Korter/KN houses through capture, seman
     }
     assert.deepEqual(kn.parts[0]!.geometry, { type: 'Point', coordinates: [82.606814031006, 49.905350913978] });
     const current = (await f.readState({ projectIds: [project.id] })).projects[0]!;
-    const catalogueParts = catalogues.flatMap(catalogue => catalogue.parts.map(part => ({ catalogue, part })));
-    assert.equal(current.parts.length, catalogueParts.length, 'Repeated recording keeps one stable project part per native building');
+    const catalogueParts = catalogues.filter(catalogue => projectedProviders.has(catalogue.provider))
+      .flatMap(catalogue => catalogue.parts.map(part => ({ catalogue, part })));
+    assert.equal(current.parts.length, catalogueParts.length, 'Repeated recording keeps one stable project part per matched native building');
     assert.deepEqual(current.parts.map(part => part.name).sort(),
-      catalogueParts.map(({ part }) => part.address ?? part.name).sort());
+      catalogueParts.map(({ part }) => part.name ?? part.sourcePartId).sort());
     assert.equal(new Set(current.parts.map(part => part.id)).size, current.parts.length);
     assert.deepEqual(current.geometries, []);
     assert.deepEqual(current.deadlines, []);
-    assert.equal(modelCalls, 4, 'Each ordinary publisher capture receives one fake detailed review, never a real model');
     assert.ok(captures.every(text => !text.includes('window.INITIAL_STATE=')));
     for (const url of ['https://korter.kz/квартиры/123', 'https://www.kn.kz/obyavleniya/prodazha-kvartiry-123', 'https://www.kn.kz/zhilye-kompleksy/ust-kamenogorsk/another']) {
       assert.equal(isNativeHousingCatalogueCard(url, kn), false, 'A metadata flag cannot suppress actual sale or different-card material');

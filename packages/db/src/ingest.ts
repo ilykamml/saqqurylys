@@ -25,6 +25,7 @@ import { extractHtmlSourceDates } from '../../connectors/src/source-dates.js';
 import { selectProjectLocations } from './project-location.js';
 import { claimEvidenceIds, currentNamedCompanyClaim, namedCompanyClaims, observeNamedCompanies, type NamedCompanyClaim, type NamedRegistrationReference } from './named-company-resolution.js';
 import { nativeContactWebsitePresence } from '../../connectors/src/adapters/public-web-links.js';
+import { isNativeHousingCatalogueCard } from '../../connectors/src/adapters/project-page-facts.js';
 import { matchSourceTarget, projectSearchName, rankMaterialSemantics } from '../../connectors/src/entity-match.js';
 import { loadTargetWebPresence } from './web-presence.js';
 import { loadProjectLocationWitnesses } from './project-location-witness.js';
@@ -249,6 +250,13 @@ const namedIdentificationSchema = namedParticipantSchema.pick({ name: true, bin:
   rawHash: z.string().regex(/^[a-f0-9]{64}$/), fetchedAt: z.string().optional(), requestedUrl: z.string().optional() });
 const developerLinkSchema = z.object({ url: z.string(), relation: z.literal('developer'),
   provenance: sourceIdentityChecksSchema.valueType.shape.evidence.element, selfIdentification: namedIdentificationSchema.optional() });
+const nativeCatalogueProjectFactsSchema = z.object({
+  provider: z.enum(['korter', 'kn']), sourceUrl: z.string().url(), name: z.string().min(1),
+  address: z.string().optional(), developers: z.array(z.string().min(1)),
+  provenance: z.object({ sourceUrl: z.string().url(), locator: z.string().min(1) }).passthrough(),
+  parts: z.array(z.object({ sourcePartId: z.string().min(1), name: z.string().optional(), address: z.string().optional(),
+    status: z.string().optional(), provenance: z.object({ sourceUrl: z.string().url(), locator: z.string().min(1) }).passthrough() }).passthrough()),
+}).passthrough();
 const namedClaimId = (basis: string): string | undefined => /^auto:named-company:([a-f0-9]{64});/u.exec(basis)?.[1];
 const namedBinCapture = (basis: string): RegExpExecArray | null => /^auto:named-company-bin:([^;]+); capture:([^;]+);/u.exec(basis);
 const ownsNamedParticipation = (basis: string): boolean => !!namedClaimId(basis)||!!namedBinCapture(basis);
@@ -463,6 +471,58 @@ function applySourceProjectFacts(state: StoreState, project: Project, material: 
         }
         if(!company.projectIds.includes(project.id))company.projectIds.push(project.id);
       }
+      // Retain a single native developer label without manufacturing a legal entity or participation.
+      const nativeDeveloperNames = ['homeportal-search', 'homeportal-detail'].includes(normalized.sourceId)
+        ? [...new Set(normalized.participants.filter(person => person.role === 'developer' && person.name?.trim()
+          && (!person.bin || !/^\d{12}$/u.test(person.bin))).map(person => person.name!.trim()))] : [];
+      if(nativeDeveloperNames.length===1 && project.companyId===null
+        && (!project.companyName.trim() || project.companyName==='Компания не установлена')){
+        project.companyName=nativeDeveloperNames[0]!;
+      }
+      const currentVersion=material.versions.find(version=>version.id===material.currentVersionId
+        &&version.sourceVersionId===sourceVersionId);
+      const identityChecks=sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
+      const catalogueMatch=identityChecks.success?identityChecks.data[`project:${project.id}`]:undefined;
+      const rawCatalogue=nativeCatalogueProjectFactsSchema.safeParse(normalized.metadata.nativeCatalogue);
+      const confirmedCatalogue=currentVersion&&currentVersion.sourceVersionId===sourceVersionId
+        &&material.metadata.identityContentHash===currentVersion.significantHash
+        &&['public-web','public-web-search'].includes(material.sourceId)
+        &&catalogueMatch?.status==='matched'&&['programmatic','model'].includes(catalogueMatch.method)
+        &&catalogueMatch.subject?.type==='project'&&catalogueMatch.subject.id===project.id
+        &&material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id)
+        &&rawCatalogue.success&&isNativeHousingCatalogueCard(normalized.url,rawCatalogue.data)
+        &&canonicalUrl(rawCatalogue.data.provenance.sourceUrl)===canonicalUrl(normalized.url)
+        ?rawCatalogue.data:undefined;
+      if(confirmedCatalogue){
+        const catalogueAddress=confirmedCatalogue.address?.trim();
+        if(catalogueAddress&&(!project.address.trim()||project.address==='Адрес не установлен')){
+          project.address=catalogueAddress;
+        }
+        const developerNames=[...new Set(confirmedCatalogue.developers.map(name=>name.trim()).filter(Boolean))];
+        if(developerNames.length===1&&project.companyId===null
+          &&(!project.companyName.trim()||project.companyName==='Компания не установлена')){
+          project.companyName=developerNames[0]!;
+        }
+        const partIds:string[]=[];
+        for(const part of confirmedCatalogue.parts){
+          const sourcePartId=part.sourcePartId.trim();
+          // Keep an unnamed source building distinct without inventing a human name.
+          const name=part.name?.trim()||sourcePartId;
+          if(!sourcePartId||canonicalUrl(part.provenance.sourceUrl)!==canonicalUrl(normalized.url))continue;
+          const id=`${project.id}-part-${createHash('sha256').update(`${confirmedCatalogue.provider}:${sourcePartId}`).digest('hex').slice(0,16)}`;
+          const status=part.status?.trim()??'';
+          const stage:Project['stage']=/^(?:сдан(?:а|о|ы)?(?:\s+в эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(status)
+            ?'commissioned':/^(?:строится|строящийся|строящаяся|строящееся|construction)$/iu.test(status)?'construction':'unknown';
+          const existingPart=project.parts.find(candidate=>candidate.id===id);
+          if(existingPart){
+            existingPart.name=name;
+            if(stage!=='unknown')existingPart.stage=stage;
+          }else project.parts.push({id,name,stage,deadlines:[],bases:[],geometries:[]});
+          partIds.push(id);
+        }
+        const link=material.links.find(candidate=>candidate.confirmed&&candidate.subject.type==='project'&&candidate.subject.id===project.id);
+        if(link&&partIds.length)link.partIds=[...new Set([...link.partIds,...partIds])].sort();
+      }
 }
 
 function assertActiveResearchSave(state:StoreState,research?:{requestId:string;sourceJobId:string}):void{
@@ -620,6 +680,24 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     material.currentVersionId=versionId;material.title=normalized.title;
     }
     if(existingExtraction){material.currentVersionId=existingExtraction.id;material.title=existingExtraction.title;}
+
+    const sourceIdentityChecks=sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
+    const sourceProjectCheck=sourceIdentityChecks.success?sourceIdentityChecks.data[`project:${project?.id}`]:undefined;
+    const sourceVersion=material.versions.find(version=>version.id===material.currentVersionId
+      &&version.sourceVersionId===sourceVersionId);
+    const matchedProjectIdentity=!!project&&!!sourceVersion&&material.metadata.identityContentHash===sourceVersion.significantHash
+      &&sourceProjectCheck?.status==='matched'&&sourceProjectCheck.subject?.type==='project'
+      &&sourceProjectCheck.subject.id===project.id
+      &&material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id);
+    const nativeHomeportalId=project&&`project-${createHash('sha256').update(`${state.dataset==='demo'?'demo:':''}${normalized.sourceId}:${normalized.externalId}`).digest('hex').slice(0,32)}`;
+    const exactHomeportalIdentity=!!project&&!normalized.identity&&['homeportal-search','homeportal-detail'].includes(normalized.sourceId)
+      &&project.id===nativeHomeportalId&&project.identityStatus==='confirmed'&&!project.redirectedTo
+      &&(!sourceProjectCheck||sourceProjectCheck.status==='matched'&&sourceProjectCheck.subject?.type==='project'
+        &&sourceProjectCheck.subject.id===project.id)
+      &&material.links.some(link=>link.confirmed&&link.subject.type==='project'&&link.subject.id===project.id);
+    if(project&&!input.residentSubmission&&!project.redirectedTo&&(matchedProjectIdentity||exactHomeportalIdentity)&&sourceVersion){
+      applySourceProjectFacts(state,project,material,normalized,sourceVersionId,sourceVersion.fragments,!!sourceVersion.storageKey);
+    }
     material.kind=input.residentReport?'observation':input.residentSubmission?material.kind:KIND_MAP[normalized.kind];
     if(project && normalized.metadata.projectLocationScope !== 'project_media_only'){
       for(const geo of normalized.geometries.filter(g=>g.validation==='valid')){
@@ -971,7 +1049,10 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
       }
       revalidateMaterialIdentity(state,material,materialIdentity);
       const previousChecks=sourceIdentityChecksSchema.safeParse(material.metadata.identityChecks);
-      materialIdentity.normalized.identityChecks={...(previousChecks.success?previousChecks.data:{}),...materialIdentity.normalized.identityChecks};
+      const confirmedSubjects=new Set(material.links.filter(link=>link.confirmed).map(link=>`${link.subject.type}:${link.subject.id}`));
+      const retainedChecks=previousChecks.success?Object.fromEntries(Object.entries(previousChecks.data).filter(([key,check])=>
+        check.status==='matched'&&check.subject&&key===`${check.subject.type}:${check.subject.id}`&&confirmedSubjects.has(key))):{};
+      materialIdentity.normalized.identityChecks={...retainedChecks,...materialIdentity.normalized.identityChecks};
       applySourceIdentity(state,material,materialIdentity.normalized,input.target);
       synchronizeMaterialRecordProject(state,material);
       material.metadata.materialRelevance=materialIdentity.normalized.metadata.materialRelevance;
