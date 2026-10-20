@@ -383,7 +383,9 @@ function saleUrl(value: string, base = ORIGIN): string {
 }
 function saleListingUrl(value: string, base: string): string {
   const url = validatePublicUrl(new URL(value, base).toString(), HOSTS, LIMITS.maxUrlLength);
-  if (url.protocol !== "https:" || !/^\/a\/show\/[1-9]\d{0,11}\/?$/u.test(url.pathname) || url.search) throw new Error("Krisha: invalid native advert link.");
+  const match = /^\/(?:kz\/)?a\/show\/([1-9]\d{0,11})\/?$/u.exec(url.pathname);
+  if (url.protocol !== "https:" || !match || url.search) throw new Error("Krisha: invalid native advert link.");
+  url.pathname = `/a/show/${match[1]}`;
   return canonicalUrl(url.toString());
 }
 function validateStoredSalesBinding(state: SaleState): void {
@@ -497,7 +499,8 @@ async function discoverSales(input: DiscoveryInput, state: SaleState, context?: 
       const card = cards.first();
       const hrefs = [...new Set(card.find("a[href]").toArray().flatMap(node => {
         const href = $(node).attr("href")!;
-        return new URL(href, document.url).pathname.replace(/\/$/u, "") === `/a/show/${id}` ? [saleListingUrl(href, document.url)] : [];
+        const pathname = new URL(href, document.url).pathname.replace(/\/$/u, "");
+        return pathname === `/a/show/${id}` || pathname === `/kz/a/show/${id}` ? [saleListingUrl(href, document.url)] : [];
       }))];
       if (hrefs.length !== 1) throw new Error("Krisha: primary card has no unique matching advert URL.");
       if (state.seen.includes(id)) continue;

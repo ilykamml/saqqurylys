@@ -337,12 +337,21 @@ async function publisherDocument(item: NewsItem, context?: ConnectorContext): Pr
   if (!publisherUrl || new URL(publisherUrl).hostname === "news.google.com") return { result: { access: sourceAccess("unsupported", "Google article resolution returned no publisher URL; index item retained without full text.") }, method: "google_public_article_rpc" };
   return { result: await request(publisherUrl), method: "google_public_article_rpc" };
 }
+/** Krisha's Kazakh route is the same native advert; keep source bytes but canonicalize identity. */
+function krishaSaleRoute(value: string): { id: string; url: string } | undefined {
+  let url: URL;
+  try { url = new URL(value); } catch { return; }
+  const id = /^\/(?:kz\/)?a\/show\/([1-9]\d{0,11})\/?$/u.exec(url.pathname)?.[1];
+  if (!["krisha.kz", "www.krisha.kz"].includes(url.hostname) || url.protocol !== "https:" || !id) return;
+  url.pathname = `/a/show/${id}`;
+  return { id, url: canonicalUrl(url.toString()) };
+}
 
 /** A native sale advert is positive listing evidence; article price mentions are not. */
 function extractSaleListing($: CheerioAPI, document: FetchedDocument): SaleListingExtraction | undefined {
-  const url = new URL(document.url);
-  const id = /^(?:\/a\/show\/)(\d+)\/?$/.exec(url.pathname)?.[1];
-  if (!["krisha.kz", "www.krisha.kz"].includes(url.hostname) || !id) return;
+  const route = krishaSaleRoute(document.url);
+  if (!route) return;
+  const id = route.id;
   let data: Record<string, unknown>;
   try { data = windowData($); } catch { return; } // Optional native data is never executed or guessed.
   const advert = data.advert;
@@ -398,12 +407,17 @@ function extractSaleListing($: CheerioAPI, document: FetchedDocument): SaleListi
 export function normalizeKrishaApartmentSale(fetched: FetchResult, sourceId: string): NormalizedSourceRecord | undefined {
   const document = fetched.document;
   if (fetched.access.status !== "available" || !document || !document.contentType.includes("html")) return;
-  const source = new URL(document.url);
-  if (!["krisha.kz", "www.krisha.kz"].includes(source.hostname) || !/^\/a\/show\/[1-9]\d{0,11}\/?$/u.test(source.pathname)) return;
+  const route = krishaSaleRoute(document.url);
+  if (!route) return;
   const $ = load(decodeText(document.body));
   const sale = extractSaleListing($, document);
-  if (!sale || sale.native.category !== "kvartiry" || new URL(document.url).protocol !== "https:") return;
-  if (sourceId === "krisha-projects" && fetched.record.externalId !== sale.native.id) throw new Error("Krisha: native advert ID differs from discovered record.");
+  if (!sale || sale.native.category !== "kvartiry") return;
+  const recordRoute = sourceId === "krisha-projects" ? krishaSaleRoute(fetched.record.url) : undefined;
+  const nativeRecordId = fetched.record.externalId === sale.native.id;
+  const canonicalUrlHash = !!recordRoute && fetched.record.externalId === sha256(canonicalUrl(fetched.record.url));
+  if (sourceId === "krisha-projects" && (!recordRoute || recordRoute.id !== sale.native.id || (!nativeRecordId && !canonicalUrlHash))) {
+    throw new Error("Krisha: native advert ID differs from discovered record.");
+  }
   const fields = [
     { text: text($("h1").first().text()), locator: "html:h1:0" },
     { text: text($(".offer__short-description").first().text()), locator: "html:.offer__short-description:0" },
@@ -466,10 +480,10 @@ export function normalizeKrishaApartmentSale(fetched: FetchResult, sourceId: str
     sellerRole: typeof discovery?.sellerRole === "string" ? discovery.sellerRole : "unknown",
     ...(sale.native.complexId ? { complexId: sale.native.complexId } : {}),
     ...(typeof discovery?.queryUrl === "string" ? { queryUrl: discovery.queryUrl } : {}), queryProvenance };
-  return { sourceId, externalId: fetched.record.externalId, url: canonicalUrl(document.url), title: fields[0]?.text || sale.native.id,
+  return { sourceId, externalId: sourceId === "krisha-projects" ? sale.native.id : fetched.record.externalId, url: route.url, title: fields[0]?.text || sale.native.id,
     kind: "advertisement", fetchedAt: document.fetchedAt,
     ...contentHashes(document.body, { value, sale: sale.metadata, krishaSale }, { value, sale: sale.metadata, krishaSale, images: sale.imageCandidates.map(image => image.url) }),
-    parserVersion: "krisha-apartment-sale-1", text: value, pages: [{ number: 1, text: value, fragments }],
+    parserVersion: "krisha-apartment-sale-2", text: value, pages: [{ number: 1, text: value, fragments }],
     extractionStatus: value ? "ready" : "partial", dates: extractHtmlSourceDates($, document.url), participants: [], geometries: [],
     imageCandidates: sale.imageCandidates, provenance, ...(identity ? { identity } : {}),
     metadata: { ...(nativeIdentityVerified ? { nativeIdentityVerified: true } : {}),

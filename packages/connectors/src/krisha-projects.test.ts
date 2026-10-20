@@ -880,7 +880,7 @@ test("targeted apartment sales retain primary page tails, all seller roles and n
       const ids = second ? [103] : [101, 102];
       return received(url, `<script>window.data=${JSON.stringify({ search: { ids, nbTotal: "3",
         parameters: { section: "prodazha", category: "kvartiry", "das[map.complex]": "3297" } } })};</script>
-        <div class="a-search-list">${ids.map((id, index) => `<div class="a-card a-storage-live" data-id="${id}"><a href="/a/show/${id}">Apartment</a>
+        <div class="a-search-list">${ids.map((id, index) => `<div class="a-card a-storage-live" data-id="${id}"><a href="${id === 101 ? "/kz/a/show/" : "/a/show/"}${id}">Apartment</a>
         <div class="a-card__footer user-${second ? "specialist" : index ? "owner" : "complex"}"></div></div>`).join("")}</div>
         ${second ? "" : `<div class="paginator"><a href="${htmlAttribute(link + "&page=2")}">2</a></div>`}
         <aside><a href="/a/show/999">Unrelated recommendation</a></aside>`);
@@ -909,6 +909,8 @@ test("targeted apartment sales retain primary page tails, all seller roles and n
     records.push(...result.records);
   }
   assert.deepEqual(records.map(record => record.externalId), ["101", "102", "103"]);
+  assert.deepEqual(records.map(record => record.url), ["https://krisha.kz/a/show/101", "https://krisha.kz/a/show/102", "https://krisha.kz/a/show/103"],
+    "A localized detail route is stored under the same canonical URL as its native advert");
   assert.deepEqual(records.map(record => {
     const discovery = record.data?.krishaSaleDiscovery;
     assert.ok(discovery && typeof discovery === "object" && "sellerRole" in discovery);

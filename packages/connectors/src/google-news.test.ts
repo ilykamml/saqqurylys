@@ -4,8 +4,9 @@ import { z } from "zod";
 import { prepareSourcePublication } from "../../db/src/publication.js";
 import { createSources } from "../../domain/src/sources.js";
 import { resolveSourceIdentity } from "../../../apps/analysis/src/identity.js";
-import { gdeltNewsAdapter, googleNewsAdapter } from "./adapters/google-news.js";
+import { gdeltNewsAdapter, googleNewsAdapter, normalizeKrishaApartmentSale } from "./adapters/google-news.js";
 import { matchSourceTarget, sourceTargetFromRecord } from "./entity-match.js";
+import { canonicalUrl, sha256 } from "./hash.js";
 import type { ConnectorContext, FetchedDocument, HttpClient, HttpRequestOptions, HttpResult, SourceTarget } from "./types.js";
 
 const fetchedAt = "2026-10-15T09:00:00Z";
@@ -554,6 +555,28 @@ test("native Krisha sale found through Google News preserves exact fields, origi
   assert.equal(denied.metadata.publicFactsPermitted, false);
   assert.equal(denied.metadata.publicProjection, null);
   assert.equal(prepareSourcePublication(source, denied), null);
+});
+
+test("localized Krisha sale URLs share the native advert ID and canonical route", async () => {
+  const { fetched } = await collectedSale(saleHtml());
+  const localizedUrl = "https://krisha.kz/kz/a/show/1008889883/?utm_source=listing";
+  const recordUrl = canonicalUrl(localizedUrl);
+  const localized = normalizeKrishaApartmentSale({
+    ...fetched,
+    record: { ...fetched.record, externalId: sha256(recordUrl), url: recordUrl },
+    document: { ...fetched.document!, url: localizedUrl, requestedUrl: localizedUrl },
+  }, "krisha-projects");
+  assert.ok(localized);
+  assert.equal(localized.externalId, "1008889883");
+  assert.equal(localized.url, saleUrl);
+  const krishaSale = localized.metadata.krishaSale;
+  assert.ok(krishaSale && typeof krishaSale === "object" && "nativeId" in krishaSale);
+  assert.equal(krishaSale.nativeId, "1008889883");
+
+  const wrongHost = normalizeKrishaApartmentSale({
+    ...fetched, document: { ...fetched.document!, url: "https://example.test/kz/a/show/1008889883", requestedUrl: "https://example.test/kz/a/show/1008889883" },
+  }, "krisha-projects");
+  assert.equal(wrongHost, undefined);
 });
 
 test("native sale price requires currency and agreement, never per-metre or recommendation prices", async () => {
