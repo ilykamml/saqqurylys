@@ -482,13 +482,6 @@ export async function listAcceptedProjectImages(projectId: string, options: { pa
   const pendingPredicate = `origin.native_project_gallery AND origin.placement='project_gallery' AND origin.identity_status='matched'
     AND origin.ai_use_permitted AND origin.public_display_permitted AND origin.status='stored'
     AND original_job.dataset=${getActiveDatasetSql()} AND original_job.kind='fetch'
-    AND EXISTS(SELECT 1 FROM jobs review_job WHERE review_job.dataset=${getActiveDatasetSql()} AND review_job.kind='fetch'
-      AND review_job.status IN ('queued','running','waiting') AND NOT review_job.cancel_requested
-      AND review_job.subject_type='project' AND review_job.subject_id=origin.project_id
-      AND review_job.payload#>>'{payload,purpose}'='image_policy_review'
-      AND review_job.payload#>>'{payload,assetId}'=origin.asset_id
-      AND review_job.payload#>>'{payload,reviewPolicyVersion}'=$3
-      AND origin.source_version_id=ANY(review_job.input_version_ids))
     AND (source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
       OR (${currentOwnProjectWebsiteCaptureSql('p')}))
     AND COALESCE(source.payload#>>'{config,publicImages}','true')<>'false'
@@ -593,15 +586,8 @@ export async function readPublicProjectImage(projectId: string, imageId: string,
          AND origin.ai_use_permitted AND origin.public_display_permitted AND origin.status='stored'
          AND original_job.kind='fetch' AND original_job.payload#>>'{payload,operation}'='image'
          AND original_job.subject_type='project' AND original_job.subject_id=origin.project_id AND origin.source_version_id=ANY(original_job.input_version_ids)
-        AND EXISTS(SELECT 1 FROM jobs review_job WHERE review_job.dataset=${getActiveDatasetSql()} AND review_job.kind='fetch'
-          AND review_job.status IN ('queued','running','waiting') AND NOT review_job.cancel_requested
-          AND review_job.subject_type='project' AND review_job.subject_id=origin.project_id
-          AND review_job.payload#>>'{payload,purpose}'='image_policy_review'
-          AND review_job.payload#>>'{payload,assetId}'=origin.asset_id
-          AND review_job.payload#>>'{payload,reviewPolicyVersion}'=$3
-          AND origin.source_version_id=ANY(review_job.input_version_ids))
-         AND (source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
-           OR (${currentOwnProjectWebsiteCaptureSql('p')}))
+        AND (source.adapter_id IN ('homeportal-search','homeportal-detail','krisha-projects')
+          OR (${currentOwnProjectWebsiteCaptureSql('p')}))
          AND COALESCE(source.payload#>>'{config,publicImages}','true')<>'false'
          AND COALESCE(source.payload#>>'{config,aiUse}','true')<>'false'
          AND COALESCE(capture.payload#>>'{metadata,publicImagesPermitted}','true')<>'false'

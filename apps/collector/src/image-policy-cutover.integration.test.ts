@@ -47,7 +47,7 @@ test('photo policy cutover revisits saved current native galleries without sourc
       const { ingestSourceRecord } = await import('../../../packages/db/src/ingest.js');
       const { setJobState,createJobInState } = await import('../../../packages/db/src/queue.js');
       const { storage } = await import('../../../packages/db/src/storage.js');
-      const { saveCanonicalImage,readImageJobOrigins,readPriorityNativeGalleryJobs,listAcceptedProjectImages,readPublicProjectImage,
+      const { saveCanonicalImage,readImageJobOrigins,readImageDisplayDerivative,readPriorityNativeGalleryJobs,listAcceptedProjectImages,readPublicProjectImage,
         claimImageReview,failImageReview } = await import('../../../packages/db/src/image-repository.js');
       const { enqueueSavedNativeGalleryPolicyReviews,readSavedNativeGalleryPolicyReview } = await import('../../../packages/db/src/image-review-scheduling.js');
       const { scheduleDueJobs,runCollectionJob } = await import('./worker.js');
@@ -194,7 +194,7 @@ test('photo policy cutover revisits saved current native galleries without sourc
           usage: { prompt_tokens: 100,completion_tokens: 50,total_tokens: 150 } }),{ headers: { 'content-type': 'application/json' } });
       });
       try {
-        await t.test('a saved native derivative is visible while its durable current review is pending, without publishing a news verdict',async () => {
+        await t.test('a saved native derivative is visible even when its durable semantic review is cancelled, without publishing news',async () => {
           const gallery = await listAcceptedProjectImages(fastPending.projectId,{ publicOnly: true });
           assert.equal(gallery.total,1);
           assert.equal(gallery.items[0]?.reviewStatus,'pending');
@@ -216,12 +216,18 @@ test('photo policy cutover revisits saved current native galleries without sourc
           assert.equal(createHash('sha256').update(displayed.bytes).digest('hex'),derivative.sha256);
           assert.equal(Number((await getPool().query<{ count: string }>('SELECT count(*) AS count FROM image_reviews WHERE project_id=$1 AND policy_version=$2 AND relevance=$3',
             [fastPending.projectId,IMAGE_REVIEW_POLICY_VERSION,'news'])).rows[0]?.count),0,'News remains unpublished until a current visual verdict');
+          const policyJob = (await getPool().query<{ id: string }>("SELECT id FROM jobs WHERE subject_id=$1 AND payload#>>'{payload,purpose}'='image_policy_review'",
+            [fastPending.projectId])).rows[0]!;
+          await getPool().query("UPDATE jobs SET status='cancelled',cancel_requested=true,payload=jsonb_set(payload,'{cancelRequested}','true'::jsonb) WHERE id=$1",[policyJob.id]);
+          assert.equal((await listAcceptedProjectImages(fastPending.projectId,{ publicOnly: true })).total,1,
+            'Eligible native images publish before or despite the later semantic review');
+          assert.ok(await readPublicProjectImage(fastPending.projectId,fastPending.assetId));
+          await getPool().query("UPDATE jobs SET status='queued',cancel_requested=false,payload=jsonb_set(payload,'{cancelRequested}','false'::jsonb) WHERE id=$1",[policyJob.id]);
           assert.equal(Number((await getPool().query<{ count: string }>("SELECT count(*) AS count FROM jobs WHERE subject_id=$1 AND payload#>>'{payload,purpose}'='image_policy_review'",
-            [fastPending.projectId])).rows[0]?.count),1,'The completed fast path must immediately enqueue its durable review');
+            [fastPending.projectId])).rows[0]?.count),1,'The completed fast path must enqueue its durable later review');
           assert.equal(gateway.mock.callCount(),0,'Pending publication completes before visual-model work');
         });
         await t.test('ordinary scheduling creates one policy-keyed image job per saved asset and preserves provenance',async () => {
-          assert.equal((await listAcceptedProjectImages(positive.projectId,{ publicOnly: true })).total,0,'The old verdict cannot publish a photo before current review');
           await scheduleDueJobs();
           assert.equal(await enqueueSavedNativeGalleryPolicyReviews(),0);
           const pending = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE payload#>>'{payload,purpose}'='image_policy_review' ORDER BY subject_id")).rows.map(row => row.payload);
@@ -267,7 +273,9 @@ test('photo policy cutover revisits saved current native galleries without sourc
           assert.equal(reviewed.accepted,true); assert.equal(reviewed.reviewCached,false); assert.equal(reviewed.policyVersion,IMAGE_REVIEW_POLICY_VERSION);
           assert.equal((await listAcceptedProjectImages(positive.projectId,{ publicOnly: true })).total,1);
           assert.equal((await listAcceptedProjectImages(positive.projectId,{ publicOnly: true })).items[0]?.origins[0]?.sourceUrl,positive.normalized.url);
-          assert.deepEqual((await readPublicProjectImage(positive.projectId,positive.assetId))?.bytes,bytes);
+          const display = await readImageDisplayDerivative(positive.assetId,createHash('sha256').update(bytes).digest('hex'));
+          assert.ok(display,'A canonical asset with a saved display derivative should retain its exact observed-image variant');
+          assert.deepEqual((await readPublicProjectImage(positive.projectId,positive.assetId))?.bytes,display.bytes);
           assert.deepEqual(await runCollectionJob(job.id),reviewed);
           assert.equal(modelCalls.get(positive.projectId),1);
           const rejected = await runCollectionJob((await policyJob(banner.projectId)).id) as { accepted: boolean };
