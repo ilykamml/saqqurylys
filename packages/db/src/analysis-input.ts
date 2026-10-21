@@ -18,7 +18,7 @@ export async function storeSourceReading(input: { text: string; sourceVersionId:
 }
 
 export function withSourceReadingVersion(extractionVersion: string, reading: StoredSourceReading): string {
-  return `${extractionVersion}:private-reading-1:${reading.contentHash}`;
+  return `${extractionVersion}:capture-1:${reading.rawHash}:private-reading-1:${reading.contentHash}`;
 }
 
 /** The caller checks current source AND capture AI permission before reading private storage. */

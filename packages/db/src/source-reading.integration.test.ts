@@ -147,6 +147,43 @@ test('projected source keeps full private reading with immutable capture provena
       assert.deepEqual(afterFailure.readingContexts, context.readingContexts);
     });
 
+    await t.test('changed raw capture with unchanged source text gets its own immutable extraction', async () => {
+      const original = await article('unchanged-text-new-capture', 'А');
+      const first = await ingestSourceRecord({ ...original, immediateAnalysis: false });
+      const before = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [first.materialId])).rows[0]!.payload;
+      const firstVersion = structuredClone(before.versions.find(version => version.id === before.currentVersionId)!);
+      const body = Buffer.concat([Buffer.from(original.document.body), Buffer.from('\n<!-- changed publisher shell, unchanged article -->')]);
+      const rawHash = createHash('sha256').update(body).digest('hex');
+      const fetchedAt = new Date(Date.parse(original.document.fetchedAt) + 1_000).toISOString();
+      const refreshed = {
+        normalized: { ...structuredClone(original.normalized), rawHash, fetchedAt },
+        document: { ...original.document, body, fetchedAt },
+        immediateAnalysis: false,
+      };
+      const second = await ingestSourceRecord(refreshed);
+      assert.equal(second.materialId, first.materialId);
+      assert.equal(second.sourceVersionId, first.sourceVersionId);
+      assert.equal(second.changed, false);
+      assert.equal(second.extractionChanged, true);
+      const after = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [first.materialId])).rows[0]!.payload;
+      const current = after.versions.find(version => version.id === after.currentVersionId)!;
+      assert.equal(after.versions.length, before.versions.length + 1);
+      assert.deepEqual(after.versions.find(version => version.id === firstVersion.id), firstVersion);
+      assert.notEqual(current.id, firstVersion.id);
+      assert.equal(current.sourceVersionId, firstVersion.sourceVersionId);
+      assert.notEqual(current.extractionVersion, firstVersion.extractionVersion);
+      const firstReading = firstVersion.metadata?.analysisInput as {extractionVersion:string};
+      const currentReading = current.metadata?.analysisInput as {extractionVersion:string};
+      assert.equal(currentReading.extractionVersion, firstReading.extractionVersion);
+      assert.ok(current.extractionVersion.startsWith(`${currentReading.extractionVersion}:capture-1:${rawHash}:private-reading-1:`));
+      assert.equal(current.significantHash, firstVersion.significantHash);
+      assert.equal(current.rawHash, rawHash);
+      assert.notEqual(current.rawHash, firstVersion.rawHash);
+      assert.equal(current.fetchedAt, fetchedAt);
+      assert.deepEqual(Buffer.from(await storage.get(current.storageKey!)), body);
+      assert.equal((await ingestSourceRecord(refreshed)).extractionChanged, false);
+    });
+
     await t.test('public material and downloadable projection never expose original text, contacts or private storage pointers', async () => {
       const internal = (await getPool().query<{ payload: Material }>('SELECT payload FROM materials WHERE id=$1', [legacy.materialId])).rows[0]!.payload;
       assert.deepEqual(internal.versions[0], originalVersion);
@@ -398,7 +435,7 @@ test('projected source keeps full private reading with immutable capture provena
       const current = after.versions.at(-1)!;
       assert.equal(current.id, `${legacy.materialId}-v${before.versions.length + 1}`);
       assert.equal(after.currentVersionId, current.id);
-      assert.ok(current.extractionVersion.startsWith(`${privateArticle.normalized.parserVersion}:private-reading-1:`));
+      assert.ok(current.extractionVersion.startsWith(`${privateArticle.normalized.parserVersion}:capture-1:${current.rawHash}:private-reading-1:`));
       assert.equal(current.text, firstArticle.normalized.text);
       assert.ok(current.fragments.length > 0);
       assert.ok(current.fragments.every(fragment => !fragment.public && fragment.materialId === legacy.materialId));

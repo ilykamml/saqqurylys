@@ -696,14 +696,16 @@ export async function ingestSourceRecord(input:IngestSourceInput):Promise<Ingest
     const analysisInput=source.config.aiUse===true&&allowedAi&&(publication?.textOnly===true||hasAuthorizedPublisherArticleText(normalized))&&normalized.text.trim()
       ? await storeSourceReading({text:normalized.text,sourceVersionId,rawHash:normalized.rawHash,significantHash:normalized.significantHash,extractionVersion:publicExtractionVersion})
       : null;
-    const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
+    const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):`${publicExtractionVersion}:capture-1:${normalized.rawHash}`;
     state.observations.push({id:randomUUID(),sourceRecordId:recordId,sourceVersionId:publisherFailed?null:sourceVersionId,observedAt,rawHash:publisherFailed?null:normalized.rawHash,status:input.observation?.status??'available',httpStatus:input.observation?.httpStatus??(publisherFailed?null:input.document?.status??200),error:publisherFailed?input.observation!.message:null});
     // Current permission revocation blocks reading, not retention of an already saved private extraction.
     const retainedExtraction=publisherFailed&&normalized.metadata.retainedPublisherCapture&&!allowedAi
-      ? material.versions.findLast(v=>v.sourceVersionId===sourceVersionId&&v.text===publishedText&&v.extractionVersion.startsWith(`${publicExtractionVersion}:private-reading-1:`)):undefined;
-    const baseExtraction=retainedExtraction??material.versions.find(v=>v.sourceVersionId===sourceVersionId&&v.extractionVersion===extractionVersion);
+      ? material.versions.findLast(v=>v.sourceVersionId===sourceVersionId&&v.rawHash===normalized.rawHash&&v.text===publishedText
+        &&(v.metadata?.analysisInput as {extractionVersion?:string}|undefined)?.extractionVersion===publicExtractionVersion):undefined;
+    // Equal semantic content can come from different captures; never reuse another capture's immutable extraction.
+    const baseExtraction=retainedExtraction??material.versions.find(v=>v.sourceVersionId===sourceVersionId&&v.extractionVersion===extractionVersion&&v.rawHash===normalized.rawHash);
     // An ordinary unchanged refresh keeps its immutable image derivative rather than downgrading to the caption-only parent.
-    const existingExtraction=baseExtraction&&(material.versions.findLast(version=>version.sourceVersionId===sourceVersionId
+    const existingExtraction=baseExtraction&&(material.versions.findLast(version=>version.sourceVersionId===sourceVersionId&&version.rawHash===baseExtraction.rawHash
       &&version.metadata?.nativeAdImageBaseVersionId===baseExtraction.id&&nativeAdImageOcrReadings(version.metadata).length>0)??baseExtraction);
     const restoredCurrent=!!existingExtraction&&material.currentVersionId!==existingExtraction.id;
     if(!existing)state.sourceVersions.push({id:sourceVersionId,sourceRecordId:recordId,sourceId:source.id,externalId:normalized.externalId,url:normalized.url,rawHash:normalized.rawHash,significantHash:normalized.significantHash,normalizedHash:normalized.normalizedHash,storageKey:original?.key||null,publicStorageKey:publication?.textOnly?null:publicCopy?.key||null,contentType,byteLength:raw.length,fetchedAt:normalized.fetchedAt,sourceCreatedAt:sourcedDate(normalized.dates,['issued_at','source_created_at','signed_at']),publishedAt:sourcedDate(normalized.dates,['published_at']),sourceModifiedAt:sourcedDate(normalized.dates,['source_modified_at']),status:'available',metadata:{...normalized.metadata,provenance:normalized.provenance,warnings:normalized.warnings}});
@@ -1047,7 +1049,7 @@ async function saveRetainedSourceDates(material:Material,current:Material['versi
   const publicExtractionVersion=`material-source-dates-1:${createHash('sha256').update(canonicalJson({baseVersion,rawHash:current.rawHash,dates:evidence})).digest('hex')}`;
   const retainedReading=current.metadata?.analysisInput as Parameters<typeof withSourceReadingVersion>[1]|undefined;
   const analysisInput=retainedReading?{...retainedReading,extractionVersion:publicExtractionVersion}:undefined;
-  const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
+  const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):`${publicExtractionVersion}:capture-1:${current.rawHash}`;
   const existing=material.versions.find(version=>version.sourceVersionId===current.sourceVersionId&&version.extractionVersion===extractionVersion);
   if(existing)return existing.id;
   const number=material.versions.length+1,id=`${material.id}-v${number}`;
@@ -1315,7 +1317,7 @@ export async function saveMaterialExtraction(input:{materialId:string;sourceVers
     const analysisInput=projected&&source?.config.aiUse===true&&allowedAi&&extraction.text.trim()
       ? await storeSourceReading({text:extraction.text,sourceVersionId:input.sourceVersionId,rawHash:previous.rawHash,significantHash:previous.significantHash,extractionVersion:publicExtractionVersion})
       : null;
-    const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):publicExtractionVersion;
+    const extractionVersion=analysisInput?withSourceReadingVersion(publicExtractionVersion,analysisInput):`${publicExtractionVersion}:capture-1:${previous.rawHash}`;
     const existing=material.versions.find(v=>v.sourceVersionId===input.sourceVersionId&&v.extractionVersion===extractionVersion);
     if(existing){
       if(current?.sourceVersionId===input.sourceVersionId&&input.normalized&&verifiedReview){
