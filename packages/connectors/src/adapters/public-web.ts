@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { load } from "cheerio";
 import { adapterCapabilities, defaultHttpClient, failedDiscovery, normalizeFetchedDocument, sourceAccess, sourceCoverage } from "../common.js";
-import { cityAliases, matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
+import { cityAliases, hasExplicitConflictingCity, matchSourceTarget, projectSearchName, sourceTargetFromRecord } from "../entity-match.js";
 import { isProjectMediaOnly, matchProjectLocation, type ProjectLocationWitness } from '../project-location.js';
 import { decodeText, extractHtml } from "../extraction.js";
 import { extractStructuredFacts } from "../facts.js";
@@ -17,7 +17,7 @@ import { extractProgressMeasurements } from "../progress-facts.js";
 import { publicFactualProjection } from "./page.js";
 import { searchDuckDuckGoLite } from "./duckduckgo-lite.js";
 import { searchGoogleWeb } from "./google-search.js";
-import { extractNativeHousingCatalogue, extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, extractProjectPageStatus, isDedicatedProjectPage } from "./project-page-facts.js";
+import { extractNativeHousingCatalogue, extractNamedProjectParticipants, extractProjectPageFacts, extractProjectPageParticipants, extractProjectPageStatus, housingCatalogueProvider, isDedicatedProjectPage } from "./project-page-facts.js";
 import { capturedDocument, isDocumentFileLink, isServiceNavigationLink, namesProject, pageLinks, projectWebsitePresence, PUBLIC_WEB_DOCUMENT_TYPES, reviewedPageLinks, safeUrl } from "./public-web-links.js";
 import { acquireInstagramPost, instagramInventoryDocuments, isInstagramPost } from "../instagram-post.js";
 import { acquireInstagramInventory, isInstagramInventoryUrl } from "../instagram-gallery.js";
@@ -148,7 +148,9 @@ function searchQueries(input: DiscoveryInput, target: SourceTarget | undefined, 
     });
     const projectQueries = names[0] ? familyQueries(names[0], ["инстаграм", "сайт", "новости", "застройщик"]) : [];
     const developerQueries = companies.flatMap(name => familyQueries(name, ["инстаграм", "сайт", "новости"]));
-    return unique([...distinct.slice(0, 1), ...projectQueries, ...clues, ...distinct.slice(1), ...developerQueries]);
+    const catalogueQueries = names[0] && city ? ["korter.kz", "kn.kz"].map(domain => `site:${domain} ${quote(names[0])}${city}`) : [];
+    return unique([...distinct.slice(0, 1), ...projectQueries.slice(0, 2), ...catalogueQueries, ...projectQueries.slice(2),
+      ...developerQueries, ...clues, ...distinct.slice(1)]);
   }
   if (!distinct.length) return unique(clues);
   const documentsQuery = '(документы OR презентация OR договор OR декларация OR лицензия OR экспертиза OR разрешение)';
@@ -584,6 +586,9 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
             (result.access.status === "available" ? result.hits.length === 0 : result.access.status !== "needs_configuration"));
           const hits = result.hits.filter(hit => !domain || new URL(hit.url).hostname === domain).map(hit => ({ hit, match: target ? matchSourceTarget(`${hit.reference.title}\n\n${hit.reference.description}`, target, hit.reference.indexUrl ?? hit.url, "publication") : undefined }));
           const candidates = hits.filter(({ hit, match }) => !match || match.status !== "unrelated" ||
+            housingCatalogueProvider(hit.url) && match.reasons.some(reason =>
+              reason.startsWith("No target project name, exact street/house, company name or BIN occurs")) &&
+              !hasExplicitConflictingCity(`${hit.reference.title}\n${hit.reference.description}`, target?.city) ||
             isInstagramInventoryUrl(hit.url) && /^\/[A-Za-z0-9_.]+\/?$/u.test(new URL(hit.url).pathname) &&
               match.reasons.some(reason => reason.startsWith("No target project name, exact street/house, company name or BIN occurs")));
           const corroborated = candidates.some(({ match }) => !match || match.status === "matched");

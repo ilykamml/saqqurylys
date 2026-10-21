@@ -95,6 +95,14 @@ export function cityAliases(city: string | undefined): string[] {
   const key = tokens(city).map((token) => token.value).join(" ");
   return CITY_GROUPS.find((group) => group.some((alias) => tokens(alias).map((token) => token.value).join(" ") === key)) ?? [city];
 }
+/** Recognize only explicit mentions from the known locality alias inventory, excluding the target city's aliases. */
+export function hasExplicitConflictingCity(value: string, targetCity: string | undefined): boolean {
+  if (!targetCity) return false;
+  const cities = cityAliases(targetCity);
+  const haystack = tokens(value);
+  return CITY_GROUPS.filter(group => !group.some(name => cities.includes(name)))
+    .some(group => citySpans(value, haystack, group).length > 0);
+}
 
 function allSpans(haystack: Token[], names: string[]): Span[] {
   return names.flatMap((name) => phrases(haystack, name));

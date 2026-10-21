@@ -187,7 +187,59 @@ test("project and evidence-bound developer intent families retain city and no-ci
     assert.ok(queries.includes(`${query} ${city}`), `city-specific query retained: ${query}`);
     assert.ok(queries.includes(query), `no-city query retained: ${query}`);
   }
+  assert.ok(queries.includes('site:korter.kz "Cedar Meadow" Астана'), "Korter catalogue query is reached by bounded continuation after project intent queries");
+  assert.ok(queries.includes('site:kn.kz "Cedar Meadow" Астана'), "KN catalogue query is reached by bounded continuation after project intent queries");
+  assert.ok(queries.indexOf('site:korter.kz "Cedar Meadow" Астана') < queries.indexOf('"BTS Architects" инстаграм Астана'),
+    "catalogue queries enter the bounded prefix without dropping developer intent queries");
   assert.ok(discovered.records.length > 0, "the last bounded search page returns its source-checked candidate");
+});
+
+test("identity-poor Korter cards are fetched and semantically checked while conflicting catalogue hits stay rejected", async t => {
+  const previousUrl = process.env.SEARXNG_URL;
+  process.env.SEARXNG_URL = "http://searxng.test";
+  t.after(() => {
+    if (previousUrl === undefined) delete process.env.SEARXNG_URL;
+    else process.env.SEARXNG_URL = previousUrl;
+  });
+  const cardUrl = "https://korter.kz/%D0%B6%D0%BA-cedar-meadow";
+  const foreignUrl = "https://kn.kz/zhilye-kompleksy/almaty/cedar-meadow";
+  const foreignCityUrl = "https://kn.kz/zhilye-kompleksy/almaty/other-project";
+  const countryUrl = "https://korter.kz/%D0%B6%D0%BA-national-residential-project";
+  const queries: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const query = url.searchParams.get("q") ?? "";
+    queries.push(query);
+    const results = query.startsWith("site:korter.kz")
+      ? [{ url: cardUrl, title: "Жилой комплекс", content: "Новый проект от застройщика." },
+        { url: foreignUrl, title: "Cedar Meadow", content: "Cedar Meadow — жилой комплекс в Алматы." },
+        { url: foreignCityUrl, title: "Жилой комплекс", content: "Новый проект в Алматы." },
+        { url: countryUrl, title: "Жилой комплекс", content: "Новый проект в Казахстане." }]
+      : [];
+    return new Response(JSON.stringify({ results }), { headers: { "content-type": "application/json" } });
+  });
+  const pageHttp = fixture({ pages: {
+    [cardUrl]: { body: "<title>Cedar Meadow</title><main>Cedar Meadow — жилой комплекс в Астане.</main>" },
+  } }).http;
+  const context: ConnectorContext = { http: pageHttp, searxngUrl: "http://searxng.test",
+    settings: { maxQueries: 1, maxLandingPages: 1, maxLinkedPages: 0 } };
+  let discovered = await publicWebSearchAdapter.discover({ target }, context);
+  const records = [...discovered.records];
+  while (discovered.nextCursor) {
+    discovered = await publicWebSearchAdapter.discover({ target, cursor: discovered.nextCursor }, context);
+    records.push(...discovered.records);
+  }
+  assert.ok(queries.includes('site:korter.kz "Cedar Meadow" Астана'), "ordinary bounded discovery reaches the city-specific catalogue query");
+  assert.ok(records.some(record => record.url === cardUrl), "the short-snippet Korter project card is retained and fetched");
+  assert.equal(records.some(record => record.url === foreignUrl), false, "an explicit conflicting city remains rejected");
+  assert.equal(records.some(record => record.url === foreignCityUrl), false, "an explicit conflicting city stays rejected even without the target project name in the snippet");
+  assert.equal(records.some(record => record.url === countryUrl), true, "a country mention alone is not treated as a conflicting city");
+  const record = records.find(candidate => candidate.url === cardUrl)!;
+  const normalized = await publicWebSearchAdapter.normalize(await publicWebSearchAdapter.fetch(record, context), context);
+  assert.equal(normalized.metadata.textOrigin, "fetched_document", "candidate semantics use the fetched page rather than the search snippet");
+  assert.match(normalized.text, /Cedar Meadow.*Астан/u);
+  assert.equal(normalized.identity?.status, "ambiguous", "the sparse fixture lacks enough project identity to claim a match");
+  assert.equal(normalized.identity?.subject, null);
 });
 
 
