@@ -23,9 +23,10 @@ import { confirmedMaterialRelevance, rejectedMaterialRelevance } from '../../../
 
 import { activeCities, automaticCollectionSchema, collectionRequestSchema, collectionScope, collectionSlot, companyTarget, discoveryDefaults, projectTarget, queuedRecordSchema, requestedTarget, scheduledAt, scheduledTargets, sourceTargetSchema, storedDiscoveryDocumentSchema, targetJobKey, targetRecord, targetSubject } from './targets.js';
 import type { AutomaticCollectionRequest, CollectionRequest, StoredDiscoveryDocument } from './targets.js';
-import { confirmedInstagramProfileJobAllowed, createConnectorContext, enqueueConfirmedInstagramProfile, enqueueInstagramProfileCandidate, enqueueLinkedInstagramProfiles, enqueueMetaAdvertiserAlbum, facebookAlbumJobAllowed, instagramProfileCandidateJobAllowed, linkedInstagramProfiles, processCollectedMaterial, withTargetWebPresence } from './context.js';
+import { confirmedInstagramProfileJobAllowed, createConnectorContext, enqueueConfirmedInstagramProfile, enqueueLinkedInstagramProfiles, enqueueMetaAdvertiserAlbum, facebookAlbumJobAllowed, instagramProfileCandidateJobAllowed, linkedInstagramProfiles, processCollectedMaterial, withTargetWebPresence } from './context.js';
 import { collectImageJob, enqueueImageCandidates, isImageCollectionJob, startImageWorker } from './images.js';
-import { prepareResearchNormalized, reconcileResearchRequests, runResearchCoordinator, runResearchSource, type ResearchIngestOptions } from './research-requests.js';
+import { prepareResearchNormalized, type ResearchIngestOptions } from './research-requests.js';
+import { runMicroService } from './micro-service.js';
 import { createRegionalResearchRequest, isResearchRequest, recordResearchMaterial } from '../../../packages/db/src/research-requests.js';
 import { recordHomeportalRegistryLookup } from '../../../packages/db/src/homeportal-registry.js';
 export type { AutomaticCollectionRequest, CollectionRequest } from './targets.js';
@@ -298,11 +299,11 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
   const job=state.jobs.find(j=>j.id===jobId);if(!job)throw new Error('Задание не найдено');
   if(job.cancelRequested||job.status==='cancelled'){await setJobState(job.id,{status:'cancelled'});return {cancelled:true};}
   if(job.status==='completed'&&!isImageCollectionJob(job))return job.result;
-  if(isResearchRequest(job))return runResearchCoordinator(job);
-  if(job.payload.operation==='research-source')return runResearchSource(job,async(source,context,record,research,recordSaved)=>{
-    const adapter=getAdapter(source.adapterId);if(!adapter)throw new Error(`Адаптер ${source.adapterId} отсутствует`);
-    return fetchAndIngest(source,adapter,context,record,{regionId:research.regionId,target:research.target,immediateAnalysis:true,jobId:job.id,research,researchSaved:recordSaved});
-  },serializeRecords,signal);
+  if(isResearchRequest(job))return runMicroService(job,signal);
+  if(job.payload.operation==='research-source') {
+    await setJobState(job.id,{status:'cancelled',error:'Research source collection is disabled; ordinary research uses the micro service'});
+    return {cancelled:true};
+  }
   const source=state.sources.find(s=>s.id===job.sourceId);if(!source)throw new Error('Источник задания не найден');
   if(!source.enabled){await setJobState(job.id,{status:'waiting',error:'Источник выключен'});return {waiting:true};}
   const region=job.regionId?state.regions.find(r=>r.id===job.regionId):null;
@@ -714,10 +715,6 @@ export async function runCollectionJob(jobId:string,signal?:AbortSignal):Promise
       ?confirmedMaterialRelevance({normalized,target,captureHash:relevanceCapture.captureHash,capture:relevanceCapture}):undefined;
     const residentSubmission=job.payload.residentSubmission===true;
     if(residentSubmission)normalized.metadata.residentSubmission=true;
-    if(!residentSubmission&&normalized.metadata.instagramProfileCandidate===true&&target&&source.adapterId==='public-web-search'){
-      await assertActive();
-      await enqueueInstagramProfileCandidate(source,context,target,job,{materialId,sourceVersionId,profileUrl:normalized.url});
-    }
     const relevanceOnly=job.payload.purpose==='material_semantics'&&!!target&&(!nativeIdentity||residentSubmission)
       &&!(job.payload.materialRelevanceChecked===true&&association);
     const reviewed=await processCollectedMaterial({source,context,normalized,document,extraction:processed?.extraction,target,relevanceOnly,confirmedOnly:!!target,
@@ -1024,8 +1021,6 @@ export async function startCollector():Promise<void>{
   let ticking:Promise<void>|undefined;
   let stopping:Promise<void>|undefined;
   const refresh=async()=>{
-    shutdown.signal.throwIfAborted();
-    await reconcileResearchRequests();
     shutdown.signal.throwIfAborted();
     if(process.env.COLLECTOR_SCHEDULER_ENABLED!=='false')await scheduleDueJobs();
     shutdown.signal.throwIfAborted();

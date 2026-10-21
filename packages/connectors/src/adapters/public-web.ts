@@ -122,7 +122,7 @@ function boundedSetting(context: ConnectorContext | undefined, name: string, fal
   return value;
 }
 
-function searchQueries(input: DiscoveryInput, target: SourceTarget | undefined, documents: boolean, identifiers: string[]): string[] {
+function searchQueries(input: DiscoveryInput, target: SourceTarget | undefined, documents: boolean, identifiers: string[], legacyDeveloperOrder = false): string[] {
   const quote = (value: string) => `"${value.replace(/["«»“”\r\n]/gu, " ").replace(/\s+/gu, " ").trim()}"`;
   const cityName = target?.city ? cityAliases(target.city)[0] ?? target.city : "";
   const city = cityName ? ` ${cityName}` : "";
@@ -149,8 +149,11 @@ function searchQueries(input: DiscoveryInput, target: SourceTarget | undefined, 
     const projectQueries = names[0] ? familyQueries(names[0], ["инстаграм", "сайт", "новости", "застройщик"]) : [];
     const developerQueries = companies.flatMap(name => familyQueries(name, ["инстаграм", "сайт", "новости"]));
     const catalogueQueries = names[0] && city ? ["korter.kz", "kn.kz"].map(domain => `site:${domain} ${quote(names[0])}${city}`) : [];
-    return unique([...distinct.slice(0, 1), ...projectQueries.slice(0, 2), ...catalogueQueries, ...projectQueries.slice(2),
-      ...developerQueries, ...clues, ...distinct.slice(1)]);
+    return unique(legacyDeveloperOrder
+      ? [...distinct.slice(0, 1), ...projectQueries.slice(0, 2), ...catalogueQueries, ...projectQueries.slice(2),
+        ...developerQueries, ...clues, ...distinct.slice(1)]
+      : [...distinct.slice(0, 1), ...projectQueries.slice(0, 2), ...developerQueries,
+        ...catalogueQueries, ...projectQueries.slice(2), ...clues, ...distinct.slice(1)]);
   }
   if (!distinct.length) return unique(clues);
   const documentsQuery = '(документы OR презентация OR договор OR декларация OR лицензия OR экспертиза OR разрешение)';
@@ -459,13 +462,14 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     let nativeFallbackDone = false;
     const visited = new Set<string>();
     const emitted = new Set<string>();
+    let legacyQueryPlan = false;
     if (input.cursor !== undefined) {
       if (input.cursor.length > 2_000_000) throw new Error("Public-search continuation exceeds its bounded snapshot.");
       const envelope: unknown = JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8"));
       if (!object(envelope) || envelope.scope !== scope) throw new Error("Public-search continuation belongs to another target.");
       const saved: unknown = typeof envelope.key === "string"
         ? await context?.loadDiscoveryContinuation?.(envelope.key) : envelope;
-      if (!object(saved) || saved.version !== 1 && saved.version !== 2 || saved.scope !== scope || !Array.isArray(saved.records) || saved.records.length > 80 ||
+      if (!object(saved) || saved.version !== 1 && saved.version !== 2 && saved.version !== 3 || saved.scope !== scope || !Array.isArray(saved.records) || saved.records.length > 80 ||
         !Array.isArray(saved.visited) || !Array.isArray(saved.emitted) || !Array.isArray(saved.attempts)) throw new Error("Invalid public-search continuation or target scope.");
       for (const value of saved.records) {
         if (!object(value) || typeof value.url !== "string" || typeof value.externalId !== "string" || !object(value.data) || value.document !== undefined ||
@@ -486,7 +490,8 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
           typeof value.query !== "string" || typeof value.provider !== "string") throw new Error("Invalid saved search access.");
       }
       attempts = saved.attempts as SearchAttempt[];
-      if (saved.version === 2) {
+      legacyQueryPlan = saved.version !== 3;
+      if (saved.version >= 2) {
         if (typeof saved.queryIndex !== "number" || !Number.isSafeInteger(saved.queryIndex) || saved.queryIndex < 0 || saved.queryIndex > 2_000 ||
           typeof saved.providerIndex !== "number" || !Number.isSafeInteger(saved.providerIndex) || saved.providerIndex < 0 || saved.providerIndex > 10 ||
           !Array.isArray(saved.disabledProviders) || !saved.disabledProviders.every(provider =>
@@ -557,7 +562,7 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
       }
     } else {
       if (input.query && input.query.length > 500) return failedDiscovery(sourceAccess("needs_configuration", "Public search query exceeds 500 characters."), coverage);
-      queries = searchQueries(input, target, id === "project-documents", identifiers);
+      queries = searchQueries(input, target, id === "project-documents", identifiers, legacyQueryPlan);
       if (!queries.length || queries.some(query => query.length > 1_200)) return failedDiscovery(sourceAccess("needs_configuration", "Provide a bounded query or a target with project, city/address and/or company identifiers."), coverage);
       deferSearchForPendingCandidates = input.cursor !== undefined && [...records.values()].some(record => !emitted.has(record.url));
       const warpEngines = context?.searxngWarpEngines?.filter(engine => engine.length > 0) ?? [];
@@ -656,12 +661,13 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
         }
       }
     }
-    // A same-name foreign result must not displace the reserved search's candidates.
     const orderedRecords = [...records.values()].sort((left, right) =>
       Number(right.data?.knownTargetWebsite === true) - Number(left.data?.knownTargetWebsite === true) ||
       Number(right.data?.unverifiedInstagramProfileCandidate === true) - Number(left.data?.unverifiedInstagramProfileCandidate === true) ||
       Number(references(right).some(ref => ref.provider === "native-web-search")) - Number(references(left).some(ref => ref.provider === "native-web-search")));
-    const roots = orderedRecords.filter(record => !record.data?.linkRelation && !record.data?.projectTraversal && !isDocumentFileLink(record.url));
+    const roots = orderedRecords.filter(record => !record.data?.linkRelation && !record.data?.projectTraversal &&
+      !(isInstagramInventoryUrl(record.url) && /^\/[A-Za-z0-9_.]+\/?$/u.test(new URL(record.url).pathname)) &&
+      !isDocumentFileLink(record.url));
     const landingRecords = roots.filter(record => !visited.has(record.url)).slice(0, input.url ? Math.max(1, inspectPages) : inspectPages);
     const inspect = async (record: SourceRecord): Promise<FetchedDocument | undefined> => {
       const result = record.document ? { access: sourceAccess("available", "Previously fetched landing page."), document: record.document } :
@@ -850,20 +856,21 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
     // the durable collector deduplicates external IDs, so a later enriched replay
     // would otherwise be discarded together with its newly found attachments.
     const ready = selected.filter(record => !emitted.has(record.url) &&
-      (visited.has(record.url) || record.data?.linkRelation === "developer" ||
-        isDocumentFileLink(record.url) || record.data?.linkRelation !== undefined && !record.data?.projectTraversal ||
+      (visited.has(record.url) || isInstagramInventoryUrl(record.url) && /^\/[A-Za-z0-9_.]+\/?$/u.test(new URL(record.url).pathname) ||
+        record.data?.linkRelation === "developer" || isDocumentFileLink(record.url) ||
+        record.data?.linkRelation !== undefined && !record.data?.projectTraversal ||
         inspectPages === 0 && !input.url && !record.data?.projectTraversal));
     ready.sort((left, right) => Number(Boolean(right.document)) - Number(Boolean(left.document)));
     const page = ready.slice(0, limit);
     for (const record of page) emitted.add(record.url);
     const unfinished = selected.some(record => !emitted.has(record.url)) || queryPlanIncomplete || nativeFallbackPending;
     const retainedUrls = unfinished ? new Set(selected.map(record => record.url)) : undefined;
-    const snapshot = unfinished ? { version: 2, scope, queryIndex, providerIndex, disabledProviders: savedDisabledProviders,
+    const snapshot = unfinished ? { version: 3, scope, queryIndex, providerIndex, disabledProviders: savedDisabledProviders,
       useWarpSearxng, corroboratedIndexHit, nativeFallbackDone,
       records: selected.map(({ document: _document, ...record }) => record),
       attempts, visited: [...visited].filter(url => retainedUrls!.has(url)), emitted: [...emitted].filter(url => retainedUrls!.has(url)) } : undefined;
     const nextCursor = snapshot ? Buffer.from(JSON.stringify(context?.saveDiscoveryContinuation
-      ? { version: 2, scope, key: await context.saveDiscoveryContinuation(snapshot) } : snapshot)).toString("base64url") : undefined;
+      ? { version: 3, scope, key: await context.saveDiscoveryContinuation(snapshot) } : snapshot)).toString("base64url") : undefined;
     if (nextCursor && nextCursor.length > 2_000_000) throw new Error("Public-search continuation exceeds its bounded snapshot.");
     const collectionMessage = page.length ? `Найдены кандидаты${selectedProviders.length ? ` (${selectedProviders.join(", ")})` : " по исходному URL"}; принадлежность проверяется по полученному материалу.` :
       "Поиск продолжается ограниченными шагами; подходящие кандидаты пока не получены.";
@@ -1114,7 +1121,8 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     }
   }
   normalized.parserVersion = `${normalized.parserVersion}/${VERSION}`;
-  normalized.metadata = { ...normalized.metadata, target: target ?? null, textOrigin: document.contentType === INSTAGRAM_POST_TYPE ? "tool_extracted_post_caption" : "fetched_document", searchReferences: refs,
+  normalized.metadata = { ...normalized.metadata, target: target ?? null, textOrigin: document.contentType === INSTAGRAM_POST_TYPE
+    ? /\/(?:machine_transcription|ready_subtitle):/u.test(normalized.parserVersion) ? "tool_extracted_post_with_transcript" : "tool_extracted_post_caption" : "fetched_document", searchReferences: refs,
     indexUrl: refs[0]?.indexUrl ?? null, indexTitle: refs[0]?.title ?? null, indexSnippetsAreEvidence: false,
     searchAttempts: fetched.record.data?.searchAttempts ?? [], discoveredOn: fetched.record.data?.discoveredOn ?? null,
     linkLocator: fetched.record.data?.linkLocator ?? null, linkText: fetched.record.data?.linkText ?? null,

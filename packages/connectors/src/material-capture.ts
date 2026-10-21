@@ -680,6 +680,21 @@ export async function buildMaterialCapture(input: BuildMaterialCaptureInput): Pr
       }
       builder.meta("cover:dimensions", "Tool-reported dimensions only; ordinary image download/decoding determines actual pixel dimensions.", `${tool}:thumbnails`);
       builder.block(post.snapshot.caption, `${tool}:description`, "paragraph", "post");
+      const transcript = post.snapshot.transcript;
+      if (transcript?.status === "ready") {
+        builder.meta("transcription:provenance", transcript.provenance, "tool:yt-dlp:transcript");
+        builder.meta("transcription:language", transcript.language, "tool:yt-dlp:transcript:language");
+        if (transcript.model) builder.meta("transcription:model", transcript.model, "tool:faster-whisper:model");
+        const group = transcript.provenance === "machine_transcription:faster-whisper" ? "machine_transcription" : "subtitle_track";
+        for (const segment of transcript.segments) {
+          const locator = transcript.provenance === "machine_transcription:faster-whisper"
+            ? `tool:faster-whisper:transcript:${segment.start}-${segment.end}`
+            : `tool:yt-dlp:subtitle:${segment.start}-${segment.end}`;
+          builder.block(segment.text, locator, "paragraph", group);
+        }
+      } else if (transcript && transcript.status !== "disabled") {
+        builder.meta("transcription:status", transcript.status, "tool:faster-whisper:status");
+      }
       if (post.snapshot.media) {
         parserVersion += "/instagram-native-media-1";
         // One native attachment owns its primary/preview variants; equal URLs are not two photos.

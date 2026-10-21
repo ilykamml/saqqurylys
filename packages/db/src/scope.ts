@@ -17,6 +17,7 @@ export interface StateScope {
   materialIds?: string[];
   companyIds?: string[];
   jobIds?: string[];
+  reportRunnerVersions?: string[];
   researchProjectId?: string;
   researchKey?: string;
   signalIds?: string[];
@@ -242,6 +243,11 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
     }
     const signals=await client.query('SELECT payload FROM signals WHERE project_id=ANY($1::text[])',[state.projects.map(p=>p.id)]);state.signals=[...new Map([...state.signals,...signals.rows.map(r=>r.payload)].map(s=>[s.id,s])).values()];
     const audits=await client.query<{payload:StoreState['audit'][number]}>(`SELECT payload FROM audit_entries WHERE dataset=${getActiveDatasetSql()} AND ((subject_type='project' AND subject_id=ANY($1::text[])) OR (subject_type='material' AND subject_id=ANY($2::text[]))) ORDER BY created_at,id`,[state.projects.map(project=>project.id),loadedMaterialIds]);state.audit=audits.rows.map(row=>row.payload);
+    const facts=await client.query<{payload:StoreState['riskFacts'][number]}>(`SELECT f.payload FROM verified_risk_facts f
+      JOIN unnest($1::text[],$2::text[]) target(type,id) ON f.subject_type=target.type AND f.subject_id=target.id
+      WHERE f.dataset=${getActiveDatasetSql()} ORDER BY f.id${write?' FOR UPDATE':''}`,
+    [entitySubjects.map(subject=>subject.type),entitySubjects.map(subject=>subject.id)]);
+    state.riskFacts=facts.rows.map(row=>row.payload);
   }
   if(scope.namedCompanyProofs){
     const ownedClaimIds=new Set(state.projects.flatMap(project=>project.participants.filter(participant=>participant.confirmed).flatMap(participant=>/^auto:named-company:([a-f0-9]{64});/u.exec(participant.basis)?.[1]??[])));
@@ -289,7 +295,8 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
         ORDER BY r.subject_type,r.subject_id,r.version DESC
       )
       SELECT payload,analysis_body FROM report_versions WHERE id=ANY($1::text[]) OR id IN(SELECT id FROM latest)
-    `,[reportIds,entitySubjects.map(subject=>subject.type),entitySubjects.map(subject=>subject.id)]);
+        OR (runner_version=ANY($4::text[]) AND (subject_type,subject_id) IN(SELECT * FROM unnest($2::text[],$3::text[])))
+    `,[reportIds,entitySubjects.map(subject=>subject.type),entitySubjects.map(subject=>subject.id),scope.reportRunnerVersions??[]]);
     state.reportArchive=reports.rows.map(row=>row.payload);
     for(const row of reports.rows)if(row.analysis_body)state.analysisBodies[row.payload.id]=row.analysis_body;
     if(scope.expandSubjects||scope.analysisDependents){

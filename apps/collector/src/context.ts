@@ -228,7 +228,7 @@ export async function enqueueConfirmedInstagramProfile(source: Source, target: S
   const rootId = typeof parent.payload.researchSourceJobId === 'string' ? parent.payload.researchSourceJobId
     : typeof parent.payload.discoveryJobId === 'string' ? parent.payload.discoveryJobId : parent.id;
   const requestId = typeof parent.payload.researchRequestId === 'string' ? parent.payload.researchRequestId : undefined;
-  const key = `linked-instagram-${sha256(canonicalJson({ parentId: rootId, sourceId: source.id, subject, url }))}`;
+  const key = `confirmed-instagram-${sha256(canonicalJson({ parentId: rootId, sourceId: source.id, subject, url }))}`;
   await mutateState(current => {
     const currentParent = current.jobs.find(job => job.id === parent.id);
     const root = requestId ? current.jobs.find(job => job.id === requestId) : undefined;
@@ -268,21 +268,8 @@ export async function confirmedInstagramProfileJobAllowed(job: DurableJob): Prom
 }
 type CandidateInstagramMaterial = { materialId: string; sourceVersionId: string; profileUrl: string };
 
-function candidateInstagramMaterialInState(state: StoreState, input: CandidateInstagramMaterial, target: SourceTarget): boolean {
-  if (!target.projectId) return false;
-  const profileUrl = instagramAccountUrl(input.profileUrl);
-  if (!profileUrl) return false;
-  const project = state.projects.find(item => item.id === target.projectId);
-  const material = state.materials.find(item => item.id === input.materialId && item.sourceId === 'public-web-search');
-  const version = material?.versions.find(item => item.id === material.currentVersionId);
-  const capture = version && state.sourceVersions.find(item => item.id === version.sourceVersionId);
-  return !!project && !project.archivedAt && !project.redirectedTo && !!material && !!version && !!capture
-    && version.sourceVersionId === input.sourceVersionId && version.rawHash === capture.rawHash
-    && instagramAccountUrl(material.url) === profileUrl && instagramAccountUrl(capture.url) === profileUrl
-    && material.metadata.instagramProfileCandidate === true;
-}
 
-/** A search-discovered profile may seed native post candidates, never a profile identity or project link. */
+/** A discovered profile can enter native inventory only after the ordinary identity review confirms it. */
 export async function enqueueInstagramProfileCandidate(source: Source, context: ConnectorContext, target: SourceTarget | undefined,
   parent: DurableJob, input: CandidateInstagramMaterial): Promise<void> {
   if (source.adapterId !== 'public-web-search' || !source.enabled || !source.discoveryEnabled
@@ -290,7 +277,7 @@ export async function enqueueInstagramProfileCandidate(source: Source, context: 
     || context.permissions?.automatedCollection !== true || context.permissions.aiUse === false || !target?.projectId
     || !instagramAccountUrl(input.profileUrl)) return;
   const state = await readState({ materialIds: [input.materialId], projectIds: [target.projectId] });
-  if (!candidateInstagramMaterialInState(state, input, target)) return;
+  if (!await confirmedInstagramMaterialCurrent(state, input, target)) return;
   const profileUrl = instagramAccountUrl(input.profileUrl)!;
   const url = `${profileUrl}/posts`;
   const subject = targetSubject(target);
@@ -303,7 +290,7 @@ export async function enqueueInstagramProfileCandidate(source: Source, context: 
     const root = requestId ? current.jobs.find(job => job.id === requestId) : undefined;
     if (!currentParent || currentParent.cancelRequested || currentParent.status === 'cancelled'
       || requestId && (!root || root.cancelRequested || root.status === 'cancelled')
-      || !candidateInstagramMaterialInState(current, { ...input, profileUrl }, target)) return;
+      || !confirmedInstagramMaterialInState(current, { ...input, profileUrl }, target)) return;
     const cursors = source.config.discoveryCursors;
     const cursor = cursors && typeof cursors === 'object' && !Array.isArray(cursors)
       ? Reflect.get(cursors, `${subject.type}:${subject.id}:instagram:${url}`) : undefined;
@@ -332,7 +319,7 @@ export async function instagramProfileCandidateJobAllowed(job: DurableJob): Prom
     || job.payload.url !== `${(value as CandidateInstagramMaterial).profileUrl}/posts`) return false;
   const input = value as CandidateInstagramMaterial;
   const state = await readState({ materialIds: [input.materialId], projectIds: [target.projectId] });
-  return candidateInstagramMaterialInState(state, input, target);
+  return confirmedInstagramMaterialCurrent(state, input, target);
 }
 
 type FacebookAlbumSeed = { parent: DurableJob; target: SourceTarget; materialId: string; sourceVersionId: string;

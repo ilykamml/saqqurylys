@@ -92,7 +92,7 @@ function parseGoogleOrganicPage(html: string, indexUrl: string, checkedAt: strin
 
 export async function searchGoogleWeb(query: string, context?: ConnectorContext): Promise<{ access: SourceAccess; hits: GoogleSearchHit[]; indexUrl: string; fetchedAt: string }> {
   const url = new URL("https://www.google.com/search");
-  url.search = new URLSearchParams({ q: query, hl: "ru" }).toString();
+  url.search = new URLSearchParams({ q: query, hl: "ru", gl: "kz" }).toString();
   const indexUrl = url.toString();
   let fetchedAt = new Date().toISOString();
   const failure = (status: SourceAccess["status"], message: string) => ({ access: sourceAccess(status, message, { checkedAt: fetchedAt }), hits: [], indexUrl, fetchedAt });

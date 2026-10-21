@@ -150,6 +150,37 @@ function selectedInput(project: Project, selected: SelectedOfferSource[]) {
     extractionVersion: version.extractionVersion, text: version.text, metadata: version.metadata, scope: source.scope, evidence, companyBins: [] }));
   return { selected, projects: [project], evidence, sourceFacts, readingContexts: [] as SourceReadingContext[] };
 }
+
+test('explicit Krisha catalogue payment terms produce R2 without classifying the catalogue as an advertisement', () => {
+  const { project } = advertisementFixture();
+  const terms = 'При первоначальном взносе от 50% можно зафиксировать квартиру и её стоимость, а оставшуюся сумму не оплачивать ежемесячно — после сдачи объекта оформить ипотеку на остаток платежа.';
+  const text = JSON.stringify({ name: project.name, stateText: 'Строящийся', paymentOffer: { quote: terms } });
+  const selected = selectedCapture({ ...advertisementFixture(), project }, 'krisha-catalogue-payment', {
+    sourceId: 'krisha-projects', url: 'https://krisha.kz/complex/show/ust-kamenogorsk/easton/',
+    text, parserVersion: 'krisha-native-fixture-1', fetchedAt: '2026-10-21T03:00:00Z',
+    metadata: { publicTextOnly: true, sourceReported: { stateText: 'Строящийся' } },
+  });
+  const input = selectedInput(project, [selected]);
+  const facts = deriveSelectedOfferFactors(input);
+  assert.deepEqual(facts.map(fact => fact.factor), ['R2']);
+  assert.equal(selected.material.kind, 'official_notice');
+  assert.equal(facts[0]!.details?.verificationMethod, 'selected_native_catalogue_payment_terms_v1');
+  assert.equal(facts[0]!.details?.materialVersionId, selected.version.id);
+  assert.equal(facts[0]!.details?.sourceVersionId, selected.source.id);
+  assert.ok(facts[0]!.evidence.some(citation => citation.quote.includes(terms)));
+});
+
+test('explicit catalogue payment terms do not override a commissioned native stage', () => {
+  const { project } = advertisementFixture();
+  const terms = 'При первоначальном взносе от 50% можно зафиксировать квартиру, а остаток оформить ипотекой.';
+  const selected = selectedCapture({ ...advertisementFixture(), project }, 'krisha-catalogue-commissioned', {
+    sourceId: 'krisha-projects', url: 'https://krisha.kz/complex/show/ust-kamenogorsk/easton/',
+    text: JSON.stringify({ name: project.name, stateText: 'Сдан в эксплуатацию', paymentOffer: { quote: terms } }),
+    parserVersion: 'krisha-native-fixture-1', fetchedAt: '2026-10-21T03:00:00Z',
+    metadata: { publicTextOnly: true, sourceReported: { stateText: 'Сдан в эксплуатацию' } },
+  });
+  assert.deepEqual(deriveSelectedOfferFactors(selectedInput(project, [selected])), []);
+});
 function retainedSocialAd(fixture: AdvertisementFixture, text: string, statementText: string, statementStart: number): SelectedOfferSource {
   const url = 'https://www.instagram.com/reel/AbCdE123456/';
   const selected = selectedCapture(fixture, 'selected-social-ad', { sourceId: 'instagram', url, text,
@@ -937,4 +968,81 @@ test('6104 current recalculation excludes old catalogue R2/R3 interpretations wi
         ['not_confirmed', 'not_confirmed'], 'An explicit negative human decision remains negative');
     }
   }
+});
+
+function microAdvertisingClassification(selected: SelectedOfferSource): NonNullable<Parameters<typeof deriveSelectedOfferFactors>[0]['advertisingFacts']>[number] {
+  const fragment = selected.version.fragments[0]!;
+  return { factor: 'R3', state: 'confirmed', criterion: 'construction_advertising', verifiedBy: 'deterministic',
+    scope: { ...selected.source.scope }, explanation: 'Exact retained advertising classification; stage must be re-derived.',
+    evidence: [{ evidenceId: fragment.id, sourceVersionId: selected.source.id, quote: fragment.text, start: 0, end: fragment.text.length }],
+    details: { verificationMethod: 'micro_selected_advertising_stage_v1', advertisingClaim: {
+      materialId: selected.material.id, materialVersionId: selected.version.id, sourceVersionId: selected.source.id, rawHash: selected.version.rawHash,
+    } } };
+}
+
+test('micro advertising classification re-derives R3 from separate native stage without publishing private captions', () => {
+  const fixture = advertisementFixture();
+  const ad = housingAdCapture(fixture);
+  ad.material.kind = ad.source.kind = 'official_notice';
+  ad.material.rights = 'metadata_only';
+  ad.version.fragments.forEach(fragment => { fragment.public = false; });
+  const stage = nativeStageCapture(fixture, 'micro-stage', 'Строящийся');
+  const input = selectedInput(fixture.project, [stage, ad]);
+  const classification = microAdvertisingClassification(ad);
+  ad.material.metadata = { ...ad.material.metadata, ...classification.details };
+  assert.deepEqual(deriveSelectedOfferFactors(input), [], 'Untrusted source metadata cannot promote an advertisement');
+  const facts = deriveSelectedOfferFactors({ ...input, advertisingFacts: [classification] });
+  assert.deepEqual(facts.map(fact => fact.factor), ['R3']);
+  assert.equal(scoreRisk(facts).score, 10);
+  assert.deepEqual(new Set(facts[0]!.evidence.map(citation => citation.sourceVersionId)), new Set([ad.source.id, stage.source.id]));
+  for (const citation of facts[0]!.evidence) {
+    const fragment = input.evidence.find(fragment => fragment.id === citation.evidenceId)!;
+    assert.equal(fragment.text.slice(citation.start, citation.end), citation.quote);
+  }
+  assert.equal(ad.material.kind, 'official_notice');
+  assert.equal(ad.material.rights, 'metadata_only');
+  assert.ok(ad.version.fragments.every(fragment => !fragment.public));
+});
+
+test('micro advertising classification cannot outlive its exact capture, verified scope or current extraction', () => {
+  const fixture = advertisementFixture();
+  const ad = housingAdCapture(fixture);
+  ad.material.kind = ad.source.kind = 'official_notice';
+  const stage = nativeStageCapture(fixture, 'micro-current-stage', 'Строящийся');
+  for (const key of ['materialId', 'materialVersionId', 'sourceVersionId', 'rawHash'] as const) {
+    const classification = microAdvertisingClassification(ad);
+    (classification.details!.advertisingClaim as Record<string, unknown>)[key] = 'not-the-classified-capture';
+    assert.deepEqual(deriveSelectedOfferFactors({ ...selectedInput(fixture.project, [stage, ad]), advertisingFacts: [classification] }), [], key);
+  }
+  const classification = microAdvertisingClassification(ad);
+  for (const scope of [{ ...classification.scope, projectId: 'other-project' },
+    { ...classification.scope, partIds: [fixture.project.parts[0]!.id] }]) {
+    assert.deepEqual(deriveSelectedOfferFactors({ ...selectedInput(fixture.project, [stage, ad]),
+      advertisingFacts: [{ ...classification, scope }] }), []);
+  }
+  const forgedQuote = structuredClone(classification);
+  forgedQuote.evidence[0]!.quote = 'Not present in the retained capture';
+  assert.deepEqual(deriveSelectedOfferFactors({ ...selectedInput(fixture.project, [stage, ad]), advertisingFacts: [forgedQuote] }), []);
+  ad.material.currentVersionId = 'newer-extraction';
+  assert.deepEqual(deriveSelectedOfferFactors({ ...selectedInput(fixture.project, [stage, ad]), advertisingFacts: [classification] }), []);
+});
+
+test('micro advertising classification never promotes project catalogues or overrides a commissioned capture', () => {
+  const fixture = advertisementFixture();
+  const stage = nativeStageCapture(fixture, 'micro-construction', 'Строящийся');
+  const nativeCatalogue = nativeHousingCatalogueCapture(fixture, 'micro-native-catalogue');
+  (nativeCatalogue.version.metadata!.nativeCatalogue as Record<string, unknown>).status = 'Строящийся';
+  for (const catalogue of [stage, nativeCatalogue]) {
+    catalogue.material.kind = catalogue.source.kind = 'official_notice';
+    assert.deepEqual(deriveSelectedOfferFactors({ ...selectedInput(fixture.project, [stage, catalogue]),
+      advertisingFacts: [microAdvertisingClassification(catalogue)] }), []);
+  }
+  const ad = housingAdCapture(fixture);
+  ad.material.kind = ad.source.kind = 'official_notice';
+  const classification = microAdvertisingClassification(ad);
+  assert.deepEqual(deriveSelectedOfferFactors({ ...selectedInput(fixture.project, [ad]), advertisingFacts: [classification] }), [],
+    'Advertising classification alone is not construction evidence');
+  const completed = nativeStageCapture(fixture, 'micro-completed', 'Сдан в эксплуатацию');
+  assert.deepEqual(deriveSelectedOfferFactors({ ...selectedInput(fixture.project, [stage, ad, completed]),
+    advertisingFacts: [classification] }), []);
 });

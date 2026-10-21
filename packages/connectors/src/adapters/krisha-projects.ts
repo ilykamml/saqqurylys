@@ -471,7 +471,9 @@ async function discoverSales(input: DiscoveryInput, state: SaleState, context?: 
     }
     const requestedPage = requestedPageValues.length ? Number(requestedPageValues[0]) : 1;
     const pageValue = search.currentPage;
-    const page = pageValue === undefined ? requestedPage
+    // Krisha uses currentPage 0 for a truly empty result set, not as a page index.
+    const emptySearchSentinel = pageValue === 0 && ids.length === 0 && total === 0 && requestedPage === 1;
+    const page = pageValue === undefined || emptySearchSentinel ? requestedPage
       : typeof pageValue === "number" && Number.isSafeInteger(pageValue) && pageValue > 0 ? pageValue
         : typeof pageValue === "string" && /^[1-9]\d*$/u.test(pageValue) && Number.isSafeInteger(Number(pageValue)) ? Number(pageValue) : NaN;
     if (!Number.isSafeInteger(page) || page < 1 || page !== requestedPage) throw new Error("Krisha: missing or conflicting native page number.");

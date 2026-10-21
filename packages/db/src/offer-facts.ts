@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { canonicalUrl, normalizeText } from '../../connectors/src/hash.js';
 import { projectSearchName } from '../../connectors/src/entity-match.js';
 import { validateSocialProfilePromotion, validateSocialPromotionProof, type MaterialCapture, type PageReviewResult, type SocialProfilePromotionContext } from '../../connectors/src/page-review.js';
-import { deriveVerifiedOfferFactors, findDirectHousingOffer } from '../../analysis-contracts/src/index.js';
+import { deriveNativeApartmentSaleOffer, deriveVerifiedOfferFactors, findDirectHousingOffer, findDirectPaymentOffer } from '../../analysis-contracts/src/index.js';
 import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
 import { isNativeHousingCatalogueCard } from '../../connectors/src/adapters/project-page-facts.js';
 import type { AnalysisReport, EvidenceCitation, EvidenceFragment, SourceFact, SourceReadingContext, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
@@ -310,42 +310,37 @@ function reportCommissioningScopes(reports: readonly AnalysisReport[], admitted:
 }
 
 
-/**
- * R2 учитывает прямое предложение денежной сделки с квартирой в объекте, не введённом в эксплуатацию, а не только наличие слов «бронь», «депозит» или «первоначальный взнос». Поэтому действующее объявление Krisha в категории продажи квартир, достоверно связанное с таким объектом, является основанием для R2: предложение купить по смыслу предполагает оплату. Площадка публикации не меняет квалификацию признака. R3 фиксирует рекламное продвижение, R2 — конкретное предложение продажи; имиджевая реклама сама по себе R2 не образует. Это осознанное расширение базовой модели, допускаемое ТЗ при сохранении объяснимости и проверяемости. Начисление означает приоритет проверки условий сделки, а не установленное нарушение
- */
-function nativeApartmentSaleOffer(selected: AdmittedOfferSource, uncommissionedScope: boolean): VerifiedRiskFact | undefined {
-  if (!uncommissionedScope || krishaHousingPageKind(selected.material.url) !== 'listing') return;
-  const sale = selected.version.metadata?.krishaSale, listing = selected.version.metadata?.saleListing;
-  if (!record(sale) || !record(listing) || sale.section !== 'prodazha' || sale.category !== 'kvartiry' ||
-    sale.active !== true || sale.storage !== 'live' || typeof listing.sourceUrl !== 'string' ||
-    krishaHousingPageKind(listing.sourceUrl) !== 'listing' || canonicalUrl(listing.sourceUrl) !== selected.source.sourceUrl ||
-    typeof sale.nativeId !== 'string' || new URL(selected.source.sourceUrl).pathname.replace(/\/$/u, '') !== `/a/show/${sale.nativeId}` ||
-    !Array.isArray(listing.provenance)) return;
-  const nativeUrl = listing.sourceUrl;
-  const nativeProvenance: unknown[] = listing.provenance;
-  const nativeFields = [['id', sale.nativeId], ['sectionAlias', 'prodazha'], ['categoryAlias', 'kvartiry']] as const;
-  if (!nativeFields.every(([key, value]) => nativeProvenance.some(entry => record(entry) &&
-    entry.sourceUrl === nativeUrl && entry.locator === `json:window.data.advert.${key}` && entry.quote === value))) return;
-  const fragment = selected.fragments.find(fragment => fragment.text.includes(nativeUrl));
-  if (!fragment) return;
-  const quote = nativeUrl, start = fragment.text.indexOf(quote);
-  return { factor: 'R2', state: 'confirmed', criterion: RISK_CRITERIA.R2, verifiedBy: 'deterministic', scope: selected.source.scope,
-    evidence: [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote, start, end: start + quote.length }],
-    explanation: 'Сохранено действующее нативное объявление о продаже квартиры, связанное с этим объектом. Это предложение продажи, не подтверждение внесения или получения денег.',
-    details: { verificationMethod: 'selected_native_apartment_sale_offer_v1', nativeId: sale.nativeId,
-      materialId: selected.material.id, materialVersionId: selected.version.id, sourceUrl: selected.source.sourceUrl,
-      section: 'prodazha', category: 'kvartiry', storage: 'live' } };
+
+/** A catalogue is not an advertisement; its separately quoted payment terms can still prove an offer. */
+function nativeCataloguePaymentOffer(selected: AdmittedOfferSource, facts: readonly SourceFact[],
+  stage: AdmittedOfferSource['source']['scope'] | undefined, commissionedScopes: readonly SourceVersionInput['scope'][]): VerifiedRiskFact | undefined {
+  if (!stage || selected.material.sourceId !== 'krisha-projects' || krishaHousingPageKind(selected.material.url) !== 'catalogue' ||
+    !sameProjectScope(stage, selected.source.scope) ||
+    commissionedScopes.some(scope => scopesOverlap(scope, selected.source.scope))) return;
+  const reported = selected.version.metadata?.sourceReported;
+  if (!record(reported) || !['Строящийся', 'Приостановлен'].includes(String(reported.stateText))) return;
+  const payment = facts.find(fact => fact.key === 'payment_offer' && findDirectPaymentOffer(fact.value) &&
+    quotedSourceFact(selected, [fact], 'payment_offer', fact.value));
+  if (!payment) return;
+  return { factor: 'R2', state: 'confirmed', criterion: RISK_CRITERIA.R2, verifiedBy: 'deterministic',
+    scope: selected.source.scope, evidence: payment.evidence,
+    explanation: 'В сохранённых условиях каталога прямо указано внесение первоначального взноса и оплата остатка после сдачи объекта. Каталожная карточка не считается объявлением; учитываются только явно указанные условия платежа.',
+    details: { verificationMethod: 'selected_native_catalogue_payment_terms_v1', materialId: selected.material.id,
+      materialVersionId: selected.version.id, sourceVersionId: selected.source.id,
+      extractionVersion: selected.version.extractionVersion, rawHash: selected.version.rawHash,
+      sourceUrl: selected.source.sourceUrl, nativeStage: reported.stateText } };
 }
 
 export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSource[]; projects: Project[];
-  evidence: EvidenceFragment[]; sourceFacts: SourceFact[]; readingContexts: SourceReadingContext[]; materialReports?: AnalysisReport[] }): VerifiedRiskFact[] {
+  evidence: EvidenceFragment[]; sourceFacts: SourceFact[]; readingContexts: SourceReadingContext[]; materialReports?: AnalysisReport[];
+  advertisingFacts?: readonly VerifiedRiskFact[] }): VerifiedRiskFact[] {
   const admitted = input.selected.flatMap(selected => {
     const fragments = admittedOfferSource(selected, input.projects, input.evidence, input.readingContexts);
     return fragments.length ? [{ ...selected, fragments }] : [];
   });
   const nativeStages = admitted.flatMap(selected => {
-    if (selected.material.sourceId !== 'krisha-projects' || selected.version.metadata?.nativeIdentityVerified !== true) return [];
-    const reported = selected.version.metadata.sourceReported;
+    if (selected.material.sourceId !== 'krisha-projects') return [];
+    const reported = selected.version.metadata?.sourceReported;
     if (!record(reported) || typeof reported.stateText !== 'string') return [];
     const fact = quotedSourceFact(selected, input.sourceFacts, 'stateText', reported.stateText);
     return fact ? [{ selected, fact }] : [];
@@ -362,14 +357,28 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     return stage && !explicitStageScopes.some(scope => scope.projectId === selected.source.scope.projectId &&
       (!scope.partIds.length || sameProjectScope(scope, selected.source.scope))) ? [stage] : [];
   });
-  const ads = admitted.filter(selected => selected.material.kind === 'advertisement' && !krishaHousingPageKind(selected.material.url))
+  const ads = admitted.filter(selected => !krishaHousingPageKind(selected.material.url) &&
+    (selected.material.kind === 'advertisement' || !isNativeHousingCatalogueCard(selected.source.sourceUrl ?? '', selected.version.metadata?.nativeCatalogue)
+      && input.advertisingFacts?.some(fact => {
+        const claim = fact.details?.advertisingClaim;
+        return fact.factor === 'R3' && fact.state === 'confirmed' && fact.verifiedBy === 'deterministic'
+          && fact.criterion === RISK_CRITERIA.R3 && fact.details?.verificationMethod === 'micro_selected_advertising_stage_v1'
+          && sameProjectScope(fact.scope, selected.source.scope) && record(claim)
+          && selected.material.currentVersionId === selected.version.id
+          && claim.materialId === selected.material.id && claim.materialVersionId === selected.version.id
+          && claim.sourceVersionId === selected.source.id && claim.rawHash === selected.version.rawHash
+          && fact.evidence.some(citation => citation.sourceVersionId === selected.source.id
+            && Number.isInteger(citation.start) && Number.isInteger(citation.end) && citation.start >= 0 && citation.end > citation.start
+            && selected.fragments.some(fragment => fragment.id === citation.evidenceId && citation.end <= fragment.text.length
+              && fragment.text.slice(citation.start, citation.end) === citation.quote));
+      })))
     .sort((left, right) => Number(left.material.sourceId === 'krisha-projects') - Number(right.material.sourceId === 'krisha-projects') ||
       left.material.id.localeCompare(right.material.id));
   const reportCommissionedScopes = reportCommissioningScopes(input.materialReports ?? [], admitted, input.projects);
   const factors: VerifiedRiskFact[] = [];
   // Payment is independent of construction stage and must survive a selected commissioning capture.
   for (const ad of ads) {
-    const payment = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'unknown', bindingVerified: true,
+    const payment = deriveVerifiedOfferFactors({ materialKind: 'advertisement', projectStage: 'unknown', bindingVerified: true,
       scope: ad.source.scope, fragments: ad.fragments }).find(fact => fact.factor === 'R2');
     if (payment) { factors.push(payment); break; }
   }
@@ -379,7 +388,29 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
         (serviceStages.some(stage => sameProjectScope(stage.selected.source.scope, listing.source.scope)) ||
           nativeStages.some(stage => ['Строящийся', 'Приостановлен'].includes(stage.fact.value) &&
             sameProjectScope(stage.fact.scope, listing.source.scope)));
-      const sale = nativeApartmentSaleOffer(listing, uncommissionedScope);
+      const nativeStage = nativeStages.find(stage => ['Строящийся', 'Приостановлен'].includes(stage.fact.value) &&
+        sameProjectScope(stage.fact.scope, listing.source.scope));
+      const explicitTerms = nativeCataloguePaymentOffer(listing, input.sourceFacts, nativeStage?.fact.scope,
+        [...commissionedScopes, ...reportCommissionedScopes]);
+      if (explicitTerms) { factors.push(explicitTerms); break; }
+      const materialUrl = listing.material.url;
+      const selectedSourceUrl = listing.source.sourceUrl;
+      if (typeof materialUrl !== 'string' || typeof selectedSourceUrl !== 'string') continue;
+      const saleListing = listing.version.metadata?.saleListing;
+      const sourceUrlMatches = record(saleListing) && typeof saleListing.sourceUrl === 'string'
+        && canonicalUrl(saleListing.sourceUrl) === canonicalUrl(selectedSourceUrl);
+      const sale = deriveNativeApartmentSaleOffer({
+        uncommissionedScope,
+        materialId: listing.material.id,
+        materialVersionId: listing.version.id,
+        materialUrl,
+        selectedSourceUrl,
+        sourceUrlMatches,
+        nativeSale: listing.version.metadata?.krishaSale,
+        listing: saleListing,
+        scope: listing.source.scope,
+        fragments: listing.fragments,
+      });
       if (sale) { factors.push(sale); break; }
     }
   }
@@ -393,7 +424,7 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     const native = serviceStage ?? nativeStage;
     const socialEvidence = retainedSocialConstruction(ad, input.projects);
     if (!native && socialEvidence.length) {
-      const factor = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: 'construction', bindingVerified: true,
+      const factor = deriveVerifiedOfferFactors({ materialKind: 'advertisement', projectStage: 'construction', bindingVerified: true,
         scope: ad.source.scope, fragments: ad.fragments }).find(fact => fact.factor === 'R3');
       if (factor) {
         factor.evidence = socialEvidence;
@@ -412,7 +443,7 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
     const nativeOffer = nativePublisher && findDirectHousingOffer(nativePublisher.text);
     if (ad.material.sourceId === 'meta-ads' && (!nativePublisher || !nativeOffer ||
       !ad.fragments.some(fragment => fragment.id === nativePublisher.id))) continue;
-    const factor = deriveVerifiedOfferFactors({ materialKind: ad.material.kind, projectStage: serviceStage ? 'not_commissioned' : 'construction', bindingVerified: true,
+    const factor = deriveVerifiedOfferFactors({ materialKind: 'advertisement', projectStage: serviceStage ? 'not_commissioned' : 'construction', bindingVerified: true,
       scope: ad.source.scope, fragments: nativePublisher ? [nativePublisher] : ad.fragments }).find(fact => fact.factor === 'R3');
     if (!factor) continue;
     if (nativePublisher && nativeOffer) factor.evidence = [{ evidenceId: nativePublisher.id,

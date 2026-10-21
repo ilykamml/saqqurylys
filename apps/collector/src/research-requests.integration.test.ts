@@ -866,7 +866,7 @@ test('staff research without a preexisting project persists first native materia
           const sourceResult=detail!.sources.find(item=>item.id===source.id)!;
           assert.equal(semanticCalls > callsBefore, sample.identity === 'matched', 'Only source-identified project bytes reach the target-free semantic fixture');
           const sourceJob = (await readState({ jobIds: [child.id] })).jobs.find(job => job.id === child.id)!;
-          assert.equal(sourceJob.status, 'queued', 'The bounded first pass retains unsearched query intents');
+          assert.equal(sourceJob.status, 'queued', `The bounded first pass retains unsearched query intents; job.error=${sourceJob.error ?? '<none>'}`);
           assert.ok(z.object({ cursor: z.string().min(1) }).parse(sourceJob.result).cursor);
           assert.equal(detail!.projectUrl, `/projects/${detail!.projectId}`, 'Candidate visibility is independent of source confirmation');
           assert.equal((await readState({ projectIds: [detail!.projectId!] })).projects.find(project => project.id === detail!.projectId)!.identityStatus,
@@ -962,7 +962,7 @@ test('staff research without a preexisting project persists first native materia
               const captures = await getPool().query<{ normalized_url: string }>('SELECT normalized_url FROM source_records WHERE source_id=$1 AND normalized_url=ANY($2::text[])', [child.sourceId, [website, independent]]);
               assert.deepEqual(new Set(captures.rows.map(row => row.normalized_url)), new Set([website, independent]));
               const paused = (await readState({ jobIds: [child.id] })).jobs[0]!;
-              assert.equal(paused.status, 'queued', 'Unsearched project query families remain scheduled after the bounded pass');
+              assert.equal(paused.status, 'queued', `Unsearched project query families remain scheduled after the bounded pass; job.error=${paused.error ?? '<none>'}`);
               assert.ok(z.object({ cursor: z.string().min(1) }).parse(paused.result).cursor);
             }
           } finally {
@@ -1476,17 +1476,42 @@ test('staff research without a preexisting project persists first native materia
               const before = await readState({ jobIds: [webJob.id], materialIds: collected.materials.map(material => material.id) });
               const observation = namedCompanyClaims(before.jobs.find(job => job.id === webJob.id)!)[0]!;
               assert.ok(observation, 'A DOM-revalidated developer anchor outside the filtered parent body still owns its named claim');
-              const scheduledJob = (await getPool().query<{ payload: DurableJob }>("SELECT payload FROM jobs WHERE id=$1", [webJob.id])).rows[0]!.payload;
-              const scheduledResult = scheduledJob.result;
-              const scheduledTargets: unknown[] = scheduledResult && typeof scheduledResult === 'object' && 'targets' in scheduledResult
-                && Array.isArray(scheduledResult.targets) ? scheduledResult.targets : [];
-              const sourceBackedDeveloperTarget = scheduledTargets.find(value => {
+              const waitingCursor = `existing-public-web-cursor-${request.id}`;
+              const pendingRecords = [{ record: { externalId: 'https://pending.example/current', url: 'https://pending.example/current',
+                kind: 'news' as const, data: { target: projectTarget(before.projects.find(project => project.id === collected.projectId)!) } } }];
+              await mutateState(state => {
+                const parent = state.jobs.find(job => job.id === webJob.id)!;
+                const previousResult = parent.result;
+                parent.result = { ...(previousResult && typeof previousResult === 'object' ? previousResult : {}),
+                  targetIndex: 0, cursor: waitingCursor, targetDone: false, pendingRecords };
+                parent.status = 'waiting'; parent.stage = 'source-pagination'; parent.finishedAt = null;
+              }, { scope: { jobIds: [webJob.id] } });
+              await reconcileResearchRequest(request.id);
+              await reconcileResearchRequest(request.id);
+              const continuationState = await readState({ jobIds: [request.id, webJob.id] });
+              const continuedParent = continuationState.jobs.find(job => job.id === webJob.id)!;
+              const continuedResult = z.object({ targetIndex: z.number(), cursor: z.string().optional(),
+                pendingRecords: z.array(z.unknown()) }).parse(continuedParent.result);
+              assert.equal(continuedResult.targetIndex, 0);
+              assert.equal(continuedResult.cursor, waitingCursor, 'Dynamic enrichment preserves the exact active public-web cursor');
+              assert.deepEqual(continuedResult.pendingRecords, pendingRecords, 'Dynamic enrichment preserves already captured pending records');
+              assert.ok(continuedParent.status === 'waiting' || continuedParent.status === 'queued');
+              const priorityJobs = (await getPool().query<{ payload: DurableJob }>(
+                "SELECT payload FROM jobs WHERE payload->'payload'->>'researchRequestId'=$1 AND payload->'payload'->>'operation'='research-source' AND id<>$2",
+                [request.id, webJob.id])).rows.map(row => row.payload);
+              assert.equal(priorityJobs.filter(job => job.idempotencyKey.startsWith(`research-developer-${request.id}-${source.id}-`)).length, 1,
+                'The newly confirmed developer starts once in an independent bounded query pass');
+              assert.equal((await readResearchRequest(request.id))!.finishedAt, null,
+                'The root request stays active while the newly created developer pass is queued');
+              const priorityJob = priorityJobs.find(job => job.idempotencyKey.startsWith(`research-developer-${request.id}-${source.id}-`))!;
+              const priorityTargets = z.object({ targets: z.array(z.unknown()).optional() }).parse(priorityJob.result).targets ?? [];
+              const sourceBackedDeveloperTarget = priorityTargets.find(value => {
                 if (!value || typeof value !== 'object' || !('projectId' in value) || value.projectId !== collected.projectId
                   || !('developerNames' in value) || !Array.isArray(value.developerNames)) return false;
                 const developerNames: unknown[] = value.developerNames;
                 return developerNames.some(name => typeof name === 'string' && legalNameKey(name) === legalNameKey(observation.name));
               });
-              assert.ok(sourceBackedDeveloperTarget, "The current source-backed null-BIN developer claim queues a second-stage project search");
+              assert.ok(sourceBackedDeveloperTarget, "The current source-backed null-BIN developer claim queues an independent project search");
               assert.ok(typeof sourceBackedDeveloperTarget === 'object' && sourceBackedDeveloperTarget !== null && 'bins' in sourceBackedDeveloperTarget);
               assert.deepEqual(sourceBackedDeveloperTarget.bins, [], "Second-stage developer-name discovery does not wait for registry BIN resolution");
               const corporateBefore = before.materials.find(material => material.url === corporateUrl)!;
@@ -1616,9 +1641,9 @@ test('staff research without a preexisting project persists first native materia
               const detail = (await readResearchRequest(request.id))!;
               assert.ok(detail.materials.some(material => material.id === capture.material_id));
               const sourceProgress = detail.sources.find(item => item.id === source.id)!;
-              assert.equal(sourceProgress.status, 'queued', 'Captured documents do not hide the remaining bounded search intents');
               const paused = (await readState({ jobIds: [child.id] })).jobs[0]!;
-              assert.equal(paused.status, 'queued');
+              assert.equal(sourceProgress.status, 'queued', `Captured documents do not hide the remaining bounded search intents; source.error=${sourceProgress.error ?? '<none>'}`);
+              assert.equal(paused.status, 'queued', `Captured documents leave continuation queued; job.error=${paused.error ?? '<none>'}`);
               assert.ok(z.object({ cursor: z.string().min(1) }).parse(paused.result).cursor);
             });
             const htmlId = 'OversizedDriveHtml746AbCdEfGhIjKlMn';

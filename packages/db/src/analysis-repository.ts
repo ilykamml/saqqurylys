@@ -283,7 +283,23 @@ export async function contextFromState(state: StoreState,subject:Subject,request
       const socialPromotion=await selectedSocialPromotion(state,m,v,source);
       return [{material:m,version:v,source,...socialPromotion}];
     }))).flat();
-  const selectedOfferFacts=filterRejectedFacts(deriveSelectedOfferFactors({selected:[...selectedCaptures,...riskOnlyCaptures],projects:involved,evidence:riskEvidence,sourceFacts:riskSourceFacts,readingContexts,materialReports}));
+  // Retain only the micro reader's exact-capture advertising classification, not its old stage conclusion.
+  // The selected-offer path below independently re-derives stage and checks commissioning conflicts.
+  const riskVersionIds = new Set(riskSourceVersions.map(version => version.id));
+  const advertisingFacts = state.riskFacts.flatMap(row => {
+    if (!(row.subject.type === subject.type && row.subject.id === subject.id)
+      || row.fact.factor !== 'R3' || row.fact.details?.verificationMethod !== 'micro_selected_advertising_stage_v1'
+      || !row.sourceVersionIds.every(id => riskVersionIds.has(id))
+      || !row.fact.evidence.every(citation => validateEvidenceCitation(citation, riskEvidence) === null)) return [];
+    if (row.fact.evidence.some(citation => {
+      const fragment = riskEvidence.find(fragment => fragment.id === citation.evidenceId)!;
+      const selected = riskSelected.find(({ m, v }) => m.id === fragment.materialId && v.sourceVersionId === citation.sourceVersionId
+        && v.extractionVersion === fragment.extractionVersion);
+      return !selected || rejected.has(`${fragment.materialId}\u0000${selected.v.id}\u0000${citation.sourceVersionId}\u0000${fragment.extractionVersion}\u0000R3\u0000${citation.evidenceId}`);
+    })) return [];
+    return [row.fact];
+  });
+  const selectedOfferFacts=filterRejectedFacts(deriveSelectedOfferFactors({selected:[...selectedCaptures,...riskOnlyCaptures],projects:involved,evidence:riskEvidence,sourceFacts:riskSourceFacts,readingContexts,materialReports,advertisingFacts}));
   for (const factor of ['R2', 'R3']) {
     const current = factors.get(factor);
     if (!current) continue;

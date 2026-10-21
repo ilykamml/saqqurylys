@@ -118,7 +118,7 @@ test("SearXNG retries an empty direct result once through configured WARP engine
   assert.equal(search.references[0]!.provider, "searxng-warp");
 });
 
-test("targeted Instagram profile search keeps an unverified profile candidate but not unrelated posts", async t => {
+test("bare Instagram profiles are emitted for ordinary checks without grid expansion", async t => {
   const previousUrl = process.env.SEARXNG_URL;
   const previousExecutable = process.env.DDGS_PYTHON_EXECUTABLE;
   process.env.SEARXNG_URL = "http://searxng.test";
@@ -130,6 +130,7 @@ test("targeted Instagram profile search keeps an unverified profile candidate bu
     else process.env.DDGS_PYTHON_EXECUTABLE = previousExecutable;
   });
   const profile = "https://www.instagram.com/an.groups/";
+  const relatedProfile = "https://www.instagram.com/northern.habitat/";
   const unrelatedPost = "https://www.instagram.com/p/Abcde12345/";
   const queries: string[] = [];
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
@@ -138,21 +139,31 @@ test("targeted Instagram profile search keeps an unverified profile candidate bu
     queries.push(query);
     const results = query.toLowerCase().includes("инстаграм")
       ? [{ url: profile, title: "Instagram", content: "Profile" },
+        { url: relatedProfile, title: "ТОО «Northern Habitat»", content: "Cedar Meadow Astana" },
         { url: unrelatedPost, title: "Unrelated post", content: "Unrelated publication" }]
       : [];
     return new Response(JSON.stringify({ results }), { headers: { "content-type": "application/json" } });
   });
+  const profileRequests: string[] = [];
+  const base = fixture({ pages: { [profile]: { body: "<title>Instagram</title><main>Profile snapshot</main>" } } });
   const context: ConnectorContext = {
-    http: fixture({ pages: { [profile]: { body: "<title>Instagram</title><main>Profile snapshot</main>" } } }).http,
+    http: { async request(url, options) { profileRequests.push(url); return base.http.request(url, options); } },
     searxngUrl: "http://searxng.test", settings: { maxQueries: 2, maxLandingPages: 1, maxLinkedPages: 0 },
   };
   const discovered = await publicWebSearchAdapter.discover({ target }, context);
   assert.match(queries[1]!, /Cedar Meadow.*инстаграм/u);
   const candidate = discovered.records.find(record => record.url === profile);
-  assert.ok(candidate, "the source-backed profile candidate is fetched and emitted");
+  assert.ok(candidate, "the unverified account remains available for ordinary material checks");
   assert.equal(candidate.data?.instagramProfileCandidate, true);
   assert.equal(candidate.data?.unverifiedInstagramProfileCandidate, true);
+  const relatedCandidate = discovered.records.find(record => record.url === relatedProfile);
+  assert.ok(relatedCandidate, "A title-matched developer profile still reaches ordinary identity checks");
+  assert.equal(relatedCandidate.data?.instagramProfileCandidate, true);
+  assert.equal(relatedCandidate.data?.unverifiedInstagramProfileCandidate, undefined);
+  assert.equal(relatedCandidate.document, undefined);
+  assert.equal(candidate.document, undefined);
   assert.equal(discovered.records.some(record => record.url === unrelatedPost), false);
+  assert.deepEqual(profileRequests, [], "the profile must pass normal relation checks before its grid is traversed");
 });
 
 test("project and evidence-bound developer intent families retain city and no-city queries across bounded cursors", async t => {
@@ -187,10 +198,9 @@ test("project and evidence-bound developer intent families retain city and no-ci
     assert.ok(queries.includes(`${query} ${city}`), `city-specific query retained: ${query}`);
     assert.ok(queries.includes(query), `no-city query retained: ${query}`);
   }
-  assert.ok(queries.includes('site:korter.kz "Cedar Meadow" Астана'), "Korter catalogue query is reached by bounded continuation after project intent queries");
-  assert.ok(queries.includes('site:kn.kz "Cedar Meadow" Астана'), "KN catalogue query is reached by bounded continuation after project intent queries");
-  assert.ok(queries.indexOf('site:korter.kz "Cedar Meadow" Астана') < queries.indexOf('"BTS Architects" инстаграм Астана'),
-    "catalogue queries enter the bounded prefix without dropping developer intent queries");
+  const developerIntent = queries.indexOf('"BTS Architects" инстаграм Астана');
+  assert.ok(developerIntent >= 0 && developerIntent < queries.indexOf('site:korter.kz "Cedar Meadow" Астана'),
+    "confirmed developer queries start before lower-priority catalogue breadth");
   assert.ok(discovered.records.length > 0, "the last bounded search page returns its source-checked candidate");
 });
 
@@ -261,40 +271,6 @@ test("a SearXNG configuration error does not enable WARP on later queries", asyn
 });
 
 
-test("Instagram profile HTML yields only observed canonical post candidates with partial inventory provenance", async t => {
-  const profile = "https://www.instagram.com/an.groups/";
-  const html = '<title>AN GROUPS</title><a href="/an.groups/reel/Dd8h2pksDI3/">Clip</a>'
-    + '<a href="/reel/Dd8h2pksDI3/">Same post</a><a href="/an.groups/p/Carousel123/">Carousel</a>'
-    + '<a href="/another/reel/Foreign123/">Other account</a><a href="/stories/an.groups/">Stories</a>';
-  const f = fixture({ pages: { [profile]: { body: html } } });
-  const instagramCookiesFile = process.env.INSTAGRAM_COOKIES_FILE;
-  process.env.INSTAGRAM_COOKIES_FILE = "";
-  t.after(() => {
-    if (instagramCookiesFile === undefined) delete process.env.INSTAGRAM_COOKIES_FILE;
-    else process.env.INSTAGRAM_COOKIES_FILE = instagramCookiesFile;
-  });
-  const discovered = await publicWebSearchAdapter.discover({ url: profile, target, limit: 20 }, {
-    http: f.http, permissions: { automatedCollection: true, aiUse: true },
-    settings: { maxLandingPages: 1, maxLinkedPages: 0 },
-    extractMaterial: async () => { throw new Error("Profile URL inventory must not invoke a model"); },
-  });
-  assert.equal(discovered.access.status, "available");
-  const posts = discovered.records.filter(record => record.data?.linkRelation === "instagram_post");
-  assert.deepEqual(posts.map(record => record.url), [
-    "https://www.instagram.com/reel/Dd8h2pksDI3/", "https://www.instagram.com/p/Carousel123/",
-  ]);
-  for (const post of posts) {
-    assert.deepEqual(post.data?.profileInventory, { sourceUrl: profile, rawHash: sha256(Buffer.from(html)),
-      complete: false, pagination: "not_acquired", stories: "not_acquired" });
-    assert.equal(post.data?.discoveredOn, profile);
-    assert.equal(post.data?.linkRelation, "instagram_post");
-    assert.match(String(post.data?.linkLocator), /^html:a:\d+$/u);
-    const chain = post.data?.discoveryChain as { sourceUrl: string; locator: string; quote: string; url: string }[];
-    assert.ok(chain.some(link => link.sourceUrl === profile && link.locator === post.data?.linkLocator
-      && link.url === post.url && link.quote));
-  }
-  assert.deepEqual(f.requests.map(request => request.url), [profile]);
-});
 
 function pdf(text: string): Uint8Array {
   const content = `BT /F1 12 Tf 36 760 Td (${text.replace(/[\\()]/gu, "\\$&")}) Tj ET`;
@@ -419,8 +395,18 @@ test("opaque Google organic links resolve the acquired destination, preserve fai
     const { http, requests } = fixture({ duckduckgo: () => ({ access: { status: "rate_limited", message: "HTTP 429", httpStatus: 429, checkedAt: fetchedAt, retryAfterSeconds: 120 } }),
       pages: { [goto]: landing, [corporateUrl]: { body: `<title>Company</title><main><h1>О компании</h1><p>ТОО «Northern Habitat».</p><a href="${share}">Презентация о компании</a></main>` },
         [exported]: { body: pdf("Corporate portfolio, not a project permit."), type: "application/octet-stream" } } });
-    const context: ConnectorContext = { http, browser: capturedGoogle(rendered), permissions: { automatedCollection: true }, settings: { maxQueries: 1 } };
+    const googleBrowser = capturedGoogle(rendered);
+    let googleQueryUrl = "";
+    const browser: BrowserBridge = { ...googleBrowser, async capture(input) {
+      googleQueryUrl = input.url;
+      return googleBrowser.capture(input);
+    } };
+    const context: ConnectorContext = { http, browser, permissions: { automatedCollection: true }, settings: { maxQueries: 1 } };
     const discovered = await adapter.discover({ target, limit: 40 }, context);
+    const googleQuery = new URL(googleQueryUrl);
+    assert.equal(googleQuery.searchParams.get("gl"), "kz");
+    assert.equal(googleQuery.searchParams.get("hl"), "ru");
+    assert.ok(googleQuery.searchParams.get("q"));
     assert.equal(discovered.access.status, "available");
     assert.deepEqual(discovered.records.map(record => record.url), [projectUrl, corporateUrl, share]);
     assert.equal(requests.filter(request => request.url === goto).length, 1);

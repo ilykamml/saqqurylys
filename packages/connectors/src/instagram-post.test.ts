@@ -18,7 +18,7 @@ const snapshot = { schema: "instagram-post-1", tool: "yt-dlp", toolVersion: "202
   id: "DdjN9IPtfyW", title: "Video by elitstroy.uka", caption, channel: "elitstroy.uka", uploader: "Publisher",
   uploaderId: "49752591044", timestamp: 1789995607,
   cover: { url: "https://cdn.example.org/cover.jpg?token=one", width: 1080, height: 1920 } };
-function document(value = snapshot): FetchedDocument {
+function document(value: unknown = snapshot): FetchedDocument {
   return { url, requestedUrl: url, body: Buffer.from(JSON.stringify(value)), contentType: INSTAGRAM_POST_TYPE,
     fetchedAt: "2026-10-18T00:00:00.000Z", status: 200,
     headers: { "x-saq-capture-origin": "yt-dlp", "x-saq-status-origin": "tool-success-not-publisher-http" } };
@@ -26,7 +26,8 @@ function document(value = snapshot): FetchedDocument {
 
 test("single-post capture is readable caption, truthful tool metadata and unaccepted cover", async () => {
   assert.equal(isInstagramPost(url), true);
-  for (const value of ["https://instagram.com/elitstroy.uka/", "https://instagram.com/reel/", "https://instagram.com.evil.org/p/abcdef/", "http://instagram.com/p/abcdef/"]) assert.equal(isInstagramPost(value), false);
+  for (const value of ["https://instagram.com/elitstroy.uka/", "https://instagram.com/reel/", "https://instagram.com.evil.org/p/abcdef/", "http://instagram.com/p/abcdef/", "not a URL"]) assert.equal(isInstagramPost(value), false);
+  for (const value of ["https://www.instagram.com/zolotoi_kvadrat.kz/reel/DLSX48-NLtT/", "https://www.instagram.com/zolotoi_kvadrat.kz/p/Abcde12345"]) assert.equal(isInstagramPost(value), true);
   const captured = document();
   const fetched = await publicWebSearchAdapter.fetch({ ...record, document: captured }, { signal: AbortSignal.abort() });
   assert.equal(fetched.document, captured, "retained tool metadata must not be reacquired");
@@ -55,6 +56,30 @@ test("single-post capture is readable caption, truthful tool metadata and unacce
   ]) {
     assert.ok(capture.metadata.some(item => item.key === key && item.rawValue === rawValue && item.locator === locator));
   }
+});
+test("profile-prefixed discovered posts dispatch to Instagram transport instead of generic HTTP", async () => {
+  const discoveredUrl = "https://www.instagram.com/zolotoi_kvadrat.kz/reel/DLSX48-NLtT/";
+  let genericRequests = 0;
+  const fetched = await publicWebSearchAdapter.fetch({ externalId: sha256(discoveredUrl), url: discoveredUrl },
+    { http: { async request() { genericRequests++; throw new Error("generic HTTP transport was called"); } }, signal: AbortSignal.abort() });
+  assert.equal(genericRequests, 0);
+  assert.equal(fetched.access.status, "error");
+  assert.equal(fetched.record.url, discoveredUrl);
+});
+
+test("machine transcription becomes readable material with distinct provenance and never replaces the caption", async () => {
+  const transcript = { status: "ready", sourceUrl: url, provenance: "machine_transcription:faster-whisper", model: "small",
+    language: "ru", segments: [{ start: 0, end: 1.2, text: "ЖК Парк Лайн строится." }] } as const;
+  const saved = document({ ...snapshot, transcript });
+  const normalized = await publicWebSearchAdapter.normalize({ record, access: { status: "available", message: "tool", checkedAt: "now" }, document: saved });
+  assert.match(normalized.text, /Машинная транскрипция аудио \(ru\)/u);
+  assert.match(normalized.text, /ЖК Парк Лайн строится/u);
+  assert.match(normalized.text, new RegExp(caption.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"));
+  const capture = await buildMaterialCapture({ document: saved, normalized });
+  assert.ok(capture.text.includes(caption));
+  assert.ok(capture.text.includes("ЖК Парк Лайн строится."));
+  assert.ok(capture.blocks.some(block => block.group === "machine_transcription" && block.locator.startsWith("tool:faster-whisper:")));
+  assert.ok(capture.metadata.some(field => field.key === "transcription:language" && field.rawValue === "ru"));
 });
 
 test("gallery-dl carousel keeps ordered media and tool provenance without automatic identity", async () => {
@@ -108,7 +133,8 @@ test("common post normalization retains the known Unix publication instant with 
 test("native inventory admits canonical social accounts and both trailing-slash forms", () => {
   const profile = extractSocialProfiles([{ url: "https://www.instagram.com/an.groups/", text: "Instagram", locator: "html:a:1" }], "https://angroups.kz/")[0]!;
   assert.equal(profile.url, "https://instagram.com/an.groups");
-  for (const path of ["/an.groups", "/an.groups/posts", "/stories/an.groups", "/p/Carousel123", "/reel/DdjN9IPtfyW"]) {
+  for (const path of ["/an.groups", "/an.groups/posts", "/stories/an.groups", "/p/Carousel123", "/reel/DdjN9IPtfyW",
+    "/zolotoi_kvadrat.kz/p/Carousel123", "/zolotoi_kvadrat.kz/reel/DdjN9IPtfyW"]) {
     for (const suffix of ["", "/"]) assert.equal(isInstagramInventoryUrl(`https://instagram.com${path}${suffix}`), true);
   }
   assert.equal(isInstagramInventoryUrl(profile.url), true);

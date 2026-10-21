@@ -287,25 +287,19 @@ test('source-backed organic promotion persists and replays the same kind without
       sourceVersionId: candidateSaved.saved.sourceVersionId, profileUrl: candidateUrl };
     await enqueueInstagramProfileCandidate(source, context, target, candidateParent, candidateSeed);
     await enqueueInstagramProfileCandidate(source, context, target, candidateParent, candidateSeed);
-    let candidateChildren = (await readState({ projectIds: [project.id] })).jobs.filter(job => job.kind === 'discovery'
+    const candidateChildren = (await readState({ projectIds: [project.id] })).jobs.filter(job => job.kind === 'discovery'
       && job.payload.instagramProfileCandidateMaterial
       && typeof job.payload.instagramProfileCandidateMaterial === 'object'
       && 'materialId' in job.payload.instagramProfileCandidateMaterial
       && job.payload.instagramProfileCandidateMaterial.materialId === candidateSeed.materialId);
-    assert.equal(candidateChildren.length, 1, 'Candidate admission is idempotent without profile confirmation');
-    assert.equal(candidateChildren[0]!.payload.url, 'https://www.instagram.com/searchcandidate/posts');
-    assert.equal(await instagramProfileCandidateJobAllowed(candidateChildren[0]!), true);
-    await mutateState(state => {
-      const material = state.materials.find(item => item.id === candidateSeed.materialId)!;
-      material.metadata.instagramProfileCandidate = false;
-    }, { scope: { materialIds: [candidateSeed.materialId] } });
-    candidateChildren = (await readState({ projectIds: [project.id] })).jobs.filter(job => job.kind === 'discovery'
-      && job.payload.instagramProfileCandidateMaterial
-      && typeof job.payload.instagramProfileCandidateMaterial === 'object'
-      && 'materialId' in job.payload.instagramProfileCandidateMaterial
-      && job.payload.instagramProfileCandidateMaterial.materialId === candidateSeed.materialId);
-    assert.equal(await instagramProfileCandidateJobAllowed(candidateChildren[0]!), false,
-      'Removing current candidate provenance blocks its queued inventory');
+    assert.equal(candidateChildren.length, 0, 'Unconfirmed profile candidates do not schedule native inventory');
+    const candidateJobId = await mutateState(state => createJobInState(state, { kind: 'discovery',
+      key: 'unconfirmed-profile-candidate-inventory', subject: { type: 'project', id: project.id }, sourceId: source.id,
+      regionId: project.regionId, payload: { target, url: `${candidateUrl}posts`, instagramProfileCandidateMaterial: candidateSeed } }).id,
+    { scope: { projectIds: [project.id] } });
+    const candidateJob = (await readState({ projectIds: [project.id] })).jobs.find(job => job.id === candidateJobId)!;
+    assert.equal(await instagramProfileCandidateJobAllowed(candidateJob), false,
+      'Legacy candidate inventory jobs remain blocked until ordinary identity review confirms the profile');
 
     const foreignProfileNative = await saveProfileNativePost('foreignpublisher', 'ForeignProfilePresentation',
       'Региональная лента новостей и объявления организаций Оскемена.');

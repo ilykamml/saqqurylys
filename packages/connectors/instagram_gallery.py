@@ -61,7 +61,7 @@ def main():
     source = request["url"]
     parsed = urlsplit(source)
     if (parsed.scheme != "https" or parsed.netloc not in HOSTS or parsed.query or parsed.fragment
-            or not re.fullmatch(r"/(?:[A-Za-z0-9_.]+(?:/posts)?|(?:p|reel)/[A-Za-z0-9_-]{5,64}|stories/[A-Za-z0-9_.]+)/?", parsed.path)):
+            or not re.fullmatch(r"/(?:[A-Za-z0-9_.]+(?:/posts)?|(?:[A-Za-z0-9_.]{1,30}/)?(?:p|reel)/[A-Za-z0-9_-]{5,64}|stories/[A-Za-z0-9_.]+)/?", parsed.path)):
         raise ValueError("Unsupported Instagram inventory URL")
     cookie_path = request.get("cookieFile")
     if not cookie_path:
@@ -162,7 +162,7 @@ def main():
     config.set(("extractor", "instagram"), "split", True)
     if parsed.path.startswith("/stories/"):
         cls = InstagramStoriesExtractor
-    elif re.match(r"/(p|reel)/", parsed.path):
+    elif re.match(r"/(?:[A-Za-z0-9_.]{1,30}/)?(?:p|reel)/", parsed.path):
         cls = InstagramPostExtractor
     else:
         cls = InstagramPostsExtractor

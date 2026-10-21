@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { getActiveDataset } from '../../../packages/config/src/index.js';
 import { documentByteLimit, getAdapter, normalizeText } from '../../../packages/connectors/src/index.js';
@@ -31,6 +32,8 @@ interface QueuedResearchRecord { record: SourceRecord; discoveryDocument?: Store
 type ResearchSerializeRecords = (records: SourceRecord[]) => Promise<QueuedResearchRecord[]>;
 interface ResearchSourceProgress extends NamedCompanyProgress {
   materials: string[]; targets?: SourceTarget[]; targetIndex: number; cursor?: string; targetDone: boolean;
+  priorityDeveloperTargets?: SourceTarget[];
+  priorityDeveloperPass?: boolean;
   nativePhaseTargets?: Record<number, ResearchNativePhase>;
   pauseSignature?: string; stalledPasses?: number;
   legacyBudgetRecoveryUsed?: boolean;
@@ -431,13 +434,20 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     // Freeze only the discovery query context. Ingestion re-reads the actual root identity after every fetch.
     progress.targets = targets.length ? targets : source.adapterId === 'data-egov' ? [] : [target];
     if (['public-web-search', 'google-news', 'gdelt-news', 'google-ads', 'meta-ads'].includes(source.adapterId)) {
+      const developerTargets: SourceTarget[] = [];
       const initialKeys = new Set<string>(source.adapterId === 'meta-ads' ? [] : initialDeveloperNames.slice(0, 1).map(legalNameKey));
       for (const name of (source.adapterId === 'meta-ads' ? initialDeveloperNames : initialDeveloperNames.slice(1))) {
         const key = legalNameKey(name);
         if (!key || initialKeys.has(key)) continue;
         initialKeys.add(key);
-        progress.targets.push(projectTarget(project, snapshot.state.companies, [name], target.projectScope));
+        const developerTarget = projectTarget(project, [], [name], target.projectScope);
+        if (source.adapterId === 'public-web-search') developerTargets.push(developerTarget);
+        else progress.targets.push(developerTarget);
       }
+      // Saved targetIndex/cursor pairs remain untouched. On new plans, run each
+      // separately confirmed developer intent before broad project candidates.
+      if (source.adapterId === 'public-web-search' && developerTargets.length)
+        progress.targets = [...developerTargets, ...progress.targets];
     }
     if (source.adapterId === 'public-web-search') {
       progress.targets.push(...(target.companies ?? []).flatMap(mapping => {
@@ -807,30 +817,76 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
         // Exact current developer claims add bounded project-scoped work without replacing source history.
         // Explicit authentication and collection-permission barriers remain source-wide.
         if (source && ['public-web-search', 'google-news', 'gdelt-news', 'google-ads', 'meta-ads'].includes(source.adapterId)
-          && source.enabled && source.discoveryEnabled
-          && !['needs_authentication', 'permission_required', 'needs_configuration', 'needs_user_action', 'forbidden'].includes(previous?.access?.status ?? '')) {
+          && source.enabled && source.discoveryEnabled && previous?.targets
+          && !['needs_authentication', 'permission_required', 'needs_configuration', 'needs_user_action', 'forbidden'].includes(previous.access?.status ?? '')) {
+          if (source.adapterId !== 'public-web-search') {
+            const targets = [...(previous.targets ?? [])];
+            const targetKeys = new Set(targets.filter(target => target.projectId === project.id)
+              .flatMap(target => target.developerNames ?? []).map(legalNameKey));
+            const projectScope = targets.find(target => target.projectId === project.id)?.projectScope ?? 'whole_complex';
+            const additions: SourceTarget[] = [];
+            for (const claim of pendingNamedCompanies(state, id).filter(claim => claim.role === 'developer')) {
+              const key = legalNameKey(claim.name);
+              if (!key || targetKeys.has(key)) continue;
+              targetKeys.add(key);
+              additions.push(projectTarget(project, state.companies, [claim.name], projectScope));
+            }
+            if (additions.length) {
+              child.result = { ...previous, targets: [...targets, ...additions], access: undefined };
+              child.status = 'queued'; child.stage = null; child.progress = 0;
+              child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
+            }
+            continue;
+          }
           const developerClaims = pendingNamedCompanies(state, id).filter(claim => claim.role === 'developer');
           const targets = [...(previous?.targets ?? [])];
-          const targetKeys = new Set(targets.filter(target => target.projectId === project.id)
-            .flatMap(target => target.developerNames ?? []).map(legalNameKey));
           const projectScope = targets.find(target => target.projectId === project.id)?.projectScope ?? 'whole_complex';
-          const additions: SourceTarget[] = [];
+          const priorityDeveloperTargets = [...(previous?.priorityDeveloperTargets ?? [])];
+          const priorityKeys = new Set(priorityDeveloperTargets.flatMap(target => target.developerNames ?? []).map(legalNameKey));
+          const developerTargets: SourceTarget[] = [];
+          const priorityTargetNames = new Set<string>();
           for (const claim of developerClaims) {
             const key = legalNameKey(claim.name);
-            if (!key || targetKeys.has(key)) continue;
-            targetKeys.add(key);
-            additions.push(projectTarget(project, state.companies, [claim.name], projectScope));
+            if (!key || priorityKeys.has(key)) continue;
+            const targetIndex = targets.findIndex(target => target.projectId === project.id
+              && target.developerNames?.some(name => legalNameKey(name) === key));
+            if (targetIndex >= 0 && targetIndex <= (previous?.targetIndex ?? 0)) continue;
+            const developerTarget = projectTarget(project, [], [claim.name], projectScope);
+            developerTargets.push(developerTarget);
+            priorityDeveloperTargets.push(developerTarget);
+            priorityKeys.add(key);
+            priorityTargetNames.add(key);
+            const childKey = `research-developer-${id}-${source.id}-${createHash('sha256').update(key).digest('hex')}`;
+            const priorityJob = createJobInState(state, { kind: 'discovery', key: childKey, subject: root.subject,
+              sourceId: source.id, regionId: snapshot.request.cityId,
+              payload: { operation: 'research-source', researchRequestId: id, critical: root.payload.critical === true } });
+            priorityJob.result = {
+              materials: [], targets: [developerTarget], targetIndex: 0, targetDone: false, priorityDeveloperPass: true,
+              pendingRecords: [], seenRecordIds: [], nativeExactIds: [], nativeIncomplete: false, nativeConfirmationQueued: false,
+            };
           }
-          if (source.adapterId === 'public-web-search') additions.push(...projectTarget(project, state.companies).companies!.flatMap(mapping => {
-            const company = state.companies.find(company => company.id === mapping.id);
-            if (!company || !mapping.bins.length || targets.some(target => !target.projectId && target.companyId === company.id
-              && mapping.bins.every(bin => target.bins?.includes(bin))) || additions.some(target => target.companyId === company.id)) return [];
-            return [companyTarget(company, state.regions.find(region => region.id === snapshot.request.cityId))];
-          }));
-          if (additions.length) {
-            child.result = { ...previous, targets: [...targets, ...additions], access: undefined };
-            child.status = 'queued'; child.stage = null; child.progress = 0;
-            child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
+          const currentTargetIndex = previous?.targetIndex ?? 0;
+          const resumableTargets = targets.filter((candidate, index) => index <= currentTargetIndex || !candidate.projectId
+            || !candidate.developerNames?.some(name => priorityTargetNames.has(legalNameKey(name))));
+          const additions: SourceTarget[] = [];
+          if (source.adapterId === 'public-web-search' && !previous.priorityDeveloperPass) {
+            for (const mapping of projectTarget(project, state.companies).companies ?? []) {
+              const company = state.companies.find(company => company.id === mapping.id);
+              if (company && mapping.bins.length && !targets.some(target => !target.projectId && target.companyId === company.id
+                && mapping.bins.every(bin => target.bins?.includes(bin))) && !additions.some(target => target.companyId === company.id)) {
+                additions.push(companyTarget(company, state.regions.find(region => region.id === snapshot.request.cityId)));
+              }
+            }
+          }
+          if (developerTargets.length || additions.length) {
+            child.result = { ...previous,
+              ...(developerTargets.length ? { priorityDeveloperTargets } : {}),
+              ...(developerTargets.length || additions.length ? { targets: [...resumableTargets, ...additions] } : {}),
+              ...(additions.length ? { access: undefined } : {}) };
+            if (additions.length) {
+              child.status = 'queued'; child.stage = null; child.progress = 0;
+              child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
+            }
             continue;
           }
         }
@@ -849,7 +905,8 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
         child.error = null; child.finishedAt = null; child.nextRunAt = new Date().toISOString();
       }
     }
-    const activeSources = sourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native')
+    const activeSourceJobs = state.jobs.filter(job => job.payload.researchRequestId === id && job.payload.operation === 'research-source');
+    const activeSources = activeSourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native')
       || state.jobs.some(job => job.payload.researchRequestId === id
         && (['extract','fetch'].includes(job.kind) || job.kind === 'discovery' && (!!job.payload.linkedSocialProfile||!!job.payload.instagramProfileCandidateMaterial))
         && ['queued','running'].includes(job.status));

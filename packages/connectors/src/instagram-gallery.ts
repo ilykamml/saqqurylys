@@ -30,7 +30,7 @@ export function isInstagramInventoryUrl(value: string): boolean {
   const url = new URL(value);
   return url.protocol === "https:" && ["instagram.com", "www.instagram.com"].includes(url.hostname) &&
     !url.port && !url.username && !url.password && !url.search && !url.hash &&
-    /^\/(?:[A-Za-z0-9_.]+(?:\/posts)?|(?:p|reel)\/[A-Za-z0-9_-]{5,64}|stories\/[A-Za-z0-9_.]+)\/?$/u.test(url.pathname);
+    /^\/(?:[A-Za-z0-9_.]+(?:\/posts)?|(?:[A-Za-z0-9_.]{1,30}\/)?(?:p|reel)\/[A-Za-z0-9_-]{5,64}|stories\/[A-Za-z0-9_.]+)\/?$/u.test(url.pathname);
 }
 
 /** One gallery-dl native page; only an explicitly configured Instagram-only cookie file is admitted. */

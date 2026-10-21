@@ -929,13 +929,17 @@ test("targeted apartment sales retain primary page tails, all seller roles and n
   assert.match(result.access.message, /native query were enumerated/u);
   assert.equal(result.coverage.complete, false, "Native query exhaustion is not whole-market completeness");
 });
-test("native sale pagination infers only an absent requested page and rejects malformed or conflicting page numbers", async () => {
-  const attempt = async (saleLink: string, pageValue?: unknown, includePageValue = false) => {
+test("native sale pagination accepts only Krisha's zero-page empty-result sentinel", async () => {
+  const link = `/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`;
+  const attempt = async (pageValue: unknown, ids: number[], total: string, requestedPage = 1) => {
+    const saleLink = requestedPage === 1 ? link : `${link}&page=${requestedPage}`;
     const card = nativeCard({ ...NATIVE_CARDS["20173115"]!, secondary: { sell: { link: saleLink } } }, URLS["20173115"]!);
     const protocol = fixture({ cardHtml: card });
+    let queryRequests = 0;
     const http: HttpClient = { async request(requestUrl, options) {
       if (new URL(requestUrl).pathname.startsWith("/prodazha/")) {
-        const search = { ids: [], ...(includePageValue ? { currentPage: pageValue } : {}), nbTotal: "0",
+        queryRequests++;
+        const search = { ids, currentPage: pageValue, nbTotal: total,
           parameters: { section: "prodazha", category: "kvartiry", "das[map.complex]": "3297" } };
         return received(requestUrl, `<script>window.data=${JSON.stringify({ search })};</script><div class="a-search-list"></div>`);
       }
@@ -951,24 +955,21 @@ test("native sale pagination infers only an absent requested page and rejects ma
       return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
     } };
     let result = await krishaProjectsAdapter.discover({ target: target(), limit: 1 }, context);
-    while (result.nextCursor) result = await krishaProjectsAdapter.discover({ target: target(), limit: 1, cursor: result.nextCursor }, context);
+    for (let step = 0; step < 8 && result.nextCursor && result.access.status === "available"; step++) {
+      result = await krishaProjectsAdapter.discover({ target: target(), limit: 1, cursor: result.nextCursor }, context);
+    }
+    assert.equal(queryRequests, 1, "The continuation must reach exactly one native sale-query response.");
     return result;
   };
-  for (const [link, page] of [
-    [`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`, undefined],
-    [`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297&page=2`, undefined],
-  ] as const) {
-    const result = await attempt(link, page);
-    assert.equal(result.access.status, "available");
+  assert.equal((await attempt(0, [], "0")).access.status, "available");
+  assert.notEqual((await attempt(0, [101], "1")).access.status, "available", "Zero is not accepted when native IDs or total indicate results.");
+  assert.notEqual((await attempt(0, [], "1")).access.status, "available", "Zero is not accepted when the native total is nonzero.");
+  assert.notEqual((await attempt(0, [], "0", 2)).access.status, "available", "The empty-result sentinel does not override an explicit later page.");
+  for (const page of [null, "", 1.5]) {
+    assert.notEqual((await attempt(page, [], "0")).access.status, "available");
   }
-  for (const page of [null, "", 0, 1.5]) {
-    const result = await attempt(`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`, page, true);
-    assert.notEqual(result.access.status, "available");
-  }
-  const malformed = await attempt(`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297&page=0`);
-  assert.notEqual(malformed.access.status, "available");
-  const conflicting = await attempt(`/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297&page=2`, 1, true);
-  assert.notEqual(conflicting.access.status, "available");
+  assert.notEqual((await attempt(1, [], "0", 2)).access.status, "available", "A positive native page must match the requested page.");
+  assert.notEqual((await attempt(1, [], "0", 0)).access.status, "available", "Malformed requested page values are rejected.");
 });
 test("native sale pagination rejects duplicate page values in next links", async () => {
   const link = `/prodazha/kvartiry/${CITY.alias}/?das[map.complex]=3297`;

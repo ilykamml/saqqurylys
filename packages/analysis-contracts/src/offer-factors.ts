@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { RISK_CRITERIA } from "./scoring.js";
 import type { AnalysisScope, EvidenceCitation, EvidenceFragment, VerifiedRiskFact } from "./types.js";
 import { readStructuredFacts } from "./structured-facts.js";
@@ -159,4 +160,78 @@ export function deriveVerifiedOfferFactors(input: { materialKind: string; projec
   }
   if (offer) result.push({ factor: "R2", state: "confirmed", criterion: RISK_CRITERIA.R2, verifiedBy: "deterministic", scope: input.scope, evidence: [offer], explanation: "В подтвержденной рекламе есть буквальное предложение внесения денег или платного бронирования. Это отдельный фактор проверки, не вывод о незаконности.", details: { verificationMethod: "literal_first_party_payment_offer_v1" } });
   return result;
+}
+const nativeSaleMetadataSchema = z.object({
+  nativeId: z.string(),
+  section: z.string(),
+  category: z.string(),
+  active: z.boolean(),
+  storage: z.string(),
+}).passthrough();
+const nativeListingMetadataSchema = z.object({
+  sourceUrl: z.string(),
+  provenance: z.array(z.unknown()),
+}).passthrough();
+const nativeListingProvenanceSchema = z.object({
+  sourceUrl: z.string(),
+  locator: z.string(),
+  quote: z.unknown(),
+}).passthrough();
+
+/** A current Krisha apartment-sale listing on an unfinished object is a concrete R2 offer, not proof of payment or a violation. An image ad alone is insufficient. */
+export function deriveNativeApartmentSaleOffer(input: {
+  uncommissionedScope: boolean;
+  materialId: string;
+  materialVersionId: string;
+  materialUrl: string;
+  selectedSourceUrl: string;
+  sourceUrlMatches: boolean;
+  nativeSale: unknown;
+  listing: unknown;
+  scope: AnalysisScope;
+  fragments: readonly EvidenceFragment[];
+}): VerifiedRiskFact | undefined {
+  if (!input.uncommissionedScope || krishaHousingPageKind(input.materialUrl) !== "listing") return;
+  const saleResult = nativeSaleMetadataSchema.safeParse(input.nativeSale);
+  const listingResult = nativeListingMetadataSchema.safeParse(input.listing);
+  if (!saleResult.success || !listingResult.success || !input.sourceUrlMatches) return;
+  const sale = saleResult.data, listing = listingResult.data;
+  if (sale.section !== "prodazha" || sale.category !== "kvartiry" || sale.active !== true || sale.storage !== "live" ||
+    krishaHousingPageKind(listing.sourceUrl) !== "listing") return;
+  let path: string;
+  try {
+    path = new URL(input.selectedSourceUrl).pathname.replace(/\/$/u, "");
+  } catch {
+    return;
+  }
+  if (path !== `/a/show/${sale.nativeId}`) return;
+  const nativeUrl = listing.sourceUrl;
+  const nativeFields = [["id", sale.nativeId], ["sectionAlias", "prodazha"], ["categoryAlias", "kvartiry"]] as const;
+  if (!nativeFields.every(([key, value]) => listing.provenance.some((entry) => {
+    const provenance = nativeListingProvenanceSchema.safeParse(entry);
+    return provenance.success && provenance.data.sourceUrl === nativeUrl
+      && provenance.data.locator === `json:window.data.advert.${key}` && provenance.data.quote === value;
+  }))) return;
+  const fragment = input.fragments.find((candidate) => candidate.text.includes(nativeUrl));
+  if (!fragment) return;
+  const start = fragment.text.indexOf(nativeUrl);
+  return {
+    factor: "R2",
+    state: "confirmed",
+    criterion: RISK_CRITERIA.R2,
+    verifiedBy: "deterministic",
+    scope: input.scope,
+    evidence: [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId, quote: nativeUrl, start, end: start + nativeUrl.length }],
+    explanation: "Сохранено действующее нативное объявление о продаже квартиры, связанное с этим объектом. Это предложение продажи, не подтверждение внесения или получения денег.",
+    details: {
+      verificationMethod: "selected_native_apartment_sale_offer_v1",
+      nativeId: sale.nativeId,
+      materialId: input.materialId,
+      materialVersionId: input.materialVersionId,
+      sourceUrl: input.selectedSourceUrl,
+      section: "prodazha",
+      category: "kvartiry",
+      storage: "live",
+    },
+  };
 }

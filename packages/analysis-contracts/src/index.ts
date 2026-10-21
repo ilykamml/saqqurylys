@@ -9,3 +9,4 @@ export * from "./collective-appeal-factors.js";
 export * from "./progress-factors.js";
 export * from "./overdue-factors.js";
 export * from "./project-overview.js";
+export * from "./micro-material.js";

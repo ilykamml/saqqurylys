@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import socket
+import tempfile
+
 import unittest
 import urllib.request
 
@@ -103,6 +105,17 @@ class TransportAdmissionTests(unittest.TestCase):
             self.assertEqual(handlers[0]._SUPPORTED_URL_SCHEMES, ("https",))
             self.assertEqual(handlers[0]._SUPPORTED_PROXY_SCHEMES, ())
 
+    def test_audio_cdn_admission_is_exact_to_instagram_edge_family(self):
+        module.protected_downloader(yt_dlp, self.pins, allow_audio=True)
+        handler = _urllib.HTTPHandler()
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(handler)
+        request = handler.http_request(urllib.request.Request("https://instagram.fala5-2.fna.fbcdn.net/audio.m4a"))
+        self.assertEqual(request.get_header("Accept-encoding"), "identity")
+        for url in ("https://scontent.example.fbcdn.net/audio.m4a", "https://instagram.example.fbcdn.net/audio.m4a",
+                    "https://instagram.fala5-2.fna.fbcdn.net:444/audio.m4a"):
+            with self.assertRaises(ValueError):
+                handler.http_request(urllib.request.Request(url))
     def test_proxy_configuration_is_rejected(self):
         previous = os.environ.get("HTTPS_PROXY")
         try:
@@ -114,6 +127,20 @@ class TransportAdmissionTests(unittest.TestCase):
                 os.environ.pop("HTTPS_PROXY", None)
             else:
                 os.environ["HTTPS_PROXY"] = previous
+
+class InstagramCookieAdmissionTests(unittest.TestCase):
+    def test_cookie_file_must_be_private_owned_and_instagram_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cookie_path = Path(directory) / "cookies.txt"
+            cookie_path.write_text("# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\ttoken\n", encoding="utf-8")
+            cookie_path.chmod(0o600)
+            self.assertTrue(module.valid_instagram_cookie_file(str(cookie_path)))
+            cookie_path.write_text("# Netscape HTTP Cookie File\n.evil.example\tTRUE\t/\tTRUE\t2147483647\tsessionid\ttoken\n", encoding="utf-8")
+            self.assertFalse(module.valid_instagram_cookie_file(str(cookie_path)))
+            cookie_path.write_text("# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\ttoken\n", encoding="utf-8")
+            cookie_path.chmod(0o644)
+            self.assertFalse(module.valid_instagram_cookie_file(str(cookie_path)))
+
 
 
 if __name__ == "__main__":
