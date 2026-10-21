@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { PROJECT_OVERVIEW_POLICY_VERSION, type ProjectOverview, type ProjectOverviewInput } from '../../analysis-contracts/src/project-overview.js';
 import { canonicalJson } from '../../connectors/src/hash.js';
-import { relevantMaterials, contextFromState, companyLinkSupportsProject } from './analysis-repository.js';
+import { relevantMaterials, contextFromState, companyLinkSupportsProject, materialWithActiveProjectLinks } from './analysis-repository.js';
 import { mayUseMaterialInAi } from './ai-permissions.js';
 import { isNativeHousingCatalogueCard, type NativeHousingCatalogue, type NativeCataloguePart } from '../../connectors/src/adapters/project-page-facts.js';
 import type { Provenance } from '../../connectors/src/types.js';
@@ -70,7 +70,8 @@ async function buildProjectOverviewSnapshot(state: StoreState, projectId: string
     && (acquired.has(material.id) || material.links.some(link => link.subject.type === 'project' && link.subject.id === projectId && !link.confirmed)))
     gaps.push(`«${material.versions.find(version => version.id === material.currentVersionId)?.title || material.title || material.sourceName}» (${material.sourceName}): связь с проектом не подтверждена; содержание не использовано.`);
   const bindings: { materialId: string; [key: string]: unknown }[] = [];
-  for (const material of materials) {
+  for (const storedMaterial of materials) {
+    const material = materialWithActiveProjectLinks(state, storedMaterial);
     const version = material.versions.find(version => version.id === material.currentVersionId);
     const materialLabel = `«${version?.title || material.title || material.sourceName}» (${material.sourceName})`;
     const source = state.sources.find(source => source.id === material.sourceId);
@@ -351,7 +352,11 @@ export async function enqueueProjectOverviewInState(state: StoreState, projectId
   const supersede = (job: (typeof pending)[number]) => {
     job.status = 'cancelled'; job.cancelRequested = true; job.stage = 'superseded'; job.finishedAt = new Date().toISOString();
   };
-  if (project.overview?.fingerprint === input.fingerprint || !input.sources.length) {
+  const retained = state.jobs.some(job => job.kind === 'project_overview' && job.subject?.id === projectId
+    && job.status === 'completed' && !job.cancelRequested && job.payload.fingerprint === input.fingerprint
+    && typeof job.payload.retainedMicroOverviewFingerprint === 'string'
+    && job.payload.retainedMicroOverviewFingerprint === project.overview?.fingerprint);
+  if (project.overview?.fingerprint === input.fingerprint || retained || !input.sources.length) {
     for (const job of pending) supersede(job);
     return;
   }
@@ -455,7 +460,26 @@ export async function publishProjectOverview(jobId: string, overview: ProjectOve
       await enqueueProjectOverviewInState(state, projectId);
       return { status: 'superseded' as const };
     }
-    state.projects.find(project => project.id === projectId)!.overview = structuredClone(overview);
+    const project = state.projects.find(project => project.id === projectId)!;
+    const previous = project.overview;
+    const retainedSources = previous?.policyVersion === 'micro-report-private'
+      ? [...previous.sections.flatMap(section => section.claims), ...previous.contradictions].flatMap(claim => claim.sources) : [];
+    const retainMicroOverview = !overview.sections.some(section => section.claims.length) && !overview.contradictions.length
+      && retainedSources.length > 0 && retainedSources.every(source => {
+        const material = state.materials.find(material => material.id === source.materialId);
+        const version = material?.versions.find(version => version.id === material.currentVersionId);
+        const publisher = material && state.sources.find(publisher => publisher.id === material.sourceId);
+        const projectLinks = material && materialWithActiveProjectLinks(state, material).links
+          .filter(link => link.confirmed && link.subject.type === 'project');
+        return material && version && publisher && version.id === source.materialVersionId
+          && version.sourceVersionId === source.sourceVersionId && version.rawHash === source.rawHash
+          && material.rights !== 'restricted' && version.extractionStatus !== 'restricted'
+          && mayUseMaterialInAi(publisher, { ...material.metadata, ...version.metadata })
+          && source.scope.type === 'project' && source.scope.id === projectId && source.scope.partIds.length === 0
+          && projectLinks?.length === 1 && projectLinks[0]!.subject.id === projectId && projectLinks[0]!.partIds.length === 0;
+      });
+    if (!retainMicroOverview) project.overview = structuredClone(overview);
+    if (retainMicroOverview) currentJob.payload.retainedMicroOverviewFingerprint = previous!.fingerprint;
     await enqueueProjectOverviewInState(state, projectId);
     return { status: 'published' as const };
   }, { scope: { subjects: [{ type: 'project', id: projectId }], projectIds: [projectId], expandSubjects: true, projectOverview: true } });

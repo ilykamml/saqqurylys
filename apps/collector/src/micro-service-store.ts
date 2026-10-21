@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Region, Source } from '../../../packages/domain/src/index.js';
 import { ingestSourceRecord, type IngestSourceResult } from '../../../packages/db/src/ingest.js';
 import { applySourceIdentity, guardResearchPhase } from '../../../packages/db/src/source-links.js';
-import { refreshProjectRisk } from '../../../packages/db/src/analysis-repository.js';
+import { refreshProjectRisk, materialWithActiveProjectLinks } from '../../../packages/db/src/analysis-repository.js';
 import { mutateState, readState } from '../../../packages/db/src/state.js';
 import type { Storage } from '../../../packages/db/src/storage.js';
 import type { FetchedDocument, NormalizedSourceRecord, SourceTarget } from '../../../packages/connectors/src/types.js';
@@ -264,7 +264,8 @@ export function createMicroServiceStore({ requestId, storage, region, sources }:
           const material = snapshot.materials.find(item => item.id === saved.saved.materialId);
           if (!material) continue;
           if (!material?.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === projectId)) continue;
-          const version = material.versions.find(item => item.sourceVersionId === saved.saved.sourceVersionId);
+          const version = material.versions.find(item => item.id === material.currentVersionId
+            && item.sourceVersionId === saved.saved.sourceVersionId && item.rawHash === saved.rawHash);
           const fragment = version?.fragments.find(item => item.text.includes(privateCitation.quote));
           const quote = privateCitation.quote.slice(0, MAX_ARTICLE_QUOTATION_CHARACTERS).trimEnd();
           const start = fragment?.text.indexOf(quote) ?? -1;
@@ -336,8 +337,10 @@ export function createMicroServiceStore({ requestId, storage, region, sources }:
               || entry.scope.partIds.length || entry.scope.companyBins.length) break;
             const saved = savedByKey.get(entry.ref.startsWith('digest:') ? entry.ref.slice('digest:'.length) : '');
             const material = saved && snapshot.materials.find(item => item.id === saved.saved.materialId);
-            if (!saved || saved.saved.projectId !== projectId || !material
-              || !material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === projectId)) break;
+            const projectLinks = material && materialWithActiveProjectLinks(snapshot, material).links
+              .filter(link => link.confirmed && link.subject.type === 'project');
+            if (!saved || saved.saved.projectId !== projectId || !material || projectLinks?.length !== 1
+              || projectLinks[0]!.subject.id !== projectId || projectLinks[0]!.partIds.length !== 0) break;
             const version = material.versions.find(item => item.id === material.currentVersionId
               && item.sourceVersionId === saved.saved.sourceVersionId && item.rawHash === saved.rawHash);
             const source = sources.find(item => item.id === material.sourceId);
@@ -376,10 +379,14 @@ export function createMicroServiceStore({ requestId, storage, region, sources }:
       const citedSources = [...sections.flatMap(section => section.claims), ...contradictions].flatMap(claim => claim.sources);
       await mutateState(state => {
         const current = state.projects.find(item => item.id === projectId && item.identityStatus === 'confirmed' && !item.redirectedTo);
-        if (!current || (current.overview && current.overview.generatedAt > overview.generatedAt)
+        if (!current || (current.overview && current.overview.generatedAt > overview.generatedAt
+          && (current.overview.sections.some(section => section.claims.length > 0) || current.overview.contradictions.length > 0))
           || citedSources.some(source => !state.materials.some(material => material.id === source.materialId
             && material.currentVersionId === source.materialVersionId
-            && material.links.some(link => link.confirmed && link.subject.type === 'project' && link.subject.id === projectId)))) return;
+            && (() => {
+              const links = materialWithActiveProjectLinks(state, material).links.filter(link => link.confirmed && link.subject.type === 'project');
+              return links.length === 1 && links[0]!.subject.id === projectId && links[0]!.partIds.length === 0;
+            })()))) return;
         if (current.overview?.fingerprint === fingerprint && current.overviewInputFingerprint === fingerprint) return;
         current.overview = overview;
         current.overviewInputFingerprint = fingerprint;
@@ -412,7 +419,8 @@ export function createMicroServiceStore({ requestId, storage, region, sources }:
           const material = saved && snapshot.materials.find(item => item.id === saved.saved.materialId);
           if (!saved || saved.saved.projectId !== projectId
             || !material?.links.some(item => item.confirmed && item.subject.type === 'project' && item.subject.id === projectId)) { mapped = false; break; }
-          const version = material.versions.find(item => item.sourceVersionId === saved.saved.sourceVersionId);
+          const version = material.versions.find(item => item.id === material.currentVersionId
+            && item.sourceVersionId === saved.saved.sourceVersionId && item.rawHash === saved.rawHash);
           const referenceCitations: EvidenceCitation[] = [];
           if (ref === entry.ref) {
             for (const fact of base.source_facts ?? []) {

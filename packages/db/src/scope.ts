@@ -224,6 +224,18 @@ export async function loadScopedState(client:pg.PoolClient,scope:StateScope,writ
   const linkedProjectIds=[...new Set([...(scope.projectIds?.length?[...projectIds]:[]),...(scope.identityIds?.length?state.identityQueue.flatMap(candidate=>candidate.projectId?[candidate.projectId]:[]):[])])];
   if(linkedProjectIds.length){const linked=await client.query<{id:string}>("SELECT DISTINCT material_id AS id FROM material_links WHERE subject_type='project' AND subject_id=ANY($1::text[])",[linkedProjectIds]);for(const row of linked.rows)materialIds.add(row.id);}
   if(materialIds.size){state.materials=(await client.query<{payload:Material}>(`SELECT payload FROM materials WHERE dataset=${getActiveDatasetSql()} AND id=ANY($1::text[]) ORDER BY id${write?' FOR UPDATE':''}`,[[...materialIds]])).rows.map(r=>r.payload);}
+  // Aggregate material expansion happens after the initial project load. Hydrate retired
+  // linked cards too so current analysis can ignore their historical bindings without
+  // treating an unknown or a second active project as harmless.
+  const retiredLinkCandidates = [...new Set(state.materials.flatMap(material => material.links
+    .filter(link => link.subject.type === 'project' && !state.projects.some(project => project.id === link.subject.id))
+    .map(link => link.subject.id)))];
+  if(retiredLinkCandidates.length){
+    const retired = await client.query<{payload:Project}>(`SELECT payload FROM projects WHERE dataset=${getActiveDatasetSql()}
+      AND id=ANY($1::text[]) AND (redirected_to IS NOT NULL OR payload->>'archivedAt' IS NOT NULL)
+      ORDER BY id${write?' FOR UPDATE':''}`, [retiredLinkCandidates]);
+    state.projects.push(...retired.rows.map(row=>row.payload));
+  }
   const loadedMaterialIds=state.materials.map(m=>m.id);
   if(loadedMaterialIds.length){
     const records=await client.query<{payload:SourceRecordRow}>('SELECT payload FROM source_records WHERE material_id=ANY($1::text[])',[loadedMaterialIds]);state.records=[...new Map([...state.records,...records.rows.map(r=>r.payload)].map(r=>[r.id,r])).values()];

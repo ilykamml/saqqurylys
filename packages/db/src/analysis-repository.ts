@@ -50,6 +50,13 @@ export function companyLinkSupportsProject(state: StoreState, project: Project, 
   return relations.length > 0 && relations.every(relation => project.participants.some(participant => participant.confirmed && participant.legalEntityId === relation.legalEntityId));
 }
 
+/** Retain historical bindings in storage, but do not let retired cards broaden current evidence scope. */
+export function materialWithActiveProjectLinks(state: StoreState, material: Material): Material {
+  const links = material.links.filter(link => link.subject.type !== 'project'
+    || !state.projects.some(project => project.id === link.subject.id && (project.archivedAt || project.redirectedTo)));
+  return links.length === material.links.length ? material : { ...material, links };
+}
+
 export function relevantMaterials(state: StoreState, subject: Subject): Material[] {
   if(subject.type==='material') return state.materials.filter(m=>m.id===subject.id);
   const company=subject.type==='company'?state.companies.find(company=>company.id===subject.id):undefined;
@@ -92,10 +99,11 @@ export async function contextFromState(state: StoreState,subject:Subject,request
   preparedSourceVersions?:SourceVersionInput[]):Promise<AnalysisContext> {
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
   const company=subject.type==='company'?state.companies.find(c=>c.id===subject.id):null;
-  const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
+  const storedMaterial=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
+  const material=storedMaterial?materialWithActiveProjectLinks(state,storedMaterial):null;
   if(!project&&!company&&!material)throw new Error('Субъект анализа не найден');
   if(material&&isHomeportalRegistryMaterial(material,state.sources.find(source=>source.id===material.sourceId)))throw new Error('Служебная проверка реестра не является материалом для модельного анализа.');
-  const linkedMaterials=relevantMaterials(state,subject);
+  const linkedMaterials=relevantMaterials(state,subject).map(material=>materialWithActiveProjectLinks(state,material));
   const requestedIds=requested?.length?new Set(requested):null;
   const preparedById=preparedSourceVersions?new Map(preparedSourceVersions.map(source=>[source.id,source])):null;
   if(preparedById&&(!requestedIds||preparedById.size!==preparedSourceVersions!.length||

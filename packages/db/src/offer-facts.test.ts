@@ -1046,3 +1046,50 @@ test('micro advertising classification never promotes project catalogues or over
   assert.deepEqual(deriveSelectedOfferFactors({ ...selectedInput(fixture.project, [stage, ad, completed]),
     advertisingFacts: [classification] }), []);
 });
+
+test('current offer scope ignores retired project links but keeps active and unknown project ambiguity', async () => {
+  for (const status of ['archived', 'redirected', 'active', 'unknown'] as const) {
+    const fixture = advertisementFixture();
+    const capture = selectedCapture(fixture, 'retired-link-payment', { sourceId: 'document-import',
+      url: 'https://example.test/current-payment', text: 'Первоначальный взнос: 30%.', metadata: {},
+      parserVersion: 'payment-fixture-1', fetchedAt: '2026-10-16T09:00:00Z' });
+    const other = { ...structuredClone(fixture.project), id: 'previous-project-card',
+      archivedAt: status === 'archived' ? '2026-10-15T09:00:00Z' : undefined,
+      redirectedTo: status === 'redirected' ? fixture.project.id : null };
+    capture.material.links.push({ ...structuredClone(capture.material.links[0]!), id: 'historical-link',
+      subject: { type: 'project', id: other.id } });
+    fixture.state.projects = status === 'unknown' ? [fixture.project] : [fixture.project, other];
+    fixture.state.materials = [capture.material];
+    fixture.state.sourceVersions = [];
+    const originalLinks = structuredClone(capture.material.links);
+    const context = await contextFromState(fixture.state, { type: 'project', id: fixture.project.id }, [capture.source.id]);
+    const retired = status === 'archived' || status === 'redirected';
+    assert.equal(context.sourceVersions[0]!.scope.projectId, retired ? fixture.project.id : null, status);
+    assert.equal(scoreRisk(context.riskFacts).score, retired ? 25 : 0, status);
+    assert.deepEqual(capture.material.links, originalLinks, 'Historical bindings are not rewritten');
+  }
+});
+
+test('current offer evidence uses the exact current extraction when a source version ID is reused', async () => {
+  const fixture = advertisementFixture();
+  const capture = selectedCapture(fixture, 'reused-version-payment', { sourceId: 'document-import',
+    url: 'https://example.test/current-payment', text: 'Первоначальный взнос: 30%.', metadata: {},
+    parserVersion: 'payment-fixture-1', fetchedAt: '2026-10-16T09:00:00Z' });
+  const older = structuredClone(capture.version);
+  older.id = 'previous-material-version';
+  older.rawHash = createHash('sha256').update('previous capture').digest('hex');
+  older.text = 'Первоначальный взнос: 20%.';
+  older.fragments = older.fragments.map(fragment => ({ ...fragment, id: 'previous-fragment', text: older.text }));
+  capture.material.versions.unshift(older);
+  fixture.state.materials = [capture.material];
+  fixture.state.projects = [fixture.project];
+  fixture.state.sourceVersions = [];
+  const context = await contextFromState(fixture.state, { type: 'project', id: fixture.project.id }, [capture.source.id]);
+  assert.equal(context.sourceVersions[0]!.contentHash, capture.source.contentHash);
+  assert.equal(scoreRisk(context.riskFacts).score, 25);
+  const payment = context.riskFacts.find(fact => fact.factor === 'R2')!;
+  assert.ok(payment.evidence.every(citation => citation.evidenceId !== 'previous-fragment'));
+  assert.ok(payment.evidence.some(citation => citation.quote.includes('30%')));
+  assert.notEqual(capture.version.rawHash, older.rawHash);
+  assert.equal(capture.version.sourceVersionId, older.sourceVersionId);
+});
