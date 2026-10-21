@@ -463,21 +463,32 @@ test('a model can allocate the remaining article allowance to one sufficient quo
   if (restored.success) assert.deepEqual(restored.data.findings[0]!.evidence, [expected]);
 });
 
-test('a model quotation within its individual limit cannot exceed the cumulative publication allowance', async () => {
+test('an aggregate article quotation overage identifies the exact selection that crosses the public budget', async () => {
   const context = articleContext();
   const reading = context.readingContexts[0]!;
-  reading.quotationPolicy!.remainingCharacters = meaningfulQuote.length + 1;
+  reading.quotationPolicy!.remainingCharacters = 100;
   const prepared: PreparedAnalysis = { context, facts: [], excerpts: context.evidence, readingContexts: [{ ...reading, truncated: false }],
     relevantLaw: [], warnings: [], extractionFallback: { allowed: false, reason: null } };
   const request = { jobId: 'job', subject: context.subject, sourceVersionIds: ['capture'], rulesVersion: 'rules', analysisVersion: 'analysis' };
-  const wire = { quotations: { q0: [{ readingReference: articleReadingReference(reading), quote: meaningfulQuote }] }, findings: [
+  const quoteBoundary = meaningfulQuote.indexOf('. ');
+  const firstQuote = meaningfulQuote.slice(0, quoteBoundary + 1);
+  const overBudgetQuote = meaningfulQuote.slice(quoteBoundary + 2);
+  const readingReference = articleReadingReference(reading);
+  const offendingSelection = { readingReference, quote: overBudgetQuote };
+  const wire = { quotations: { q0: [{ readingReference, quote: firstQuote }, offendingSelection] }, findings: [
     { id: 'fact', type: 'source_fact', event_at: null, title: 'Ответ управления', explanation: 'Редакция сообщает об ответе управления.',
-      legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0'] } },
+      legal: [], legal_conclusion: false, extraction_confidence: 'high', support: { scope: context.scope, evidence: ['q0:0', 'q0:1'] } },
   ], summary: [{ text: 'Редакция сообщает об ответе управления.', finding_ids: ['fact'] }], timeline: [], strengths: [], concerns: [], unknowns: [], contradictions: [], changes_since_previous: [],
   coverage: { checked_source_version_ids: ['s0'], earliest_event_at: null, gaps: [], extraction_complete: true, legal_corpus_complete: false } };
   await assert.rejects(restoreAnalysisNarrative(request, prepared, wire, async () => {
     assert.fail('An over-budget quotation must never reach publication');
-  }), error => error instanceof ArticleQuotationLimitError && error.observed === meaningfulQuote.length + 2 && error.limit === meaningfulQuote.length + 1);
+  }), error => {
+    assert.ok(error instanceof ArticleQuotationLimitError);
+    assert.equal(error.observed, firstQuote.length + overBudgetQuote.length + 4);
+    assert.equal(error.limit, 100);
+    assert.deepEqual(error.selection, offendingSelection);
+    return true;
+  });
 });
 
 test('a finding cannot cite an unselected quotation slot even when the article is allowed', async () => {

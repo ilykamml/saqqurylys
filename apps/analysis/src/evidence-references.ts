@@ -74,8 +74,10 @@ export class ModelEvidenceSelectionError extends Error {
 }
 
 export class ArticleQuotationLimitError extends ModelEvidenceSelectionError {
-  constructor(sourceVersionId: string, readonly observed: number, readonly limit: number, readonly unit: "new quotations" | "characters") {
-    super(`News citations exceed the short article quotation allowance: ${observed} ${unit}, limit ${limit}, source ${sourceVersionId}`, sourceVersionId);
+  constructor(sourceVersionId: string, readonly observed: number, readonly limit: number,
+    readonly unit: "new quotations" | "characters", selection?: ModelEvidenceSelection) {
+    super(`News citations exceed the short article quotation allowance: ${observed} ${unit}, limit ${limit}, source ${sourceVersionId}`,
+      sourceVersionId, selection);
     this.name = "ArticleQuotationLimitError";
   }
 }
@@ -145,10 +147,23 @@ export async function resolveEvidenceSelections(selections: readonly ModelEviden
   for (const reading of requestedReadings.values()) {
     const published = context.evidence.filter(fragment => fragment.materialId === reading.materialId && fragment.sourceVersionId === reading.sourceVersionId)
       .map(fragment => fragment.text);
-    const selected = requests.filter(request => request.materialVersionId === reading.materialVersionId).map(request => request.quote);
-    const additional = quotationPublicationSize(reading.text, [...published, ...selected]) - quotationPublicationSize(reading.text, published);
+    const baseline = quotationPublicationSize(reading.text, published);
+    const combined = [...published];
     const remaining = reading.quotationPolicy!.remainingCharacters;
-    if (additional > remaining) throw new ArticleQuotationLimitError(reading.sourceVersionId, additional, remaining, "characters");
+    let offendingQuote: string | undefined;
+    for (const request of requests) {
+      if (request.materialVersionId !== reading.materialVersionId) continue;
+      combined.push(request.quote);
+      const additional = quotationPublicationSize(reading.text, combined) - baseline;
+      if (offendingQuote === undefined && additional > remaining) offendingQuote = request.quote;
+    }
+    const additional = quotationPublicationSize(reading.text, combined) - baseline;
+    if (additional > remaining) {
+      const reference = articleReadingReference(reading);
+      const selection = offendingQuote === undefined ? undefined : selections.find(item => 'readingReference' in item
+        && item.readingReference === reference && item.quote === offendingQuote);
+      throw new ArticleQuotationLimitError(reading.sourceVersionId, additional, remaining, "characters", selection);
+    }
   }
   if (!persist) throw new Error('Article quotation persistence is unavailable');
   const persisted = await persist(requests);

@@ -2,6 +2,7 @@
 import importlib.util
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import socket
 import unittest
 import urllib.request
@@ -13,6 +14,47 @@ spec = importlib.util.spec_from_file_location("instagram_post", Path(__file__).w
 assert spec and spec.loader
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+gallery_spec = importlib.util.spec_from_file_location("instagram_gallery", Path(__file__).with_name("instagram_gallery.py"))
+assert gallery_spec and gallery_spec.loader
+gallery_module = importlib.util.module_from_spec(gallery_spec)
+gallery_spec.loader.exec_module(gallery_module)
+
+
+class ProfileGraphqlCompatibilityTests(unittest.TestCase):
+    def test_only_profile_content_query_gets_missing_flag_on_a_copy(self):
+        calls = []
+        api = SimpleNamespace(_call_graphql=lambda opname, variables, **kwargs: (
+            calls.append((opname, variables, kwargs)) or "native result"))
+        gallery_module.install_profile_query_compatibility(SimpleNamespace(api=api))
+        original = {"after": "cursor"}
+
+        result = api._call_graphql("PolarisProfilePageContentQuery", original, header="value")
+
+        self.assertEqual(result, "native result")
+        self.assertEqual(original, {"after": "cursor"})
+        self.assertEqual(calls[0][1], {
+            "after": "cursor",
+            "__relay_internal__pv__PolarisProfileInformTreatmentBannerEnabledrelayprovider": False,
+        })
+        self.assertIsNot(calls[0][1], original)
+        self.assertEqual(calls[0][2], {"header": "value"})
+
+    def test_other_operations_and_caller_supplied_profile_flag_are_unchanged(self):
+        calls = []
+        api = SimpleNamespace(_call_graphql=lambda opname, variables, **kwargs: (
+            calls.append((opname, variables, kwargs)) or variables))
+        gallery_module.install_profile_query_compatibility(SimpleNamespace(api=api))
+        variables = {"id": "profile"}
+
+        self.assertIs(api._call_graphql("OtherOperation", variables), variables)
+        self.assertIs(calls[0][1], variables)
+
+        supplied = {"flag": True}
+        supplied[gallery_module.PROFILE_TREATMENT_VARIABLE] = True
+        result = api._call_graphql(gallery_module.PROFILE_CONTENT_QUERY, supplied)
+        self.assertEqual(result[gallery_module.PROFILE_TREATMENT_VARIABLE], True)
+        self.assertIsNot(result, supplied)
+
 
 
 class TransportAdmissionTests(unittest.TestCase):

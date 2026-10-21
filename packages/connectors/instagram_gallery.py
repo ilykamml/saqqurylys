@@ -38,6 +38,24 @@ def persist_cookies(extractor, path):
         raise ValueError("Native cookie persistence did not complete privately")
 
 
+PROFILE_CONTENT_QUERY = "PolarisProfilePageContentQuery"
+PROFILE_TREATMENT_VARIABLE = "__relay_internal__pv__PolarisProfileInformTreatmentBannerEnabledrelayprovider"
+
+
+def install_profile_query_compatibility(extractor):
+    """Supply the one variable omitted by gallery-dl 1.32.17's profile operation."""
+    api = extractor.api
+    native_call_graphql = api._call_graphql
+
+    def call_graphql(opname, variables, **kwargs):
+        if opname == PROFILE_CONTENT_QUERY:
+            variables = dict(variables)
+            variables.setdefault(PROFILE_TREATMENT_VARIABLE, False)
+        return native_call_graphql(opname, variables, **kwargs)
+
+    api._call_graphql = call_graphql
+
+
 def main():
     request = json.load(sys.stdin)
     source = request["url"]
@@ -155,6 +173,7 @@ def main():
     extractor = cls.from_url(source)
     Job(extractor)  # Native setup supplies the library's required logger adapter.
     extractor.initialize()
+    install_profile_query_compatibility(extractor)
     extractor.cookies.update(cookies)
     extractor.csrf_token = extractor.cookies.get("csrftoken", domain=".instagram.com") or extractor.csrf_token
     next_cursor = None
@@ -194,6 +213,7 @@ def main():
                 extractor = cls.from_url(source)
                 Job(extractor)
                 extractor.initialize()
+                install_profile_query_compatibility(extractor)
                 extractor.cookies.clear()
                 extractor.cookies.update(renewed)
                 extractor.csrf_token = extractor.cookies.get("csrftoken", domain=".instagram.com") or extractor.csrf_token
