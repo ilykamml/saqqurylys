@@ -66,7 +66,7 @@ export function createMicroServiceStore({ requestId, storage, region, sources }:
       const projectId = typeof root?.payload.projectId === 'string' ? root.payload.projectId : null;
       if (projectId) {
         prior.material = material;
-        await persistCandidateAddress(material, result, projectId);
+        await persistNativeIdentity(material, result, projectId);
       }
       return;
     }
@@ -91,24 +91,27 @@ export function createMicroServiceStore({ requestId, storage, region, sources }:
       ? normalized.identity.subject.id : null;
     const saved = await ingestSourceRecord({ normalized, document, regionId: region.id, target,
       projectId: normalized.identity ? matchedProjectId : target.projectId, immediateAnalysis: false, research: { requestId, sourceJobId: requestId } });
-    await persistCandidateAddress(material, result, projectId);
+    await persistNativeIdentity(material, result, projectId);
     await enqueueImageCandidates({ normalized, saved, target, researchRequestId: requestId });
     await persistResearchMaterial(saved);
     savedByKey.set(material.key, { rawHash: material.rawHash, saved, target, normalized, material });
   };
 
-  async function persistCandidateAddress(material: AcquiredMaterial, result: HubResult, projectId: string): Promise<void> {
+  async function persistNativeIdentity(material: AcquiredMaterial, result: HubResult, projectId: string): Promise<void> {
     const exact = result.identity.status === 'resolved' && result.identity.level === 'exact';
     const candidate = exact ? result.identity.candidates.find(item => item.relationToRequest === 'exact'
       && item.native.some(native => native.sourceId === material.sourceId && native.id === material.externalId && native.url === material.canonicalUrl)
       && item.proof.some(proof => proof.sourceUrl === material.canonicalUrl && proof.rawHash === material.rawHash && proof.captureKey === material.captureKey)) : undefined;
-    if (!candidate?.address) return;
+    if (!candidate) return;
     await mutateState(state => {
       const project = state.projects.find(item => item.id === projectId && !item.redirectedTo && !item.archivedAt);
-      if (project && !project.address.trim()) {
-        project.address = candidate.address!;
-        project.updatedAt = new Date().toISOString();
-      }
+      if (!project) return;
+      const missingAddress = !project.address.trim() && !!candidate.address;
+      if (project.identityStatus === 'confirmed' && !missingAddress) return;
+      // Exact native capture proof establishes identity before any material-model request.
+      project.identityStatus = 'confirmed';
+      if (missingAddress) project.address = candidate.address!;
+      project.updatedAt = new Date().toISOString();
     }, { scope: { projectIds: [projectId] } });
   }
 

@@ -31,13 +31,14 @@ const EDIT_INTERVAL_MS = 20_000;
 const emptyScope = (): MaterialScope => ({ projectId: null, partIds: [], companyBins: [] });
 const privateId = (kind: string, runId: string, ...parts: string[]) => `private-${kind}:${createHash('sha256').update([runId, ...parts].join('\0')).digest('hex')}`;
 function nativeProjectWitness(capture: MaterialCapture, name: string): boolean {
-  const canonical = (value: string) => value.normalize('NFKC').toLocaleLowerCase('ru').replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]+/gu, '');
+  const canonical = (value: string) => value.normalize('NFKC').toLocaleLowerCase('ru').replace(/ё/gu, 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   const target = canonical(name);
   if (!target) return false;
+  const targetPattern = new RegExp(`(?:^| )${target}(?:$| (?!\\d))`, 'u');
   const blocks = usefulBlocks(capture);
   return blocks.some((block, index) => {
     const text = capture.text.slice(block.start, block.end);
-    if (!canonical(text).includes(target)) return false;
+    if (!targetPattern.test(canonical(text))) return false;
     return [blocks[index - 1], block, blocks[index + 1]].some(context => {
       if (!context) return false;
       const contextText = capture.text.slice(context.start, context.end);
@@ -59,16 +60,19 @@ function usefulBlocks(capture: MaterialCapture): MaterialCapture['blocks'] {
     && capture.text.slice(block.start, block.end).trim().length > 0);
 }
 
-function makeInput(material: AcquiredMaterial, capture: MaterialCapture, name: string, city: string, attribution: SourceAttribution, normalized: NormalizedSourceRecord,
+export function makeMicroMaterialInput(material: AcquiredMaterial, capture: MaterialCapture, name: string, city: string, attribution: SourceAttribution, normalized: NormalizedSourceRecord,
   runId: string, identity: HubResult['identity']): { input: MaterialTextInput; evidence: CaptureEvidenceRef[]; scope: MaterialScope; bindingVerified: boolean } | null {
   if (material.state === 'unreadable' || material.state === 'saved_raw' || material.admission.relation === 'contradicted') return null;
   const blocks = usefulBlocks(capture);
   if (!blocks.length) return null;
   const exactIdentity = identity.status === 'resolved' && identity.level === 'exact' && identity.canonicalKey !== null;
   const hostProjectBinding = exactIdentity && material.admission.relation === 'candidate' && nativeProjectWitness(capture, identity.requested.name);
+  const quotedProjectBinding = exactIdentity && material.admission.relation === 'supported' && material.admission.matches.includes('project')
+    && material.scope.kind === 'unresolved' && nativeProjectWitness(capture, identity.requested.name)
+    && !/(?:^|[^\p{L}\p{N}])(?:корпус\p{L}*|корп\.|блок\p{L}*|секци\p{L}*|строени\p{L}*|литер\p{L}*|очеред[ьи]|кезек\p{L}*)(?:$|[^\p{L}\p{N}])/iu.test(capture.text);
   const bindingVerified = exactIdentity && ((material.admission.relation === 'supported' && (material.scope.kind === 'project' || material.scope.kind === 'building')
-    && targetWitness(capture.text, identity.requested.name)) || hostProjectBinding);
-  const scope = hostProjectBinding && material.scope.kind !== 'project' && material.scope.kind !== 'building'
+    && targetWitness(capture.text, identity.requested.name)) || quotedProjectBinding || hostProjectBinding);
+  const scope = (hostProjectBinding || quotedProjectBinding) && material.scope.kind !== 'project' && material.scope.kind !== 'building'
     ? { projectId: privateId('project', runId, identity.canonicalKey ?? ''), partIds: [], companyBins: [] }
     : projectScope(material.scope, runId, identity.canonicalKey ?? '', bindingVerified);
   const ref = `source:${material.key}`;
@@ -142,7 +146,7 @@ export async function runMicroAnalysis(input: MicroAnalysisInput, initial?: HubR
   const bindingContexts = new Map<string, { material: AcquiredMaterial; capture: MaterialCapture; normalized: NormalizedSourceRecord; source: SourceAttribution }>();
   let bindingRefresh = Promise.resolve();
   const refreshBinding = async (entry: MaterialState, context: { material: AcquiredMaterial; capture: MaterialCapture; normalized: NormalizedSourceRecord; source: SourceAttribution }, digestChanged = false) => {
-    const projected = makeInput(context.material, context.capture, input.name, input.city, context.source, context.normalized, input.runId, latestIdentity);
+    const projected = makeMicroMaterialInput(context.material, context.capture, input.name, input.city, context.source, context.normalized, input.runId, latestIdentity);
     if (!projected) return;
     const changed = entry.bindingVerified !== projected.bindingVerified || JSON.stringify(entry.scope) !== JSON.stringify(projected.scope);
     if (!changed && entry.risk && !digestChanged) return;
@@ -284,7 +288,7 @@ export async function runMicroAnalysis(input: MicroAnalysisInput, initial?: HubR
         if (!material.normalizedKey) throw new Error('Normalized source record is missing from private capture storage.');
         const normalized = JSON.parse(Buffer.from(await input.storage.get(material.normalizedKey)).toString('utf8')) as NormalizedSourceRecord;
         await input.onImageCandidates?.(material, capture, normalized);
-        const projected = makeInput(material, capture, input.name, input.city, source, normalized, input.runId, latestIdentity);
+        const projected = makeMicroMaterialInput(material, capture, input.name, input.city, source, normalized, input.runId, latestIdentity);
         if (!projected) return;
         const inputFile = await input.storage.put(Buffer.from(JSON.stringify(projected.input)), 'private');
         inputs.set(projected.input.key, projected.input);

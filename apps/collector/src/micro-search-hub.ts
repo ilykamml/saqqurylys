@@ -49,16 +49,27 @@ type Mismatch = { reason: ExcludedFinding['reason']; observation: ExcludedFindin
 const housingContextPattern = /жил(?:ой|ая|ое|ые)|жк(?![\p{L}\p{N}])|residential|apartments?|дольщик|разрешени|строит|стройк|кезек|очеред/iu;
 const obviousMismatch = (input: {
   target: SourceTarget;
-  title: { text: string; sourceUrl: string; locator: string };
+  title: { text: string; lead?: string; sourceUrl: string; locator: string };
   origin: ExcludedFinding['observation']['origin'];
   protectedRelation: boolean;
 }): Mismatch | null => {
   if (input.protectedRelation) return null;
   const name = cleanName(input.target.projectName ?? '');
   const title = normalizeText(input.title.text).toLowerCase();
+  const lead = input.title.lead ?? '';
+  const context = normalizeText(`${input.title.text} ${lead}`).toLowerCase();
   const tail = name && title.startsWith(`${name} `) ? title.slice(name.length).trim() : '';
-  if (/^(?:baseball\s*(?:&|and)\s*softball\b.*\b(?:store|equipment)|archery\b.*\b(?:arrows|shafts)|(?:бейсбольн\S*|стрел\S*).*?(?:магазин|снаряжени|инвентар))/iu.test(tail)) {
-    return { reason: 'primary_sports_goods', observation: { sourceUrl: input.title.sourceUrl, locator: input.title.locator, quote: input.title.text, origin: input.origin } };
+  const targetNamedInTitle = !!input.target.projectName
+    && contextMentionsExactName(title, input.target.projectName);
+  const sportsCommerce = /\b(?:baseball|softball|fastpitch|slowpitch|archery)\b/iu.test(context)
+    && /\b(?:store|shop|gloves?|gear|equipment|arrows?|shafts?)\b/iu.test(context);
+  const sportsCompanyProfile = /\b(?:sports?|sporting)\b.{0,60}\b(?:equipment|goods)\s+(?:company|manufacturer|corporation|firm)\b/iu.test(context);
+  if (/^(?:baseball\s*(?:&|and)\s*softball\b.*\b(?:store|equipment)|archery\b.*\b(?:arrows|shafts)|(?:бейсбольн\S*|стрел\S*).*?(?:магазин|снаряжени|инвентар))/iu.test(tail)
+    || targetNamedInTitle && (sportsCommerce || /\bwikipedia\b/iu.test(title) && sportsCompanyProfile)) {
+    return { reason: 'primary_sports_goods', observation: {
+      sourceUrl: input.title.sourceUrl, locator: input.title.locator,
+      quote: lead ? `${input.title.text}\n${lead}` : input.title.text, origin: input.origin,
+    } };
   }
   return null;
 };
@@ -277,7 +288,7 @@ export async function runMicroSearchHub(input: RunMicroSearchHubInput, onUpdate:
         const previousExclusion = excludedByUrl.get(canonical);
         const contextText = `${hit.reference.title} ${hit.reference.description}`;
         const mismatch = hit.document ? null : obviousMismatch({
-          target, title: { text: hit.reference.title, sourceUrl: hit.reference.indexUrl ?? hit.url, locator: hit.reference.locator },
+          target, title: { text: hit.reference.title, lead: hit.reference.description, sourceUrl: hit.reference.indexUrl ?? hit.url, locator: hit.reference.locator },
           origin: 'search_index', protectedRelation: protectsAsHousingContext(contextText),
         });
         const alreadyTracked = [...records.values()].some(existing => canonicalOf(existing.record.url) === canonical);
@@ -385,7 +396,7 @@ export async function runMicroSearchHub(input: RunMicroSearchHubInput, onUpdate:
     material.state = normalized.extractionStatus === 'ready' ? 'ready' : 'partial';
     const publisherTitle = string(normalized.title);
     const publisherMismatch = publisherTitle ? obviousMismatch({
-      target, title: { text: publisherTitle, sourceUrl: document.url, locator: 'normalized:title' },
+      target, title: { text: publisherTitle, lead: normalized.text.slice(0, 500), sourceUrl: document.url, locator: 'normalized:title+lead' },
       origin: 'publisher', protectedRelation: protectsAsHousingContext(`${publisherTitle} ${normalized.text}`) ||
         ['krisha-projects', 'homeportal-search', 'khc-guarantee-register'].includes(source.adapterId) ||
         saved.record.kind === 'advertisement' || !!object(normalized.metadata.nativeCatalogue) ||

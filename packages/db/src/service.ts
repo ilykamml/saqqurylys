@@ -919,7 +919,7 @@ export async function addMaterial(actor: Actor, input: AddMaterialInput): Promis
       recordOfferFactsInState(state,material);
       if(image||extraction?.needsOcrPages.length)createJobInState(state,{kind:'extract',key:`extract-${sourceVersionId}-${extractionVersion}`,sourceId,subject:{type:'material',id},payload:{storageKey:original.key,contentType,filename:input.filename||null,recordId,materialId:id,sourceVersionId}});
       else enqueueAnalysisInState(state,{type:'material',id},[sourceVersionId],{immediate:true});
-    }else createJobInState(state,{kind:'fetch',key:`import-url-${id}-${randomUUID()}`,sourceId,subject:{type:'material',id},payload:{record:{externalId,url,kind:input.kind==='telegram'?'telegram_post':input.kind},materialId:id,recordId}});
+    }else createJobInState(state,{kind:'fetch',key:`import-url-${id}-${randomUUID()}`,sourceId,subject:{type:'material',id},payload:{record:{externalId,url,kind:input.kind==='telegram'?'telegram_post':input.kind},materialId:id,recordId,...(input.subject?.type==='project'?{projectId:input.subject.id}:{})}});
     if(input.subject&&input.subject.type!=='material'){const entity=subjectEntity(state,input.subject) as Project|Company;if(!entity.materialIds.includes(id))entity.materialIds.push(id);if('updatedAt'in entity)entity.updatedAt=now;}
     audit(state,actor,prior?'add_material_version':'add_material',{type:'material',id},input.reason,prior?{previousVersion:prior.versions.at(-2)?.id||null}:null,{title:material.title,kind:material.kind,links:material.links,hash:original?.hash||null,versionId});
     return publicMaterial(material,state.sources);
@@ -1079,6 +1079,15 @@ export async function requestRefresh(actor: Actor, input: RefreshInput) {
       const materials=input.subject.type==='material' ? [entity as Material] : state.materials.filter(m=>m.links.some(l=>l.confirmed&&l.subject.type===input.subject!.type&&l.subject.id===input.subject!.id));
       const versions=materials.map(m=>m.versions.find(v=>v.id===m.currentVersionId)?.sourceVersionId).filter((id):id is string=>!!id);
       job=enqueueAnalysisInState(state,input.subject,versions,{immediate:true});
+    } else if (input.kind==='fetch'&&input.subject?.type==='material') {
+      const material=subjectEntity(state,input.subject) as Material;
+      if(input.sourceId&&input.sourceId!==material.sourceId)throw new DataError('Выберите собственный источник материала');
+      const record=state.records.find(value=>value.materialId===material.id&&value.sourceId===material.sourceId);
+      if(!record)throw new DataError('У материала нет сохранённой записи источника для получения');
+      const url=validatePublicUrl(record.url);
+      const projectIds=[...new Set(material.links.filter(link=>link.confirmed&&link.subject.type==='project').map(link=>link.subject.id))];
+      job=createJobInState(state,{kind:'fetch',key:`manual-${randomUUID()}`,sourceId:material.sourceId,regionId:input.regionId,subject:input.subject,
+        payload:{manual:true,record:{externalId:record.externalId,url},materialId:material.id,recordId:record.id,...(projectIds.length===1?{projectId:projectIds[0]}:{})}});
     } else {
       if (!input.sourceId) throw new DataError('Выберите источник или сущность для обновления');
       job=createJobInState(state,{kind:input.kind || 'discovery',key:`manual-${randomUUID()}`,sourceId:input.sourceId,regionId:input.regionId,subject:input.subject,payload:{manual:true}});

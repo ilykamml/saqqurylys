@@ -289,10 +289,13 @@ test('an exact-name brand needs a same-block housing witness while permit text i
   assert.ok(capture.text.includes('разрешением местного исполнительного органа'));
 });
 test('a clear sporting-goods primary title is archived before fetch and reopens from a contextual path', async t => {
-  const targetName = 'Morrow Court';
-  const productUrl = 'https://example.com/morrow-store';
-  const secondProductUrl = 'https://shop.example.org/morrow-store';
-  const title = `${targetName} Baseball & Softball Official Online Store`;
+  const targetName = 'Easton';
+  const productUrl = 'https://example.com/easton-store';
+  const secondProductUrl = 'https://shop.example.org/easton-gloves';
+  const thirdProductUrl = 'https://example.net/easton-sports-wikipedia';
+  const title = `${targetName} Official Online Store | Shop Baseball, Fastpitch & Slowpitch Gear`;
+  const gloveTitle = `Baseball & Softball Gloves | ${targetName}`;
+  const wikiTitle = `${targetName} Sports - Wikipedia`;
   const publicWeb = getAdapter('public-web-search');
   const publicSource = source('public-web-search');
   publicSource.config.automatedCollection = false;
@@ -326,8 +329,14 @@ test('a clear sporting-goods primary title is archived before fetch and reopens 
   t.mock.method(globalThis, 'fetch', async () => Response.json({ results: [] }));
   const liteUrl = 'https://lite.duckduckgo.com/lite/';
   const makeHtml = (contextual: boolean) => {
-    const description = contextual ? `ЖК ${targetName}: магазин рядом` : 'Official baseball and softball equipment.';
-    return `<table><tr><td><a class="result-link" href="${productUrl}">${title}</a></td></tr><tr><td class="result-snippet">${description}</td></tr>${contextual ? '' : `<tr><td><a class="result-link" href="${secondProductUrl}">${title}</a></td></tr><tr><td class="result-snippet">${description}</td></tr>`}</table>`;
+    const results = contextual
+      ? [{ url: productUrl, title, description: `ЖК ${targetName}: магазин рядом` }]
+      : [
+        { url: productUrl, title, description: 'Shop Baseball, Fastpitch & Slowpitch Gear.' },
+        { url: secondProductUrl, title: gloveTitle, description: 'Baseball and softball gloves.' },
+        { url: thirdProductUrl, title: wikiTitle, description: `${targetName} Sports, Inc. was an American sports equipment company.` },
+      ];
+    return `<table>${results.map(item => `<tr><td><a class="result-link" href="${item.url}">${item.title}</a></td></tr><tr><td class="result-snippet">${item.description}</td></tr>`).join('')}</table>`;
   };
   const liteResult: HttpResult = { access, document: { body: Buffer.from(makeHtml(false)), url: liteUrl, requestedUrl: liteUrl,
     contentType: 'text/html', fetchedAt: checkedAt, status: 200, headers: {} } };
@@ -340,16 +349,22 @@ test('a clear sporting-goods primary title is archived before fetch and reopens 
   });
   const result = await runMicroSearchHub(runInput, async snapshot => {
     if (snapshot.excludedFindings.some(finding => finding.state === 'excluded')) {
-      excludedBeforeFetch = publicFetches === 0 && snapshot.materials.length === 0;
+      excludedBeforeFetch ||= publicFetches === 0 && snapshot.materials.length === 0;
       contextualResponse.resolve();
     }
   });
   const first = result.excludedFindings.find(finding => finding.url === productUrl);
   const second = result.excludedFindings.find(finding => finding.url === secondProductUrl);
+  const third = result.excludedFindings.find(finding => finding.url === thirdProductUrl);
+  assert.equal(excludedBeforeFetch, true);
   assert.equal(first?.observation.origin, 'search_index');
   assert.equal(first?.reference?.title, title);
+  assert.equal(first?.observation.quote, `${title}\nShop Baseball, Fastpitch & Slowpitch Gear.`);
   assert.equal(first?.state, 'reopened');
   assert.equal(second?.state, 'excluded');
+  assert.equal(second?.observation.quote, `${gloveTitle}\nBaseball and softball gloves.`);
+  assert.equal(third?.state, 'excluded');
+  assert.equal(third?.observation.quote, `${wikiTitle}\n${targetName} Sports, Inc. was an American sports equipment company.`);
   assert.ok(result.materials.some(material => material.canonicalUrl === productUrl));
 });
 test('Google News refetches embedded index documents to preserve index content and provenance', async t => {
