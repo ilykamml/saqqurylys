@@ -8,7 +8,10 @@ function fixture(indices: number[], status: PageReviewResult['status'] = 'partia
   const capture: MaterialCapture = {
     captureHash: '6181b7cd949a571a50f6734b1a8be6aecee1f617525e4bbf11d173fa1f45de42', parserVersion: 'fixture-parser',
     origin: { sourceUrl: 'https://example.test/document', requestedUrl: 'https://example.test/document', rawHash: 'a'.repeat(64), contentType: 'application/pdf', textOrigin: 'ocr' },
-    text: '', blocks: [], metadata: [], links: [{ index: 0, rawUrl: '/document', resolvedUrl: null, text: '', locator: 'link:0', blockIndices: [], fetchAllowed: false }],
+    text: '', blocks: [], metadata: [], links: [
+      { index: 0, rawUrl: '/document', resolvedUrl: null, text: '', locator: 'link:0', blockIndices: [], fetchAllowed: false },
+      { index: 1, rawUrl: '/related', resolvedUrl: null, text: '', locator: 'link:1', blockIndices: [], fetchAllowed: false },
+    ],
     images: [], attachments: [], completeness: { text: 'partial', links: 'complete', images: 'complete', attachments: 'complete', missingPages: [8, 9, 10, 11, 12], limitations: ['Partial OCR'] },
   };
   const review: PageReviewResult = {
@@ -47,10 +50,22 @@ test('dominating and equal rephrased coverage can advance without synthesizing c
   assert.equal(complete.review.status, 'reviewed');
 });
 
-test('previously read link inventory cannot become unprocessed', () => {
+test('a previously classified link cannot become unprocessed', () => {
   const current = fixture(first(126));
+  current.review.links = [{ linkIndex: 0, relation: 'navigation', entityIndices: [], evidence: [] }];
   current.review.coverage.unprocessedLinkIndices = [];
   assert.equal(shouldRetainMaterialReview(current, fixture(first(254))), true);
+});
+
+test('a historical review omitting a filtered link does not block a newer partial classification', () => {
+  const current = fixture(first(126));
+  const attempted = fixture(first(126));
+  const classified = { linkIndex: 0, relation: 'navigation' as const, entityIndices: [], evidence: [] };
+  current.review.links = [classified];
+  current.review.coverage.unprocessedLinkIndices = [];
+  attempted.review.links = [classified];
+  attempted.review.coverage.unprocessedLinkIndices = [1];
+  assert.equal(shouldRetainMaterialReview(current, attempted), false);
 });
 
 test('new capture, raw bytes, parser, model, contract, or instructions follow normal replacement', () => {

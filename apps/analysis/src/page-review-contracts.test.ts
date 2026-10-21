@@ -174,6 +174,28 @@ test('historical instructions remain readable without becoming current cache ent
   assert.throws(() => validateArchivedPageReview(input, corrupted));
 });
 
+test('archived HTML review link indices stay bound to the original capture inventory', () => {
+  const input = fixture();
+  input.capture.links = [
+    { index: 3, rawUrl: 'https://publisher.example/recommendations', resolvedUrl: 'https://publisher.example/recommendations',
+      text: '', locator: 'nav:nth-child(1)', blockIndices: [], fetchAllowed: true },
+    { index: 7, rawUrl: 'https://publisher.example/project', resolvedUrl: 'https://publisher.example/project',
+      text: 'ЖК', locator: 'main > a:nth-child(1)', blockIndices: [], fetchAllowed: true },
+    { index: 9, rawUrl: 'https://publisher.example/project/second', resolvedUrl: 'https://publisher.example/project/second',
+      text: 'ЖК', locator: 'main > a:nth-child(2)', blockIndices: [], fetchAllowed: true },
+  ];
+  const originalScope = { ...fullPageReviewScope(input.capture), linkIndices: [3, 7] };
+  const historicalSemantic = semantic(input, originalScope);
+  const archived = { ...unavailablePageReview(input, 'initial'), ...historicalSemantic,
+    modelObserved: PAGE_REVIEW_MODEL, instructionFingerprint: '0'.repeat(64) };
+  assert.deepEqual(fullPageReviewScope(input.capture).linkIndices, [7, 9]);
+  assert.throws(() => validatePageReview(input, historicalSemantic));
+  assert.deepEqual(validateArchivedPageReview(input, archived).coverage.unprocessedLinkIndices, [3, 7]);
+  const invalid = structuredClone(archived);
+  invalid.coverage.unprocessedLinkIndices = [3, 99];
+  assert.throws(() => validateArchivedPageReview(input, invalid));
+});
+
 test('HTML page text requests omit image records while document captures retain their existing image path', () => {
   const input = fixture(['Застройщик сообщил о начале продаж.']);
   input.capture.images = Array.from({ length: 133 }, (_, index) => ({

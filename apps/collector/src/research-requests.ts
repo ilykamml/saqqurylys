@@ -415,7 +415,9 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
   if (cityCoverage?.supported !== true && !(source.adapterId === 'krisha-projects' && !cityCoverage)) return finish(access('no_coverage', 'Источник не настроен для выбранного города; другой город не подставлялся'));
   const project = snapshot.project;
   if (!project) return finish(access('error', 'Сохраненный предмет исследования не найден'));
-  const target = projectTarget(project, snapshot.state.companies, [], 'whole_complex');
+  const initialDeveloperNames = pendingNamedCompanies(snapshot.state, requestId)
+    .filter(claim => claim.role === 'developer').map(claim => claim.name);
+  const target = projectTarget(project, snapshot.state.companies, source.adapterId === 'meta-ads' ? [] : initialDeveloperNames, 'whole_complex');
   const city = snapshot.state.regions.find(city => city.id === snapshot.request.cityId)!;
   const coverage = source.coverage.find(coverage => coverage.regionId === city.id);
   if (!progress.targets) {
@@ -428,6 +430,15 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
     if (source.config.targetRequirements === 'url' && !snapshot.request.website && typeof source.config.url !== 'string') return finish(access('needs_configuration', 'Источник требует конкретную ссылку на документ или карточку'));
     // Freeze only the discovery query context. Ingestion re-reads the actual root identity after every fetch.
     progress.targets = targets.length ? targets : source.adapterId === 'data-egov' ? [] : [target];
+    if (['public-web-search', 'google-news', 'gdelt-news', 'google-ads', 'meta-ads'].includes(source.adapterId)) {
+      const initialKeys = new Set<string>(source.adapterId === 'meta-ads' ? [] : initialDeveloperNames.slice(0, 1).map(legalNameKey));
+      for (const name of (source.adapterId === 'meta-ads' ? initialDeveloperNames : initialDeveloperNames.slice(1))) {
+        const key = legalNameKey(name);
+        if (!key || initialKeys.has(key)) continue;
+        initialKeys.add(key);
+        progress.targets.push(projectTarget(project, snapshot.state.companies, [name], target.projectScope));
+      }
+    }
     if (source.adapterId === 'public-web-search') {
       progress.targets.push(...(target.companies ?? []).flatMap(mapping => {
         const company = snapshot.state.companies.find(company => company.id === mapping.id);
@@ -629,7 +640,11 @@ export async function runResearchSource(job: DurableJob, ingest: ResearchIngest,
         contextTargetIndex = progress.targetIndex;
       }
       if (!progress.pendingRecords.length) {
-        const input = discoveryDefaults(source, { target: selected, region: { id: city.id, name: city.name, externalIds: { ...city.externalIds, ...coverage?.externalIds } }, externalIds: coverage?.externalIds,
+        const metaDeveloperName = source.adapterId === 'meta-ads' && selected.projectId && typeof source.config.query !== 'string'
+          ? selected.developerNames?.find(name => initialDeveloperNames.some(claim => legalNameKey(claim) === legalNameKey(name))) : undefined;
+        const input = discoveryDefaults(source, { target: selected,
+          ...(metaDeveloperName ? { query: metaDeveloperName } : {}),
+          region: { id: city.id, name: city.name, externalIds: { ...city.externalIds, ...coverage?.externalIds } }, externalIds: coverage?.externalIds,
           limit: recordLimit, cursor: progress.cursor,
           ...(!native && selected.projectId && snapshot.request.website && source.adapterId === 'developer-page' ? { url: snapshot.request.website } : {}) });
         const discovered = await adapter.discover(input, context);
@@ -789,21 +804,27 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
           }
           continue;
         }
-        // A denied project page is target-local: completed queries stay behind the cursor while new companies advance.
-        // Explicit authentication/collection permission barriers still stop source-wide access.
-        if (source?.adapterId === 'public-web-search' && source.enabled && source.discoveryEnabled
-          && !['needs_authentication', 'permission_required'].includes(previous?.access?.status ?? '')) {
+        // Exact current developer claims add bounded project-scoped work without replacing source history.
+        // Explicit authentication and collection-permission barriers remain source-wide.
+        if (source && ['public-web-search', 'google-news', 'gdelt-news', 'google-ads', 'meta-ads'].includes(source.adapterId)
+          && source.enabled && source.discoveryEnabled
+          && !['needs_authentication', 'permission_required', 'needs_configuration', 'needs_user_action', 'forbidden'].includes(previous?.access?.status ?? '')) {
           const developerClaims = pendingNamedCompanies(state, id).filter(claim => claim.role === 'developer');
-          const currentTarget = projectTarget(project, state.companies, developerClaims.map(claim => claim.name));
-          const targets = [...(previous?.targets ?? [currentTarget])];
-          const needsProjectDeveloperTarget = developerClaims.some(claim => !targets.some(target =>
-            target.projectId === project.id
-            && target.developerNames?.some(name => legalNameKey(name) === legalNameKey(claim.name))));
-          const additions: SourceTarget[] = needsProjectDeveloperTarget ? [currentTarget] : [];
-          additions.push(...(currentTarget.companies ?? []).flatMap(mapping => {
+          const targets = [...(previous?.targets ?? [])];
+          const targetKeys = new Set(targets.filter(target => target.projectId === project.id)
+            .flatMap(target => target.developerNames ?? []).map(legalNameKey));
+          const projectScope = targets.find(target => target.projectId === project.id)?.projectScope ?? 'whole_complex';
+          const additions: SourceTarget[] = [];
+          for (const claim of developerClaims) {
+            const key = legalNameKey(claim.name);
+            if (!key || targetKeys.has(key)) continue;
+            targetKeys.add(key);
+            additions.push(projectTarget(project, state.companies, [claim.name], projectScope));
+          }
+          if (source.adapterId === 'public-web-search') additions.push(...projectTarget(project, state.companies).companies!.flatMap(mapping => {
             const company = state.companies.find(company => company.id === mapping.id);
             if (!company || !mapping.bins.length || targets.some(target => !target.projectId && target.companyId === company.id
-              && mapping.bins.every(bin => target.bins?.includes(bin)))) return [];
+              && mapping.bins.every(bin => target.bins?.includes(bin))) || additions.some(target => target.companyId === company.id)) return [];
             return [companyTarget(company, state.regions.find(region => region.id === snapshot.request.cityId))];
           }));
           if (additions.length) {

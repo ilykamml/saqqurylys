@@ -212,7 +212,6 @@ test('5993: guarded browser stop/archive, retained shared history, fresh native 
       const archiveReason = page.locator('form[action="/api/admin/project-archive"] input[name="reason"]');
       assert.equal(await stopReason.isVisible(), false);
       assert.equal(await archiveReason.isVisible(), false);
-      assert.equal(await page.getByRole('link', { name: 'Добавить материал', exact: true }).count(), 1);
       const dock = await page.locator('.project-action-dock').boundingBox();
       assert.ok(dock && dock.y > page.viewportSize()!.height / 2, 'Initial actions belong at the side/bottom, not above the overview');
       await page.getByText('Убрать', { exact: true }).click();

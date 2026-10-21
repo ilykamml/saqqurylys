@@ -210,6 +210,15 @@ export async function handleFormAction(request: Request, action: string, surface
     if (createdMaterialId) destination.searchParams.set("material", createdMaterialId);
     return NextResponse.redirect(destination, 303);
   } catch (error) {
+    const expected = error instanceof InputError || error instanceof DataError;
+    if (!expected) {
+      const details = error && typeof error === "object" ? error as { code?: unknown } : {};
+      const errorType = error instanceof Error && /^[A-Za-z0-9_.-]{1,64}$/.test(error.constructor.name)
+        ? error.constructor.name
+        : error instanceof Error ? "Error" : typeof error;
+      const code = typeof details.code === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(details.code) ? details.code : undefined;
+      console.error("Form action failed", { action, errorType, ...(code ? { code } : {}) });
+    }
     const message = error instanceof InputError || error instanceof DataError ? error.message : "Изменение не сохранено. Проверьте сведения и состояние задания в журнале.";
     const destination = new URL(returnTo, requestOrigin(request));
     destination.searchParams.set("lang", lang);

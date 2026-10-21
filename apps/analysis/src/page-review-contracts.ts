@@ -271,10 +271,14 @@ function validateDate(date: PageReviewSemanticResult['dates'][number]): void {
 
 /** Validation is target-free; batch scopes use original capture indices, never array positions. */
 export function validatePageReview(input: PageReviewInput, value: unknown, scope: PageReviewScope = fullPageReviewScope(input.capture)): PageReviewSemanticResult {
+  return validatePageReviewAgainstScope(input, value, scope, fullPageReviewScope(input.capture));
+}
+
+function validatePageReviewAgainstScope(input: PageReviewInput, value: unknown, scope: PageReviewScope,
+  allowedScope: PageReviewScope): PageReviewSemanticResult {
   const capture = input.capture;
   const result = pageReviewSchema.parse(value);
-  const full = fullPageReviewScope(capture);
-  for (const key of Object.keys(full) as (keyof PageReviewScope)[]) references(scope[key], new Set(full[key]), `batch ${key}`);
+  for (const key of Object.keys(allowedScope) as (keyof PageReviewScope)[]) references(scope[key], new Set(allowedScope[key]), `batch ${key}`);
   const allowedBlocks = new Set(scope.blockIndices);
   const allowedMetadata = new Set(scope.metadataIndices);
   const allowedEntities = unique(result.entities.map(item => item.index), 'entity');
@@ -478,23 +482,34 @@ export function validateStoredPageReview(input: PageReviewInput, value: unknown)
   return validatePageReviewEnvelope(input, storedPageReviewSchema.parse(value));
 }
 
-/** Historical evidence keeps its original policy identity, not today's cache policy. */
+/** Historical archives preserve their original policy identity and captured inventory while current reviews use current relevance filters. */
 export function validateArchivedPageReview(input: PageReviewInput, value: unknown): PageReviewResult {
-  return validatePageReviewEnvelope(input, archivedPageReviewSchema.parse(value));
+  const stored = archivedPageReviewSchema.parse(value);
+  const scope = fullPageReviewScope(input.capture);
+  const capturedLinks = new Set(input.capture.links.map(link => link.index));
+  const reviewedLinks = [...stored.links.map(link => link.linkIndex), ...stored.coverage.unprocessedLinkIndices];
+  const reviewedLinkSet = new Set(reviewedLinks);
+  const historicalInventoryBound = reviewedLinks.length === reviewedLinkSet.size
+    && [...reviewedLinkSet].every(index => capturedLinks.has(index));
+  const archivedScope = historicalInventoryBound ? { ...scope, linkIndices: [...reviewedLinkSet] } : scope;
+  return validatePageReviewEnvelope(input, stored, archivedScope);
 }
-
-function validatePageReviewEnvelope(input: PageReviewInput, stored: z.infer<typeof storedPageReviewSchema>): PageReviewResult {
+function validatePageReviewEnvelope(input: PageReviewInput, stored: z.infer<typeof storedPageReviewSchema>,
+  archivedScope?: PageReviewScope): PageReviewResult {
   if (stored.captureHash !== input.capture.captureHash) fail('cached capture hash mismatch');
   if (stored.status !== 'unavailable' && stored.modelObserved !== PAGE_REVIEW_MODEL) fail('cached model observation is missing');
   const { contractVersion, captureHash, modelRequested, modelObserved, parsedAt, usage, instructionFingerprint, visual, ...semantic } = stored;
   if (visual) {
     if (visual.rawHash !== input.capture.origin.rawHash || stored.status !== 'partial') fail('visual provenance or partial status mismatch');
     const viewed = unique(visual.pages.map(page => page.page), 'visual page');
-    const unread = unique(visual.unreadPages, 'visual unread page');
+    const unread = unique(visual.unreadPages, 'visual page');
     if (viewed.size + unread.size !== visual.pageCount || [...viewed, ...unread].some(page => page > visual.pageCount)
       || [...viewed].some(page => unread.has(page))) fail('visual page coverage mismatch');
   }
-  return { ...validatePageReview(input, semantic), ...(visual ? { visual } : {}), contractVersion, captureHash, modelRequested, modelObserved, parsedAt, usage, instructionFingerprint };
+  const validated = archivedScope
+    ? validatePageReviewAgainstScope(input, semantic, archivedScope, archivedScope)
+    : validatePageReview(input, semantic);
+  return { ...validated, ...(visual ? { visual } : {}), contractVersion, captureHash, modelRequested, modelObserved, parsedAt, usage, instructionFingerprint };
 }
 
 /** Reuse complete text evidence; HTML images are deliberately handled by a separate pipeline. */

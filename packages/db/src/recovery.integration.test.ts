@@ -154,12 +154,14 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
     await migrate();
     assert.equal((await getPool().query<{ name: string }>('SELECT current_database() AS name')).rows[0]!.name, databaseName);
     await mutateState(state => { state.sources.push(source('recovery-document')); }, { forceDatabase: true });
-    await t.test('fast research continuations yield to first passes but outrank auxiliary first passes', async () => {
+    await t.test('queue priority favors critical continuations and project discovery while draining ordinary work', async () => {
       const suffix = randomUUID().replaceAll('-', '');
       const fixture = await mutateState(state => {
         const sourceIds = ['fast-continuation', 'fast-first', 'auxiliary-first', 'orphan-continuation', 'cancelled-continuation']
           .map(id => `queue-fairness-${suffix}-${id}`);
-        state.sources.push(...sourceIds.map(source));
+        const fixtureSources = ['public-web-search', 'krisha-projects', 'google-news', 'qazreestr'];
+        const addedSources = fixtureSources.filter(id => !state.sources.some(candidate => candidate.id === id));
+        state.sources.push(...sourceIds.map(source), ...addedSources.map(source));
         const root = createJobInState(state, { kind: 'discovery', key: `queue-fairness-root-${suffix}`,
           payload: { operation: 'research-request', critical: true, sourceJobIds: [] } });
         root.status = 'waiting';
@@ -180,7 +182,21 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         cancelledRoot.status = 'cancelled'; cancelledRoot.cancelRequested = true;
         const cancelled = child('cancelled', sourceIds[4]!, { critical: false, fast: true, continuation: true, researchRequestId: cancelledRoot.id });
         cancelledRoot.payload.sourceJobIds = [cancelled.id];
-        return { jobs: [continuation, fastFirst, auxiliaryFirst, orphan, cancelled], root, cancelledRoot };
+        const projectId = `queue-fairness-project-${suffix}`;
+        const publicWeb = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-public-web`,
+          sourceId: 'public-web-search', subject: { type: 'project', id: projectId } });
+        const catalogue = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-catalogue`,
+          sourceId: 'krisha-projects', subject: { type: 'project', id: projectId } });
+        const nonProjectWeb = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-nonproject-web`,
+          sourceId: 'public-web-search', subject: { type: 'company', id: `queue-fairness-company-${suffix}` } });
+        const news = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-ordinary-news`,
+          sourceId: 'google-news', subject: { type: 'project', id: projectId } });
+        const registry = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-ordinary-registry`,
+          sourceId: 'qazreestr', subject: { type: 'project', id: projectId } });
+        const prioritized = [publicWeb, catalogue];
+        const ordinary = [orphan, cancelled, nonProjectWeb, news, registry];
+        const jobs = [continuation, fastFirst, auxiliaryFirst, ...prioritized, ...ordinary];
+        return { jobs, root, cancelledRoot, addedSources, prioritized, ordinary };
       }, { forceDatabase: true });
       const queue = getQueue('collector');
       const consumerConnection = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
@@ -202,13 +218,16 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         }
         assert.deepEqual(dequeued.slice(0, 3), [fixture.jobs[1]!.id, fixture.jobs[0]!.id, fixture.jobs[2]!.id],
           'Fast first pass runs before its fast continuation, which runs before auxiliary first passes');
-        assert.deepEqual(new Set(dequeued.slice(3)), new Set([fixture.jobs[3]!.id, fixture.jobs[4]!.id]),
-          'Orphan and cancelled-root continuations receive no continuation priority');
+        assert.deepEqual(new Set(dequeued.slice(3, 5)), new Set(fixture.prioritized.map(job => job.id)),
+          'Target-project public-web and catalogue discovery run ahead of ordinary discovery');
+        assert.deepEqual(new Set(dequeued.slice(5)), new Set(fixture.ordinary.map(job => job.id)),
+          'Non-project public-web and ordinary news/registry work receive no boost but still drain');
       } finally {
         await consumer.close();
         consumerConnection.disconnect();
         for (const job of [...fixture.jobs, fixture.root, fixture.cancelledRoot]) await (await queue.getJob(job.id))?.remove();
         await mutateState(state => {
+          state.sources = state.sources.filter(candidate => !fixture.addedSources.includes(candidate.id));
           for (const job of [...fixture.jobs, fixture.root, fixture.cancelledRoot]) {
             const current = state.jobs.find(candidate => candidate.id === job.id);
             if (current) { current.status = 'cancelled'; current.cancelRequested = true; }

@@ -90,6 +90,31 @@ test('all adapters receive configured discovery defaults, explicit external IDs 
   assert.equal(discoveryDefaults(source, { target }).query, project.name);
   assert.equal(discoveryDefaults(source, { target: companyTarget(company) }).query, '123456789012');
 });
+test('native multi-intent discovery keeps its query unset while Meta receives a separate developer query', () => {
+  const { source, project, company } = fixture();
+  const target = projectTarget(project, [company], ['Группа компаний Biryza.kz'], 'whole_complex');
+  for (const adapterId of ['google-news', 'gdelt-news', 'google-ads']) {
+    source.adapterId = adapterId;
+    source.config = {};
+    assert.equal(discoveryDefaults(source, { target }).query, undefined);
+  }
+  source.adapterId = 'meta-ads';
+  source.config = {};
+  assert.equal(discoveryDefaults(source, { target: projectTarget(project, [company]) }).query, project.name);
+  const namedTarget = { ...target, address: 'Усть-Каменогорск, ул. К. Сатпаева, 84/4', point: [82.620857068879, 49.920979922064] as [number, number] };
+  assert.equal(discoveryDefaults(source, { target: namedTarget }).query, project.name);
+  const input = discoveryDefaults(source, { target: namedTarget, query: 'Группа компаний Biryza.kz' });
+  assert.equal(input.query, 'Группа компаний Biryza.kz');
+  assert.equal(input.target?.projectName, project.name);
+  assert.equal(input.target?.projectScope, 'whole_complex');
+  assert.equal(input.target?.address, namedTarget.address);
+  assert.deepEqual(input.target?.point, namedTarget.point);
+  source.config = { query: 'configured query', domain: 'configured.example', advertiserId: 'configured-page' };
+  const configured = discoveryDefaults(source, { target: namedTarget });
+  assert.equal(configured.query, 'configured query');
+  assert.equal(configured.domain, 'configured.example');
+  assert.equal(configured.advertiserId, 'configured-page');
+});
 
 test('credentials resolve environment names only and never enter the target or queued record', () => {
   const { source, project, company } = fixture();

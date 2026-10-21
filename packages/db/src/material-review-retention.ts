@@ -36,14 +36,14 @@ export function shouldRetainMaterialReview(current: ArchivedReview, attempted: A
   const processed = new Set(right.coverage.blocks.filter(block => block.status === 'processed').map(block => block.index));
   if (left.coverage.blocks.some(block => block.status === 'processed' && !processed.has(block.index))) return true;
 
-  for (const [inventory, unprocessed] of [
-    ['links', 'unprocessedLinkIndices'],
-    ['images', 'unprocessedImageIndices'],
-    ['attachments', 'unprocessedAttachmentIndices'],
-  ] as const) {
-    const previouslyUnprocessed = new Set(left.coverage[unprocessed]);
+  const inventories = [
+    [left.links.map(item => item.linkIndex), 'unprocessedLinkIndices'],
+    [left.images.map(item => item.imageIndex), 'unprocessedImageIndices'],
+    [left.attachments.map(item => item.attachmentIndex), 'unprocessedAttachmentIndices'],
+  ] as const;
+  for (const [previouslyProcessed, unprocessed] of inventories) {
     const nowUnprocessed = new Set(right.coverage[unprocessed]);
-    if (current.capture[inventory].some(item => !previouslyUnprocessed.has(item.index) && nowUnprocessed.has(item.index))) return true;
+    if (previouslyProcessed.some(index => nowUnprocessed.has(index))) return true;
   }
   return false;
 }
