@@ -36,7 +36,18 @@ function assertConfirmed(fact: VerifiedRiskFact): void {
     const observed = details.observedReadyPercent;
     if (details.comparable !== true || typeof advertised !== "number" || !Number.isFinite(advertised) || typeof observed !== "number" || !Number.isFinite(observed) || advertised < 0 || advertised > 100 || observed < 0 || observed > 100 || Math.abs(advertised - observed) < 20 || typeof details.comparisonBasis !== "string" || !details.comparisonBasis.trim() || typeof details.advertisedAt !== "string" || !Number.isFinite(Date.parse(details.advertisedAt)) || typeof details.observedAt !== "string" || !Number.isFinite(Date.parse(details.observedAt))) throw new Error("R5 requires a gap of at least 20 percentage points on comparable dates and measurement bases");
   }
-  if (fact.factor === "R6" && (typeof details.materialityBasis !== "string" || !details.materialityBasis.trim() || !((typeof details.delayDays === "number" && Number.isFinite(details.delayDays) && details.delayDays > 0) || (typeof details.idleDays === "number" && Number.isFinite(details.idleDays) && details.idleDays > 0)))) throw new Error("R6 requires documented delay or idle time with an explicit materiality basis");
+  if (fact.factor === "R6") {
+    const standstill = details.verificationMethod === "selected_documented_standstill_v1";
+    const documented = typeof details.materialityBasis === "string" && !!details.materialityBasis.trim();
+    if (standstill) {
+      if (!documented || details.temporal !== "current_at_source_date" || typeof details.observationAt !== "string" ||
+        !Number.isFinite(Date.parse(details.observationAt)) || !Array.isArray(details.lineage) || !details.lineage.length ||
+        "idleDays" in details || "delayDays" in details) throw new Error("R6 standstill requires exact dated source evidence and materiality, not invented duration");
+    } else if (!documented || !((typeof details.delayDays === "number" && Number.isFinite(details.delayDays) && details.delayDays > 0) ||
+      (typeof details.idleDays === "number" && Number.isFinite(details.idleDays) && details.idleDays > 0))) {
+      throw new Error("R6 requires documented delay or idle time with an explicit materiality basis");
+    }
+  }
 }
 
 /** Only trusted machine or human verification enters this calculation. Unknown contributes zero, never a claim of safety. */

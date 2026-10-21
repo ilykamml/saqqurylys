@@ -29,7 +29,7 @@ const referencedNarrativeSchema = narrativeSchema.extend({
 });
 type ReferencedNarrative = z.infer<typeof referencedNarrativeSchema>;
 
-export const EVE_RUNNER_VERSION = "eve-0.79.1-source-facts-35";
+export const EVE_RUNNER_VERSION = "eve-0.79.1-source-facts-36";
 
 function quotationGroups(prepared: PreparedAnalysis) {
   const verifiedSources = new Set(prepared.context.sourceVersions.filter(source => source.identityStatus === "verified").map(source => source.id));

@@ -134,6 +134,8 @@ async function dispatchJobs(): Promise<{ dispatched: number; waiting: number }> 
               AND root.payload#>>'{payload,operation}'='research-request'
               AND root.payload#>'{payload,critical}'='true'::jsonb AND root.payload#>'{payload,sourceJobIds}' ? j.id)
           THEN 4
+        WHEN j.kind='discovery' AND j.source_id='public-web-search' AND j.subject_type='project'
+          AND j.payload#>'{payload,instagramProfileCandidateMaterial}' IS NOT NULL THEN 3
         WHEN j.kind='discovery' AND j.subject_type='project'
           AND j.source_id IN ('krisha-projects','public-web-search','project-documents') THEN 15
         WHEN j.id=ANY($1::text[]) THEN 5 WHEN j.id=ANY($2::text[]) THEN 10 ELSE 100 END AS priority

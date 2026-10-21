@@ -390,9 +390,9 @@ test('R6 name+city research discovers native calendar evidence and persists the 
       assert.ok(published.report.body.timeline.every(event => !/перенес|продл[её]н|новый срок/u.test(`${event.title} ${event.description}`)),
         'Independent current source captures do not establish a legally or chronologically ordered revision chain');
     });
-    // Scope limitation: R6 currently has a calendar-only automatic bridge. This suite does not
-    // claim an official documented standstill verifier, native project stage inference from a
-    // missing act, or automatic apartment-label-to-part mapping. Both positive forms enter
-    // through actual native name+city discovery, not preverified facts or direct object URLs.
+    // This integration path exercises the existing calendar bridge; source-reported standstill
+    // admission and dated/part-scoped counterevidence are covered by adapter-level semantic tests.
+    // This suite does not claim native project-stage inference from a missing act or automatic
+    // apartment-label-to-part mapping. Both calendar positive forms use native name+city research.
   });
 });

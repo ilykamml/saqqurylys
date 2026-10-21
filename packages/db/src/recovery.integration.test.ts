@@ -154,7 +154,7 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
     await migrate();
     assert.equal((await getPool().query<{ name: string }>('SELECT current_database() AS name')).rows[0]!.name, databaseName);
     await mutateState(state => { state.sources.push(source('recovery-document')); }, { forceDatabase: true });
-    await t.test('queue priority favors critical continuations and project discovery while draining ordinary work', async () => {
+    await t.test('queue priority favors native Instagram inventory ahead of pagination without boosting other public-web work', async () => {
       const suffix = randomUUID().replaceAll('-', '');
       const fixture = await mutateState(state => {
         const sourceIds = ['fast-continuation', 'fast-first', 'auxiliary-first', 'orphan-continuation', 'cancelled-continuation']
@@ -183,6 +183,10 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
         const cancelled = child('cancelled', sourceIds[4]!, { critical: false, fast: true, continuation: true, researchRequestId: cancelledRoot.id });
         cancelledRoot.payload.sourceJobIds = [cancelled.id];
         const projectId = `queue-fairness-project-${suffix}`;
+        const nativeProfile = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-native-profile`,
+          sourceId: 'public-web-search', subject: { type: 'project', id: projectId },
+          payload: { url: 'https://www.instagram.com/example/posts', instagramProfileCandidateMaterial: {
+            materialId: `material-${suffix}`, sourceVersionId: `version-${suffix}`, profileUrl: 'https://www.instagram.com/example' } } });
         const publicWeb = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-public-web`,
           sourceId: 'public-web-search', subject: { type: 'project', id: projectId } });
         const catalogue = createJobInState(state, { kind: 'discovery', key: `queue-fairness-${suffix}-catalogue`,
@@ -195,8 +199,8 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
           sourceId: 'qazreestr', subject: { type: 'project', id: projectId } });
         const prioritized = [publicWeb, catalogue];
         const ordinary = [orphan, cancelled, nonProjectWeb, news, registry];
-        const jobs = [continuation, fastFirst, auxiliaryFirst, ...prioritized, ...ordinary];
-        return { jobs, root, cancelledRoot, addedSources, prioritized, ordinary };
+        const jobs = [continuation, fastFirst, auxiliaryFirst, nativeProfile, ...prioritized, ...ordinary];
+        return { jobs, root, cancelledRoot, addedSources, prioritized, ordinary, nativeProfile };
       }, { forceDatabase: true });
       const queue = getQueue('collector');
       const consumerConnection = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
@@ -216,11 +220,11 @@ test('isolated SQL and BullMQ recovery, checkpoints and collection scheduling', 
             throw error;
           }
         }
-        assert.deepEqual(dequeued.slice(0, 3), [fixture.jobs[1]!.id, fixture.jobs[0]!.id, fixture.jobs[2]!.id],
-          'Fast first pass runs before its fast continuation, which runs before auxiliary first passes');
-        assert.deepEqual(new Set(dequeued.slice(3, 5)), new Set(fixture.prioritized.map(job => job.id)),
-          'Target-project public-web and catalogue discovery run ahead of ordinary discovery');
-        assert.deepEqual(new Set(dequeued.slice(5)), new Set(fixture.ordinary.map(job => job.id)),
+        assert.deepEqual(dequeued.slice(0, 4), [fixture.jobs[1]!.id, fixture.nativeProfile.id, fixture.jobs[0]!.id, fixture.jobs[2]!.id],
+          'Fast first pass runs before native inventory, which runs before its continuation and auxiliary first passes');
+        assert.deepEqual(new Set(dequeued.slice(4, 6)), new Set(fixture.prioritized.map(job => job.id)),
+          'Ordinary target-project public-web and catalogue discovery remain behind native inventory');
+        assert.deepEqual(new Set(dequeued.slice(6)), new Set(fixture.ordinary.map(job => job.id)),
           'Non-project public-web and ordinary news/registry work receive no boost but still drain');
       } finally {
         await consumer.close();

@@ -132,6 +132,12 @@ export type LegalCitation = {
   end: number;
   applicableAt: string;
 };
+export type ConstructionObservation = {
+  state: "ongoing_standstill" | "works_in_progress" | "commissioned" | "unknown";
+  temporal: "current_at_source_date" | "historical" | "uncertain";
+  extent: "whole_project" | "part_set" | "unqualified";
+  materialityBasis: string;
+};
 export type Finding = {
   id: string;
   type: "source_fact" | "author_claim" | "analysis_inference" | "uncertainty";
@@ -144,6 +150,7 @@ export type Finding = {
   legal: LegalCitation[];
   legal_conclusion: boolean;
   extraction_confidence: "high" | "medium" | "low" | null;
+  constructionObservation?: ConstructionObservation | null;
 };
 export type ReportStatement = { text: string; finding_ids: string[] };
 export type ReportNarrative = {

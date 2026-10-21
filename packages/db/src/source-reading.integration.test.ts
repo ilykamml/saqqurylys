@@ -54,9 +54,9 @@ test('projected source keeps full private reading with immutable capture provena
     // Module-loading boundary: LocalStorage captures STORAGE_DIR, so imports must follow disposable environment setup.
     const { migrate } = await import('./migrate.js');
     const { getPool, closeDatabase: close } = await import('./client.js');
-    const { mutateState } = await import('./state.js');
+    const { mutateState, readState } = await import('./state.js');
     const { ingestSourceRecord, saveMaterialExtraction, recordSourceAccess } = await import('./ingest.js');
-    const { analysisRepository } = await import('./analysis-repository.js');
+    const { analysisRepository, contextFromState } = await import('./analysis-repository.js');
     const { loadSourceReading } = await import('./analysis-input.js');
     const { getMaterial, getPublicMaterialFile, getPublicMaterialFileMetadata } = await import('./service.js');
     const { prepareAnalysis } = await import('../../../apps/analysis/src/preprocess.js');
@@ -327,6 +327,12 @@ test('projected source keeps full private reading with immutable capture provena
       const selected = await analysisRepository.readAnalysisContext(subject, [legacy.sourceVersionId]);
       assert.equal(selected.readingContexts[0]!.text, firstArticle.normalized.text);
       assert.equal(selected.evidence.some(fragment => fragment.origin === 'article_quotation'), false);
+      const prepared = await contextFromState(await readState({ materialIds: [internal.id] }), subject, [legacy.sourceVersionId], undefined, historical.sourceVersions);
+      assert.equal(prepared.readingContexts[0]!.materialVersionId, historical.readingContexts[0]!.materialVersionId,
+        'Publication validation retains the exact prepared extraction when the same selected capture gains a newer extraction');
+      assert.ok(prepared.evidence.some(fragment => historical.evidence.some(previous =>
+        previous.id === fragment.id && previous.extractionVersion === fragment.extractionVersion)),
+      'Citations from the prepared report remain resolvable; the publisher still compares against current fingerprint before publishing');
       assert.equal((await getMaterial(internal.id))!.currentVersionId, newer.id);
       const reextractedPublic = (await getMaterial(internal.id))!.versions.find(version => version.id === updatedExtraction.materialVersionId)!;
       assert.equal(reextractedPublic.text, firstArticle.quotation);

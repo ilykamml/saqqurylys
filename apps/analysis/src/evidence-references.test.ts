@@ -39,6 +39,30 @@ test('references cannot cross source versions or access fragments outside the pu
   assert.throws(() => resolve(restoreModelEvidenceReference('e0:5:5', [source])), /outside/);
 });
 
+test('out-of-range public spans are correctable without granting private-reading coordinates', async () => {
+  const context = articleContext();
+  context.evidence[0] = { ...context.evidence[0]!, sourceVersionId: 'capture' };
+  const source = context.evidence[0]!;
+  const privateReadingLength = context.readingContexts[0]!.text.length;
+  assert.ok(privateReadingLength > source.text.length);
+  const invalid = { reference: reference(source, 0, privateReadingLength) };
+  await assert.rejects(resolveEvidenceSelections([invalid], context, undefined), error =>
+    error instanceof ModelEvidenceSelectionError && error.selection === invalid
+      && error.sourceVersionId === source.sourceVersionId
+      && error.message.includes(`public length ${source.text.length}`));
+
+  const valid = { reference: reference(source, 0, source.text.length) };
+  const [citation] = await resolveEvidenceSelections([valid], context, undefined);
+  assert.deepEqual(citation, {
+    evidenceId: source.id, sourceVersionId: source.sourceVersionId, quote: source.text, start: 0, end: source.text.length,
+  });
+  assert.equal(citation!.quote, source.text.slice(0, source.text.length));
+  await assert.rejects(resolveEvidenceSelections([{ reference: 'ev:unknown:0:1' }], context, undefined), error =>
+    !(error instanceof ModelEvidenceSelectionError));
+  await assert.rejects(resolveEvidenceSelections([{ reference: 'e99:0:1' }], context, undefined), error =>
+    !(error instanceof ModelEvidenceSelectionError));
+});
+
 test('even a partial personal identifier cannot be selected as public evidence', () => {
   const source = fragment('ИИН 900101300123, БИН 220740026935. Срок 2027 год.');
   const resolve = createEvidenceResolver([source], ['220740026935']);

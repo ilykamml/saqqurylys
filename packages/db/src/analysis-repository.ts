@@ -26,10 +26,15 @@ import { currentSocialProfilePromotion, readArchivedMaterialReview } from './ing
 import { deriveSelectedCollectiveAppealEvidence } from './collective-appeal-risk-facts.js';
 import { deriveSelectedProgressFactors } from './progress-risk-facts.js';
 import { deriveSelectedOfferFactors } from './offer-facts.js';
+import { deriveSelectedStandstillFactors } from './standstill-risk-facts.js';
 import { nativeAdPublisherEvidence } from './native-ad-reading.js';
 import { isHomeportalRegistryMaterial, snapshotHomeportalRegistryChecks } from './homeportal-registry.js';
 import { filterNativeAdImageQuotationFragments, hasNativeAdImageQuotationPurpose, readPublicNativeAdImageQuotations, type NativeAdImageOcrReading } from './image-repository.js';
 import { enqueueProjectOverviewInState } from './project-overview.js';
+
+function analysisMaterialContentHash(version: MaterialVersion): string {
+  return createHash('sha256').update(`${version.significantHash}:${version.extractionVersion}:${version.id}`).digest('hex');
+}
 
 function companyParticipates(project: Project, company: Company | undefined): boolean {
   return !!company && project.participants.some(participant => participant.confirmed && company.relations.some(relation => relation.confirmed && relation.legalEntityId === participant.legalEntityId));
@@ -83,7 +88,8 @@ async function selectedSocialPromotion(state:StoreState,material:Material,versio
   }catch{return {};}
 }
 
-export async function contextFromState(state: StoreState,subject:Subject,requested?:string[],registrySelection?:HomeportalRegistryCheck[]):Promise<AnalysisContext> {
+export async function contextFromState(state: StoreState,subject:Subject,requested?:string[],registrySelection?:HomeportalRegistryCheck[],
+  preparedSourceVersions?:SourceVersionInput[]):Promise<AnalysisContext> {
   const project=subject.type==='project'?state.projects.find(p=>p.id===subject.id):null;
   const company=subject.type==='company'?state.companies.find(c=>c.id===subject.id):null;
   const material=subject.type==='material'?state.materials.find(m=>m.id===subject.id):null;
@@ -91,9 +97,15 @@ export async function contextFromState(state: StoreState,subject:Subject,request
   if(material&&isHomeportalRegistryMaterial(material,state.sources.find(source=>source.id===material.sourceId)))throw new Error('Служебная проверка реестра не является материалом для модельного анализа.');
   const linkedMaterials=relevantMaterials(state,subject);
   const requestedIds=requested?.length?new Set(requested):null;
+  const preparedById=preparedSourceVersions?new Map(preparedSourceVersions.map(source=>[source.id,source])):null;
+  if(preparedById&&(!requestedIds||preparedById.size!==preparedSourceVersions!.length||
+    preparedSourceVersions!.some(source=>!requestedIds.has(source.id))))throw new Error('Подготовленный снимок версий не совпадает с запросом анализа');
   const versions=linkedMaterials.filter(material=>!isHomeportalRegistryMaterial(material,state.sources.find(source=>source.id===material.sourceId))).flatMap(m=>{
     const current=m.versions.find(v=>v.id===m.currentVersionId);
     if(!requestedIds)return current?[{m,v:current}]:[];
+    if(preparedById)return m.versions.filter(v=>!v.metadata?.publicQuotation&&requestedIds.has(v.sourceVersionId)&&
+      preparedById.get(v.sourceVersionId)?.materialId===m.id&&preparedById.get(v.sourceVersionId)?.contentHash===analysisMaterialContentHash(v))
+      .map(v=>({m,v}));
     const versions=m.versions.filter(v=>requestedIds.has(v.sourceVersionId)&&!v.metadata?.publicQuotation);
     const latest=new Map<string,typeof versions[number]>();for(const version of versions)latest.set(version.sourceVersionId,version);
     if(current&&requestedIds.has(current.sourceVersionId))latest.set(current.sourceVersionId,current);
@@ -152,7 +164,7 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     const partIds=[...new Set(links.flatMap(l=>l.partIds))];
     // A manual import's internal identity is not an original publication URL.
     const sourceUrl=m.url===null&&record?.metadata.manual===true&&record.sourceId===m.sourceId&&record.url===`import:${m.id}`?null:record?.url??m.url;
-    return {id:v.sourceVersionId,materialId:m.id,contentHash:createHash('sha256').update(`${v.significantHash}:${v.extractionVersion}:${v.id}`).digest('hex'),fetchedAt:v.fetchedAt,issuedAt:v.sourceCreatedAt.value,eventAt:typeof v.metadata?.eventAt==='string'?v.metadata.eventAt:typeof record?.metadata.eventAt==='string'?record.metadata.eventAt:null,publishedAt:v.publishedAt.value,mediaType:record?.contentType??v.contentType,sourceUrl,extractionStatus:v.extractionStatus==='ready'?'ready':v.extractionStatus==='partial'?'partial':v.extractionStatus==='needs_ocr'?'needs_ocr':'unavailable',identityStatus:subject.type==='material'||links.length&&involved.every(p=>p.identityStatus==='confirmed')?'verified':'uncertain',subjects,scope:{projectId:linkedProjects.length===1?linkedProjects[0]!:null,partIds,companyBins:[...new Set(links.map(l=>l.legalEntityId).filter((id):id is string=>!!id).flatMap(id=>state.companies.flatMap(c=>c.legalEntities).filter(e=>e.id===id).map(e=>e.bin)))]},kind:m.kind};
+    return {id:v.sourceVersionId,materialId:m.id,contentHash:analysisMaterialContentHash(v),fetchedAt:v.fetchedAt,issuedAt:v.sourceCreatedAt.value,eventAt:typeof v.metadata?.eventAt==='string'?v.metadata.eventAt:typeof record?.metadata.eventAt==='string'?record.metadata.eventAt:null,publishedAt:v.publishedAt.value,mediaType:record?.contentType??v.contentType,sourceUrl,extractionStatus:v.extractionStatus==='ready'?'ready':v.extractionStatus==='partial'?'partial':v.extractionStatus==='needs_ocr'?'needs_ocr':'unavailable',identityStatus:subject.type==='material'||links.length&&involved.every(p=>p.identityStatus==='confirmed')?'verified':'uncertain',subjects,scope:{projectId:linkedProjects.length===1?linkedProjects[0]!:null,partIds,companyBins:[...new Set(links.map(l=>l.legalEntityId).filter((id):id is string=>!!id).flatMap(id=>state.companies.flatMap(c=>c.legalEntities).filter(e=>e.id===id).map(e=>e.bin)))]},kind:m.kind};
   };
   const sourceVersions:SourceVersionInput[]=selected.map(makeSourceVersion);
   const riskSourceVersions:SourceVersionInput[]=riskSelected.map(makeSourceVersion);
@@ -180,8 +192,7 @@ export async function contextFromState(state: StoreState,subject:Subject,request
     }):[];
     const nativePublisher = nativeAdPublisherEvidence(m,v,reading);
     return [...[v,...supplements].flatMap(version=>filterNativeAdImageQuotationFragments(version,imageQuotations.get(m.id)?.get(version.id)??[])
-      .filter(fragment=>fragment.public||(subject.type==='material'&&version.id===v.id&&fragment.materialId===m.id
-        &&fragment.sourceVersionId===v.sourceVersionId&&fragment.extractionVersion===v.extractionVersion)).map(fragment=>({
+      .filter(fragment=>fragment.public).map(fragment=>({
         ...fragment,attribution:fragment.attribution??reading?.quotationPolicy?.attribution,
       }))),...(nativePublisher?[nativePublisher]:[])];
   });
@@ -272,7 +283,7 @@ export async function contextFromState(state: StoreState,subject:Subject,request
       const socialPromotion=await selectedSocialPromotion(state,m,v,source);
       return [{material:m,version:v,source,...socialPromotion}];
     }))).flat();
-  const selectedOfferFacts=filterRejectedFacts(deriveSelectedOfferFactors({selected:[...selectedCaptures,...riskOnlyCaptures],projects:involved,evidence:riskEvidence,sourceFacts:riskSourceFacts,readingContexts}));
+  const selectedOfferFacts=filterRejectedFacts(deriveSelectedOfferFactors({selected:[...selectedCaptures,...riskOnlyCaptures],projects:involved,evidence:riskEvidence,sourceFacts:riskSourceFacts,readingContexts,materialReports}));
   for (const factor of ['R2', 'R3']) {
     const current = factors.get(factor);
     if (!current) continue;
@@ -300,6 +311,10 @@ export async function contextFromState(state: StoreState,subject:Subject,request
   for (const fact of filterRejectedFacts(deriveSelectedProgressFactors({selected:selectedCaptures,evidence,observationCutoffAt:cutoff}))) {
     if (factors.get(fact.factor)?.verifiedBy !== 'human') factors.set(fact.factor,fact);
   }
+  if (factors.get('R6')?.verifiedBy === 'deterministic' && factors.get('R6')?.details?.verificationMethod === 'selected_documented_standstill_v1') factors.delete('R6');
+  const standstill = filterRejectedFacts(deriveSelectedStandstillFactors({ selected: [...selectedCaptures, ...riskOnlyCaptures], projects: involved, materialReports,
+    evidence: riskEvidence, sourceFacts: riskSourceFacts, readingContexts, observationCutoffAt: cutoff }));
+  if (factors.get('R6')?.verifiedBy !== 'human' && standstill.length) factors.set('R6', standstill[0]!);
   const riskFacts=[...factors.values()];
   const context:AnalysisContext={subject,scope,projects,sourceVersions,materials:materials.map(m=>({id:m.id,title:selected.find(item=>item.m.id===m.id)?.v.title??m.title,kind:krishaHousingPageKind(m.url)==='catalogue'?'official_notice':m.kind,sourceVersionIds:sourceVersions.filter(v=>v.materialId===m.id).map(v=>v.id),projectIds:m.links.filter(l=>l.confirmed&&l.subject.type==='project'&&projectIds.includes(l.subject.id)).map(l=>l.subject.id),companyIds:[...new Set([...m.links.filter(l=>l.confirmed&&l.subject.type==='company').map(l=>l.subject.id),...state.projects.filter(p=>m.links.some(l=>l.confirmed&&l.subject.type==='project'&&l.subject.id===p.id)&&p.companyId).map(p=>p.companyId!)])]})),evidence,sourceFacts,registryChecks,readingContexts,riskQuotationSelections:appeals.selections,legalChunks:state.lawChunks,previousReport,materialReports,riskFacts,observationCutoffAt:cutoff};
   riskEvidenceByContext.set(context,riskEvidence);
@@ -646,7 +661,8 @@ export const analysisRepository:AnalysisRepository={
       if(run.status==='published'&&run.reportId){if(job){job.status='completed';job.progress=100;job.finishedAt=run.finishedAt;job.error=null;job.result={status:'already_published',reportId:run.reportId};}return {reportId:run.reportId,status:'already_published'};}
       if(job?.cancelRequested)throw new Error('Задание остановлено оператором');
       if(run.subject.id!==input.subject.id||run.subject.type!==input.subject.type||run.rulesVersion!==input.rulesVersion||run.runnerVersion!==input.body.runner_version||JSON.stringify([...run.inputVersionIds].sort())!==JSON.stringify([...input.inputVersionIds].sort()))throw new Error('Параметры публикации не совпадают с запуском');
-      const context=await contextFromState(state,input.subject,input.inputVersionIds,run.stages.__registryChecks as HomeportalRegistryCheck[]|undefined);
+      const preparedSourceVersions=run.stages.__sourceVersions as SourceVersionInput[]|undefined;
+      const context=await contextFromState(state,input.subject,input.inputVersionIds,run.stages.__registryChecks as HomeportalRegistryCheck[]|undefined,preparedSourceVersions);
       validateReport(input.body,context);
       const current=await contextFromState(state,input.subject);
       const entity=input.subject.type==='company'?state.companies.find(c=>c.id===input.subject.id):state.materials.find(m=>m.id===input.subject.id);

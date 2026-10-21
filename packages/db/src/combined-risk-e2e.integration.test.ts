@@ -563,4 +563,5 @@ test('combined autonomous discovery publishes all six independent risks, rejects
 // Serial opt-in: SAQ_COMBINED_RISK_E2E_INTEGRATION=1 npx tsx --test --test-concurrency=1 packages/db/src/combined-risk-e2e.integration.test.ts
 // Requires administrative DATABASE_URL, Docker and the pinned HTML extraction runtime; Meta's external native bridge is recorded.
 // Synthetic acquisition proves these supported derivations together, not live-source coverage,
-// complete legal-corpus coverage, documented standstill detection or automatic part-scope mapping.
+// complete legal-corpus coverage or automatic part-scope mapping. Documented standstill semantics
+// are covered separately without model, network or database calls.

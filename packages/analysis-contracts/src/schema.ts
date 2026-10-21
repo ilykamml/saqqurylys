@@ -39,6 +39,12 @@ export const homeportalRegistryCheckSchema = z.object({
     rawHash: z.string().regex(/^[a-f0-9]{64}$/u), locator: id,
   }).strict().nullable(),
 }).strict();
+export const constructionObservationSchema = z.object({
+  state: z.enum(["ongoing_standstill", "works_in_progress", "commissioned", "unknown"]),
+  temporal: z.enum(["current_at_source_date", "historical", "uncertain"]),
+  extent: z.enum(["whole_project", "part_set", "unqualified"]),
+  materialityBasis: z.string().min(1).max(2000),
+}).strict();
 export const findingSchema = z.object({
   id,
   type: z.enum(["source_fact", "author_claim", "analysis_inference", "uncertainty"]),
@@ -51,6 +57,7 @@ export const findingSchema = z.object({
   legal: z.array(legalCitationSchema).max(20),
   legal_conclusion: z.boolean(),
   extraction_confidence: z.enum(["high", "medium", "low"]).nullable(),
+  constructionObservation: constructionObservationSchema.nullable().optional(),
 }).strict();
 export const statementSchema = z.object({ text, finding_ids: z.array(id).min(1).max(40) }).strict();
 export const narrativeSchema = z.object({

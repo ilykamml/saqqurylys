@@ -96,7 +96,22 @@ export async function resolveEvidenceSelections(selections: readonly ModelEviden
   const resolved: (EvidenceCitation | null)[] = [];
   for (const selection of selections) {
     if ('reference' in selection) {
-      const citation = resolve(restoreModelEvidenceReference(selection.reference, citableEvidence));
+      const reference = restoreModelEvidenceReference(selection.reference, citableEvidence);
+      let citation: EvidenceCitation;
+      try {
+        citation = resolve(reference);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Public evidence reference is outside its fragment') {
+          const match = /^ev:([a-f0-9]{64}):(\d+):(\d+)$/u.exec(reference);
+          const fragment = match ? citableEvidence.find(candidate => fragmentKey(candidate) === match[1]) : undefined;
+          if (fragment) {
+            throw new ModelEvidenceSelectionError(
+              `Public evidence span is outside its fragment (public length ${fragment.text.length})`,
+              fragment.sourceVersionId, selection);
+          }
+        }
+        throw error;
+      }
       if (context.sourceVersions.find(source => source.id === citation.sourceVersionId)?.kind === 'news' && citation.quote.length > MAX_ARTICLE_QUOTATION_CHARACTERS)
         throw new ModelEvidenceSelectionError('News evidence must be a short supporting quotation', citation.sourceVersionId, selection);
       resolved.push(citation);

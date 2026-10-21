@@ -5,8 +5,9 @@ import { validateSocialProfilePromotion, validateSocialPromotionProof, type Mate
 import { deriveVerifiedOfferFactors, findDirectHousingOffer } from '../../analysis-contracts/src/index.js';
 import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
 import { isNativeHousingCatalogueCard } from '../../connectors/src/adapters/project-page-facts.js';
-import type { EvidenceCitation, EvidenceFragment, SourceFact, SourceReadingContext, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
+import type { AnalysisReport, EvidenceCitation, EvidenceFragment, SourceFact, SourceReadingContext, SourceVersionInput, VerifiedRiskFact } from '../../analysis-contracts/src/types.js';
 import { RISK_CRITERIA } from '../../analysis-contracts/src/scoring.js';
+import { sourceScopeIssues } from '../../analysis-contracts/src/validation.js';
 
 import type { Material, MaterialVersion, Project } from '../../domain/src/index.js';
 import type { StoreState } from './state.js';
@@ -204,6 +205,110 @@ function scopesConflict(left: SourceVersionInput['scope'], right: SourceVersionI
   return coversScope([left], right) || coversScope([right], left);
 }
 
+export type SelectedCommissioningClaim = { scope: SourceVersionInput['scope']; materialId: string; materialVersionId: string;
+  sourceVersionId: string; sourceUrl: string | null; publishedAt: string | null; evidence: EvidenceCitation[];
+  provenance: { kind: 'homeportal_act' | 'krisha_state' | 'native_catalogue'; key: string } };
+
+/** Returns only commissioning claims already accepted by the native selected-capture checks above. */
+export function selectedCommissioningClaims(input: { selected: SelectedOfferSource[]; projects: Project[];
+  evidence: EvidenceFragment[]; sourceFacts: SourceFact[]; readingContexts: SourceReadingContext[] }): SelectedCommissioningClaim[] {
+  const admitted = input.selected.flatMap(selected => {
+    const fragments = admittedOfferSource(selected, input.projects, input.evidence, input.readingContexts);
+    return fragments.length ? [{ ...selected, fragments }] : [];
+  });
+  const claims: SelectedCommissioningClaim[] = [];
+  const add = (selected: AdmittedOfferSource, scope: SourceVersionInput['scope'], evidence: EvidenceCitation[],
+    provenance: SelectedCommissioningClaim['provenance']) => {
+    if (selected.material.rights !== 'public') return;
+    const publicEvidence = evidence.filter(citation => citation.sourceVersionId === selected.source.id &&
+      selected.fragments.some(fragment => fragment.id === citation.evidenceId &&
+        fragment.sourceVersionId === citation.sourceVersionId && Number.isInteger(citation.start) &&
+        Number.isInteger(citation.end) && citation.start >= 0 && citation.end > citation.start &&
+        citation.end <= fragment.text.length && fragment.text.slice(citation.start, citation.end) === citation.quote) &&
+      selected.version.fragments.some(fragment => fragment.public && fragment.id === citation.evidenceId &&
+        fragment.sourceVersionId === citation.sourceVersionId && fragment.text.slice(citation.start, citation.end) === citation.quote));
+    if (!publicEvidence.length) return;
+    claims.push({ scope, materialId: selected.material.id, materialVersionId: selected.version.id,
+      sourceVersionId: selected.source.id, sourceUrl: selected.source.sourceUrl, publishedAt: selected.source.publishedAt,
+      evidence: publicEvidence, provenance });
+  };
+  for (const selected of admitted) {
+    if (nativeHomeportalCommissioned(selected, input.sourceFacts)) {
+      const native = nativeHomeportalCompletion(selected)!;
+      const number = String(native.reported.actNumber).trim();
+      const rawDate = native.actual.raw;
+      const date = typeof rawDate === 'string' ? rawDate.trim() : '';
+      const facts = [quotedSourceFact(selected, input.sourceFacts, 'basicData.act_number', number),
+        quotedSourceFact(selected, input.sourceFacts, 'commissioning_act_date', date)].filter((fact): fact is SourceFact => !!fact);
+      if (number && date) add(selected, selected.source.scope, facts.flatMap(fact => fact.evidence),
+        { kind: 'homeportal_act', key: 'basicData.act_number+commissioning_act_date' });
+    }
+    if (selected.material.sourceId === 'krisha-projects' && selected.version.metadata?.nativeIdentityVerified === true) {
+      const reported = selected.version.metadata.sourceReported;
+      if (record(reported) && typeof reported.stateText === 'string') {
+        const fact = quotedSourceFact(selected, input.sourceFacts, 'stateText', reported.stateText);
+        if (fact?.value === 'Сдан в эксплуатацию') add(selected, fact.scope, fact.evidence,
+          { kind: 'krisha_state', key: 'stateText' });
+      }
+    }
+    const catalogue = selected.version.metadata?.nativeCatalogue;
+    const catalogueScopes = nativeCatalogueCommissionedScopes(selected);
+    if (record(catalogue) && typeof catalogue.status === 'string' &&
+      catalogueScopes.some(scope => sameProjectScope(scope, selected.source.scope))) {
+      const fragment = selected.fragments.find(item => item.text.includes(catalogue.status as string));
+      if (fragment) {
+        const start = fragment.text.indexOf(catalogue.status);
+        add(selected, selected.source.scope, [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId,
+          quote: catalogue.status, start, end: start + catalogue.status.length }],
+        { kind: 'native_catalogue', key: 'nativeCatalogue.status' });
+      }
+    }
+    if (record(catalogue) && Array.isArray(catalogue.parts)) for (const part of catalogue.parts) {
+      if (!record(part) || typeof part.status !== 'string' || typeof part.sourcePartId !== 'string') continue;
+      const partId = `${selected.source.scope.projectId}-part-${createHash('sha256')
+        .update(`${String(catalogue.provider)}:${part.sourcePartId.trim()}`).digest('hex').slice(0, 16)}`;
+      const partScope = catalogueScopes.find(scope => scope.partIds.length === 1 && scope.partIds[0] === partId);
+      const fragment = selected.fragments.find(item => item.text.includes(part.status as string));
+      if (!partScope || !fragment) continue;
+      const start = fragment.text.indexOf(part.status);
+      add(selected, partScope, [{ evidenceId: fragment.id, sourceVersionId: fragment.sourceVersionId,
+        quote: part.status, start, end: start + part.status.length }], { kind: 'native_catalogue', key: 'nativeCatalogue.parts.status' });
+    }
+  }
+  return claims;
+}
+
+function reportCommissioningScopes(reports: readonly AnalysisReport[], admitted: readonly AdmittedOfferSource[],
+  projects: readonly Project[]): SourceVersionInput['scope'][] {
+  const result: SourceVersionInput['scope'][] = [];
+  for (const report of reports) {
+    if (report.subject.type !== 'material' ||
+      !admitted.some(source => source.material.id === report.subject.id)) continue;
+    for (const finding of report.findings) {
+      const observation = finding.constructionObservation;
+      if (!['source_fact', 'author_claim'].includes(finding.type) || finding.subject.type !== 'material' ||
+        finding.subject.id !== report.subject.id || observation?.state !== 'commissioned' ||
+        observation.temporal !== 'current_at_source_date' ||
+        finding.scope.projectId === null || !finding.evidence.length) continue;
+      const project = projects.find(candidate => candidate.id === finding.scope.projectId);
+      if (!project || new Set(finding.scope.partIds).size !== finding.scope.partIds.length ||
+        finding.scope.partIds.some(id => !project.parts.some(part => part.id === id))) continue;
+      if (observation.extent === 'whole_project' && finding.scope.partIds.length ||
+        observation.extent === 'part_set' && !finding.scope.partIds.length) continue;
+      const scope = { projectId: finding.scope.projectId, partIds: finding.scope.partIds, companyBins: [] };
+      const exact = finding.evidence.every(citation => admitted.some(source => source.material.rights === 'public' &&
+        report.source_versions.includes(source.source.id) && citation.sourceVersionId === source.source.id &&
+        sourceScopeIssues(finding.scope, source.source).length === 0 && Number.isInteger(citation.start) &&
+        Number.isInteger(citation.end) && citation.start >= 0 && citation.end > citation.start &&
+        source.version.fragments.some(fragment => fragment.public && fragment.id === citation.evidenceId &&
+          fragment.sourceVersionId === citation.sourceVersionId && citation.end <= fragment.text.length &&
+          fragment.text.slice(citation.start, citation.end) === citation.quote)));
+      if (exact) result.push(scope);
+    }
+  }
+  return result;
+}
+
 
 /**
  * R2 учитывает прямое предложение денежной сделки с квартирой в объекте, не введённом в эксплуатацию, а не только наличие слов «бронь», «депозит» или «первоначальный взнос». Поэтому действующее объявление Krisha в категории продажи квартир, достоверно связанное с таким объектом, является основанием для R2: предложение купить по смыслу предполагает оплату. Площадка публикации не меняет квалификацию признака. R3 фиксирует рекламное продвижение, R2 — конкретное предложение продажи; имиджевая реклама сама по себе R2 не образует. Это осознанное расширение базовой модели, допускаемое ТЗ при сохранении объяснимости и проверяемости. Начисление означает приоритет проверки условий сделки, а не установленное нарушение
@@ -232,9 +337,8 @@ function nativeApartmentSaleOffer(selected: AdmittedOfferSource, uncommissionedS
       section: 'prodazha', category: 'kvartiry', storage: 'live' } };
 }
 
-/** R2 and R3 use only the admitted selected snapshot; mutable project/part stages and cached offer facts are not evidence. */
 export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSource[]; projects: Project[];
-  evidence: EvidenceFragment[]; sourceFacts: SourceFact[]; readingContexts: SourceReadingContext[] }): VerifiedRiskFact[] {
+  evidence: EvidenceFragment[]; sourceFacts: SourceFact[]; readingContexts: SourceReadingContext[]; materialReports?: AnalysisReport[] }): VerifiedRiskFact[] {
   const admitted = input.selected.flatMap(selected => {
     const fragments = admittedOfferSource(selected, input.projects, input.evidence, input.readingContexts);
     return fragments.length ? [{ ...selected, fragments }] : [];
@@ -261,6 +365,7 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
   const ads = admitted.filter(selected => selected.material.kind === 'advertisement' && !krishaHousingPageKind(selected.material.url))
     .sort((left, right) => Number(left.material.sourceId === 'krisha-projects') - Number(right.material.sourceId === 'krisha-projects') ||
       left.material.id.localeCompare(right.material.id));
+  const reportCommissionedScopes = reportCommissioningScopes(input.materialReports ?? [], admitted, input.projects);
   const factors: VerifiedRiskFact[] = [];
   // Payment is independent of construction stage and must survive a selected commissioning capture.
   for (const ad of ads) {
@@ -270,7 +375,7 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
   }
   if (!factors.some(factor => factor.factor === 'R2')) {
     for (const listing of admitted) {
-      const uncommissionedScope = !commissionedScopes.some(scope => scopesOverlap(scope, listing.source.scope)) &&
+      const uncommissionedScope = ![...commissionedScopes, ...reportCommissionedScopes].some(scope => scopesOverlap(scope, listing.source.scope)) &&
         (serviceStages.some(stage => sameProjectScope(stage.selected.source.scope, listing.source.scope)) ||
           nativeStages.some(stage => ['Строящийся', 'Приостановлен'].includes(stage.fact.value) &&
             sameProjectScope(stage.fact.scope, listing.source.scope)));

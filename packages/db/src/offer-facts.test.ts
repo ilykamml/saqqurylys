@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { findDirectHousingOffer, scoreRisk } from '../../analysis-contracts/src/index.js';
 import { INSTAGRAM_POST_TYPE, snapshotSourceFacts } from '../../analysis-contracts/src/structured-facts.js';
-import type { EvidenceFragment, SourceReadingContext } from '../../analysis-contracts/src/types.js';
+import type { AnalysisReport, EvidenceFragment, SourceReadingContext } from '../../analysis-contracts/src/types.js';
 import type { MaterialCapture, PageReviewResult, SocialPromotionProof } from '../../connectors/src/page-review.js';
 import { HomeportalAdapter } from '../../connectors/src/adapters/homeportal.js';
 import type { NormalizedSourceRecord } from '../../connectors/src/types.js';
@@ -760,6 +760,75 @@ test('6104 a native apartment sale produces only R2 from its bound public source
   assert.deepEqual(deriveSelectedOfferFactors(selectedInput(fixture.project,
     [scopedFallback, otherPartCompleted, partSale])).map(factor => factor.factor), ['R2'],
   'Completion of another part does not block an otherwise supported sale R2');
+  const reportSource = selectedCapture(fixture, 'commissioning-report-source', { sourceId: 'public-web',
+    url: 'https://example.com/commissioning-report', text: 'The project was commissioned.',
+    metadata: {}, parserVersion: 'public-report-fixture', fetchedAt: '2026-10-16T09:00:00Z' });
+  const citationFor = (source: SelectedOfferSource) => {
+    const fragment = source.version.fragments[0]!;
+    return { evidenceId: fragment.id, sourceVersionId: source.source.id, quote: fragment.text, start: 0, end: fragment.text.length };
+  };
+  const citation = citationFor(reportSource);
+  const reportInput = { ...selectedInput(fixture.project, [uncommissioned, reportSource, capture]), materialReports: [] as AnalysisReport[] };
+  const selectReportSources = (selected: SelectedOfferSource[]) => {
+    const materialReports = reportInput.materialReports;
+    Object.assign(reportInput, selectedInput(fixture.project, selected), { materialReports });
+  };
+  const assertNoR2 = (message: string) =>
+    assert.equal(deriveSelectedOfferFactors(reportInput).some(factor => factor.factor === 'R2'), false, message);
+  const assertHasR2 = (message: string) =>
+    assert.equal(deriveSelectedOfferFactors(reportInput).some(factor => factor.factor === 'R2'), true, message);
+  const commissioningReport = (source: SelectedOfferSource,
+    scope: { projectId: string; partIds: string[]; companyBins: string[] } = { projectId: fixture.project.id, partIds: [], companyBins: [] },
+    evidence = [citationFor(source)], temporal: 'current_at_source_date' | 'historical' | 'uncertain' = 'current_at_source_date') => ({
+    subject: { type: 'material', id: source.material.id }, source_versions: [source.source.id],
+    findings: [{ id: 'commissioning-counterclaim', type: 'author_claim', subject: { type: 'material', id: source.material.id },
+      scope, constructionObservation: { state: 'commissioned', temporal, extent: scope.partIds.length ? 'part_set' : 'whole_project',
+        materialityBasis: 'explicit commissioning claim' }, evidence }],
+  } as unknown as AnalysisReport);
+  reportInput.materialReports = [commissioningReport(reportSource)];
+  assertNoR2('An exact admitted commissioning counterclaim blocks sale R2 even without a publication date');
+  const unqualifiedReport = commissioningReport(reportSource);
+  unqualifiedReport.findings[0]!.constructionObservation!.extent = 'unqualified';
+  reportInput.materialReports = [unqualifiedReport];
+  assertNoR2('An explicit commissioning claim with unresolved extent prevents a confirmed R2 without promoting project stage');
+  for (const temporal of ['historical', 'uncertain'] as const) {
+    reportInput.materialReports = [commissioningReport(reportSource, undefined, [citation], temporal)];
+    assertHasR2(`${temporal} commissioning is not a current counterclaim`);
+  }
+  reportInput.materialReports = [commissioningReport(reportSource, undefined, [{ ...citation, sourceVersionId: 'foreign-source' }])];
+  assertHasR2('A foreign citation is not counterevidence');
+  const partReportSource = selectedCapture(fixture, 'commissioning-part-report-source', { sourceId: 'public-web',
+    url: 'https://example.com/commissioning-part-report', text: 'Part A was commissioned.',
+    metadata: {}, parserVersion: 'public-report-fixture', fetchedAt: '2026-10-16T09:00:00Z' }, [partA]);
+  const partCommissioned = commissioningReport(partReportSource, { projectId: fixture.project.id, partIds: [partA], companyBins: [] });
+  selectReportSources([uncommissioned, partReportSource, capture]);
+  reportInput.materialReports = [partCommissioned];
+  assertNoR2('A root-only sale overlapping a commissioned part remains unresolved rather than being assigned to an unfinished part');
+  const partABSale = structuredClone(capture);
+  partABSale.material.links[0]!.partIds = [partA, partB];
+  partABSale.source.scope.partIds = [partA, partB];
+  const unfinishedAB = await officialCapture(fixture, { act_date: '' }, {}, [partA, partB]);
+  selectReportSources([unfinishedAB, partReportSource, partABSale]);
+  assertNoR2('An A+B sale overlapping commissioned part A remains unresolved');
+  const disjointPartSale = structuredClone(capture);
+  disjointPartSale.material.links[0]!.partIds = [partB];
+  disjointPartSale.source.scope.partIds = [partB];
+  const unfinishedB = await officialCapture(fixture, { act_date: '' }, {}, [partB]);
+  selectReportSources([unfinishedB, partReportSource, capture, disjointPartSale]);
+  reportInput.materialReports = [partCommissioned];
+  assertHasR2('Commissioning part A does not block a verified unfinished sale in disjoint part B');
+  selectReportSources([uncommissioned, partReportSource, capture]);
+  reportInput.materialReports = [commissioningReport(partReportSource)];
+  assertHasR2('A project-wide report claim cannot survive rebinding its cited source to one part');
+  const unlinkedReportSource = structuredClone(partReportSource);
+  unlinkedReportSource.source.identityStatus = 'uncertain';
+  selectReportSources([uncommissioned, unlinkedReportSource, capture]);
+  reportInput.materialReports = [partCommissioned];
+  assertHasR2('An unadmitted report source cannot countermand the sale');
+  selectReportSources([uncommissioned, partReportSource, capture]);
+  reportInput.materialReports = [commissioningReport(partReportSource)];
+  reportInput.materialReports[0]!.subject = { type: 'material', id: fixture.material.id };
+  assertHasR2('A report not bound to an admitted source material is not counterevidence');
   for (const invalid of ['inactive', 'rental', 'foreign-id', 'foreign-provenance', 'unconfirmed', 'foreign-version', 'private-fragment'] as const) {
     const rejected = structuredClone(capture);
     const sale = rejected.version.metadata!.krishaSale as Record<string, unknown>;
@@ -781,6 +850,7 @@ test('6104 a native apartment sale produces only R2 from its bound public source
   const rental = { ...fetched, document: { ...fetched.document, body: Buffer.from(`<script>window.data=${JSON.stringify({ advert: { ...native, sectionAlias: 'arenda' } })};</script>`) } };
   assert.equal(normalizeKrishaApartmentSale(rental, 'krisha-projects'), undefined, 'A rental does not enter the native sale contract');
 });
+
 
 test('ready Korter houses block ambiguous Krisha sale R2 but leave a distinct construction phase eligible', () => {
   const fixture = advertisementFixture();

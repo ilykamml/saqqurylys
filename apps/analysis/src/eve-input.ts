@@ -44,13 +44,14 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
   const citableEvidence = context.evidence.filter(fragment => verifiedSources.has(fragment.sourceVersionId));
   const readStoredEvidence = createStoredEvidenceReader(citableEvidence, context.scope.companyBins);
   const fragments = new Map(citableEvidence.map(fragment => [fragment.id, fragment]));
-  const evidenceOriginals: Record<string, Omit<typeof citableEvidence[number], 'id' | 'text'> & { evidenceId: string; referencePrefix: string; totalCharacters: number }> = {};
+  const evidenceOriginals: Record<string, Omit<typeof citableEvidence[number], 'id' | 'text'> & { evidenceId: string; referencePrefix: string; totalCharacters: number; referenceCoordinates: string }> = {};
   const prefixes = new Map(citableEvidence.map((fragment, index) => {
     const alias = `e${index}`;
     const { id: evidenceId, text, ...metadata } = fragment;
     evidenceOriginals[alias] = { ...metadata, evidenceId,
       referencePrefix: evidenceReference({ evidenceId, sourceVersionId: fragment.sourceVersionId, quote: '', start: 0, end: 1 }).slice(0, -4),
-      totalCharacters: text.length };
+      totalCharacters: text.length,
+      referenceCoordinates: 'ev/eN start:end index this public fragment only; end must not exceed totalCharacters' };
     return [fragment.id, alias];
   }));
   const technicalIds = new Set([...verifiedSources, ...fragments.keys(), ...prefixes.values()]);
@@ -132,9 +133,12 @@ export function buildAnalysisInput(request: AnalysisRequest, prepared: PreparedA
       const excerpt = prepared.excerpts.find(fragment => fragment.sourceVersionId === reading.sourceVersionId
         && fragment.materialId === reading.materialId && fragment.text.length >= text.length
         && fragments.get(fragment.id)?.text.slice(0, text.length) === text);
-      return { ...reading, publication: 'not_permitted', totalCharacters: context.readingContexts.find(original => original.materialVersionId === reading.materialVersionId)?.text.length ?? text.length,
+      return { ...reading, publication: 'not_permitted',
+        totalCharacters: context.readingContexts.find(original => original.materialVersionId === reading.materialVersionId)?.text.length ?? text.length,
+        referenceCoordinates: 'Private-reading totalCharacters is not an ev/eN coordinate limit; ev/eN spans index evidenceOriginals only',
+        quotationSelection: reading.quotationPolicy ? { readingReference: articleReadingReference(completeReading), ...reading.quotationPolicy } : undefined,
         ...(text.length && excerpt ? { textFromEvidence: { evidence: prefixes.get(excerpt.id), start: 0, end: text.length } } : { text }),
-        quotationSelection: reading.quotationPolicy ? { readingReference: articleReadingReference(completeReading), ...reading.quotationPolicy } : undefined };
+      };
     }),
     facts: prepared.facts.map(fact => ({ ...fact, evidence: wireCitations(fact.evidence) })),
     excerpts, relevantLaw: prepared.relevantLaw,
