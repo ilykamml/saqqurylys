@@ -253,7 +253,8 @@ export function researchDetail(snapshot: ResearchSnapshot): ResearchRequestDetai
   const sources: ResearchSourceSummary[] = sourceJobs.map(job => {
     const result = job.result as { access?: { status?: string; message?: string }; materials?: string[] } | null;
     const count = new Set((result?.materials ?? []).filter(id => visibleIds.has(id))).size;
-    const linkedJobs = snapshot.jobs.filter(child => child.payload.researchSourceJobId === job.id && child.payload.linkedSocialProfile);
+    const linkedJobs = snapshot.jobs.filter(child => child.payload.researchSourceJobId === job.id
+      && (child.payload.linkedSocialProfile || child.payload.instagramProfileCandidateMaterial));
     const pending = linkedJobs.some(child => ['queued', 'running'].includes(child.status));
     const limited = linkedJobs.find(child => !['completed', 'queued', 'running', 'cancelled'].includes(child.status));
     let status = job.status === 'running' ? 'collecting' : job.status === 'completed' ? result?.access?.status && result.access.status !== 'available' ? result.access.status : count ? 'completed' : 'no_results' : job.status;

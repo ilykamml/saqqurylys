@@ -851,7 +851,7 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
     }
     const activeSources = sourceJobs.some(job => ['queued', 'running'].includes(job.status) || job.stage === 'waiting-native')
       || state.jobs.some(job => job.payload.researchRequestId === id
-        && (['extract','fetch'].includes(job.kind) || job.kind === 'discovery' && !!job.payload.linkedSocialProfile)
+        && (['extract','fetch'].includes(job.kind) || job.kind === 'discovery' && (!!job.payload.linkedSocialProfile||!!job.payload.instagramProfileCandidateMaterial))
         && ['queued','running'].includes(job.status));
     if (root.cancelRequested || root.status === 'cancelled') {
       for (const child of state.jobs.filter(job => job.payload.researchRequestId === id && job.id !== id && ['queued', 'running', 'waiting'].includes(job.status))) { child.cancelRequested = true; if (child.status !== 'running') child.status = 'cancelled'; }
@@ -878,7 +878,7 @@ export async function reconcileResearchRequest(id: string, options: { recoverLeg
       });
       const detail = researchDetail(current);
       const deferredFailure = current.jobs.some(job => (['extract', 'fetch'].includes(job.kind)
-        || job.kind === 'discovery' && !!job.payload.linkedSocialProfile) && job.status !== 'completed');
+        || job.kind === 'discovery' && (!!job.payload.linkedSocialProfile||!!job.payload.instagramProfileCandidateMaterial)) && job.status !== 'completed');
       const limited = incompleteSemantics || deferredFailure || detail.sources.some(source => !['completed', 'no_results'].includes(source.status))
         || detail.materials.some(material => material.association === 'candidate');
       progress.status = failed ? 'failed' : limited ? 'partial' : 'completed';

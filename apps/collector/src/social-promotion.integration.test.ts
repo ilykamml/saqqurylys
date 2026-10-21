@@ -49,7 +49,8 @@ test('source-backed organic promotion persists and replays the same kind without
     const { getMaterial } = await import('../../../packages/db/src/service.js');
     const { loadTargetWebPresence } = await import('../../../packages/db/src/web-presence.js');
     // These DB-backed collector helpers load only after the isolated test database is configured.
-    const { processCollectedMaterial, enqueueConfirmedInstagramProfile, confirmedInstagramProfileJobAllowed } = await import('./context.js');
+    const { processCollectedMaterial, enqueueConfirmedInstagramProfile, confirmedInstagramProfileJobAllowed,
+      enqueueInstagramProfileCandidate, instagramProfileCandidateJobAllowed } = await import('./context.js');
     await migrate();
     const project = { ...structuredClone(createDemoData().projects[0]!), id: 'promotion-project', name: 'Лунный Берег', formerNames: [],
       city: 'Оскемен', cityId: 'oskemen', regionId: 'oskemen', address: 'ул. Абая, 10', materialIds: [] as string[], participants: [],
@@ -264,6 +265,47 @@ test('source-backed organic promotion persists and replays the same kind without
     queuedState = await readState({ projectIds: [project.id] });
     const revokedChild = queuedState.jobs.find(job => job.id === profileChildren[0]!.id)!;
     assert.equal(await confirmedInstagramProfileJobAllowed(revokedChild), false, 'Revoking profile identity blocks its queued native inventory');
+    const candidateUrl = 'https://www.instagram.com/searchcandidate/';
+    const candidateDocument: FetchedDocument = { ...website, url: candidateUrl, requestedUrl: candidateUrl,
+      body: Buffer.from('<main><h1>Search candidate (@searchcandidate) • Instagram photos and videos</h1><p>Log in to Instagram</p></main>') };
+    const candidateNormalized = await publicWebSearchAdapter.normalize({ document: candidateDocument,
+      record: { externalId: candidateUrl, url: candidateUrl, data: { target, instagramProfileCandidate: true } },
+      access: { status: 'available', message: 'Offline search-discovered Instagram candidate', checkedAt: candidateDocument.fetchedAt } }, context);
+    const candidateSaved = await processCollectedMaterial({ source, context, normalized: candidateNormalized,
+      document: candidateDocument, target,
+      persist: value => ingestSourceRecord({ normalized: value, document: candidateDocument, target }) });
+    const candidateState = await readState({ materialIds: [candidateSaved.saved.materialId] });
+    const candidateMaterial = candidateState.materials.find(item => item.id === candidateSaved.saved.materialId)!;
+    assert.equal(candidateMaterial.metadata.instagramProfileCandidate, true);
+    assert.equal(candidateMaterial.links.some(link => link.confirmed && link.subject.type === 'project'
+      && link.subject.id === project.id), false, 'A search URL candidate does not establish project membership');
+    const candidateParentId = (await mutateState(state => createJobInState(state, { kind: 'discovery',
+      key: 'profile-candidate-parent', subject: { type: 'project', id: project.id }, sourceId: source.id,
+      regionId: project.regionId, payload: { target } }).id, { scope: { projectIds: [project.id] } }));
+    const candidateParent = (await readState({ projectIds: [project.id] })).jobs.find(job => job.id === candidateParentId)!;
+    const candidateSeed = { materialId: candidateSaved.saved.materialId,
+      sourceVersionId: candidateSaved.saved.sourceVersionId, profileUrl: candidateUrl };
+    await enqueueInstagramProfileCandidate(source, context, target, candidateParent, candidateSeed);
+    await enqueueInstagramProfileCandidate(source, context, target, candidateParent, candidateSeed);
+    let candidateChildren = (await readState({ projectIds: [project.id] })).jobs.filter(job => job.kind === 'discovery'
+      && job.payload.instagramProfileCandidateMaterial
+      && typeof job.payload.instagramProfileCandidateMaterial === 'object'
+      && 'materialId' in job.payload.instagramProfileCandidateMaterial
+      && job.payload.instagramProfileCandidateMaterial.materialId === candidateSeed.materialId);
+    assert.equal(candidateChildren.length, 1, 'Candidate admission is idempotent without profile confirmation');
+    assert.equal(candidateChildren[0]!.payload.url, 'https://www.instagram.com/searchcandidate/posts');
+    assert.equal(await instagramProfileCandidateJobAllowed(candidateChildren[0]!), true);
+    await mutateState(state => {
+      const material = state.materials.find(item => item.id === candidateSeed.materialId)!;
+      material.metadata.instagramProfileCandidate = false;
+    }, { scope: { materialIds: [candidateSeed.materialId] } });
+    candidateChildren = (await readState({ projectIds: [project.id] })).jobs.filter(job => job.kind === 'discovery'
+      && job.payload.instagramProfileCandidateMaterial
+      && typeof job.payload.instagramProfileCandidateMaterial === 'object'
+      && 'materialId' in job.payload.instagramProfileCandidateMaterial
+      && job.payload.instagramProfileCandidateMaterial.materialId === candidateSeed.materialId);
+    assert.equal(await instagramProfileCandidateJobAllowed(candidateChildren[0]!), false,
+      'Removing current candidate provenance blocks its queued inventory');
 
     const foreignProfileNative = await saveProfileNativePost('foreignpublisher', 'ForeignProfilePresentation',
       'Региональная лента новостей и объявления организаций Оскемена.');

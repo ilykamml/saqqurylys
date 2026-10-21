@@ -595,15 +595,15 @@ async function discover(id: AdapterId, input: DiscoveryInput, context?: Connecto
             ...(result.limitations?.length ? { limitations: result.limitations } : {}) });
           if (result.access.status !== "available") disabled.add(provider); // Never retry a CAPTCHA/rate limit within this discovery.
           for (const { hit, match } of candidates) {
+            const profileCandidate = isInstagramInventoryUrl(hit.url)
+              && /^\/[A-Za-z0-9_.]+\/?$/u.test(new URL(hit.url).pathname);
             add(hit);
-            if (match?.status === "unrelated" && isInstagramInventoryUrl(hit.url) &&
-              /^\/[A-Za-z0-9_.]+\/?$/u.test(new URL(hit.url).pathname)) {
-              const candidate = records.get(hit.url);
-              if (candidate) candidate.data!.unverifiedInstagramProfileCandidate = true;
+            const candidate = records.get(hit.url);
+            if (candidate && profileCandidate) candidate.data!.instagramProfileCandidate = true;
+            if (candidate && match?.status === "unrelated" && profileCandidate) {
+              candidate.data!.unverifiedInstagramProfileCandidate = true;
             }
           }
-          if (context?.signal?.aborted) break;
-          if (corroborated) { providerIndex = providers.length; break; }
         }
         if (context?.signal?.aborted || queryBudgetStopped) break;
         if (providerIndex >= providers.length) {
@@ -1010,6 +1010,8 @@ async function normalize(id: AdapterId, fetched: FetchResult, context?: Connecto
     { status: "ambiguous", method: "programmatic", subject: null, evidence: [], reasons: ["Получен оригинал вложения, но текст пока не извлечён; принадлежность цели требует извлечения или OCR."] } :
     documentIdentity(normalized.text, target, document.url, normalized.title,
       context?.settings?.targetProjectLocationWitnesses as ProjectLocationWitness[] | undefined, sourceDescription);
+  if (fetched.record.data?.instagramProfileCandidate === true && isInstagramInventoryUrl(document.url)
+    && /^\/[A-Za-z0-9_.]+\/?$/u.test(new URL(document.url).pathname)) normalized.metadata.instagramProfileCandidate = true;
   const projectMediaOnly = isProjectMediaOnly(normalized.identity);
   if (projectMediaOnly) {
     normalized.metadata.projectLocationScope = 'project_media_only';

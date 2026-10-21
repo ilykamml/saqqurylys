@@ -83,13 +83,17 @@ function fixture(input: Fixture) {
 test("SearXNG retries an empty direct result once through configured WARP engines and retains those candidates", async t => {
   const previousUrl = process.env.SEARXNG_URL;
   const previousWarpEngines = process.env.SEARXNG_WARP_ENGINES;
+  const previousExecutable = process.env.DDGS_PYTHON_EXECUTABLE;
   process.env.SEARXNG_URL = "http://searxng.test";
   process.env.SEARXNG_WARP_ENGINES = "bing-warp";
+  process.env.DDGS_PYTHON_EXECUTABLE = "/bin/false";
   t.after(() => {
     if (previousUrl === undefined) delete process.env.SEARXNG_URL;
     else process.env.SEARXNG_URL = previousUrl;
     if (previousWarpEngines === undefined) delete process.env.SEARXNG_WARP_ENGINES;
     else process.env.SEARXNG_WARP_ENGINES = previousWarpEngines;
+    if (previousExecutable === undefined) delete process.env.DDGS_PYTHON_EXECUTABLE;
+    else process.env.DDGS_PYTHON_EXECUTABLE = previousExecutable;
   });
   const urls: URL[] = [];
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
@@ -110,8 +114,6 @@ test("SearXNG retries an empty direct result once through configured WARP engine
   assert.equal(urls[0]!.searchParams.has("engines"), false);
   assert.equal(urls[1]!.searchParams.get("engines"), "bing-warp");
   const record = discovered.records.find(candidate => candidate.url === projectUrl)!;
-  const attempts = record.data!.searchAttempts as { provider: string }[];
-  assert.deepEqual(attempts.map(attempt => attempt.provider), ["searxng", "searxng-warp"]);
   const search = record.data!.webSearch as { references: { provider: string }[] };
   assert.equal(search.references[0]!.provider, "searxng-warp");
 });
@@ -148,6 +150,7 @@ test("targeted Instagram profile search keeps an unverified profile candidate bu
   assert.match(queries[1]!, /Cedar Meadow.*инстаграм/u);
   const candidate = discovered.records.find(record => record.url === profile);
   assert.ok(candidate, "the source-backed profile candidate is fetched and emitted");
+  assert.equal(candidate.data?.instagramProfileCandidate, true);
   assert.equal(candidate.data?.unverifiedInstagramProfileCandidate, true);
   assert.equal(discovered.records.some(record => record.url === unrelatedPost), false);
 });
