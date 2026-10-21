@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { getCatalog, getRegions } from "@saq/db";
-import { getUnseenProjectUpdates } from "@saq/db";
 import { EmptyState, Field } from "@saq/ui";
 import type { RiskFactor } from "@saq/domain";
 import { CatalogueFeed } from "../components/catalogue-feed";
@@ -28,7 +27,6 @@ export default async function Catalogue({ searchParams }: { searchParams: Promis
   const filters = { q: one(query.q).slice(0, 200), regionId: regionId === "all" ? "" : regionId, stage: one(query.stage), zone: one(query.zone), basis: one(query.basis), dataAvailability: one(query.dataAvailability), reportStatus: one(query.reportStatus), sort, factor: /^R[1-6]$/.test(factor) ? factor as RiskFactor["code"] : undefined, includeHistory: one(query.includeHistory) === "true" || ["commissioned", "cancelled"].includes(one(query.stage)), page: Math.max(1, Number(one(query.page)) || 1), pageSize: 12 };
   const staff = await currentStaff();
   const catalogue = await getCatalog(filters, { includeDrafts: Boolean(staff), includeMapProjection: true });
-  const unseen = staff ? await getUnseenProjectUpdates(staff, catalogue.items.map(item => item.id)) : {};
   const galleries = await Promise.all(catalogue.items.map(item => projectGallery(item, { pageSize: 1, publicOnly: true })));
   const mapItems = catalogue.items.map((item, index) => {
     const projection = catalogue.mapProjection?.[index];
@@ -43,7 +41,7 @@ export default async function Catalogue({ searchParams }: { searchParams: Promis
   const mapView = <div className="map-catalogue"><ProjectMap items={mapItems} lang={lang} catalogue from={pageLink({ view: "map", page: catalogue.page })} initialSelectedId={one(query.selected)} styleUrl={externalUrl(process.env.MAP_STYLE_URL) ?? undefined} />{pagination}</div>;
   const photoView = catalogue.items.length ? <CatalogueFeed key={pageLink({ view: "photo", page: "" })} initial={{ ...catalogue, mapProjection: undefined, items: catalogue.items.map((item, index) => {
     const cover = galleries[index]?.items.find(image => image.imageUrl);
-    return { ...item, unseen: unseen[item.id], coverImage: cover?.imageUrl, coverWidth: cover?.width, coverHeight: cover?.height };
+    return { ...item, coverImage: cover?.imageUrl, coverWidth: cover?.width, coverHeight: cover?.height };
   }) }} lang={lang} from={pageLink({ view: "photo", page: "" })} /> : <EmptyState title={t.noResults}>{t.noResultsHint}</EmptyState>;
   return <main id="main" className={`catalogue-page ${view === "map" ? "map-page" : ""}`} lang={lang === "kz" ? "kk" : "ru"}>
     <CollectionRefresh active={false} refreshOnReturn />

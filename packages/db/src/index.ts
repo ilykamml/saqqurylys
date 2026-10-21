@@ -12,8 +12,8 @@ export { readProjectNeighborhood } from './neighborhood.js';
 export type { NeighborhoodCategory, NeighborhoodPlace, NeighborhoodGroup, ProjectNeighborhood } from './neighborhood.js';
 export { getPublicDocumentPreview, readPublicDocumentPreviewPage, getDocumentPreview, readDocumentPreviewPage } from './document-previews.js';
 export type { PublicDocumentPreview } from './document-previews.js';
-export { getUnseenProjectUpdates, recordViewedVersion } from './view-receipts.js';
-export type { ViewTarget, UnseenUpdates } from './view-receipts.js';
+export { recordViewedVersion } from './view-receipts.js';
+export type { ViewTarget } from './view-receipts.js';
 export { buildProjectOverviewInput, readProjectOverviewInput, claimProjectOverviewJobInput, publishProjectOverview } from './project-overview.js';
 export { getDemoVisibility, setDemoVisibility } from './demo-visibility.js';
 export {
