@@ -417,8 +417,10 @@ export function createMicroServiceStore({ requestId, storage, region, sources }:
           const acquiredKey = entry.ref.startsWith('digest:') ? entry.ref.slice('digest:'.length) : '';
           const saved = savedByKey.get(acquiredKey);
           const material = saved && snapshot.materials.find(item => item.id === saved.saved.materialId);
-          if (!saved || saved.saved.projectId !== projectId
-            || !material?.links.some(item => item.confirmed && item.subject.type === 'project' && item.subject.id === projectId)) { mapped = false; break; }
+          const projectLinks = material && materialWithActiveProjectLinks(snapshot, material).links
+            .filter(link => link.confirmed && link.subject.type === 'project');
+          if (!saved || saved.saved.projectId !== projectId || !material || projectLinks?.length !== 1
+            || projectLinks[0]!.subject.id !== projectId || projectLinks[0]!.partIds.length !== 0) { mapped = false; break; }
           const version = material.versions.find(item => item.id === material.currentVersionId
             && item.sourceVersionId === saved.saved.sourceVersionId && item.rawHash === saved.rawHash);
           const referenceCitations: EvidenceCitation[] = [];
@@ -464,7 +466,7 @@ export function createMicroServiceStore({ requestId, storage, region, sources }:
                 if (row.subject.type !== 'project' || row.subject.id !== projectId) continue;
                 for (const evidence of row.fact.evidence) {
                   if (!privateEvidence.quote.includes(evidence.quote)) continue;
-                  const fragment = version?.fragments.find(item => item.id === evidence.evidenceId
+                  const fragment = version?.fragments.find(item => item.public && item.id === evidence.evidenceId
                     && item.sourceVersionId === evidence.sourceVersionId
                     && item.text.slice(evidence.start, evidence.end) === evidence.quote);
                   if (!fragment) continue;
