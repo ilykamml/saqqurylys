@@ -782,6 +782,51 @@ test('6104 a native apartment sale produces only R2 from its bound public source
   assert.equal(normalizeKrishaApartmentSale(rental, 'krisha-projects'), undefined, 'A rental does not enter the native sale contract');
 });
 
+test('ready Korter houses block ambiguous Krisha sale R2 but leave a distinct construction phase eligible', () => {
+  const fixture = advertisementFixture();
+  const sourceUrl = 'https://korter.kz/жк-fixture-усть-каменогорск';
+  const houseIds = ['44176', '44597', '44598'].map(sourcePartId => `${fixture.project.id}-part-${createHash('sha256')
+    .update(`korter:${sourcePartId}`).digest('hex').slice(0, 16)}`);
+  fixture.project.parts.push(...houseIds.map((id, index) => ({ id, name: `Дом ${index + 1}`, stage: 'unknown' as const,
+    deadlines: [], bases: [], geometries: [] })));
+  const catalogue = nativeHousingCatalogueCapture(fixture, 'ready-korter-houses');
+  const nativeCatalogue = catalogue.version.metadata!.nativeCatalogue as Record<string, unknown>;
+  nativeCatalogue.status = 'ready';
+  nativeCatalogue.parts = ['44176', '44597', '44598'].map(sourcePartId => ({
+    sourcePartId,
+    status: 'ready',
+    provenance: { sourceUrl, locator: `house-${sourcePartId}` },
+    statusProvenance: { sourceUrl, locator: `house-${sourcePartId}.constructionStatus`, quote: 'ready' },
+  }));
+  const url = 'https://krisha.kz/a/show/888888';
+  const native = { id: 888888, sectionAlias: 'prodazha', categoryAlias: 'kvartiry', storage: 'live', hasPrice: true, price: 30000000 };
+  const fetched = {
+    access: { status: 'available' as const, checkedAt: '2026-10-16T09:00:00Z', message: 'Offline native capture' },
+    record: { externalId: '888888', url, data: { target: { projectId: fixture.project.id, projectName: fixture.project.name,
+      city: fixture.project.city, address: fixture.project.address } } },
+    document: { url, requestedUrl: url, contentType: 'text/html', fetchedAt: '2026-10-16T09:00:00Z', status: 200, headers: {},
+      body: Buffer.from(`<html><script>window.data=${JSON.stringify({ advert: native })};</script><h1>Продажа квартиры</h1><div class="offer__short-description">${fixture.project.city}, ${fixture.project.address}</div><div class="offer__price">30 000 000 ₸</div></html>`) },
+  };
+  const normalized = normalizeKrishaApartmentSale(fetched, 'krisha-projects')!;
+  const listingProjection = normalized.metadata.publicProjection as { text: string };
+  const listing = selectedCapture(fixture, 'ready-korter-ambiguous-sale', { ...normalized, text: listingProjection.text });
+  const construction = nativeStageCapture(fixture, 'krisha-construction-whole', 'Строящийся');
+  const ambiguous = deriveSelectedOfferFactors(selectedInput(fixture.project, [catalogue, construction, listing]));
+  assert.deepEqual(ambiguous.map(factor => factor.factor), ['R3'],
+    'The ambiguous ready-house sale adds no R2; independent construction advertising remains intact');
+  assert.equal(scoreRisk(ambiguous).score, 10, 'Only the independently supported R3 contributes to the score');
+
+  const unrelatedId = `${fixture.project.id}-part-unrelated-phase`;
+  fixture.project.parts.push({ id: unrelatedId, name: 'Не завершённая очередь', stage: 'unknown', deadlines: [], bases: [], geometries: [] });
+  const scopedListing = structuredClone(listing);
+  scopedListing.material.links[0]!.partIds = [unrelatedId];
+  scopedListing.source.scope.partIds = [unrelatedId];
+  const phaseConstruction = nativeStageCapture(fixture, 'krisha-construction-unrelated-phase', 'Строящийся', [unrelatedId]);
+  const phaseFactors = deriveSelectedOfferFactors(selectedInput(fixture.project, [catalogue, phaseConstruction, scopedListing]));
+  assert.deepEqual(phaseFactors.map(factor => factor.factor), ['R2']);
+  assert.equal(scoreRisk(phaseFactors).score, 25, 'A directly scoped, still-construction phase retains valid sale R2');
+});
+
 test('6104 current recalculation excludes old catalogue R2/R3 interpretations without rewriting stored facts or snapshots', async () => {
   for (const verifiedBy of ['deterministic', 'human'] as const) for (const mixed of ['none', 'official-stage', 'unrelated-news'] as const) {
     const fixture = advertisementFixture();

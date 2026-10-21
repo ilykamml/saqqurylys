@@ -179,7 +179,10 @@ function nativeCatalogueCommissionedScopes(selected: AdmittedOfferSource): Sourc
     ? [selected.source.scope] : [];
   if (Array.isArray(catalogue.parts)) for (const rawPart of catalogue.parts) {
     if (!record(rawPart) || typeof rawPart.status !== 'string' ||
-      !/^(?:сдан(?:а|о|ы)?(?:\s+в эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(rawPart.status.trim()) ||
+      !(/^(?:сдан(?:а|о|ы)?(?:\s+в эксплуатацию)?|построен(?:а|о|ы)?)$/iu.test(rawPart.status.trim()) ||
+        rawPart.status.trim().toLowerCase() === 'ready' && record(rawPart.statusProvenance) &&
+          rawPart.statusProvenance.quote === rawPart.status &&
+          rawPart.statusProvenance.sourceUrl === selected.source.sourceUrl) ||
       !record(rawPart.provenance) || rawPart.provenance.sourceUrl !== selected.source.sourceUrl ||
       typeof rawPart.sourcePartId !== 'string' || !rawPart.sourcePartId.trim()) continue;
     const id = `${selected.source.scope.projectId}-part-${createHash('sha256')
@@ -188,6 +191,12 @@ function nativeCatalogueCommissionedScopes(selected: AdmittedOfferSource): Sourc
     scopes.push({ projectId: selected.source.scope.projectId, partIds: [id], companyBins: [] });
   }
   return scopes;
+}
+
+/** Scopes overlap when either covers the whole project or names at least one common part. */
+function scopesOverlap(left: SourceVersionInput['scope'], right: SourceVersionInput['scope']): boolean {
+  return left.projectId === right.projectId &&
+    (!left.partIds.length || !right.partIds.length || left.partIds.some(id => right.partIds.includes(id)));
 }
 
 /** Explicit current completion claims conflict with the date-absence inference. */
@@ -261,7 +270,7 @@ export function deriveSelectedOfferFactors(input: { selected: SelectedOfferSourc
   }
   if (!factors.some(factor => factor.factor === 'R2')) {
     for (const listing of admitted) {
-      const uncommissionedScope = !commissionedScopes.some(scope => coversScope([scope], listing.source.scope)) &&
+      const uncommissionedScope = !commissionedScopes.some(scope => scopesOverlap(scope, listing.source.scope)) &&
         (serviceStages.some(stage => sameProjectScope(stage.selected.source.scope, listing.source.scope)) ||
           nativeStages.some(stage => ['Строящийся', 'Приостановлен'].includes(stage.fact.value) &&
             sameProjectScope(stage.fact.scope, listing.source.scope)));
