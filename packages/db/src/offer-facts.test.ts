@@ -16,6 +16,7 @@ import { contextFromState, mayAnalyzeMaterialVersion } from './analysis-reposito
 import { nativeAdPublisherEvidence } from './native-ad-reading.js';
 import { krishaHousingPageKind } from '../../analysis-contracts/src/offer-factors.js';
 import { normalizeKrishaApartmentSale } from '../../connectors/src/adapters/google-news.js';
+import { buildProjectOverviewInput } from './project-overview.js';
 
 type AdvertisementFixture = { state: StoreState; project: Project; material: Material; link: MaterialLink };
 
@@ -1092,4 +1093,20 @@ test('current offer evidence uses the exact current extraction when a source ver
   assert.ok(payment.evidence.some(citation => citation.quote.includes('30%')));
   assert.notEqual(capture.version.rawHash, older.rawHash);
   assert.equal(capture.version.sourceVersionId, older.sourceVersionId);
+});
+
+test('retired-target overview keeps an explicit gap when effective project and company bindings are absent', async () => {
+  const fixture = advertisementFixture();
+  const capture = selectedCapture(fixture, 'retired-target-payment', { sourceId: 'document-import',
+    url: 'https://example.test/retired-payment', text: 'Первоначальный взнос: 30%.', metadata: {},
+    parserVersion: 'payment-fixture-1', fetchedAt: '2026-10-16T09:00:00Z' });
+  fixture.project.archivedAt = '2026-10-15T09:00:00Z';
+  fixture.state.projects = [fixture.project];
+  fixture.state.materials = [capture.material];
+  fixture.state.sourceVersions = [];
+  const originalLinks = structuredClone(capture.material.links);
+  const input = await buildProjectOverviewInput(fixture.state, fixture.project.id);
+  assert.deepEqual(input.sources, []);
+  assert.ok(input.gaps.some(gap => gap.includes('после исключения исторических привязок')));
+  assert.deepEqual(capture.material.links, originalLinks, 'The filtered view must not erase historical bindings');
 });

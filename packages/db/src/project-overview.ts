@@ -93,6 +93,10 @@ async function buildProjectOverviewSnapshot(state: StoreState, projectId: string
     }
     const projectLink = [...material.links].sort((a, b) => a.id.localeCompare(b.id)).find(link => link.confirmed && link.subject.type === 'project' && link.subject.id === projectId);
     const companyLink = [...material.links].sort((a, b) => a.id.localeCompare(b.id)).find(link => companyLinkSupportsProject(state, project, link));
+    if (!projectLink && !companyLink) {
+      gaps.push(`${materialLabel}: после исключения исторических привязок связь с текущим предметом не подтверждена.`);
+      continue;
+    }
     const scope: ProjectOverviewInput['sources'][number]['scope'] = projectLink
       ? { type: 'project', id: projectId, partIds: [...projectLink.partIds].sort() }
       : { type: 'company', id: companyLink!.subject.id, partIds: [...companyLink!.partIds].sort() };
