@@ -13,7 +13,6 @@
 </p>
 
 <p align="center">
-  <a href="https://saqurylys.help/">Открыть стенд</a> &mdash;
   <a href="#проверить-продукт">Сценарий для жюри</a> &mdash;
   <a href="#как-это-работает">Как это работает</a> &mdash;
   <a href="docs/operations.md">Установка с нуля</a>
